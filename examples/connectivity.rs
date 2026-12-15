@@ -41,8 +41,8 @@ fn main() {
             sheet.wires.iter().any(|w| {
                 w.points.windows(2).any(|s| {
                     let (a, b) = (s[0], s[1]);
-                    let cross = (b.x - a.x) as i128 * (p.y - a.y) as i128
-                        - (b.y - a.y) as i128 * (p.x - a.x) as i128;
+                    let cross = i128::from(b.x - a.x) * i128::from(p.y - a.y)
+                        - i128::from(b.y - a.y) * i128::from(p.x - a.x);
                     cross == 0
                         && p.x >= a.x.min(b.x)
                         && p.x <= a.x.max(b.x)
