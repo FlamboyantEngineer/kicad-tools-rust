@@ -1,0 +1,285 @@
+//! A small reader for KiCad's S-expression files.
+//!
+//! KiCad writes lists `( … )`, bare atoms (keywords and numbers) and double-quoted strings with
+//! backslash escapes. This module turns a file into a tree of [`Node`]s and offers the lookups the
+//! board and schematic readers need.
+
+use std::fmt;
+
+/// One element of an S-expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Node {
+    /// A parenthesised list.
+    List(Vec<Node>),
+    /// A bare word or number.
+    Atom(String),
+    /// A quoted string, unescaped.
+    Str(String),
+}
+
+/// A syntax error with its byte offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// Byte offset in the input.
+    pub offset: usize,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "S-expression error at byte {}: {}",
+            self.offset, self.message
+        )
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parses the first S-expression in `input`.
+///
+/// # Errors
+///
+/// Returns an error for unbalanced parentheses, an unterminated string or an empty input.
+pub fn parse(input: &str) -> Result<Node, ParseError> {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    skip_ws(bytes, &mut pos);
+    if pos >= bytes.len() {
+        return Err(ParseError {
+            offset: pos,
+            message: "empty input".into(),
+        });
+    }
+    parse_node(input, bytes, &mut pos)
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_node(input: &str, bytes: &[u8], pos: &mut usize) -> Result<Node, ParseError> {
+    // An explicit stack keeps deep files from overflowing the call stack.
+    let mut stack: Vec<Vec<Node>> = Vec::new();
+    loop {
+        skip_ws(bytes, pos);
+        if *pos >= bytes.len() {
+            return Err(ParseError {
+                offset: *pos,
+                message: "unexpected end of input".into(),
+            });
+        }
+        let node = match bytes[*pos] {
+            b'(' => {
+                *pos += 1;
+                stack.push(Vec::new());
+                continue;
+            }
+            b')' => {
+                *pos += 1;
+                let Some(items) = stack.pop() else {
+                    return Err(ParseError {
+                        offset: *pos - 1,
+                        message: "unbalanced ')'".into(),
+                    });
+                };
+                Node::List(items)
+            }
+            b'"' => Node::Str(parse_string(input, bytes, pos)?),
+            _ => {
+                let start = *pos;
+                while *pos < bytes.len() {
+                    let c = bytes[*pos];
+                    if c.is_ascii_whitespace() || c == b'(' || c == b')' || c == b'"' {
+                        break;
+                    }
+                    *pos += 1;
+                }
+                Node::Atom(input[start..*pos].to_owned())
+            }
+        };
+        match stack.last_mut() {
+            Some(parent) => parent.push(node),
+            None => return Ok(node),
+        }
+    }
+}
+
+fn parse_string(input: &str, bytes: &[u8], pos: &mut usize) -> Result<String, ParseError> {
+    let open = *pos;
+    *pos += 1;
+    let mut out = String::new();
+    let mut run_start = *pos;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'"' => {
+                out.push_str(&input[run_start..*pos]);
+                *pos += 1;
+                return Ok(out);
+            }
+            b'\\' => {
+                out.push_str(&input[run_start..*pos]);
+                *pos += 1;
+                if *pos < bytes.len() {
+                    match bytes[*pos] {
+                        b'n' => out.push('\n'),
+                        b't' => out.push('\t'),
+                        b'r' => out.push('\r'),
+                        b'\\' => out.push('\\'),
+                        b'"' => out.push('"'),
+                        _ => {
+                            // Keep unknown escapes verbatim; the char may be multi-byte.
+                            let ch = input[*pos..].chars().next().unwrap_or('\\');
+                            out.push('\\');
+                            out.push(ch);
+                            *pos += ch.len_utf8() - 1;
+                        }
+                    }
+                    *pos += 1;
+                }
+                run_start = *pos;
+            }
+            _ => *pos += 1,
+        }
+    }
+    Err(ParseError {
+        offset: open,
+        message: "unterminated string".into(),
+    })
+}
+
+impl Node {
+    /// The items of a list, or an empty slice for atoms and strings.
+    pub fn items(&self) -> &[Node] {
+        match self {
+            Node::List(items) => items,
+            _ => &[],
+        }
+    }
+
+    /// The text of an atom or string.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Node::Atom(s) | Node::Str(s) => Some(s),
+            Node::List(_) => None,
+        }
+    }
+
+    /// The number in an atom or string.
+    pub fn as_f64(&self) -> Option<f64> {
+        self.as_str()?.parse().ok()
+    }
+
+    /// The keyword at the head of a list, such as `footprint` in `(footprint …)`.
+    pub fn head(&self) -> Option<&str> {
+        match self.items().first()? {
+            Node::Atom(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a list headed by `name`.
+    pub fn is(&self, name: &str) -> bool {
+        self.head() == Some(name)
+    }
+
+    /// The `i`-th item after the head.
+    pub fn arg(&self, i: usize) -> Option<&Node> {
+        self.items().get(i + 1)
+    }
+
+    /// The `i`-th item after the head as text.
+    pub fn arg_str(&self, i: usize) -> Option<&str> {
+        self.arg(i)?.as_str()
+    }
+
+    /// The `i`-th item after the head as a number.
+    pub fn arg_f64(&self, i: usize) -> Option<f64> {
+        self.arg(i)?.as_f64()
+    }
+
+    /// The first child list headed by `name`.
+    pub fn child(&self, name: &str) -> Option<&Node> {
+        self.items().iter().skip(1).find(|n| n.is(name))
+    }
+
+    /// Every child list headed by `name`.
+    pub fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+        self.items().iter().skip(1).filter(move |n| n.is(name))
+    }
+
+    /// Every child list.
+    pub fn lists(&self) -> impl Iterator<Item = &Node> {
+        self.items()
+            .iter()
+            .skip(1)
+            .filter(|n| matches!(n, Node::List(_)))
+    }
+
+    /// The first argument of child `name` as text: `(name "value")` gives `value`.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.child(name)?.arg_str(0)
+    }
+
+    /// The first argument of child `name` as a number.
+    pub fn number(&self, name: &str) -> Option<f64> {
+        self.child(name)?.arg_f64(0)
+    }
+
+    /// Whether a flag is set, in any of KiCad's spellings: a bare atom `hide`, `(hide)`,
+    /// `(hide yes)`. `(hide no)` is false.
+    pub fn flag(&self, name: &str) -> bool {
+        self.items().iter().skip(1).any(|n| match n {
+            Node::Atom(a) => a == name,
+            Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no"),
+            _ => false,
+        })
+    }
+
+    /// Whether a bare atom equal to `word` appears among the arguments.
+    pub fn has_atom(&self, word: &str) -> bool {
+        self.items()
+            .iter()
+            .skip(1)
+            .any(|n| matches!(n, Node::Atom(a) if a == word))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nested_lists_and_strings() {
+        let n = parse(r#"(a (b 1 2.5) (c "x \"y\"") hide)"#).unwrap();
+        assert_eq!(n.head(), Some("a"));
+        assert_eq!(n.child("b").unwrap().arg_f64(1), Some(2.5));
+        assert_eq!(n.value("c"), Some("x \"y\""));
+        assert!(n.flag("hide"));
+        assert!(!n.flag("missing"));
+    }
+
+    #[test]
+    fn flag_spellings() {
+        let n = parse("(t (hide yes) (dnp no))").unwrap();
+        assert!(n.flag("hide"));
+        assert!(!n.flag("dnp"));
+    }
+
+    #[test]
+    fn errors() {
+        assert!(parse("(a (b)").is_err());
+        assert!(parse("(a \"open)").is_err());
+        assert!(parse("   ").is_err());
+    }
+
+    #[test]
+    fn utf8_text_survives() {
+        let n = parse("(t \"Ω µF\")").unwrap();
+        assert_eq!(n.arg_str(0), Some("Ω µF"));
+    }
+}
