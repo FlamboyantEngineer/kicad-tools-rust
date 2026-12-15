@@ -27,7 +27,11 @@ fn main() {
             b.cutouts.len()
         );
         let bb = b.bbox();
-        println!("bbox: {:.2} x {:.2} mm", bb.width() as f64 / 1e6, bb.height() as f64 / 1e6);
+        println!(
+            "bbox: {:.2} x {:.2} mm",
+            bb.width() as f64 / 1e6,
+            bb.height() as f64 / 1e6
+        );
     }
     if let Some(s) = &design.schematic {
         for sheet in &s.sheets {

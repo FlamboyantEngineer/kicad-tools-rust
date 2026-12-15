@@ -377,10 +377,13 @@ impl SheetReader<'_> {
                     Some("tri_state") => LabelShape::TriState,
                     _ => LabelShape::Passive,
                 };
+                // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
+                let mut text = common::text(p, p.arg_str(0).unwrap_or(""));
+                text.rotation = ecad_model::geometry::normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
                     shape,
-                    text: common::text(p, p.arg_str(0).unwrap_or("")),
+                    text,
                     graphics: Vec::new(),
                 }
             })
