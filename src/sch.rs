@@ -24,6 +24,8 @@ pub struct SheetRead {
     pub sheet: Sheet,
     /// Child sheet file names, as written in the sheet symbols.
     pub children: Vec<String>,
+    /// KiCad 6 root sheets list every symbol's reference by full path here.
+    pub symbol_instances: Vec<(String, String)>,
 }
 
 /// Reads one `.kicad_sch` file without following its child sheets.
@@ -65,9 +67,18 @@ pub fn read_schematic_sheet(
         .trim_end_matches(".kicad_sch")
         .to_owned();
     reader.read(&root);
+    let symbol_instances = root
+        .child("symbol_instances")
+        .map(|si| {
+            si.children("path")
+                .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.value("reference")?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(SheetRead {
         sheet: reader.sheet,
         children: reader.children,
+        symbol_instances,
     })
 }
 
@@ -84,6 +95,7 @@ pub fn read_schematic_with(
 ) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, root_name);
     let root = read_schematic_sheet(root_name, root_text, &mut design.diagnostics)?;
+    let legacy_instances = root.symbol_instances;
     let mut sheets = vec![root.sheet];
     let mut queue: Vec<String> = root.children;
     let mut seen: HashSet<String> = HashSet::new();
@@ -108,7 +120,13 @@ pub fn read_schematic_with(
             )),
         }
     }
-    design.schematic = Some(Schematic { sheets });
+    let mut schematic = Schematic {
+        sheets,
+        instances: Vec::new(),
+    };
+    schematic.build_instances();
+    apply_legacy_instances(&mut schematic, &legacy_instances);
+    design.schematic = Some(schematic);
     Ok(design)
 }
 
@@ -201,14 +219,15 @@ impl SymbolXform {
     /// Maps a point parsed by [`common`] (which flipped Y) from library space onto the sheet.
     fn apply(&self, parsed: Point) -> Point {
         // Undo the parser's Y flip: library symbols are already Y-up.
-        let mut p = Point::new(parsed.x, -parsed.y);
+        // KiCad rotates first, then mirrors in the sheet's axes.
+        let mut p = Point::new(parsed.x, -parsed.y).rotated(Point::ZERO, self.rotation);
         if self.mirror_x {
             p.y = -p.y;
         }
         if self.mirror_y {
             p.x = -p.x;
         }
-        p.rotated(Point::ZERO, self.rotation) + self.origin
+        p + self.origin
     }
 
     /// Whether the mapping from parsed points flips handedness.
@@ -400,6 +419,7 @@ impl SheetReader<'_> {
             .and_then(common::color)
             .map_or(Fill::None, Fill::Color);
         self.sheet.sheet_symbols.push(SheetSymbol {
+            uid: n.value("uuid").map(str::to_owned),
             position,
             size,
             name,
@@ -520,6 +540,9 @@ impl SheetReader<'_> {
             }
             sym.properties.insert(k.to_owned(), v);
         }
+        for (path, reference) in instance_paths(n) {
+            sym.instance_designators.insert(path, reference);
+        }
         if let Some(reference) = instance_reference(n) {
             sym.designator = reference;
             for f in &mut sym.fields {
@@ -528,11 +551,20 @@ impl SheetReader<'_> {
                 }
             }
         }
+        // A power symbol names a global net through its power-input pin. Flags such as
+        // PWR_FLAG have a power-output pin and name nothing.
+        let power_pin = sym
+            .pins
+            .iter()
+            .find(|p| p.electrical == ecad_model::schematic::PinElectrical::PowerIn)
+            .map(|p| p.position);
         if power {
             sym.properties.insert("power".into(), "yes".into());
+        }
+        if power && let Some(at) = power_pin {
             let mut text = Text {
                 text: sym.value.clone(),
-                position: origin,
+                position: at,
                 rotation: 0.0,
                 style: ecad_model::geometry::TextStyle::default(),
                 visible: false,
@@ -697,6 +729,59 @@ fn read_pin(
         number_size: size_of(number_node),
         color: None,
     })
+}
+
+/// Applies a KiCad 6 root `symbol_instances` list: `/<sheet uuid>…/<symbol uuid>` → reference.
+fn apply_legacy_instances(schematic: &mut Schematic, list: &[(String, String)]) {
+    for (path, reference) in list {
+        let Some((prefix, uuid)) = path.rsplit_once('/') else {
+            continue;
+        };
+        let inst_path = if prefix.is_empty() {
+            "/".to_owned()
+        } else {
+            prefix.to_owned()
+        };
+        let Some(inst) = schematic.instances.iter().find(|i| i.path == inst_path) else {
+            continue;
+        };
+        let sheet = inst.sheet;
+        if let Some(sym) = schematic.sheets[sheet]
+            .symbols
+            .iter_mut()
+            .find(|s| s.uid.as_deref() == Some(uuid))
+        {
+            sym.instance_designators
+                .insert(inst_path, reference.clone());
+            if sym.designator.is_empty() || sym.designator.ends_with('?') {
+                sym.designator.clone_from(reference);
+            }
+        }
+    }
+}
+
+/// Converts a KiCad instance path (`/<root uuid>/<sheet uuid>…`) to a model instance path
+/// (`/` for the root, then sheet symbol uuids).
+fn model_path(kicad: &str) -> String {
+    let segs: Vec<&str> = kicad.split('/').filter(|s| !s.is_empty()).skip(1).collect();
+    format!("/{}", segs.join("/"))
+}
+
+/// Every instance reference of a placed symbol, by model instance path.
+fn instance_paths(n: &Node) -> Vec<(String, String)> {
+    let Some(instances) = n.child("instances") else {
+        return Vec::new();
+    };
+    instances
+        .children("project")
+        .flat_map(|p| p.children("path"))
+        .filter_map(|path| {
+            Some((
+                model_path(path.arg_str(0)?),
+                path.value("reference")?.to_owned(),
+            ))
+        })
+        .collect()
 }
 
 fn instance_reference(n: &Node) -> Option<String> {

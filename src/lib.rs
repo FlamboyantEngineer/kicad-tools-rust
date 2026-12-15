@@ -75,9 +75,12 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
         "kicad_sch" => {
             let mut design = ecad_model::Design::new(ecad_model::SourceFormat::KiCad, file_name);
             let sheet = read_schematic_sheet(file_name, text, &mut design.diagnostics)?;
-            design.schematic = Some(ecad_model::Schematic {
+            let mut schematic = ecad_model::Schematic {
                 sheets: vec![sheet.sheet],
-            });
+                instances: Vec::new(),
+            };
+            schematic.build_instances();
+            design.schematic = Some(schematic);
             Ok(design)
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
@@ -85,5 +88,62 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
             expected: "kicad_pcb",
             found: other.to_owned(),
         }),
+    }
+}
+
+/// Reads a KiCad project: the schematic hierarchy and the board that share the project's name.
+///
+/// `path` may name the `.kicad_pro`, the root `.kicad_sch` or the `.kicad_pcb`. Either half may
+/// be missing; a missing half is reported as a diagnostic.
+///
+/// # Errors
+///
+/// Fails when neither a schematic nor a board can be read.
+pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error> {
+    use ecad_model::{Design, Diagnostic, SourceFormat};
+    let stem = path.with_extension("");
+    let sch_path = stem.with_extension("kicad_sch");
+    let pcb_path = stem.with_extension("kicad_pcb");
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut design = Design::new(SourceFormat::KiCad, &name);
+    let mut found = false;
+    if sch_path.exists() {
+        let sch = sch::read_schematic(&sch_path)?;
+        design.schematic = sch.schematic;
+        design.diagnostics.extend(sch.diagnostics);
+        design.source.version = sch.source.version;
+        found = true;
+    } else {
+        design.diagnostics.push(Diagnostic::info(
+            "kicad.project.no-schematic",
+            "the project has no schematic",
+        ));
+    }
+    if pcb_path.exists() {
+        let text = std::fs::read_to_string(&pcb_path)
+            .map_err(|e| Error::Io(pcb_path.display().to_string(), e))?;
+        let pcb = pcb::read_board(
+            &pcb_path.file_name().unwrap_or_default().to_string_lossy(),
+            &text,
+        )?;
+        design.board = pcb.board;
+        design.diagnostics.extend(pcb.diagnostics);
+        found = true;
+    } else {
+        design.diagnostics.push(Diagnostic::info(
+            "kicad.project.no-board",
+            "the project has no board",
+        ));
+    }
+    if found {
+        Ok(design)
+    } else {
+        Err(Error::Io(
+            path.display().to_string(),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ))
     }
 }
