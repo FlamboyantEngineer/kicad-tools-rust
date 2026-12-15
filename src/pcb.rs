@@ -342,6 +342,7 @@ impl<'d> BoardReader<'d> {
         }
         let net = self.net(n);
         self.board.graphics.push(Graphic {
+            clear: false,
             layer,
             shape,
             stroke,
