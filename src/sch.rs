@@ -338,6 +338,7 @@ impl SheetReader<'_> {
             shape,
             text,
             graphics: Vec::new(),
+            length: None,
         });
     }
 
@@ -385,6 +386,7 @@ impl SheetReader<'_> {
                     shape,
                     text,
                     graphics: Vec::new(),
+                    length: None,
                 }
             })
             .collect();
@@ -541,6 +543,7 @@ impl SheetReader<'_> {
                 shape: LabelShape::None,
                 text,
                 graphics: Vec::new(),
+                length: None,
             });
         }
         self.sheet.symbols.push(sym);
