@@ -458,7 +458,14 @@ impl<'d> BoardReader<'d> {
         component.exclude_from_bom |= n.flag("exclude_from_bom");
         component.do_not_populate |= n.flag("dnp");
         for m in n.children("model") {
-            if let Some(model) = read_model(m) {
+            if let Some(mut model) = read_model(m) {
+                if side == Side::Bottom {
+                    // KiCad flips back-side footprints about their X axis; the model flips
+                    // about Y, which differs by a half turn about Z.
+                    model.offset.x = -model.offset.x;
+                    model.offset.y = -model.offset.y;
+                    model.rotation[2] += 180.0;
+                }
                 component.models.push(model);
             }
         }
