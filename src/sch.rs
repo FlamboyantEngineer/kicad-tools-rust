@@ -14,7 +14,7 @@ use ecad_model::schematic::{
 use ecad_model::{Design, Diagnostic, Schematic, SourceFormat};
 
 use crate::Error;
-use crate::common::{self, transform_shape};
+use crate::common;
 use crate::sexpr::{self, Node};
 
 /// One sheet and the child sheets it refers to.
@@ -246,7 +246,7 @@ impl SymbolXform {
     }
 
     fn shape(&self, s: &Shape) -> Shape {
-        transform_shape(s, |p| self.apply(p), self.rotation, self.flips())
+        s.mapped(|p| self.apply(p), self.rotation, self.flips())
     }
 
     /// Whether the symbol is turned a quarter, so horizontal fields become vertical.
