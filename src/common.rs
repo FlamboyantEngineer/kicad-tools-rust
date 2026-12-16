@@ -305,6 +305,16 @@ pub fn transform_shape(
     rotation: f64,
     mirrored: bool,
 ) -> Shape {
+    // A thin generic shell: the body is compiled once, not once per caller's closure.
+    transform_shape_dyn(shape, &f, rotation, mirrored)
+}
+
+fn transform_shape_dyn(
+    shape: &Shape,
+    f: &dyn Fn(Point) -> Point,
+    rotation: f64,
+    mirrored: bool,
+) -> Shape {
     match shape {
         Shape::Line { start, end } => Shape::Line {
             start: f(*start),
@@ -397,7 +407,7 @@ pub fn transform_shape(
             })
         }
         Shape::Bezier { points } => Shape::Bezier {
-            points: points.map(&f),
+            points: points.map(f),
         },
     }
 }

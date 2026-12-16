@@ -93,6 +93,15 @@ pub fn read_schematic_with(
     root_text: &str,
     mut load: impl FnMut(&str) -> Option<String>,
 ) -> Result<Design, Error> {
+    // A thin generic shell: the body is compiled once, not once per caller's loader.
+    read_schematic_dyn(root_name, root_text, &mut load)
+}
+
+pub(crate) fn read_schematic_dyn(
+    root_name: &str,
+    root_text: &str,
+    load: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, root_name);
     let root = read_schematic_sheet(root_name, root_text, &mut design.diagnostics)?;
     let legacy_instances = root.symbol_instances;
