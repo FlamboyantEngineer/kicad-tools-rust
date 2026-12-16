@@ -34,7 +34,9 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut reader = BoardReader::new(&root, &mut design.diagnostics);
     reader.read_root(&root);
-    design.board = Some(reader.finish());
+    let mut board = reader.finish();
+    crate::embedded::resolve(&root, &mut board);
+    design.board = Some(board);
     Ok(design)
 }
 
@@ -65,7 +67,8 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     design.source.version = root.value("version").map(str::to_owned);
     let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
     reader.read_footprint(footprint);
-    let board = reader.finish();
+    let mut board = reader.finish();
+    crate::embedded::resolve(&root, &mut board);
     design.footprints.push(board);
     Ok(design)
 }
