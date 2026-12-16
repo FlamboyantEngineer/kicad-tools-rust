@@ -12,6 +12,10 @@ repository = "https://github.com/FlamboyantEngineer/kicad-tools-rust"
 # sibling checkout of pcb-viewer-rust (CI clones it next to this repository).
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
 
+# Embedded model records are base64-encoded Zstandard frames, including on WebAssembly.
+base64 = "0.22"
+ruzstd = "0.8"
+
 [dev-dependencies]
 
 [lints.rust]
