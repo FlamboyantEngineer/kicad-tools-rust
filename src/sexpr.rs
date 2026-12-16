@@ -4,17 +4,19 @@
 //! backslash escapes. This module turns a file into a tree of [`Node`]s and offers the lookups the
 //! board and schematic readers need.
 
+use std::borrow::Cow;
 use std::fmt;
 
-/// One element of an S-expression.
+/// One element of an S-expression. Atoms, and strings without escapes, borrow from the input
+/// text, so reading a file allocates only for lists and escaped strings.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Node {
+pub enum Node<'a> {
     /// A parenthesised list.
-    List(Vec<Node>),
+    List(Vec<Node<'a>>),
     /// A bare word or number.
-    Atom(String),
+    Atom(&'a str),
     /// A quoted string, unescaped.
-    Str(String),
+    Str(Cow<'a, str>),
 }
 
 /// A syntax error with its byte offset.
@@ -43,7 +45,7 @@ impl std::error::Error for ParseError {}
 /// # Errors
 ///
 /// Returns an error for unbalanced parentheses, an unterminated string or an empty input.
-pub fn parse(input: &str) -> Result<Node, ParseError> {
+pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
     let bytes = input.as_bytes();
     let mut pos = 0;
     skip_ws(bytes, &mut pos);
@@ -62,9 +64,9 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_node(input: &str, bytes: &[u8], pos: &mut usize) -> Result<Node, ParseError> {
+fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<'a>, ParseError> {
     // An explicit stack keeps deep files from overflowing the call stack.
-    let mut stack: Vec<Vec<Node>> = Vec::new();
+    let mut stack: Vec<Vec<Node<'a>>> = Vec::new();
     loop {
         skip_ws(bytes, pos);
         if *pos >= bytes.len() {
@@ -99,7 +101,7 @@ fn parse_node(input: &str, bytes: &[u8], pos: &mut usize) -> Result<Node, ParseE
                     }
                     *pos += 1;
                 }
-                Node::Atom(input[start..*pos].to_owned())
+                Node::Atom(&input[start..*pos])
             }
         };
         match stack.last_mut() {
@@ -109,19 +111,30 @@ fn parse_node(input: &str, bytes: &[u8], pos: &mut usize) -> Result<Node, ParseE
     }
 }
 
-fn parse_string(input: &str, bytes: &[u8], pos: &mut usize) -> Result<String, ParseError> {
+fn parse_string<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Result<Cow<'a, str>, ParseError> {
     let open = *pos;
     *pos += 1;
+    // Most strings have no escapes: borrow them, and only build a copy at the first backslash.
     let mut out = String::new();
+    let mut escaped = false;
     let mut run_start = *pos;
     while *pos < bytes.len() {
         match bytes[*pos] {
             b'"' => {
-                out.push_str(&input[run_start..*pos]);
+                let run = &input[run_start..*pos];
                 *pos += 1;
-                return Ok(out);
+                if !escaped {
+                    return Ok(Cow::Borrowed(run));
+                }
+                out.push_str(run);
+                return Ok(Cow::Owned(out));
             }
             b'\\' => {
+                escaped = true;
                 out.push_str(&input[run_start..*pos]);
                 *pos += 1;
                 if *pos < bytes.len() {
@@ -152,9 +165,9 @@ fn parse_string(input: &str, bytes: &[u8], pos: &mut usize) -> Result<String, Pa
     })
 }
 
-impl Node {
+impl<'a> Node<'a> {
     /// The items of a list, or an empty slice for atoms and strings.
-    pub fn items(&self) -> &[Node] {
+    pub fn items(&self) -> &[Node<'a>] {
         match self {
             Node::List(items) => items,
             _ => &[],
@@ -164,7 +177,8 @@ impl Node {
     /// The text of an atom or string.
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Node::Atom(s) | Node::Str(s) => Some(s),
+            Node::Atom(s) => Some(s),
+            Node::Str(s) => Some(s),
             Node::List(_) => None,
         }
     }
@@ -188,7 +202,7 @@ impl Node {
     }
 
     /// The `i`-th item after the head.
-    pub fn arg(&self, i: usize) -> Option<&Node> {
+    pub fn arg(&self, i: usize) -> Option<&Node<'a>> {
         self.items().get(i + 1)
     }
 
@@ -203,17 +217,17 @@ impl Node {
     }
 
     /// The first child list headed by `name`.
-    pub fn child(&self, name: &str) -> Option<&Node> {
+    pub fn child(&self, name: &str) -> Option<&Node<'a>> {
         self.items().iter().skip(1).find(|n| n.is(name))
     }
 
     /// Every child list headed by `name`.
-    pub fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
+    pub fn children<'s>(&'s self, name: &'s str) -> impl Iterator<Item = &'s Node<'a>> + 's {
         self.items().iter().skip(1).filter(move |n| n.is(name))
     }
 
     /// Every child list.
-    pub fn lists(&self) -> impl Iterator<Item = &Node> {
+    pub fn lists(&self) -> impl Iterator<Item = &Node<'a>> {
         self.items()
             .iter()
             .skip(1)
@@ -234,7 +248,7 @@ impl Node {
     /// `(hide yes)`. `(hide no)` is false.
     pub fn flag(&self, name: &str) -> bool {
         self.items().iter().skip(1).any(|n| match n {
-            Node::Atom(a) => a == name,
+            Node::Atom(a) => *a == name,
             Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no"),
             _ => false,
         })
@@ -245,7 +259,7 @@ impl Node {
         self.items()
             .iter()
             .skip(1)
-            .any(|n| matches!(n, Node::Atom(a) if a == word))
+            .any(|n| matches!(n, Node::Atom(a) if *a == word))
     }
 }
 
