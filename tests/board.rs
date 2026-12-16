@@ -1,0 +1,123 @@
+//! Board placement and layer settings across KiCad file generations.
+
+use ecad_model::geometry::{Contour, PathSegment, Point, Shape, mm};
+use ecad_model::layer::Side;
+use kicad_tools::{read_any, read_board, read_footprint};
+
+#[test]
+fn footprint_transforms_place_components_and_local_geometry_once() {
+    let source = r#"(kicad_pcb (version 20261031)
+      (footprint "Test:Device" (layer "F.Cu")
+        (transform (translate 20 30) (rotate 90) (scale 1 1))
+        (property "Reference" "R1" (at 0 -1 90) (layer "F.SilkS"))
+        (pad "1" smd rect (at 2 0 90) (size 1 2) (layers "F.Cu") (net "007"))
+        (fp_line (start 0 0) (end 0 2) (layer "F.SilkS"))
+        (model "device.step" (offset (xyz 1 0 0))))
+      (footprint "Test:Device" (layer "B.Cu")
+        (transform (translate -4.25 12) (rotate -90))
+        (property "Reference" "R2")
+        (pad "1" smd rect (at 2 0 -90) (size 1 2) (layers "B.Cu"))
+        (model "device.step"))
+      (footprint "Test:Hole" (transform (translate 31 32)))
+      (module "Legacy" (at 7 8 45) (transform (translate 99 99)))
+    )"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let top = &board.components[0];
+    assert_eq!(top.position, Point::from_mm(20.0, -30.0));
+    assert!((top.rotation - 90.0).abs() < 1e-9);
+    assert_eq!(top.models[0].offset.x, mm(1.0));
+    assert_eq!(board.pads[0].position, Point::from_mm(20.0, -28.0));
+    // KiCad stores pad angles in the board frame, even for nested pads.
+    assert!((board.pads[0].rotation - 90.0).abs() < 1e-9);
+    assert_eq!(board.nets[board.pads[0].net.unwrap()].name, "007");
+    assert_eq!(board.texts[0].text.position, Point::from_mm(19.0, -30.0));
+    assert_eq!(
+        board.graphics[0].shape,
+        Shape::Line {
+            start: top.position,
+            end: Point::from_mm(22.0, -30.0),
+        }
+    );
+    assert_eq!(board.components[1].side, Side::Bottom);
+    assert_eq!(board.components[1].position, Point::from_mm(-4.25, -12.0));
+    assert_eq!(board.pads[1].position, Point::from_mm(-4.25, -14.0));
+    assert_eq!(board.components[2].position, Point::from_mm(31.0, -32.0));
+    assert_eq!(board.components[3].position, Point::from_mm(7.0, -8.0));
+    let legacy = source
+        .replace(
+            "(transform (translate 20 30) (rotate 90) (scale 1 1))",
+            "(at 20 30 90)",
+        )
+        .replace(
+            "(transform (translate -4.25 12) (rotate -90))",
+            "(at -4.25 12 -90)",
+        )
+        .replace("(transform (translate 31 32))", "(at 31 32)")
+        .replace("(transform (translate 99 99))", "");
+    assert_eq!(
+        board,
+        read_board("test.kicad_pcb", &legacy)
+            .unwrap()
+            .board
+            .unwrap()
+    );
+}
+
+#[test]
+fn rounded_board_and_rotated_footprint_cutouts_keep_their_arcs() {
+    let source = r#"(kicad_pcb
+      (gr_rect (start 40 50) (end 10 20) (radius 3) (layer "Edge.Cuts"))
+      (footprint "Test:Slot" (transform (translate 25 35) (rotate 45))
+        (fp_rect (start -2 -1) (end 2 1) (radius 0.5) (layer "Edge.Cuts"))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let arcs = |c: &Contour| {
+        c.segments
+            .iter()
+            .filter(|s| matches!(s, PathSegment::Arc { .. }))
+            .count()
+    };
+    assert_eq!(arcs(&board.outlines[0]), 4);
+    assert_eq!(arcs(&board.cutouts[0]), 4);
+    assert!(
+        board.cutouts[0]
+            .flatten(1000.0)
+            .iter()
+            .all(|p| p.distance(Point::from_mm(25.0, -35.0)) < 2_300_000.0)
+    );
+}
+
+#[test]
+fn wrapped_footprint_libraries_contain_exactly_one_definition() {
+    let body =
+        r#"(footprint "Test:Device" (pad "1" smd rect (at 1 2) (size 1 1) (layers "F.Cu")))"#;
+    let wrapped = format!("(kicad_footprint_lib (version 20261031) {body})");
+    let file = "device.kicad_mod";
+    let design = read_any(file, &wrapped).unwrap();
+    assert_eq!(design.source.version.as_deref(), Some("20261031"));
+    assert_eq!(
+        design.footprints,
+        read_footprint(file, body).unwrap().footprints
+    );
+    assert!(read_any(file, "(kicad_footprint_lib)").is_err());
+    assert!(read_footprint(file, &format!("(kicad_footprint_lib {body} {body})")).is_err());
+}
+
+#[test]
+fn via_tenting_inherits_defaults_independently_on_each_side() {
+    let source = r"(kicad_pcb (setup (tenting (front no) (back yes)))
+      (via (at 1 1)) (via (at 2 2) (tenting (front yes)))
+      (via (at 3 3) (tenting (back no))) (via (at 4 4) (tenting front))
+      (via (at 5 5) (tenting none)))";
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let sides: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(
+        sides,
+        [
+            [false, true],
+            [true, true],
+            [false, false],
+            [true, false],
+            [false, false]
+        ]
+    );
+}
