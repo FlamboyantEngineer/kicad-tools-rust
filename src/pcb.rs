@@ -73,12 +73,30 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     Ok(design)
 }
 
+// Mask and paste settings can be inherited independently. A specified
+// zero is an override, including when the containing footprint is a library part.
+#[derive(Clone, Copy, Default)]
+struct PadMargins {
+    mask: Option<Coord>,
+    paste: Option<Coord>,
+}
+
+impl PadMargins {
+    fn overridden(self, node: &Node) -> Self {
+        Self {
+            mask: common::length(node, "solder_mask_margin").or(self.mask),
+            paste: common::length(node, "solder_paste_margin").or(self.paste),
+        }
+    }
+}
+
 struct BoardReader<'d> {
     board: Board,
     layers: LayerMap,
     net_numbers: HashMap<i64, NetId>,
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
+    pad_margins: PadMargins,
     diagnostics: &'d mut Vec<Diagnostic>,
     unknown: BTreeMap<String, usize>,
 }
@@ -125,6 +143,7 @@ impl<'d> BoardReader<'d> {
             net_numbers: HashMap::new(),
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
+            pad_margins: PadMargins::default(),
             diagnostics,
             unknown: BTreeMap::new(),
         };
@@ -135,31 +154,48 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_setup(&mut self, setup: &Node) {
-        self.default_tented = via_tenting(setup, self.default_tented);
+        self.default_tented = tenting(setup, self.default_tented);
+        self.pad_margins = PadMargins {
+            mask: common::length(setup, "pad_to_mask_clearance"),
+            paste: common::length(setup, "pad_to_paste_clearance"),
+        };
         let Some(stack) = setup.child("stackup") else {
             return;
         };
-        self.board.finish = stack.value("copper_finish").map(str::to_owned);
+        self.board.finish = stack
+            .value("copper_finish")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         for l in stack.children("layer") {
             let name = l.arg_str(0).unwrap_or("").to_owned();
             let kind = l.value("type").unwrap_or("").to_ascii_lowercase();
             let layer = self.layers.layer(&name);
-            let material = if name.ends_with(".Cu") || kind == "copper" {
-                StackMaterial::Copper
-            } else if kind.contains("solder mask") {
-                StackMaterial::SolderMask
-            } else if kind.contains("silk") {
-                StackMaterial::Silkscreen
-            } else if kind.contains("paste") {
-                continue;
-            } else {
-                StackMaterial::Dielectric
+            // Canonical layer identity is available even when the descriptive
+            // type is omitted or edited. Do not classify stencil layers as foil.
+            let material = match layer {
+                Some(Layer::SolderMask(_)) => StackMaterial::SolderMask,
+                Some(Layer::Silkscreen(_)) => StackMaterial::Silkscreen,
+                Some(Layer::SolderPaste(_)) => continue,
+                Some(Layer::Copper(_)) => StackMaterial::Copper,
+                _ if name.ends_with(".Cu") || kind == "copper" => StackMaterial::Copper,
+                _ if kind.contains("solder mask") => StackMaterial::SolderMask,
+                _ if kind.contains("silk") => StackMaterial::Silkscreen,
+                _ if kind.contains("paste") => continue,
+                _ => StackMaterial::Dielectric,
             };
-            let color = l.value("color").and_then(named_color);
-            if material == StackMaterial::SolderMask && self.board.mask_color.is_none() {
+            let color = l.value("color").map(str::trim).and_then(named_color);
+            if material == StackMaterial::SolderMask
+                && color.is_some()
+                && (layer == Some(Layer::SolderMask(Side::Top)) || self.board.mask_color.is_none())
+            {
                 self.board.mask_color = color;
             }
-            if material == StackMaterial::Silkscreen && self.board.silkscreen_color.is_none() {
+            if material == StackMaterial::Silkscreen
+                && color.is_some()
+                && (layer == Some(Layer::Silkscreen(Side::Top))
+                    || self.board.silkscreen_color.is_none())
+            {
                 self.board.silkscreen_color = color;
             }
             self.board.stackup.push(StackEntry {
@@ -275,7 +311,7 @@ impl<'d> BoardReader<'d> {
         {
             span = LayerSpan { from: a, to: b };
         }
-        let tented = via_tenting(n, self.default_tented);
+        let tented = tenting(n, self.default_tented);
         let net = self.net(n);
         self.board.vias.push(Via {
             position,
@@ -430,6 +466,7 @@ impl<'d> BoardReader<'d> {
 
     fn read_footprint(&mut self, n: &Node) {
         let place = footprint_placement(n);
+        let margins = self.pad_margins.overridden(n);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
             Some((l, f)) => (Some(l.to_owned()), f.to_owned()),
@@ -517,14 +554,20 @@ impl<'d> BoardReader<'d> {
                 "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
                     self.read_graphic(c, Some(id), place);
                 }
-                "pad" => self.read_pad(c, id, place),
+                "pad" => self.read_pad(c, id, place, margins.overridden(c)),
                 "zone" => self.read_zone(c, Some(id)),
                 _ => {}
             }
         }
     }
 
-    fn read_pad(&mut self, n: &Node, component: ComponentId, place: Placement) {
+    fn read_pad(
+        &mut self,
+        n: &Node,
+        component: ComponentId,
+        place: Placement,
+        margins: PadMargins,
+    ) {
         let number = n.arg_str(0).unwrap_or("").to_owned();
         let kind = match n.arg_str(1) {
             Some("thru_hole") => PadKind::ThroughHole,
@@ -599,11 +642,16 @@ impl<'d> BoardReader<'d> {
         });
         let drill = drill.filter(|d| d.diameter > 0);
         let mut layer_overrides = Vec::new();
+        let mut stack_tented = [false; 2];
         if let Some(stack) = n.child("padstack") {
             for l in stack.children("layer") {
                 let Some(layer) = l.arg_str(0).and_then(|name| self.layers.layer(name)) else {
                     continue;
                 };
+                if let Some(side) = layer.side() {
+                    let i = side as usize;
+                    stack_tented[i] = tenting(l, stack_tented)[i];
+                }
                 let size = l.child("size").map_or(size, |s| {
                     Size::new(
                         mm(s.arg_f64(0).unwrap_or(0.0)),
@@ -624,6 +672,11 @@ impl<'d> BoardReader<'d> {
             }
         }
         let net = self.net(n);
+        // Pad-local tenting overrides the corresponding stack face. Board
+        // via defaults do not suppress pad openings.
+        for (open, covered) in mask.iter_mut().zip(tenting(n, stack_tented)) {
+            *open &= !covered;
+        }
         self.board.pads.push(Pad {
             component: Some(component),
             number,
@@ -636,8 +689,8 @@ impl<'d> BoardReader<'d> {
             copper,
             mask,
             paste,
-            mask_margin: common::length(n, "solder_mask_margin"),
-            paste_margin: common::length(n, "solder_paste_margin"),
+            mask_margin: margins.mask,
+            paste_margin: margins.paste,
             drill,
             net,
         });
@@ -757,7 +810,7 @@ fn footprint_placement(node: &Node) -> Placement {
 }
 
 /// Bare sides name the complete set. Nested per-side flags override only that face.
-fn via_tenting(node: &Node, defaults: [bool; 2]) -> [bool; 2] {
+fn tenting(node: &Node, defaults: [bool; 2]) -> [bool; 2] {
     let Some(t) = node.child("tenting") else {
         return defaults;
     };
