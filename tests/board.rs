@@ -148,3 +148,68 @@ fn copperless_apertures_keep_only_their_explicit_layers() {
     assert!(!pads[2].copper.contains(Layer::TOP_COPPER));
     assert!(pads[3].copper.contains(Layer::TOP_COPPER));
 }
+
+#[test]
+fn stackup_preserves_side_specific_coatings_and_finish_without_type_labels() {
+    use ecad_model::geometry::Color;
+    use ecad_model::layer::{Layer, StackMaterial};
+    let board = read_board(
+        "coatings.kicad_pcb",
+        r##"(kicad_pcb (setup (stackup
+        (layer "B.SilkS" (color "#000000"))
+        (layer "B.Mask" (color "#10203080"))
+        (layer "F.Mask" (color "Blue") (thickness 0.01))
+        (layer "F.Paste")
+        (layer "F.SilkS" (color "White"))
+        (copper_finish "ENIG"))))"##,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.finish.as_deref(), Some("ENIG"));
+    assert_eq!(board.stackup.len(), 4);
+    assert_eq!(
+        board.stackup[0].layer,
+        Some(Layer::Silkscreen(Side::Bottom))
+    );
+    assert_eq!(board.stackup[0].material, StackMaterial::Silkscreen);
+    assert_eq!(board.stackup[0].color, Some(Color::rgb(0, 0, 0)));
+    assert_eq!(
+        board.stackup[1].layer,
+        Some(Layer::SolderMask(Side::Bottom))
+    );
+    assert_eq!(board.stackup[1].color, Some(Color::rgba(16, 32, 48, 128)));
+    assert_eq!(board.stackup[2].thickness, mm(0.01));
+    assert_eq!(board.mask_color, Some(Color::rgb(2, 59, 162)));
+    assert_eq!(board.silkscreen_color, Some(Color::rgb(245, 245, 245)));
+}
+
+#[test]
+fn pad_margins_inherit_per_field_and_tenting_keeps_the_opposite_face_open() {
+    let board = read_board(
+        "pad-settings.kicad_pcb",
+        r#"(kicad_pcb
+        (setup (tenting front back) (pad_to_mask_clearance 0.12) (pad_to_paste_clearance -0.05))
+        (footprint "chip" (solder_mask_margin 0.04)
+          (pad "1" smd rect (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste"))
+          (pad "2" smd rect (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste")
+            (solder_mask_margin 0) (solder_paste_margin -0.1)))
+        (footprint "pin"
+          (pad "3" thru_hole circle (size 2 2) (layers "*.Cu" "*.Mask")
+            (padstack (layer "F.Cu" (tenting (front yes))) (layer "B.Cu" (tenting (back yes))))
+            (tenting (front no)))
+          (pad "4" thru_hole circle (size 2 2) (layers "*.Cu" "*.Mask") (tenting front))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let pads = &board.pads;
+    assert_eq!(pads[0].mask, [true, false]);
+    assert_eq!(pads[0].mask_margin, Some(mm(0.04)));
+    assert_eq!(pads[0].paste_margin, Some(mm(-0.05)));
+    assert_eq!(pads[1].mask_margin, Some(0));
+    assert_eq!(pads[1].paste_margin, Some(mm(-0.1)));
+    assert_eq!(pads[2].mask_margin, Some(mm(0.12)));
+    assert_eq!(pads[2].mask, [true, false]);
+    assert_eq!(pads[3].mask, [false, true]);
+}
