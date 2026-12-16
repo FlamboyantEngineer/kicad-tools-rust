@@ -34,7 +34,9 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut reader = BoardReader::new(&root, &mut design.diagnostics);
     reader.read_root(&root);
-    design.board = Some(reader.finish());
+    let mut board = reader.finish();
+    crate::embedded::resolve(&root, &mut board);
+    design.board = Some(board);
     Ok(design)
 }
 
@@ -45,19 +47,47 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
 /// Fails when the text is not an S-expression or not a KiCad footprint.
 pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     let root = sexpr::parse(text)?;
-    if !(root.is("footprint") || root.is("module")) {
-        return Err(Error::NotKicad {
-            expected: "footprint",
-            found: root.head().unwrap_or("").to_owned(),
-        });
+    // Nightly .kicad_mod files wrap the one definition in a library header.
+    let footprint = match root.head() {
+        Some("footprint" | "module") => Some(&root),
+        Some("kicad_footprint_lib") => {
+            let mut entries = root.children("footprint");
+            match (entries.next(), entries.next()) {
+                (Some(entry), None) => Some(entry),
+                _ => None,
+            }
+        }
+        _ => None,
     }
+    .ok_or_else(|| Error::NotKicad {
+        expected: "footprint",
+        found: root.head().unwrap_or("").to_owned(),
+    })?;
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
     let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
-    reader.read_footprint(&root);
-    let board = reader.finish();
+    reader.read_footprint(footprint);
+    let mut board = reader.finish();
+    crate::embedded::resolve(&root, &mut board);
     design.footprints.push(board);
     Ok(design)
+}
+
+// Mask and paste settings can be inherited independently. A specified
+// zero is an override, including when the containing footprint is a library part.
+#[derive(Clone, Copy, Default)]
+struct PadMargins {
+    mask: Option<Coord>,
+    paste: Option<Coord>,
+}
+
+impl PadMargins {
+    fn overridden(self, node: &Node) -> Self {
+        Self {
+            mask: common::length(node, "solder_mask_margin").or(self.mask),
+            paste: common::length(node, "solder_paste_margin").or(self.paste),
+        }
+    }
 }
 
 struct BoardReader<'d> {
@@ -65,7 +95,8 @@ struct BoardReader<'d> {
     layers: LayerMap,
     net_numbers: HashMap<i64, NetId>,
     edge_shapes: Vec<Shape>,
-    default_tented: bool,
+    default_tented: [bool; 2],
+    pad_margins: PadMargins,
     diagnostics: &'d mut Vec<Diagnostic>,
     unknown: BTreeMap<String, usize>,
 }
@@ -111,7 +142,8 @@ impl<'d> BoardReader<'d> {
             layers,
             net_numbers: HashMap::new(),
             edge_shapes: Vec::new(),
-            default_tented: true,
+            default_tented: [true; 2],
+            pad_margins: PadMargins::default(),
             diagnostics,
             unknown: BTreeMap::new(),
         };
@@ -122,34 +154,48 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_setup(&mut self, setup: &Node) {
-        if let Some(t) = setup.child("tenting") {
-            // KiCad 9 writes `(tenting front back)` or `(tenting (front yes) (back no))`.
-            self.default_tented = t.flag("front") || t.flag("back");
-        }
+        self.default_tented = tenting(setup, self.default_tented);
+        self.pad_margins = PadMargins {
+            mask: common::length(setup, "pad_to_mask_clearance"),
+            paste: common::length(setup, "pad_to_paste_clearance"),
+        };
         let Some(stack) = setup.child("stackup") else {
             return;
         };
-        self.board.finish = stack.value("copper_finish").map(str::to_owned);
+        self.board.finish = stack
+            .value("copper_finish")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         for l in stack.children("layer") {
             let name = l.arg_str(0).unwrap_or("").to_owned();
             let kind = l.value("type").unwrap_or("").to_ascii_lowercase();
             let layer = self.layers.layer(&name);
-            let material = if name.ends_with(".Cu") || kind == "copper" {
-                StackMaterial::Copper
-            } else if kind.contains("solder mask") {
-                StackMaterial::SolderMask
-            } else if kind.contains("silk") {
-                StackMaterial::Silkscreen
-            } else if kind.contains("paste") {
-                continue;
-            } else {
-                StackMaterial::Dielectric
+            // Canonical layer identity is available even when the descriptive
+            // type is omitted or edited. Do not classify stencil layers as foil.
+            let material = match layer {
+                Some(Layer::SolderMask(_)) => StackMaterial::SolderMask,
+                Some(Layer::Silkscreen(_)) => StackMaterial::Silkscreen,
+                Some(Layer::SolderPaste(_)) => continue,
+                Some(Layer::Copper(_)) => StackMaterial::Copper,
+                _ if name.ends_with(".Cu") || kind == "copper" => StackMaterial::Copper,
+                _ if kind.contains("solder mask") => StackMaterial::SolderMask,
+                _ if kind.contains("silk") => StackMaterial::Silkscreen,
+                _ if kind.contains("paste") => continue,
+                _ => StackMaterial::Dielectric,
             };
-            let color = l.value("color").and_then(named_color);
-            if material == StackMaterial::SolderMask && self.board.mask_color.is_none() {
+            let color = l.value("color").map(str::trim).and_then(named_color);
+            if material == StackMaterial::SolderMask
+                && color.is_some()
+                && (layer == Some(Layer::SolderMask(Side::Top)) || self.board.mask_color.is_none())
+            {
                 self.board.mask_color = color;
             }
-            if material == StackMaterial::Silkscreen && self.board.silkscreen_color.is_none() {
+            if material == StackMaterial::Silkscreen
+                && color.is_some()
+                && (layer == Some(Layer::Silkscreen(Side::Top))
+                    || self.board.silkscreen_color.is_none())
+            {
                 self.board.silkscreen_color = color;
             }
             self.board.stackup.push(StackEntry {
@@ -265,10 +311,7 @@ impl<'d> BoardReader<'d> {
         {
             span = LayerSpan { from: a, to: b };
         }
-        let tented = match n.child("tenting") {
-            Some(t) => [t.flag("front"), t.flag("back")],
-            None => [self.default_tented; 2],
-        };
+        let tented = tenting(n, self.default_tented);
         let net = self.net(n);
         self.board.vias.push(Via {
             position,
@@ -333,6 +376,19 @@ impl<'d> BoardReader<'d> {
         };
         let Some(layer) = self.layer_of(n) else {
             return;
+        };
+        // Keep all four corner arcs through arbitrary footprint rotations and outline assembly.
+        let local = match local {
+            Shape::Rect {
+                min,
+                max,
+                corner_radius,
+            } if corner_radius > 0 => Shape::Polygon(Polygon::simple(Contour::rounded_rect(
+                min,
+                max,
+                corner_radius,
+            ))),
+            other => other,
         };
         let shape = place.shape(&local);
         let stroke = common::stroke(n);
@@ -409,8 +465,8 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_footprint(&mut self, n: &Node) {
-        let (origin, rotation) = common::at(n);
-        let place = Placement { origin, rotation };
+        let place = footprint_placement(n);
+        let margins = self.pad_margins.overridden(n);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
             Some((l, f)) => (Some(l.to_owned()), f.to_owned()),
@@ -423,8 +479,8 @@ impl<'d> BoardReader<'d> {
         let mut component = Component {
             footprint,
             library,
-            position: origin,
-            rotation,
+            position: place.origin,
+            rotation: place.rotation,
             side,
             uid: n
                 .value("uuid")
@@ -498,14 +554,20 @@ impl<'d> BoardReader<'d> {
                 "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
                     self.read_graphic(c, Some(id), place);
                 }
-                "pad" => self.read_pad(c, id, place),
+                "pad" => self.read_pad(c, id, place, margins.overridden(c)),
                 "zone" => self.read_zone(c, Some(id)),
                 _ => {}
             }
         }
     }
 
-    fn read_pad(&mut self, n: &Node, component: ComponentId, place: Placement) {
+    fn read_pad(
+        &mut self,
+        n: &Node,
+        component: ComponentId,
+        place: Placement,
+        margins: PadMargins,
+    ) {
         let number = n.arg_str(0).unwrap_or("").to_owned();
         let kind = match n.arg_str(1) {
             Some("thru_hole") => PadKind::ThroughHole,
@@ -541,7 +603,10 @@ impl<'d> BoardReader<'d> {
                 }
             }
         }
-        let copper = if kind == PadKind::ThroughHole
+        let copper = if copper_layers.is_empty() && n.child("layers").is_some() {
+            // Stencil and mask apertures carry an explicit non-copper layer list.
+            LayerSpan::NONE
+        } else if kind == PadKind::ThroughHole
             || kind == PadKind::NonPlated
             || copper_layers.len() > 1
         {
@@ -577,11 +642,16 @@ impl<'d> BoardReader<'d> {
         });
         let drill = drill.filter(|d| d.diameter > 0);
         let mut layer_overrides = Vec::new();
+        let mut stack_tented = [false; 2];
         if let Some(stack) = n.child("padstack") {
             for l in stack.children("layer") {
                 let Some(layer) = l.arg_str(0).and_then(|name| self.layers.layer(name)) else {
                     continue;
                 };
+                if let Some(side) = layer.side() {
+                    let i = side as usize;
+                    stack_tented[i] = tenting(l, stack_tented)[i];
+                }
                 let size = l.child("size").map_or(size, |s| {
                     Size::new(
                         mm(s.arg_f64(0).unwrap_or(0.0)),
@@ -602,6 +672,11 @@ impl<'d> BoardReader<'d> {
             }
         }
         let net = self.net(n);
+        // Pad-local tenting overrides the corresponding stack face. Board
+        // via defaults do not suppress pad openings.
+        for (open, covered) in mask.iter_mut().zip(tenting(n, stack_tented)) {
+            *open &= !covered;
+        }
         self.board.pads.push(Pad {
             component: Some(component),
             number,
@@ -614,8 +689,8 @@ impl<'d> BoardReader<'d> {
             copper,
             mask,
             paste,
-            mask_margin: common::length(n, "solder_mask_margin"),
-            paste_margin: common::length(n, "solder_paste_margin"),
+            mask_margin: margins.mask,
+            paste_margin: margins.paste,
             drill,
             net,
         });
@@ -715,6 +790,41 @@ impl<'d> BoardReader<'d> {
         }
         self.board
     }
+}
+
+/// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
+/// Children use this same origin and rotation, while 3D offsets remain local to the component.
+fn footprint_placement(node: &Node) -> Placement {
+    if let Some(transform) = node.child("transform")
+        && node.child("at").is_none()
+    {
+        let origin = common::point(transform, "translate").unwrap_or_default();
+        let rotation = transform
+            .number("rotate")
+            .filter(|a| a.is_finite())
+            .unwrap_or(0.0);
+        return Placement { origin, rotation };
+    }
+    let (origin, rotation) = common::at(node);
+    Placement { origin, rotation }
+}
+
+/// Bare sides name the complete set. Nested per-side flags override only that face.
+fn tenting(node: &Node, defaults: [bool; 2]) -> [bool; 2] {
+    let Some(t) = node.child("tenting") else {
+        return defaults;
+    };
+    let explicit = t.has_atom("front") || t.has_atom("back") || t.has_atom("none");
+    let side = |name, default| {
+        if let Some(setting) = t.child(name) {
+            !matches!(setting.arg_str(0), Some("no" | "false" | "0"))
+        } else if explicit {
+            t.has_atom(name)
+        } else {
+            default
+        }
+    };
+    [side("front", defaults[0]), side("back", defaults[1])]
 }
 
 fn chamfered(n: &Node, size: Size) -> PadShape {

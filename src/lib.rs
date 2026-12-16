@@ -9,6 +9,7 @@
 //! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis.
 
 pub mod common;
+mod embedded;
 pub mod pcb;
 pub mod sch;
 pub mod sexpr;
@@ -71,7 +72,7 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
         .unwrap_or("");
     match head {
         "kicad_pcb" => read_board(file_name, text),
-        "footprint" | "module" => read_footprint(file_name, text),
+        "footprint" | "module" | "kicad_footprint_lib" => read_footprint(file_name, text),
         "kicad_sch" => {
             let mut design = ecad_model::Design::new(ecad_model::SourceFormat::KiCad, file_name);
             let sheet = read_schematic_sheet(file_name, text, &mut design.diagnostics)?;
