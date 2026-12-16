@@ -137,6 +137,15 @@ pub fn read_project_with(
     if let Some(text) = load(&sch_name) {
         let sch = sch::read_schematic_with(&sch_name, &text, &mut load)?;
         design.schematic = sch.schematic;
+        if let (Some(schematic), Some(pro)) = (
+            design.schematic.as_mut(),
+            load(&format!("{stem}.kicad_pro")),
+        ) && let Some(ratio) = project_number(&pro, "text_offset_ratio")
+        {
+            for sheet in &mut schematic.sheets {
+                sheet.label_offset_ratio = Some(ratio);
+            }
+        }
         design.diagnostics.extend(sch.diagnostics);
         design.source.version = sch.source.version;
         found = true;
@@ -168,4 +177,15 @@ pub fn read_project_with(
             std::io::Error::from(std::io::ErrorKind::NotFound),
         ))
     }
+}
+
+/// The first number stored under `key` in a `.kicad_pro` (JSON) file.
+fn project_number(pro: &str, key: &str) -> Option<f64> {
+    let quoted = format!("\"{key}\"");
+    let rest = &pro[pro.find(&quoted)? + quoted.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
