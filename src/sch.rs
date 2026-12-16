@@ -374,17 +374,25 @@ impl SheetReader<'_> {
             .unwrap_or_default();
         let mut name = String::new();
         let mut file_name = String::new();
+        let (mut name_text, mut file_text) = (None, None);
         let mut fields = Vec::new();
         for p in n.children("property") {
             let v = p.arg_str(1).unwrap_or("");
-            match p.arg_str(0) {
-                Some("Sheetname" | "Sheet name") => name = v.to_owned(),
-                Some("Sheetfile" | "Sheet file") => file_name = v.to_owned(),
-                _ => {}
-            }
             let t = common::text(p, v);
-            if t.visible && !v.is_empty() {
-                fields.push(t);
+            match p.arg_str(0) {
+                Some("Sheetname" | "Sheet name") => {
+                    name = v.to_owned();
+                    name_text = Some(t);
+                }
+                Some("Sheetfile" | "Sheet file") => {
+                    file_name = v.to_owned();
+                    file_text = Some(t);
+                }
+                _ => {
+                    if t.visible && !v.is_empty() {
+                        fields.push(t);
+                    }
+                }
             }
         }
         let pins = n
@@ -412,7 +420,7 @@ impl SheetReader<'_> {
         if !file_name.is_empty() {
             self.children.push(file_name.clone());
         }
-        // Sheet name and file name are drawn as free text above and below the box.
+        // Other sheet fields are drawn as free text.
         self.sheet.texts.extend(fields);
         let fill = n
             .child("fill")
@@ -427,6 +435,8 @@ impl SheetReader<'_> {
             pins,
             stroke: common::stroke(n),
             fill,
+            name_text,
+            file_text,
         });
     }
 
@@ -610,6 +620,11 @@ impl SheetReader<'_> {
         let units: Vec<&Node> = std::iter::once(&body)
             .chain(body.children("symbol"))
             .collect();
+        sym.unit_count = units
+            .iter()
+            .map(|u| unit_of(u.arg_str(0).unwrap_or("")).0)
+            .max()
+            .unwrap_or(0);
         for u in units {
             let (u_unit, u_style) = unit_of(u.arg_str(0).unwrap_or(""));
             if u_unit != 0 && u_unit != unit || u_style != 0 && u_style != style {
