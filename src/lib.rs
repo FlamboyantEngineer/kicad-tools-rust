@@ -9,6 +9,7 @@
 //! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis.
 
 pub mod common;
+mod embedded;
 pub mod pcb;
 pub mod sch;
 pub mod sexpr;

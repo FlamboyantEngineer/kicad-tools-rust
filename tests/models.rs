@@ -1,0 +1,98 @@
+//! Synthetic KiCad embedded files and model geometry.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ecad_model::board::{ModelFormat, ModelSource};
+use ecad_model::geometry::{Point3, mm};
+use kicad_tools::{read_board, read_footprint};
+
+// A single raw block in a single-segment zstd frame.
+fn frame(bytes: &[u8]) -> Vec<u8> {
+    let mut data = vec![
+        0x28,
+        0xb5,
+        0x2f,
+        0xfd,
+        0x20,
+        u8::try_from(bytes.len()).unwrap(),
+    ];
+    data.extend_from_slice(&((u32::try_from(bytes.len()).unwrap() << 3) | 1).to_le_bytes()[..3]);
+    data.extend_from_slice(bytes);
+    data
+}
+
+#[test]
+fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
+    let source = STANDARD.encode(frame(b"ISO-10303-21;"));
+    let (a, b) = source.split_at(7);
+    let board = read_board("test.kicad_pcb",&format!(r#"(kicad_pcb
+        (footprint "A" (layer "F.Cu")
+          (embedded_files (file (name "case.step") (type model)))
+          (model "kicad-embed://case.step"))
+        (footprint "B" (layer "B.Cu")
+          (model "kicad-embed://case.step" (offset (xyz 1 2 3)) (scale (xyz 2 1 1)) (rotate (xyz 0 0 30)))
+          (embedded_files (file (name "case.step") (type model) (data "bad"))))
+        (embedded_files (file (name "case.step") (type model)
+            (data |{a}
+             {b}|))))"#)).unwrap().board.unwrap();
+    for c in &board.components {
+        let m = &c.models[0];
+        assert_eq!(m.format, ModelFormat::Step);
+        assert_eq!(
+            m.source,
+            ModelSource::Embedded {
+                name: "case.step".into(),
+                data: b"ISO-10303-21;".to_vec()
+            }
+        );
+    }
+    let back = &board.components[1].models[0];
+    assert_eq!(
+        back.offset,
+        Point3 {
+            x: mm(-1.0),
+            y: mm(-2.0),
+            z: mm(3.0)
+        }
+    );
+    assert!((back.rotation[2] - 150.0).abs() < 1e-9);
+    assert!((back.scale[0] - 2.0).abs() < 1e-9);
+}
+
+fn footprint_model(bytes: &[u8]) -> ModelSource {
+    let source = STANDARD.encode(bytes);
+    let doc = read_footprint(
+        "test.kicad_mod",
+        &format!(
+            r#"(footprint "A"
+      (model "kicad-embed://part.stp")
+      (embedded_files (file (name "part.stp") (type model) (data "{source}"))))"#
+        ),
+    )
+    .unwrap();
+    doc.footprints[0].components[0].models[0].source.clone()
+}
+
+#[test]
+fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
+    let good = frame(b"abc");
+    assert_eq!(
+        footprint_model(&good),
+        ModelSource::Embedded {
+            name: "part.stp".into(),
+            data: b"abc".to_vec()
+        }
+    );
+    let mut wrong_size = good.clone();
+    wrong_size[5] = 9;
+    for bad in [
+        b"not a frame".to_vec(),
+        good[..good.len() - 1].to_vec(),
+        good.repeat(2),
+        wrong_size,
+        vec![
+            0x28, 0xb5, 0x2f, 0xfd, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ],
+        vec![0x28, 0xb5, 0x2f, 0xfd, 0x40, 0xff, 0, 0, 1, 0, 0],
+    ] {
+        assert!(matches!(footprint_model(&bad), ModelSource::Path { .. }));
+    }
+}
