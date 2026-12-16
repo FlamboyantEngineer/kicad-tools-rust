@@ -557,7 +557,10 @@ impl<'d> BoardReader<'d> {
                 }
             }
         }
-        let copper = if kind == PadKind::ThroughHole
+        let copper = if copper_layers.is_empty() && n.child("layers").is_some() {
+            // Stencil and mask apertures carry an explicit non-copper layer list.
+            LayerSpan::NONE
+        } else if kind == PadKind::ThroughHole
             || kind == PadKind::NonPlated
             || copper_layers.len() > 1
         {

@@ -121,3 +121,30 @@ fn via_tenting_inherits_defaults_independently_on_each_side() {
         ]
     );
 }
+
+#[test]
+fn copperless_apertures_keep_only_their_explicit_layers() {
+    use ecad_model::layer::{Layer, LayerSpan};
+    let board = read_board(
+        "apertures.kicad_pcb",
+        r#"(kicad_pcb
+      (footprint "Test:Stencil" (layer "B.Cu")
+        (pad "" smd rect (at 0 0) (size 1 1) (layers "B.Paste"))
+        (pad "" smd rect (at 2 0) (size 1 1) (layers "B.Mask"))
+        (pad "1" smd rect (at 4 0) (size 1 1) (layers "B.Cu" "B.Paste"))
+        (pad "2" smd rect (at 6 0) (size 1 1))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let pads = &board.pads;
+    assert_eq!(pads[0].copper, LayerSpan::NONE);
+    assert_eq!(pads[0].paste, [false, true]);
+    assert_eq!(pads[0].mask, [false, false]);
+    assert_eq!(pads[1].copper, LayerSpan::NONE);
+    assert_eq!(pads[1].mask, [false, true]);
+    assert_eq!(pads[1].paste, [false, false]);
+    assert!(pads[2].copper.contains(Layer::BOTTOM_COPPER));
+    assert!(!pads[2].copper.contains(Layer::TOP_COPPER));
+    assert!(pads[3].copper.contains(Layer::TOP_COPPER));
+}
