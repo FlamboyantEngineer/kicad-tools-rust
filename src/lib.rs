@@ -16,7 +16,7 @@ pub mod sexpr;
 use std::fmt;
 
 pub use pcb::{read_board, read_footprint};
-pub use sch::{read_schematic, read_schematic_sheet, read_symbol_library};
+pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Why a file could not be read.
 #[derive(Debug)]
@@ -100,18 +100,42 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
 ///
 /// Fails when neither a schematic nor a board can be read.
 pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error> {
-    use ecad_model::{Design, Diagnostic, SourceFormat};
-    let stem = path.with_extension("");
-    let sch_path = stem.with_extension("kicad_sch");
-    let pcb_path = stem.with_extension("kicad_pcb");
+    let dir = path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut design = Design::new(SourceFormat::KiCad, &name);
+    read_project_with(&name, |rel| std::fs::read_to_string(dir.join(rel)).ok()).map_err(|e| match e
+    {
+        Error::Io(_, io) => Error::Io(path.display().to_string(), io),
+        other => other,
+    })
+}
+
+/// Reads a KiCad project from any file source, such as files held in memory on the web.
+///
+/// `name` is the file name of the `.kicad_pro`, root `.kicad_sch` or `.kicad_pcb`. `load`
+/// receives paths relative to the project's folder (the project files and child sheets) and
+/// returns their text, or `None` when a file does not exist.
+///
+/// # Errors
+///
+/// Fails when neither a schematic nor a board can be read, or one is not a KiCad file.
+pub fn read_project_with(
+    name: &str,
+    mut load: impl FnMut(&str) -> Option<String>,
+) -> Result<ecad_model::Design, Error> {
+    use ecad_model::{Design, Diagnostic, SourceFormat};
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    let sch_name = format!("{stem}.kicad_sch");
+    let pcb_name = format!("{stem}.kicad_pcb");
+    let mut design = Design::new(SourceFormat::KiCad, name);
     let mut found = false;
-    if sch_path.exists() {
-        let sch = sch::read_schematic(&sch_path)?;
+    if let Some(text) = load(&sch_name) {
+        let sch = sch::read_schematic_with(&sch_name, &text, &mut load)?;
         design.schematic = sch.schematic;
         design.diagnostics.extend(sch.diagnostics);
         design.source.version = sch.source.version;
@@ -122,15 +146,13 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
             "the project has no schematic",
         ));
     }
-    if pcb_path.exists() {
-        let text = std::fs::read_to_string(&pcb_path)
-            .map_err(|e| Error::Io(pcb_path.display().to_string(), e))?;
-        let pcb = pcb::read_board(
-            &pcb_path.file_name().unwrap_or_default().to_string_lossy(),
-            &text,
-        )?;
+    if let Some(text) = load(&pcb_name) {
+        let pcb = pcb::read_board(&pcb_name, &text)?;
         design.board = pcb.board;
         design.diagnostics.extend(pcb.diagnostics);
+        if design.source.version.is_none() {
+            design.source.version = pcb.source.version;
+        }
         found = true;
     } else {
         design.diagnostics.push(Diagnostic::info(
@@ -142,7 +164,7 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
         Ok(design)
     } else {
         Err(Error::Io(
-            path.display().to_string(),
+            name.to_owned(),
             std::io::Error::from(std::io::ErrorKind::NotFound),
         ))
     }
