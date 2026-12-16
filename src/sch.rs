@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ecad_model::geometry::{Coord, Fill, HAlign, Point, Shape, Size, Stroke, Text, mm};
+use ecad_model::geometry::{Coord, Fill, HAlign, Point, Shape, Size, Stroke, Text, VAlign, mm};
 use ecad_model::schematic::{
     Field, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
     SchGraphic, SchImage, SchSymbol, Sheet, SheetSymbol, Wire,
@@ -243,6 +243,58 @@ impl SymbolXform {
     /// Whether the symbol is turned a quarter, so horizontal fields become vertical.
     fn quarter_turned(&self) -> bool {
         (self.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0
+    }
+
+    /// Maps a library-frame direction (Y-up) onto the sheet, without the origin.
+    fn vector(&self, x: f64, y: f64) -> (f64, f64) {
+        let (s, c) = self.rotation.to_radians().sin_cos();
+        let (mut vx, mut vy) = (x * c - y * s, x * s + y * c);
+        if self.mirror_x {
+            vy = -vy;
+        }
+        if self.mirror_y {
+            vx = -vx;
+        }
+        (vx, vy)
+    }
+
+    /// Places a symbol field the way KiCad draws it. The file stores the field's anchor on the
+    /// sheet but its angle and justification as if the symbol were unrotated; KiCad transforms
+    /// the text box with the symbol and draws the text upright (horizontal or reading upwards)
+    /// inside the transformed box. So a quarter turn swaps the angle, and each justification
+    /// flips when the symbol's transform reverses the side of the anchor the box lies on.
+    fn place_field(&self, t: &mut Text) {
+        let vertical = (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0;
+        // Text direction and "up" before the symbol's transform (Y-up).
+        let (d, u) = if vertical {
+            ((0.0, 1.0), (-1.0, 0.0))
+        } else {
+            ((1.0, 0.0), (0.0, 1.0))
+        };
+        let d1 = self.vector(d.0, d.1);
+        let u1 = self.vector(u.0, u.1);
+        let drawn_vertical = vertical ^ self.quarter_turned();
+        let (d2, u2) = if drawn_vertical {
+            ((0.0, 1.0), (-1.0, 0.0))
+        } else {
+            ((1.0, 0.0), (0.0, 1.0))
+        };
+        let dot = |a: (f64, f64), b: (f64, f64)| a.0 * b.0 + a.1 * b.1;
+        t.rotation = if drawn_vertical { 90.0 } else { 0.0 };
+        if dot(d1, d2) < 0.0 {
+            t.style.h_align = match t.style.h_align {
+                HAlign::Left => HAlign::Right,
+                HAlign::Right => HAlign::Left,
+                HAlign::Center => HAlign::Center,
+            };
+        }
+        if dot(u1, u2) < 0.0 {
+            t.style.v_align = match t.style.v_align {
+                VAlign::Top => VAlign::Bottom,
+                VAlign::Bottom => VAlign::Top,
+                VAlign::Middle => VAlign::Middle,
+            };
+        }
     }
 }
 
@@ -535,14 +587,7 @@ impl SheetReader<'_> {
             }
             let mut t = common::text(p, &v);
             if t.visible && !v.is_empty() && p.child("at").is_some() {
-                // Field angles are relative to the symbol; a quarter turn swaps them.
-                if xf.quarter_turned() {
-                    t.rotation = if t.rotation.rem_euclid(180.0) == 0.0 {
-                        90.0
-                    } else {
-                        0.0
-                    };
-                }
+                xf.place_field(&mut t);
                 sym.fields.push(Field {
                     name: k.to_owned(),
                     text: t,
@@ -931,6 +976,63 @@ pub type TitleBlock = BTreeMap<String, String>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn field(rotation: f64, h: HAlign, v: VAlign) -> Text {
+        let mut t = common::text(&sexpr::parse("(property \"Value\" \"1k\")").unwrap(), "1k");
+        t.rotation = rotation;
+        t.style.h_align = h;
+        t.style.v_align = v;
+        t
+    }
+
+    fn placed(xf: SymbolXform, t: &Text) -> (f64, HAlign, VAlign) {
+        let mut t = t.clone();
+        xf.place_field(&mut t);
+        (t.rotation, t.style.h_align, t.style.v_align)
+    }
+
+    #[test]
+    fn fields_follow_the_symbols_turn_and_mirror_like_kicad() {
+        let left = field(0.0, HAlign::Left, VAlign::Bottom);
+        let xf = |rotation, mirror_x, mirror_y| SymbolXform {
+            origin: Point::ZERO,
+            rotation,
+            mirror_x,
+            mirror_y,
+        };
+        assert_eq!(
+            placed(xf(0.0, false, false), &left),
+            (0.0, HAlign::Left, VAlign::Bottom)
+        );
+        // Half a turn moves the box to the other side of the anchor; the text stays upright.
+        assert_eq!(
+            placed(xf(180.0, false, false), &left),
+            (0.0, HAlign::Right, VAlign::Top)
+        );
+        // A quarter turn stands the text up, reading upwards.
+        assert_eq!(
+            placed(xf(90.0, false, false), &left),
+            (90.0, HAlign::Left, VAlign::Bottom)
+        );
+        assert_eq!(
+            placed(xf(270.0, false, false), &left),
+            (90.0, HAlign::Right, VAlign::Top)
+        );
+        // Mirrors flip only the side they reverse.
+        assert_eq!(
+            placed(xf(0.0, false, true), &left),
+            (0.0, HAlign::Right, VAlign::Bottom)
+        );
+        assert_eq!(
+            placed(xf(0.0, true, false), &left),
+            (0.0, HAlign::Left, VAlign::Top)
+        );
+        let up = field(90.0, HAlign::Left, VAlign::Middle);
+        assert_eq!(
+            placed(xf(90.0, false, false), &up),
+            (0.0, HAlign::Right, VAlign::Middle)
+        );
+    }
 
     const SCH: &str = r#"(kicad_sch (version 20231120) (generator "eeschema") (paper "A4")
       (lib_symbols
