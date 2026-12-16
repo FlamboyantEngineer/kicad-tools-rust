@@ -49,7 +49,7 @@ pub fn read_schematic_sheet(
     if let Some(ls) = root.child("lib_symbols") {
         for s in ls.children("symbol") {
             if let Some(name) = s.arg_str(0) {
-                lib.insert(name.to_owned(), s.clone());
+                lib.insert(name, s);
             }
         }
     }
@@ -92,6 +92,15 @@ pub fn read_schematic_with(
     root_name: &str,
     root_text: &str,
     mut load: impl FnMut(&str) -> Option<String>,
+) -> Result<Design, Error> {
+    // A thin generic shell: the body is compiled once, not once per caller's loader.
+    read_schematic_dyn(root_name, root_text, &mut load)
+}
+
+pub(crate) fn read_schematic_dyn(
+    root_name: &str,
+    root_text: &str,
+    load: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, root_name);
     let root = read_schematic_sheet(root_name, root_text, &mut design.diagnostics)?;
@@ -166,7 +175,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     let mut lib = HashMap::new();
     for s in root.children("symbol") {
         if let Some(name) = s.arg_str(0) {
-            lib.insert(name.to_owned(), s.clone());
+            lib.insert(name, s);
         }
     }
     let names: Vec<String> = root
@@ -187,7 +196,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
             ..SchSymbol::default()
         };
         reader.instantiate(&name, &mut sym, SymbolXform::default(), 1, 1);
-        if let Some(def) = reader.lib.get(&name) {
+        if let Some(def) = reader.lib.get(name.as_str()) {
             for p in def.children("property") {
                 if let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) {
                     sym.properties.insert(k.to_owned(), v.to_owned());
@@ -298,14 +307,15 @@ impl SymbolXform {
     }
 }
 
-struct SheetReader<'d> {
-    lib: HashMap<String, Node>,
+/// Reads one sheet. Library symbols are looked up in the parsed file, not copied.
+struct SheetReader<'d, 's> {
+    lib: HashMap<&'s str, &'s Node<'s>>,
     diagnostics: &'d mut Vec<Diagnostic>,
     sheet: Sheet,
     children: Vec<String>,
 }
 
-impl SheetReader<'_> {
+impl SheetReader<'_, '_> {
     fn read(&mut self, root: &Node) {
         if let Some(p) = root.child("paper") {
             self.sheet.paper = paper_size(p);
@@ -562,7 +572,7 @@ impl SheetReader<'_> {
             uid: n.value("uuid").map(str::to_owned),
             ..SchSymbol::default()
         };
-        if !self.lib.contains_key(&lib_name) {
+        if !self.lib.contains_key(lib_name.as_str()) {
             self.diagnostics.push(Diagnostic::warning(
                 "kicad.sch.missing-lib-symbol",
                 format!("symbol {lib_name} is not embedded in the schematic"),
@@ -571,7 +581,7 @@ impl SheetReader<'_> {
         self.instantiate(&lib_name, &mut sym, xf, unit, style);
         let power = self
             .lib
-            .get(&lib_name)
+            .get(lib_name.as_str())
             .is_some_and(|d| d.child("power").is_some() || d.has_atom("power"));
 
         for p in n.children("property") {
@@ -645,13 +655,13 @@ impl SheetReader<'_> {
         unit: u32,
         style: u32,
     ) {
-        let Some(def) = self.lib.get(name).cloned() else {
+        let Some(&def) = self.lib.get(name) else {
             return;
         };
         // `extends` symbols borrow their parent's drawing.
-        let body = match def.value("extends").and_then(|p| self.lib.get(p)).cloned() {
-            Some(parent) => parent,
-            None => def.clone(),
+        let body = match def.value("extends").and_then(|p| self.lib.get(p)) {
+            Some(&parent) => parent,
+            None => def,
         };
         let pin_names = def.child("pin_names").or_else(|| body.child("pin_names"));
         let show_names = !pin_names.is_some_and(|p| p.flag("hide"));
@@ -662,7 +672,7 @@ impl SheetReader<'_> {
             .child("pin_numbers")
             .or_else(|| body.child("pin_numbers"))
             .is_some_and(|p| p.flag("hide"));
-        let units: Vec<&Node> = std::iter::once(&body)
+        let units: Vec<&Node> = std::iter::once(body)
             .chain(body.children("symbol"))
             .collect();
         sym.unit_count = units

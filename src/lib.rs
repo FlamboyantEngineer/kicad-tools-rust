@@ -128,6 +128,14 @@ pub fn read_project_with(
     name: &str,
     mut load: impl FnMut(&str) -> Option<String>,
 ) -> Result<ecad_model::Design, Error> {
+    // A thin generic shell: the body is compiled once, not once per caller's loader.
+    read_project_dyn(name, &mut load)
+}
+
+fn read_project_dyn(
+    name: &str,
+    load: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<ecad_model::Design, Error> {
     use ecad_model::{Design, Diagnostic, SourceFormat};
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let sch_name = format!("{stem}.kicad_sch");
@@ -135,7 +143,7 @@ pub fn read_project_with(
     let mut design = Design::new(SourceFormat::KiCad, name);
     let mut found = false;
     if let Some(text) = load(&sch_name) {
-        let sch = sch::read_schematic_with(&sch_name, &text, &mut load)?;
+        let sch = sch::read_schematic_dyn(&sch_name, &text, load)?;
         design.schematic = sch.schematic;
         if let (Some(schematic), Some(pro)) = (
             design.schematic.as_mut(),
