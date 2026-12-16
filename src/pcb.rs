@@ -1,0 +1,902 @@
+//! Reads `.kicad_pcb` boards and `.kicad_mod` footprints.
+
+use std::collections::{BTreeMap, HashMap};
+
+use ecad_model::board::{
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, NetId, Pad, PadCopper,
+    PadKind, PadShape, TextRole, Track, Via, Zone,
+};
+use ecad_model::geometry::{Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, mm};
+use ecad_model::layer::{
+    DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
+};
+use ecad_model::{Design, Diagnostic, SourceFormat};
+
+use crate::Error;
+use crate::common::{self, LayerMap, Placement};
+use crate::sexpr::{self, Node};
+
+/// Reads a `.kicad_pcb` file.
+///
+/// # Errors
+///
+/// Fails when the text is not an S-expression or not a KiCad board.
+pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
+    let root = sexpr::parse(text)?;
+    if !root.is("kicad_pcb") {
+        return Err(Error::NotKicad {
+            expected: "kicad_pcb",
+            found: root.head().unwrap_or("").to_owned(),
+        });
+    }
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    design.source.version = root.value("version").map(str::to_owned);
+    design.source.generator = root.value("generator").map(str::to_owned);
+    let mut reader = BoardReader::new(&root, &mut design.diagnostics);
+    reader.read_root(&root);
+    design.board = Some(reader.finish());
+    Ok(design)
+}
+
+/// Reads a `.kicad_mod` footprint into a board holding just that footprint at the origin.
+///
+/// # Errors
+///
+/// Fails when the text is not an S-expression or not a KiCad footprint.
+pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
+    let root = sexpr::parse(text)?;
+    if !(root.is("footprint") || root.is("module")) {
+        return Err(Error::NotKicad {
+            expected: "footprint",
+            found: root.head().unwrap_or("").to_owned(),
+        });
+    }
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    design.source.version = root.value("version").map(str::to_owned);
+    let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
+    reader.read_footprint(&root);
+    let board = reader.finish();
+    design.footprints.push(board);
+    Ok(design)
+}
+
+struct BoardReader<'d> {
+    board: Board,
+    layers: LayerMap,
+    net_numbers: HashMap<i64, NetId>,
+    edge_shapes: Vec<Shape>,
+    default_tented: bool,
+    diagnostics: &'d mut Vec<Diagnostic>,
+    unknown: BTreeMap<String, usize>,
+}
+
+impl<'d> BoardReader<'d> {
+    fn new(root: &Node, diagnostics: &'d mut Vec<Diagnostic>) -> Self {
+        let mut board = Board {
+            thickness: DEFAULT_BOARD_THICKNESS,
+            ..Board::default()
+        };
+        let mut copper_count = 0u8;
+        let mut names = Vec::new();
+        if let Some(layers) = root.child("layers") {
+            for l in layers.lists() {
+                let canonical = l.arg_str(0).unwrap_or("");
+                if canonical.ends_with(".Cu") {
+                    copper_count = copper_count.saturating_add(1);
+                }
+                names.push((canonical.to_owned(), l.arg_str(2).map(str::to_owned)));
+            }
+        }
+        if copper_count == 0 {
+            copper_count = 2;
+        }
+        board.copper_layer_count = copper_count;
+        let layers = LayerMap { copper_count };
+        for (canonical, user) in names {
+            if let Some(layer) = layers.layer(&canonical) {
+                board.layers.push(LayerInfo {
+                    layer,
+                    name: user.unwrap_or(canonical),
+                    color: None,
+                });
+            }
+        }
+        if let Some(t) = root.child("general").and_then(|g| g.number("thickness"))
+            && t > 0.0
+        {
+            board.thickness = mm(t);
+        }
+        let mut reader = Self {
+            board,
+            layers,
+            net_numbers: HashMap::new(),
+            edge_shapes: Vec::new(),
+            default_tented: true,
+            diagnostics,
+            unknown: BTreeMap::new(),
+        };
+        if let Some(setup) = root.child("setup") {
+            reader.read_setup(setup);
+        }
+        reader
+    }
+
+    fn read_setup(&mut self, setup: &Node) {
+        if let Some(t) = setup.child("tenting") {
+            // KiCad 9 writes `(tenting front back)` or `(tenting (front yes) (back no))`.
+            self.default_tented = t.flag("front") || t.flag("back");
+        }
+        let Some(stack) = setup.child("stackup") else {
+            return;
+        };
+        self.board.finish = stack.value("copper_finish").map(str::to_owned);
+        for l in stack.children("layer") {
+            let name = l.arg_str(0).unwrap_or("").to_owned();
+            let kind = l.value("type").unwrap_or("").to_ascii_lowercase();
+            let layer = self.layers.layer(&name);
+            let material = if name.ends_with(".Cu") || kind == "copper" {
+                StackMaterial::Copper
+            } else if kind.contains("solder mask") {
+                StackMaterial::SolderMask
+            } else if kind.contains("silk") {
+                StackMaterial::Silkscreen
+            } else if kind.contains("paste") {
+                continue;
+            } else {
+                StackMaterial::Dielectric
+            };
+            let color = l.value("color").and_then(named_color);
+            if material == StackMaterial::SolderMask && self.board.mask_color.is_none() {
+                self.board.mask_color = color;
+            }
+            if material == StackMaterial::Silkscreen && self.board.silkscreen_color.is_none() {
+                self.board.silkscreen_color = color;
+            }
+            self.board.stackup.push(StackEntry {
+                layer,
+                material,
+                thickness: common::length(l, "thickness").unwrap_or(0),
+                name,
+                color,
+            });
+        }
+    }
+
+    fn note(&mut self, what: &str) {
+        *self.unknown.entry(what.to_owned()).or_default() += 1;
+    }
+
+    fn read_root(&mut self, root: &Node) {
+        for n in root.lists() {
+            match n.head().unwrap_or("") {
+                "net" => {
+                    if let (Some(num), Some(name)) = (n.arg_f64(0), n.arg_str(1)) {
+                        let id = self.board.intern_net(&common::unescape_text(name));
+                        self.net_numbers.insert(num as i64, id);
+                    }
+                }
+                "footprint" | "module" => self.read_footprint(n),
+                "segment" => self.read_segment(n, None),
+                "arc" => self.read_arc_track(n, None),
+                "via" => self.read_via(n),
+                "zone" => self.read_zone(n, None),
+                "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve"
+                | "gr_bbox" => {
+                    self.read_graphic(n, None, Placement::default());
+                }
+                "gr_text" => self.read_text(n, None, Placement::default(), TextRole::Plain, None),
+                "gr_text_box" => self.read_text_box(n, None, Placement::default()),
+                "dimension" => self.note("dimension"),
+                "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
+                | "generator" | "generator_version" | "page" | "property" | "embedded_fonts"
+                | "embedded_files" | "net_class" | "generated" | "target" | "image" | "table"
+                | "point" => {}
+                other => self.note(other),
+            }
+        }
+    }
+
+    fn net(&mut self, node: &Node) -> Option<NetId> {
+        let net = node.child("net")?;
+        match net.arg(0)? {
+            Node::Atom(a) => {
+                let num: i64 = a.parse().ok()?;
+                if num == 0 {
+                    return None;
+                }
+                if let Some(id) = self.net_numbers.get(&num) {
+                    return Some(*id);
+                }
+                let name = net.arg_str(1)?;
+                Some(self.board.intern_net(&common::unescape_text(name)))
+            }
+            Node::Str(name) if name.is_empty() => None,
+            Node::Str(name) => Some(self.board.intern_net(&common::unescape_text(name))),
+            Node::List(_) => None,
+        }
+    }
+
+    fn layer_of(&self, node: &Node) -> Option<Layer> {
+        self.layers.layer(node.value("layer")?)
+    }
+
+    fn read_segment(&mut self, n: &Node, component: Option<ComponentId>) {
+        let (Some(start), Some(end), Some(layer)) = (
+            common::point(n, "start"),
+            common::point(n, "end"),
+            self.layer_of(n),
+        ) else {
+            return;
+        };
+        let net = self.net(n);
+        self.board.tracks.push(Track {
+            layer,
+            width: common::length(n, "width").unwrap_or(0),
+            shape: Shape::Line { start, end },
+            net,
+            component,
+        });
+    }
+
+    fn read_arc_track(&mut self, n: &Node, component: Option<ComponentId>) {
+        let (Some(shape), Some(layer)) = (common::shape(n), self.layer_of(n)) else {
+            return;
+        };
+        let net = self.net(n);
+        self.board.tracks.push(Track {
+            layer,
+            width: common::length(n, "width").unwrap_or(0),
+            shape,
+            net,
+            component,
+        });
+    }
+
+    fn read_via(&mut self, n: &Node) {
+        let (position, _) = common::at(n);
+        let names: Vec<&str> = n
+            .child("layers")
+            .map(|l| (0..).map_while(|i| l.arg_str(i)).collect())
+            .unwrap_or_default();
+        let mut span = LayerSpan::THROUGH;
+        if names.len() == 2
+            && !n.has_atom("through")
+            && let (Some(a), Some(b)) = (self.layers.layer(names[0]), self.layers.layer(names[1]))
+        {
+            span = LayerSpan { from: a, to: b };
+        }
+        let tented = match n.child("tenting") {
+            Some(t) => [t.flag("front"), t.flag("back")],
+            None => [self.default_tented; 2],
+        };
+        let net = self.net(n);
+        self.board.vias.push(Via {
+            position,
+            diameter: common::length(n, "size").unwrap_or(0),
+            drill: common::length(n, "drill").unwrap_or(0),
+            span,
+            net,
+            tented,
+        });
+    }
+
+    fn read_zone(&mut self, n: &Node, component: Option<ComponentId>) {
+        let net = self.net(n);
+        let mut layers: Vec<Layer> = Vec::new();
+        if let Some(l) = n.value("layer") {
+            layers.extend(self.layers.expand(l));
+        }
+        if let Some(ls) = n.child("layers") {
+            for name in (0..).map_while(|i| ls.arg_str(i)) {
+                layers.extend(self.layers.expand(name));
+            }
+        }
+        let outline_pts = n.child("polygon").map(common::pts).unwrap_or_default();
+        let outline = Contour::from_points(&outline_pts);
+        let keepout = n.child("keepout").is_some();
+        let priority = n.number("priority").unwrap_or(0.0) as i32;
+        let name = n.value("name").map(str::to_owned);
+        let mut fills: HashMap<Layer, Vec<Polygon>> = HashMap::new();
+        for f in n.children("filled_polygon") {
+            let layer = f
+                .value("layer")
+                .and_then(|l| self.layers.layer(l))
+                .or_else(|| layers.first().copied());
+            let pts = common::pts(f);
+            if let Some(layer) = layer
+                && pts.len() >= 3
+            {
+                fills
+                    .entry(layer)
+                    .or_default()
+                    .push(Polygon::simple(Contour::from_points(&pts)));
+            }
+        }
+        for layer in layers {
+            self.board.zones.push(Zone {
+                layer,
+                net,
+                outline: outline.clone(),
+                fill: fills.remove(&layer).unwrap_or_default(),
+                priority,
+                keepout,
+                component,
+                name: name.clone(),
+            });
+        }
+    }
+
+    fn read_graphic(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
+        let Some(local) = common::shape(n) else {
+            self.note(n.head().unwrap_or(""));
+            return;
+        };
+        let Some(layer) = self.layer_of(n) else {
+            return;
+        };
+        let shape = place.shape(&local);
+        let stroke = common::stroke(n);
+        let filled = common::pcb_filled(n);
+        if layer == Layer::BoardOutline {
+            self.edge_shapes.push(shape.clone());
+        }
+        let net = self.net(n);
+        self.board.graphics.push(Graphic {
+            clear: false,
+            layer,
+            shape,
+            stroke,
+            filled,
+            component,
+            net,
+        });
+    }
+
+    fn read_text(
+        &mut self,
+        n: &Node,
+        component: Option<ComponentId>,
+        place: Placement,
+        role: TextRole,
+        content: Option<&str>,
+    ) {
+        let Some(layer_node) = n.child("layer") else {
+            return;
+        };
+        let Some(layer) = layer_node.arg_str(0).and_then(|l| self.layers.layer(l)) else {
+            return;
+        };
+        let knockout = layer_node.has_atom("knockout");
+        let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
+        let mut text = common::text(n, raw);
+        text.position = place.apply(text.position);
+        if let Some(c) = component {
+            text.text = substitute(&text.text, &self.board.components[c]);
+        }
+        self.board.texts.push(BoardText {
+            layer,
+            text,
+            role,
+            component,
+            knockout,
+        });
+    }
+
+    fn read_text_box(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
+        let Some(layer) = self.layer_of(n) else {
+            return;
+        };
+        let raw = n.arg_str(0).unwrap_or("");
+        let mut text = common::text(n, raw);
+        if let Some(start) = common::point(n, "start") {
+            text.position = start;
+        } else if let Some(first) = common::pts(n).first() {
+            text.position = *first;
+        }
+        text.position = place.apply(text.position);
+        text.style.h_align = ecad_model::geometry::HAlign::Left;
+        text.style.v_align = ecad_model::geometry::VAlign::Top;
+        if let Some(c) = component {
+            text.text = substitute(&text.text, &self.board.components[c]);
+        }
+        self.board.texts.push(BoardText {
+            layer,
+            text,
+            role: TextRole::Plain,
+            component,
+            knockout: false,
+        });
+    }
+
+    fn read_footprint(&mut self, n: &Node) {
+        let (origin, rotation) = common::at(n);
+        let place = Placement { origin, rotation };
+        let lib_id = n.arg_str(0).unwrap_or("");
+        let (library, footprint) = match lib_id.split_once(':') {
+            Some((l, f)) => (Some(l.to_owned()), f.to_owned()),
+            None => (None, lib_id.to_owned()),
+        };
+        let side = match n.value("layer") {
+            Some("B.Cu") => Side::Bottom,
+            _ => Side::Top,
+        };
+        let mut component = Component {
+            footprint,
+            library,
+            position: origin,
+            rotation,
+            side,
+            uid: n
+                .value("uuid")
+                .or_else(|| n.value("tstamp"))
+                .map(str::to_owned),
+            ..Component::default()
+        };
+        for p in n.children("property") {
+            let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
+                continue;
+            };
+            let v = common::unescape_text(v);
+            match k {
+                "Reference" => component.designator.clone_from(&v),
+                "Value" => component.value.clone_from(&v),
+                _ => {}
+            }
+            component.properties.insert(k.to_owned(), v);
+        }
+        for t in n.children("fp_text") {
+            match t.arg_str(0) {
+                Some("reference") => component.designator = t.arg_str(1).unwrap_or("").to_owned(),
+                Some("value") => component.value = t.arg_str(1).unwrap_or("").to_owned(),
+                _ => {}
+            }
+        }
+        if let Some(attr) = n.child("attr") {
+            component.exclude_from_bom = attr.has_atom("exclude_from_bom");
+            component.do_not_populate = attr.has_atom("dnp");
+        }
+        component.exclude_from_bom |= n.flag("exclude_from_bom");
+        component.do_not_populate |= n.flag("dnp");
+        for m in n.children("model") {
+            if let Some(mut model) = read_model(m) {
+                if side == Side::Bottom {
+                    // KiCad flips back-side footprints about their X axis; the model flips
+                    // about Y, which differs by a half turn about Z.
+                    model.offset.x = -model.offset.x;
+                    model.offset.y = -model.offset.y;
+                    model.rotation[2] += 180.0;
+                }
+                component.models.push(model);
+            }
+        }
+        self.board.components.push(component);
+        let id = self.board.components.len() - 1;
+
+        for c in n.lists() {
+            match c.head().unwrap_or("") {
+                "property" => {
+                    if c.child("at").is_some() && c.child("layer").is_some() {
+                        let role = match c.arg_str(0) {
+                            Some("Reference") => TextRole::Designator,
+                            Some("Value") => TextRole::Value,
+                            _ => TextRole::Plain,
+                        };
+                        let content = c.arg_str(1).map(str::to_owned);
+                        self.read_text(c, Some(id), place, role, content.as_deref());
+                    }
+                }
+                "fp_text" => {
+                    let role = match c.arg_str(0) {
+                        Some("reference") => TextRole::Designator,
+                        Some("value") => TextRole::Value,
+                        _ => TextRole::Plain,
+                    };
+                    let content = c.arg_str(1).map(str::to_owned);
+                    self.read_text(c, Some(id), place, role, content.as_deref());
+                }
+                "fp_text_box" => self.read_text_box(c, Some(id), place),
+                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
+                    self.read_graphic(c, Some(id), place);
+                }
+                "pad" => self.read_pad(c, id, place),
+                "zone" => self.read_zone(c, Some(id)),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_pad(&mut self, n: &Node, component: ComponentId, place: Placement) {
+        let number = n.arg_str(0).unwrap_or("").to_owned();
+        let kind = match n.arg_str(1) {
+            Some("thru_hole") => PadKind::ThroughHole,
+            Some("np_thru_hole") => PadKind::NonPlated,
+            Some("connect") => PadKind::Connector,
+            _ => PadKind::Smd,
+        };
+        let (local, rotation) = common::at(n);
+        let position = place.apply(local);
+        let size = n
+            .child("size")
+            .map(|s| {
+                Size::new(
+                    mm(s.arg_f64(0).unwrap_or(0.0)),
+                    mm(s.arg_f64(1).unwrap_or(0.0)),
+                )
+            })
+            .unwrap_or_default();
+        let shape = self.pad_shape(n, n.arg_str(2).unwrap_or("circle"), size);
+
+        let mut copper_layers = Vec::new();
+        let mut mask = [false; 2];
+        let mut paste = [false; 2];
+        if let Some(ls) = n.child("layers") {
+            for name in (0..).map_while(|i| ls.arg_str(i)) {
+                for l in self.layers.expand(name) {
+                    match l {
+                        Layer::Copper(_) => copper_layers.push(l),
+                        Layer::SolderMask(s) => mask[s as usize] = true,
+                        Layer::SolderPaste(s) => paste[s as usize] = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let copper = if kind == PadKind::ThroughHole
+            || kind == PadKind::NonPlated
+            || copper_layers.len() > 1
+        {
+            LayerSpan::THROUGH
+        } else {
+            let l = copper_layers.first().copied().unwrap_or(Layer::TOP_COPPER);
+            LayerSpan { from: l, to: l }
+        };
+        let drill = n.child("drill").map(|d| {
+            let offset = d
+                .child("offset")
+                .map(|o| common::xy_at(o, 0))
+                .unwrap_or_default();
+            if d.has_atom("oval") {
+                let w = mm(d.arg_f64(1).unwrap_or(0.0));
+                let h = mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
+                Drill {
+                    diameter: w.min(h),
+                    slot_length: (w != h).then_some(w.max(h)),
+                    slot_rotation: if h > w { 90.0 } else { 0.0 },
+                    offset,
+                    plated: kind != PadKind::NonPlated,
+                }
+            } else {
+                Drill {
+                    diameter: mm(d.arg_f64(0).unwrap_or(0.0)),
+                    slot_length: None,
+                    slot_rotation: 0.0,
+                    offset,
+                    plated: kind != PadKind::NonPlated,
+                }
+            }
+        });
+        let drill = drill.filter(|d| d.diameter > 0);
+        let mut layer_overrides = Vec::new();
+        if let Some(stack) = n.child("padstack") {
+            for l in stack.children("layer") {
+                let Some(layer) = l.arg_str(0).and_then(|name| self.layers.layer(name)) else {
+                    continue;
+                };
+                let size = l.child("size").map_or(size, |s| {
+                    Size::new(
+                        mm(s.arg_f64(0).unwrap_or(0.0)),
+                        mm(s.arg_f64(1).unwrap_or(0.0)),
+                    )
+                });
+                let shape_name = l.value("shape").unwrap_or("circle");
+                let shape = self.pad_shape(l, shape_name, size);
+                let offset = common::point(l, "offset").unwrap_or_default();
+                layer_overrides.push((
+                    layer,
+                    PadCopper {
+                        shape,
+                        size,
+                        offset,
+                    },
+                ));
+            }
+        }
+        let net = self.net(n);
+        self.board.pads.push(Pad {
+            component: Some(component),
+            number,
+            kind,
+            position,
+            rotation,
+            shape,
+            size,
+            layer_overrides,
+            copper,
+            mask,
+            paste,
+            mask_margin: common::length(n, "solder_mask_margin"),
+            paste_margin: common::length(n, "solder_paste_margin"),
+            drill,
+            net,
+        });
+    }
+
+    fn pad_shape(&mut self, n: &Node, name: &str, size: Size) -> PadShape {
+        match name {
+            "circle" => PadShape::Circle,
+            "rect" => {
+                if n.number("chamfer_ratio").is_some_and(|r| r > 0.0) {
+                    chamfered(n, size)
+                } else {
+                    PadShape::Rect
+                }
+            }
+            "oval" => PadShape::Oval,
+            "roundrect" => {
+                if n.number("chamfer_ratio").is_some_and(|r| r > 0.0)
+                    && n.child("chamfer").is_some()
+                {
+                    return chamfered(n, size);
+                }
+                let ratio = n.number("roundrect_rratio").unwrap_or(0.25);
+                PadShape::RoundRect {
+                    corner_radius: (ratio * size.width.min(size.height) as f64).round() as Coord,
+                }
+            }
+            "trapezoid" => {
+                let d = n.child("rect_delta");
+                PadShape::Trapezoid {
+                    delta: Size::new(
+                        mm(d.and_then(|d| d.arg_f64(0)).unwrap_or(0.0)),
+                        mm(d.and_then(|d| d.arg_f64(1)).unwrap_or(0.0)),
+                    ),
+                }
+            }
+            "custom" => {
+                let mut polygons = Vec::new();
+                let anchor = n
+                    .child("options")
+                    .and_then(|o| o.value("anchor"))
+                    .unwrap_or("circle");
+                let (hw, hh) = (size.width / 2, size.height / 2);
+                polygons.push(Polygon::simple(if anchor == "rect" {
+                    Contour::rect(Point::new(-hw, -hh), Point::new(hw, hh))
+                } else {
+                    Contour::circle(Point::ZERO, hw)
+                }));
+                if let Some(prims) = n.child("primitives") {
+                    for p in prims.lists() {
+                        let width = common::stroke(p).width;
+                        match common::shape(p) {
+                            Some(Shape::Polygon(poly)) => polygons.push(poly),
+                            Some(Shape::Circle { center, radius }) => {
+                                polygons.push(Polygon::simple(Contour::circle(
+                                    center,
+                                    radius + width / 2,
+                                )));
+                            }
+                            Some(Shape::Rect { min, max, .. }) => {
+                                polygons.push(Polygon::simple(Contour::rect(min, max)));
+                            }
+                            Some(Shape::Line { start, end }) => {
+                                polygons.push(Polygon::simple(stadium(start, end, width / 2)));
+                            }
+                            _ => self.note("pad primitive"),
+                        }
+                    }
+                }
+                PadShape::Custom { polygons }
+            }
+            other => {
+                self.note(&format!("pad shape {other}"));
+                PadShape::Circle
+            }
+        }
+    }
+
+    fn finish(mut self) -> Board {
+        let o = ecad_model::outline::assemble(&self.edge_shapes, 5_000);
+        if o.open_segments > 0 {
+            self.diagnostics.push(Diagnostic::warning(
+                "kicad.pcb.open-outline",
+                format!(
+                    "{} Edge.Cuts drawing(s) do not form a closed outline",
+                    o.open_segments
+                ),
+            ));
+        }
+        self.board.outlines = o.outlines;
+        self.board.cutouts = o.cutouts;
+        for (what, count) in std::mem::take(&mut self.unknown) {
+            self.diagnostics.push(Diagnostic::info(
+                "kicad.pcb.skipped",
+                format!("skipped {count} unsupported `{what}` item(s)"),
+            ));
+        }
+        self.board
+    }
+}
+
+fn chamfered(n: &Node, size: Size) -> PadShape {
+    let ratio = n.number("chamfer_ratio").unwrap_or(0.0);
+    let corners = n.child("chamfer").map_or([false; 4], |c| {
+        [
+            c.has_atom("top_left"),
+            c.has_atom("top_right"),
+            c.has_atom("bottom_left"),
+            c.has_atom("bottom_right"),
+        ]
+    });
+    PadShape::Chamfered {
+        chamfer: (ratio * size.width.min(size.height) as f64).round() as Coord,
+        corners,
+    }
+}
+
+/// The outline of a thick line with round caps.
+pub fn stadium(start: Point, end: Point, half_width: Coord) -> Contour {
+    let angle = end.angle_from(start);
+    let (s, c) = (angle + 90.0).to_radians().sin_cos();
+    let off = Point::from_f64(half_width as f64 * c, half_width as f64 * s);
+    Contour {
+        start: start + off,
+        segments: vec![
+            ecad_model::geometry::PathSegment::Line { to: end + off },
+            ecad_model::geometry::PathSegment::Arc {
+                center: end,
+                to: end - off,
+                sweep: -180.0,
+            },
+            ecad_model::geometry::PathSegment::Line { to: start - off },
+            ecad_model::geometry::PathSegment::Arc {
+                center: start,
+                to: start + off,
+                sweep: -180.0,
+            },
+        ],
+    }
+}
+
+fn read_model(m: &Node) -> Option<Model3d> {
+    let path = m.arg_str(0)?;
+    let mut model = Model3d::from_path(path);
+    let xyz = |name: &str| -> Option<[f64; 3]> {
+        let x = m.child(name)?.child("xyz")?;
+        Some([x.arg_f64(0)?, x.arg_f64(1)?, x.arg_f64(2)?])
+    };
+    if let Some([x, y, z]) = xyz("offset").or_else(|| xyz("at")) {
+        // `(at)` is the KiCad 5 spelling, in inches.
+        let scale = if m.child("offset").is_some() {
+            1.0
+        } else {
+            25.4
+        };
+        model.offset = Point3 {
+            x: mm(x * scale),
+            y: mm(y * scale),
+            z: mm(z * scale),
+        };
+    }
+    if let Some(s) = xyz("scale") {
+        model.scale = s;
+    }
+    if let Some([x, y, z]) = xyz("rotate") {
+        // KiCad rotates models clockwise for positive angles.
+        model.rotation = [-x, -y, -z];
+    }
+    model.opacity = m.number("opacity").unwrap_or(1.0);
+    model.visible = !m.flag("hide");
+    Some(model)
+}
+
+fn substitute(text: &str, c: &Component) -> String {
+    if !text.contains("${") {
+        return text.to_owned();
+    }
+    let mut out = text
+        .replace("${REFERENCE}", &c.designator)
+        .replace("${VALUE}", &c.value);
+    for (k, v) in &c.properties {
+        out = out.replace(&format!("${{{k}}}"), v);
+    }
+    out
+}
+
+fn named_color(name: &str) -> Option<Color> {
+    if let Some(hex) = name.strip_prefix('#') {
+        let v = u32::from_str_radix(hex, 16).ok()?;
+        return Some(match hex.len() {
+            6 => Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8),
+            8 => Color::rgba((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8),
+            _ => return None,
+        });
+    }
+    // KiCad's stack-up color names.
+    Some(match name.to_ascii_lowercase().as_str() {
+        "green" => Color::rgb(20, 51, 36),
+        "light green" => Color::rgb(91, 168, 12),
+        "saturated green" => Color::rgb(13, 104, 11),
+        "red" => Color::rgb(181, 19, 21),
+        "light red" => Color::rgb(210, 40, 14),
+        "red/orange" => Color::rgb(239, 53, 41),
+        "blue" => Color::rgb(2, 59, 162),
+        "light blue 1" => Color::rgb(54, 79, 116),
+        "light blue 2" => Color::rgb(61, 85, 130),
+        "green/blue" => Color::rgb(21, 70, 80),
+        "black" => Color::rgb(11, 11, 11),
+        "white" => Color::rgb(245, 245, 245),
+        "purple" => Color::rgb(32, 2, 53),
+        "light purple" => Color::rgb(119, 31, 91),
+        "yellow" => Color::rgb(194, 195, 0),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+      (general (thickness 1.2))
+      (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user "F.Silkscreen") (44 "Edge.Cuts" user))
+      (net 0 "") (net 1 "GND")
+      (footprint "R:R_0603" (layer "F.Cu") (at 10 10 90)
+        (property "Reference" "R1" (at 0 -1.5 90) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+        (property "Value" "10k" (at 0 1.5 90) (layer "F.Fab") (hide yes) (effects (font (size 1 1))))
+        (attr smd)
+        (fp_line (start -1 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))
+        (pad "1" smd roundrect (at -0.8 0 90) (size 0.8 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25) (net 1 "GND"))
+        (pad "2" thru_hole circle (at 0.8 0 90) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask"))
+        (model "${KICAD8_3DMODEL_DIR}/R.3dshapes/R_0603.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90))))
+      (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill none) (layer "Edge.Cuts"))
+      (gr_circle (center 5 5) (end 6 5) (stroke (width 0.1) (type default)) (fill none) (layer "Edge.Cuts"))
+      (segment (start 1 1) (end 2 1) (width 0.25) (layer "F.Cu") (net 1))
+      (via (at 2 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
+      (zone (net 1) (net_name "GND") (layer "B.Cu") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20)))
+        (filled_polygon (layer "B.Cu") (pts (xy 0 0) (xy 20 0) (xy 20 20)))))"#;
+
+    #[test]
+    fn reads_a_small_board() {
+        let d = read_board("t.kicad_pcb", SMALL).unwrap();
+        let b = d.board.unwrap();
+        assert_eq!(b.thickness, mm(1.2));
+        assert_eq!(b.copper_layer_count, 2);
+        assert_eq!(b.components.len(), 1);
+        let r1 = &b.components[0];
+        assert_eq!(r1.designator, "R1");
+        assert_eq!(r1.value, "10k");
+        assert!((r1.models[0].rotation[2] + 90.0).abs() < 1e-9);
+        assert_eq!(b.pads.len(), 2);
+        // Pad 1 is at local (-0.8, 0); the footprint is rotated 90° CCW at (10, -10).
+        assert_eq!(b.pads[0].position, Point::from_mm(10.0, -10.8));
+        assert_eq!(
+            b.pads[0].copper,
+            LayerSpan {
+                from: Layer::TOP_COPPER,
+                to: Layer::TOP_COPPER
+            }
+        );
+        assert!(
+            matches!(b.pads[0].shape, PadShape::RoundRect { corner_radius } if corner_radius == mm(0.2))
+        );
+        assert_eq!(b.pads[0].net, b.net_by_name("GND"));
+        assert_eq!(b.pads[1].copper, LayerSpan::THROUGH);
+        assert_eq!(b.pads[1].drill.unwrap().diameter, mm(0.8));
+        assert_eq!(b.outlines.len(), 1);
+        assert_eq!(b.cutouts.len(), 1);
+        assert_eq!(b.tracks.len(), 1);
+        assert_eq!(b.vias.len(), 1);
+        assert_eq!(b.zones[0].fill.len(), 1);
+        let hidden_value = b.texts.iter().find(|t| t.role == TextRole::Value).unwrap();
+        assert!(!hidden_value.text.visible);
+    }
+
+    #[test]
+    fn kicad10_net_names() {
+        let src = r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+          (segment (start 0 0) (end 1 0) (width 0.2) (layer "B.Cu") (net "VCC")))"#;
+        let b = read_board("x", src).unwrap().board.unwrap();
+        assert_eq!(b.tracks[0].net, b.net_by_name("VCC"));
+        assert_eq!(b.tracks[0].layer, Layer::BOTTOM_COPPER);
+    }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "kicad-tools"
+description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/FlamboyantEngineer/kicad-tools-rust"
+
+[dependencies]
+# Cargo cannot fetch git dependencies from SHA-256 repositories, so the model is used from a
+# sibling checkout of pcb-viewer-rust (CI clones it next to this repository).
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0" }
+
+[dev-dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+assigning_clones = "allow"
+many_single_char_names = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
