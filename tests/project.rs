@@ -37,3 +37,83 @@ fn reads_a_project_from_memory() {
 fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
+
+// Guards for refactors: the whole model read from these inputs must not change. The hash is of
+// the model's `Debug` text; when a deliberate change alters the output, run the test, check the
+// difference and paste the new value.
+
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+fn assert_model(name: &str, text: &str, expected: u64) {
+    let design = kicad_tools::read_any(name, text).expect("readable");
+    let got = fnv(&format!("{design:?}"));
+    assert_eq!(
+        got, expected,
+        "{name}: model changed, hash is now {got:#018x}"
+    );
+}
+
+const GOLDEN_SCH: &str = r#"(kicad_sch (version 20231120) (generator "eeschema")
+  (uuid "0b6c1f7e-0000-4000-8000-000000000001")
+  (paper "A4")
+  (title_block (title "Golden \"sheet\"") (rev "B") (comment 1 "line\none"))
+  (lib_symbols
+    (symbol "Device:R" (pin_numbers hide) (pin_names (offset 0)) (in_bom yes) (on_board yes)
+      (property "Reference" "R" (at 2.032 0 90) (effects (font (size 1.27 1.27))))
+      (property "Value" "R" (at 0 0 90) (effects (font (size 1.27 1.27) bold) (justify left top)))
+      (symbol "R_0_1"
+        (rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type dash)) (fill (type background))))
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))))))
+  (junction (at 50.8 50.8) (diameter 0) (color 0 0 0 0))
+  (wire (pts (xy 50.8 50.8) (xy 50.8 40.64)) (stroke (width 0) (type default)))
+  (polyline (pts (xy 10 10) (xy 20 10) (xy 20 20) (xy 10 10)) (stroke (width 0.2) (type dot)) (fill (type color) (color 255 0 0 0.5)))
+  (arc (start 30 30) (mid 35 25) (end 40 30) (stroke (width 0.1) (type solid)))
+  (text "Note {slash} \\ \q" (at 100 20 0) (effects (font (size 2 2) italic (color 0 0 255 1)) (justify right bottom)))
+  (label "SDA" (at 50.8 40.64 0) (effects (font (size 1.27 1.27)) (justify left bottom)))
+  (global_label "VBUS" (shape input) (at 60 60 180) (effects (font (size 1.27 1.27)) (justify right)))
+  (symbol (lib_id "Device:R") (at 50.8 54.61 0) (mirror y) (unit 1) (in_bom yes) (on_board yes) (dnp no)
+    (property "Reference" "R1" (at 53.34 53.34 0) (effects (font (size 1.27 1.27)) (justify left)))
+    (property "Value" "10k" (at 53.34 55.88 0) (effects (font (size 1.27 1.27)) (justify left)))
+    (property "Footprint" "Resistor_SMD:R_0603" (at 50.8 54.61 0) (effects (font (size 1.27 1.27)) hide))
+    (pin "1" (uuid "0b6c1f7e-0000-4000-8000-000000000002"))
+    (pin "2" (uuid "0b6c1f7e-0000-4000-8000-000000000003")))
+  (symbol (lib_id "Device:R") (at 80 54.61 90) (unit 1) (in_bom no) (on_board yes) (dnp yes)
+    (property "Reference" "R2" (at 80 50 0) (effects (font (size 1.27 1.27)) (hide yes)))
+    (property "Value" "1µ" (at 80 58 0) (effects (font (size 1.27 1.27)))))
+)"#;
+
+#[test]
+fn board_model_is_unchanged() {
+    let text = include_str!("samples/connector-demo.kicad_pcb");
+    assert_model("connector-demo.kicad_pcb", text, 0x0bcd_6e51_babf_685d);
+}
+
+#[test]
+fn schematic_model_is_unchanged() {
+    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x00e3_139f_9bbe_948b);
+}
+
+#[test]
+fn footprint_and_symbol_library_models_are_unchanged() {
+    let fp = r#"(footprint "R_0603" (version 20240108) (layer "F.Cu")
+      (property "Reference" "REF**" (at 0 -1.43 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+      (fp_line (start -0.8 -0.4) (end 0.8 -0.4) (stroke (width 0.12) (type solid)) (layer "F.SilkS"))
+      (fp_circle (center 0 0) (end 0.2 0) (stroke (width 0.1) (type solid)) (fill none) (layer "F.Fab"))
+      (fp_poly (pts (xy -1 -1) (xy 1 -1) (arc (start 1 -1) (mid 1.4 0) (end 1 1)) (xy -1 1)) (stroke (width 0) (type solid)) (fill solid) (layer "F.CrtYd"))
+      (pad "1" smd roundrect (at -0.8 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25))
+      (pad "2" thru_hole circle (at 0.8 0 45) (size 1.2 1.2) (drill 0.6) (layers "*.Cu" "*.Mask"))
+      (model "${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90))))"#;
+    assert_model("R_0603.kicad_mod", fp, 0xccbf_0d8f_a05c_f170);
+    let lib = r#"(kicad_symbol_lib (version 20231120) (generator "kicad_symbol_editor")
+      (symbol "LED" (in_bom yes) (on_board yes)
+        (property "Reference" "D" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+        (symbol "LED_0_1" (polyline (pts (xy -1.27 -1.27) (xy -1.27 1.27) (xy 1.27 0) (xy -1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline))))
+        (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
+    assert_model("leds.kicad_sym", lib, 0xfc76_817e_caec_4dec);
+}
