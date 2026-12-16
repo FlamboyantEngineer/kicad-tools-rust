@@ -2,10 +2,11 @@
 
 Reads KiCad files into the format-neutral `ecad-model`:
 
-- boards (`.kicad_pcb`, KiCad 5 to 9 s-expressions): stack-up, outline, pads of every shape,
+- boards (`.kicad_pcb`, including KiCad 10.99 footprint transforms): stack-up, outline, pads of every shape,
   tracks and arcs, vias, filled zones, graphics, text, footprints with 3D models;
 - schematics (`.kicad_sch`) with hierarchy and per-instance designators;
-- footprint (`.kicad_mod`) and symbol (`.kicad_sym`) libraries;
+- footprint (`.kicad_mod`) and symbol (`.kicad_sym`) libraries, including single-footprint
+  `kicad_footprint_lib` wrappers;
 - projects: `read_project` loads the root schematic hierarchy and the board together.
 
 ```rust
