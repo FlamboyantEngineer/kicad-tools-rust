@@ -68,6 +68,7 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
     let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
+    reader.version = file_version(&root);
     reader.read_footprint(footprint);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board);
@@ -75,19 +76,27 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     Ok(design)
 }
 
-// Mask and paste settings can be inherited independently. A specified
-// zero is an override, including when the containing footprint is a library part.
+// Mask and paste settings are inherited independently, pad over footprint over board. A
+// specified zero is an override, except in files older than KiCad 9 where it meant "inherit".
 #[derive(Clone, Copy, Default)]
 struct PadMargins {
     mask: Option<Coord>,
     paste: Option<Coord>,
+    paste_ratio: Option<f64>,
 }
 
 impl PadMargins {
-    fn overridden(self, node: &Node) -> Self {
+    fn overridden(self, node: &Node, version: u64) -> Self {
+        let legacy = version <= 20_240_201;
+        let set = |v: Option<Coord>| v.filter(|&v| !(legacy && v == 0));
+        let ratio = node
+            .number("solder_paste_margin_ratio")
+            .or_else(|| node.number("solder_paste_ratio"))
+            .filter(|&r| !(legacy && r == 0.0));
         Self {
-            mask: common::length(node, "solder_mask_margin").or(self.mask),
-            paste: common::length(node, "solder_paste_margin").or(self.paste),
+            mask: set(common::length(node, "solder_mask_margin")).or(self.mask),
+            paste: set(common::length(node, "solder_paste_margin")).or(self.paste),
+            paste_ratio: ratio.or(self.paste_ratio),
         }
     }
 }
@@ -102,6 +111,8 @@ struct BoardReader<'d> {
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
     pad_margins: PadMargins,
+    /// The file format version (`YYYYMMDD`); `u64::MAX` when the file has none.
+    version: u64,
     /// The board's `pad_to_mask_clearance`, the mask expansion of tracks and shapes.
     board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
@@ -151,6 +162,7 @@ impl<'d> BoardReader<'d> {
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
+            version: file_version(root),
             board_mask_margin: None,
             diagnostics,
             unknown: BTreeMap::new(),
@@ -177,6 +189,7 @@ impl<'d> BoardReader<'d> {
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
+            paste_ratio: setup.number("pad_to_paste_clearance_ratio"),
         };
         self.board_mask_margin = self.pad_margins.mask;
         let Some(stack) = setup.child("stackup") else {
@@ -551,7 +564,7 @@ impl<'d> BoardReader<'d> {
 
     fn read_footprint(&mut self, n: &Node) {
         let place = footprint_placement(n);
-        let margins = self.pad_margins.overridden(n);
+        let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
             Some((l, f)) => (Some(l.to_owned()), f.to_owned()),
@@ -639,7 +652,7 @@ impl<'d> BoardReader<'d> {
                 "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
                     self.read_graphic(c, Some(id), place);
                 }
-                "pad" => self.read_pad(c, id, place, margins.overridden(c)),
+                "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
                 "zone" => self.read_zone(c, Some(id)),
                 _ => {}
             }
@@ -763,6 +776,28 @@ impl<'d> BoardReader<'d> {
                 layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
             }
         }
+        let (mask_margin, paste_margin) = if copper == LayerSpan::NONE {
+            // Mask and stencil apertures without copper are exactly their own size.
+            (Some(0), Some(0))
+        } else {
+            // KiCad never lets an expansion shrink the aperture below nothing. The model has
+            // one isotropic paste margin: the ratio is taken of the smaller side, which is
+            // exact for round and square pads and for the usual -50 % / -100 % removals.
+            let min_side = size.width.min(size.height);
+            let floor = -min_side / 2;
+            let paste = if margins.paste.is_some() || margins.paste_ratio.is_some() {
+                let ratio = margins.paste_ratio.unwrap_or(0.0);
+                let margin =
+                    margins.paste.unwrap_or(0) + (min_side as f64 * ratio).round() as Coord;
+                if margin <= floor && !matches!(shape, PadShape::Custom { .. }) {
+                    paste = [false; 2];
+                }
+                Some(margin.max(floor))
+            } else {
+                None
+            };
+            (margins.mask.map(|m| m.max(floor)), paste)
+        };
         let net = self.net(n);
         // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
         // `tenting` in the padstack but uses it for vias only.
@@ -778,8 +813,8 @@ impl<'d> BoardReader<'d> {
             copper,
             mask,
             paste,
-            mask_margin: margins.mask,
-            paste_margin: margins.paste,
+            mask_margin,
+            paste_margin,
             drill,
             net,
         });
@@ -887,6 +922,13 @@ fn footprint_placement(node: &Node) -> Placement {
     }
     let (origin, rotation) = common::at(node);
     Placement { origin, rotation }
+}
+
+/// The `(version …)` of a file, or `u64::MAX` (newest) when it has none.
+fn file_version(root: &Node) -> u64 {
+    root.value("version")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u64::MAX)
 }
 
 /// Reads a `(tenting …)` node as per-side optional flags.

@@ -510,3 +510,73 @@ fn non_plated_pads_keep_a_land_larger_than_the_hole() {
     assert!(land.copper_on(Layer::BOTTOM_COPPER).is_some());
     assert!(board.pads[1].copper_on(Layer::TOP_COPPER).is_none());
 }
+
+#[test]
+fn copperless_apertures_have_no_inherited_margins() {
+    let board = read_board(
+        "apertures.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+      (setup (pad_to_mask_clearance 0.1) (pad_to_paste_clearance -0.05))
+      (footprint "Test:Stencil" (layer "F.Cu") (solder_mask_margin 0.2)
+        (pad "" smd rect (at 0 0) (size 1 1) (layers "F.Paste"))
+        (pad "" smd rect (at 2 0) (size 1 1) (layers "F.Mask"))
+        (pad "1" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    for pad in &board.pads[..2] {
+        assert_eq!((pad.mask_margin, pad.paste_margin), (Some(0), Some(0)));
+    }
+    assert_eq!(board.pads[2].mask_margin, Some(mm(0.2)));
+    assert_eq!(board.pads[2].paste_margin, Some(mm(-0.05)));
+}
+
+#[test]
+fn paste_ratio_inherits_and_folds_into_the_margin() {
+    let board = read_board(
+        "ratio.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+      (setup (pad_to_paste_clearance_ratio -0.1))
+      (footprint "A" (layer "F.Cu")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))
+        (pad "2" smd rect (at 2 0) (size 1 2) (layers "F.Cu" "F.Paste")
+          (solder_paste_margin 0.05) (solder_paste_margin_ratio -0.2))
+        (pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste")
+          (solder_paste_margin_ratio -0.5)))
+      (footprint "B" (layer "F.Cu") (solder_paste_ratio -1)
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let pads = &board.pads;
+    assert_eq!(pads[0].paste_margin, Some(mm(-0.1)));
+    assert_eq!(pads[0].paste, [true, false]);
+    // 0.05 + round(1 mm × -0.2).
+    assert_eq!(pads[1].paste_margin, Some(mm(-0.15)));
+    assert_eq!(pads[2].paste, [false, false]);
+    assert_eq!(pads[2].paste_margin, Some(mm(-0.5)));
+    assert_eq!(pads[3].paste, [false, false]);
+}
+
+#[test]
+fn zero_margins_inherit_in_files_older_than_kicad_9() {
+    let source = |version: &str| {
+        format!(
+            r#"(kicad_pcb (version {version}) (setup (pad_to_mask_clearance 0.05))
+          (footprint "A" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0))))"#
+        )
+    };
+    let margin = |version| {
+        read_board("m.kicad_pcb", &source(version))
+            .unwrap()
+            .board
+            .unwrap()
+            .pads[0]
+            .mask_margin
+    };
+    assert_eq!(margin("20171130"), Some(mm(0.05)));
+    assert_eq!(margin("20241229"), Some(0));
+}
