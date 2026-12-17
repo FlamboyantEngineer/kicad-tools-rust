@@ -177,8 +177,9 @@ struct UnusedLayers {
     /// Index into `Board.vias`.
     via: usize,
     mode: Unconnected,
-    /// `zone_layer_connections`: layers flashed for zones whatever else connects.
-    flashed: Vec<Layer>,
+    /// `zone_layer_connections`: layers flashed for zones whatever else connects; `None` when
+    /// the file does not record them (KiCad works them out when filling zones).
+    flashed: Option<Vec<Layer>>,
 }
 
 struct BoardReader<'d> {
@@ -571,15 +572,12 @@ impl<'d> BoardReader<'d> {
             }
         }
         if let Some(mode) = mode {
-            let flashed = n
-                .child("zone_layer_connections")
-                .map(|z| {
-                    (0..)
-                        .map_while(|i| z.arg_str(i))
-                        .filter_map(|name| self.layers.layer(name))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let flashed = n.child("zone_layer_connections").map(|z| {
+                (0..)
+                    .map_while(|i| z.arg_str(i))
+                    .filter_map(|name| self.layers.layer(name))
+                    .collect()
+            });
             self.unused_layers.push(UnusedLayers {
                 via: self.board.vias.len(),
                 mode,
@@ -1265,10 +1263,15 @@ impl<'d> BoardReader<'d> {
 
     /// Removes the lands of vias on copper layers where nothing connects, as KiCad does for
     /// `remove_unused_layers`: a track or arc ending on the land, or a pad on that layer
-    /// covering the via centre, keeps it, and so does a zone connection the file names. A
+    /// covering the via centre, keeps it, and so does a zone connection the file names (or,
+    /// when the file names none, a zone of the via's net on that layer around its centre). A
     /// removed land is stored as the drill diameter (no annular ring).
     fn remove_unused_via_layers(&mut self) {
+        if self.unused_layers.is_empty() {
+            return;
+        }
         let copper = self.board.copper_layers();
+        let index = Connections::new(&self.board);
         for entry in std::mem::take(&mut self.unused_layers) {
             let via = &self.board.vias[entry.via];
             let ends = [via.span.from, via.span.to];
@@ -1282,8 +1285,11 @@ impl<'d> BoardReader<'d> {
                     Unconnected::StartEndOnly => end,
                     Unconnected::KeepEnds if end => true,
                     _ => {
-                        entry.flashed.contains(&layer)
-                            || via_connects(&self.board, via.position, land, layer)
+                        let zone = match &entry.flashed {
+                            Some(layers) => layers.contains(&layer),
+                            None => index.in_own_zone(via.position, via.net, layer),
+                        };
+                        zone || index.connects(via.position, land, layer)
                     }
                 };
                 if !keep {
@@ -1455,37 +1461,153 @@ fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (P
     (shape, new)
 }
 
-/// Whether a track, arc or pad on `layer` connects to a via land of diameter `land` at
-/// `center`: a track end on the land, or pad copper covering the centre.
-fn via_connects(board: &Board, center: Point, land: Coord, layer: Layer) -> bool {
-    let reach = land as f64 / 2.0;
-    let track_hits = board.tracks.iter().filter(|t| t.layer == layer).any(|t| {
-        let ends = match t.shape {
-            Shape::Line { start, end } => [start, end],
-            Shape::Arc {
-                center: c,
-                radius,
-                start_angle,
-                sweep,
-            } => {
-                let at = |a: f64| {
-                    let (s, k) = a.to_radians().sin_cos();
-                    c + Point::from_f64(radius as f64 * k, radius as f64 * s)
-                };
-                [at(start_angle), at(start_angle + sweep)]
+/// Grid cell size for [`Connections`], 2 mm.
+const CELL: Coord = 2_000_000;
+
+fn cell(p: Point) -> (i64, i64) {
+    (p.x.div_euclid(CELL), p.y.div_euclid(CELL))
+}
+
+/// A vertex ring with its bounding box, for repeated point tests.
+struct Ring {
+    bbox: ecad_model::geometry::BBox,
+    points: Vec<Point>,
+}
+
+impl Ring {
+    fn new(contour: &Contour) -> Self {
+        let points = contour.flatten(1000.0);
+        let mut bbox = ecad_model::geometry::BBox::default();
+        for &p in &points {
+            bbox.include(p);
+        }
+        Self { bbox, points }
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        p.x >= self.bbox.min.x
+            && p.x <= self.bbox.max.x
+            && p.y >= self.bbox.min.y
+            && p.y <= self.bbox.max.y
+            && point_in_ring(&self.points, p)
+    }
+}
+
+/// A zone outline and its holes.
+type ZoneRings = (Ring, Vec<Ring>);
+
+/// What can connect to a via land, indexed by layer and grid cell: track and arc ends, pad
+/// copper, and copper zones by net.
+struct Connections {
+    ends: HashMap<(Layer, (i64, i64)), Vec<Point>>,
+    pads: HashMap<(Layer, (i64, i64)), Vec<usize>>,
+    pad_rings: Vec<Ring>,
+    zones: HashMap<(Layer, NetId), Vec<ZoneRings>>,
+}
+
+impl Connections {
+    fn new(board: &Board) -> Self {
+        let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
+        for t in &board.tracks {
+            let points = match t.shape {
+                Shape::Line { start, end } => [start, end],
+                Shape::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                } => {
+                    let at = |a: f64| {
+                        let (s, c) = a.to_radians().sin_cos();
+                        center + Point::from_f64(radius as f64 * c, radius as f64 * s)
+                    };
+                    [at(start_angle), at(start_angle + sweep)]
+                }
+                _ => continue,
+            };
+            for p in points {
+                ends.entry((t.layer, cell(p))).or_default().push(p);
             }
-            _ => return false,
-        };
-        ends.iter().any(|p| p.distance(center) <= reach)
-    });
-    track_hits
-        || board.pads.iter().any(|pad| {
-            pad.copper_on(layer).is_some_and(|copper| {
-                pad.placed_polygons(&copper, 0)
-                    .iter()
-                    .any(|poly| point_in_ring(&poly.outline.flatten(1000.0), center))
+        }
+        let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut pad_rings = Vec::new();
+        for pad in &board.pads {
+            let Some(span) = pad.copper else {
+                continue;
+            };
+            for layer in board.copper_layers() {
+                if !span.contains(layer) {
+                    continue;
+                }
+                let Some(copper) = pad.copper_on(layer) else {
+                    continue;
+                };
+                for poly in pad.placed_polygons(&copper, 0) {
+                    let ring = Ring::new(&poly.outline);
+                    let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
+                    for x in lo.0..=hi.0 {
+                        for y in lo.1..=hi.1 {
+                            pads.entry((layer, (x, y)))
+                                .or_default()
+                                .push(pad_rings.len());
+                        }
+                    }
+                    pad_rings.push(ring);
+                }
+            }
+        }
+        let mut zones: HashMap<_, Vec<ZoneRings>> = HashMap::new();
+        for z in board.zones.iter().filter(|z| z.keepout.is_none()) {
+            if let Some(net) = z.net {
+                zones.entry((z.layer, net)).or_default().push((
+                    Ring::new(&z.outline),
+                    z.holes.iter().map(Ring::new).collect(),
+                ));
+            }
+        }
+        Self {
+            ends,
+            pads,
+            pad_rings,
+            zones,
+        }
+    }
+
+    /// Whether a track or arc on `layer` ends on a land of diameter `land` at `center`, or pad
+    /// copper on that layer covers the centre.
+    fn connects(&self, center: Point, land: Coord, layer: Layer) -> bool {
+        let reach = land as f64 / 2.0;
+        let r = land / 2;
+        let (lo, hi) = (
+            cell(center - Point::new(r, r)),
+            cell(center + Point::new(r, r)),
+        );
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                if self
+                    .ends
+                    .get(&(layer, (x, y)))
+                    .is_some_and(|ps| ps.iter().any(|p| p.distance(center) <= reach))
+                {
+                    return true;
+                }
+            }
+        }
+        self.pads
+            .get(&(layer, cell(center)))
+            .is_some_and(|ids| ids.iter().any(|&i| self.pad_rings[i].contains(center)))
+    }
+
+    /// Whether a copper zone of `net` on `layer` covers `center`, as KiCad's zone filler
+    /// connects a via whose layers the file leaves undecided.
+    fn in_own_zone(&self, center: Point, net: Option<NetId>, layer: Layer) -> bool {
+        net.and_then(|n| self.zones.get(&(layer, n)))
+            .is_some_and(|zs| {
+                zs.iter().any(|(outline, holes)| {
+                    outline.contains(center) && !holes.iter().any(|h| h.contains(center))
+                })
             })
-        })
+    }
 }
 
 /// Even-odd point-in-polygon test on a vertex ring.
