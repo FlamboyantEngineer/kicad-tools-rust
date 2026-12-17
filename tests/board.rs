@@ -1098,3 +1098,59 @@ fn rule_areas_keep_their_restrictions_and_segment_fills_become_strokes() {
         (Point::from_mm(0.9, -1.1), Point::from_mm(9.1, -0.9))
     );
 }
+
+#[test]
+fn footprint_scale_stretches_children_in_the_footprints_own_axes() {
+    use ecad_model::board::PadShape;
+    let source = r#"(kicad_pcb (version 20261031)
+      (footprint "Test:Scaled" (layer "F.Cu")
+        (transform (translate 10 0) (rotate 90) (scale 2 1))
+        (property "Reference" "U1" (at 0 0 90) (layer "F.SilkS")
+          (effects (font (size 1 1) (thickness 0.1))))
+        (pad "1" smd rect (at 1 0 90) (size 1 1) (layers "F.Cu"))
+        (pad "2" smd rect (at 0 0 180) (size 1 2) (layers "F.Cu"))
+        (pad "3" thru_hole circle (at 0 1 90) (size 1 1) (drill 0.5) (layers "*.Cu"))
+        (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    // Pad 1 at local (1, 0): scaled to (2, 0), turned 90° to (0, 2), moved to (10, 2).
+    let p1 = &board.pads[0];
+    assert_eq!(p1.position, Point::from_mm(10.0, 2.0));
+    assert_eq!((p1.size.width, p1.size.height), (mm(2.0), mm(1.0)));
+    // A pad turned 90° against the footprint sees the scale with its axes swapped.
+    let p2 = &board.pads[1];
+    assert_eq!((p2.size.width, p2.size.height), (mm(1.0), mm(4.0)));
+    // Round pads and holes take the mean scale so they stay round.
+    let p3 = &board.pads[2];
+    assert_eq!(p3.shape, PadShape::Circle);
+    assert_eq!(p3.size.width, mm(1.5));
+    assert_eq!(p3.drill.unwrap().diameter, mm(0.75));
+    // The circle becomes an ellipse along the footprint's axes, turned with it.
+    let circle = board
+        .graphics
+        .iter()
+        .find(|g| matches!(g.shape, Shape::Ellipse { .. }))
+        .expect("scaled circle");
+    let Shape::Ellipse {
+        center,
+        radius_x,
+        radius_y,
+        rotation,
+    } = circle.shape
+    else {
+        unreachable!()
+    };
+    assert_eq!(center, Point::from_mm(10.0, 0.0));
+    assert_eq!((radius_x, radius_y), (mm(2.0), mm(1.0)));
+    assert!((rotation - 90.0).abs() < 1e-9, "{rotation}");
+    assert_eq!(circle.stroke.width, mm(0.15));
+    // Text: width by the X scale, height by the Y scale, thickness by the mean.
+    let text = &board.texts[0].text;
+    assert_eq!((text.style.width, text.style.height), (mm(2.0), mm(1.0)));
+    assert_eq!(text.style.thickness, mm(0.15));
+    // The scale is applied, not reported.
+    let diagnostics = read_board("test.kicad_pcb", source).unwrap().diagnostics;
+    assert!(
+        !diagnostics.iter().any(|d| d.message.contains("scale")),
+        "{diagnostics:?}"
+    );
+}

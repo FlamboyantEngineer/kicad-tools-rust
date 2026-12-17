@@ -315,25 +315,83 @@ impl LayerMap {
     }
 }
 
-/// A footprint placement used to move footprint-local items onto the board.
-#[derive(Debug, Clone, Copy, Default)]
+/// A footprint placement used to move footprint-local items onto the board: scale (in the
+/// footprint's own axes), then rotate, then translate, as KiCad's footprint transform does.
+#[derive(Debug, Clone, Copy)]
 pub struct Placement {
     /// Footprint origin on the board.
     pub origin: Point,
     /// Footprint rotation, degrees counter-clockwise.
     pub rotation: f64,
+    /// Footprint scale along its own X and Y axes, both positive; `[1.0, 1.0]` when unscaled.
+    pub scale: [f64; 2],
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self::new(Point::ZERO, 0.0)
+    }
 }
 
 impl Placement {
+    /// An unscaled placement.
+    pub fn new(origin: Point, rotation: f64) -> Self {
+        Self {
+            origin,
+            rotation,
+            scale: [1.0, 1.0],
+        }
+    }
+
+    /// Whether the placement scales.
+    pub fn is_scaled(&self) -> bool {
+        self.scale != [1.0, 1.0]
+    }
+
     /// Moves a footprint-local point onto the board.
     pub fn apply(&self, p: Point) -> Point {
+        let [sx, sy] = self.scale;
+        let p = if self.is_scaled() {
+            Point::from_f64(p.x as f64 * sx, p.y as f64 * sy)
+        } else {
+            p
+        };
         p.rotated(Point::ZERO, self.rotation) + self.origin
     }
 
-    /// Moves a footprint-local shape onto the board.
+    /// Moves a footprint-local shape onto the board. A non-uniform scale turns circles into
+    /// ellipses and arcs into polylines within the outline tolerance.
     pub fn shape(&self, shape: &Shape) -> Shape {
-        shape.mapped(|p| self.apply(p), self.rotation, false)
+        let turn = |p: Point| p.rotated(Point::ZERO, self.rotation) + self.origin;
+        if self.is_scaled() {
+            let [sx, sy] = self.scale;
+            let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+            shape
+                .scaled(sx, sy, tolerance)
+                .mapped(turn, self.rotation, false)
+        } else {
+            shape.mapped(turn, self.rotation, false)
+        }
     }
+
+    /// The factor for lengths that have no direction (stroke widths, text thickness, round
+    /// pads and holes): the mean of the two scales.
+    pub fn linear(&self) -> f64 {
+        f64::midpoint(self.scale[0], self.scale[1])
+    }
+
+    /// The scale along the X and Y axes of a child turned `relative` degrees against the
+    /// footprint (the diagonal of the scale seen in the child's frame).
+    pub fn local_scale(&self, relative: f64) -> (f64, f64) {
+        let [sx, sy] = self.scale;
+        let (s, c) = relative.to_radians().sin_cos();
+        (sx * c * c + sy * s * s, sx * s * s + sy * c * c)
+    }
+}
+
+/// A length times a factor, rounded.
+pub fn scale_length(length: Coord, factor: f64) -> Coord {
+    (length as f64 * factor).round() as Coord
 }
 
 /// Reads the shape of a `gr_*`, `fp_*` or schematic drawing node, in its own frame.
@@ -438,10 +496,7 @@ mod tests {
 
     #[test]
     fn placement_rotates_ccw() {
-        let p = Placement {
-            origin: Point::from_mm(10.0, 0.0),
-            rotation: 90.0,
-        };
+        let p = Placement::new(Point::from_mm(10.0, 0.0), 90.0);
         assert_eq!(p.apply(Point::from_mm(1.0, 0.0)), Point::from_mm(10.0, 1.0));
     }
 }
