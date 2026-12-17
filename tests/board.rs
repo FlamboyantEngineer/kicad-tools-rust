@@ -871,3 +871,35 @@ fn diagnostic_codes_follow_the_format_document_kebab_name_grammar() {
         );
     }
 }
+
+#[test]
+fn text_boxes_anchor_their_text_inside_the_box() {
+    use ecad_model::geometry::{HAlign, VAlign};
+    let board = read_board(
+        "tbox.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_text_box "T" (start 0 0) (end 10 4) (margins 1 1 1 1) (layer "F.SilkS")
+          (effects (font (size 1 1)) (justify right bottom)) (border yes)
+          (stroke (width 0.1) (type solid)))
+        (gr_text_box "C" (start 0 0) (end 10 4) (margins 1 1 1 1) (layer "F.SilkS")
+          (effects (font (size 1 1))))
+        (gr_text_box "R" (pts (xy 0 0) (xy 0 -10) (xy 4 -10) (xy 4 0)) (angle 90)
+          (margins 0.5 0.5 0.5 0.5) (layer "F.SilkS") (effects (font (size 1 1)) (justify left top))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let t = &board.texts;
+    assert_eq!(t[0].text.position, Point::from_mm(9.0, -3.0));
+    assert_eq!(
+        (t[0].text.style.h_align, t[0].text.style.v_align),
+        (HAlign::Right, VAlign::Bottom)
+    );
+    assert_eq!(t[1].text.position, Point::from_mm(5.0, -2.0));
+    // Turned 90°, the text reads upwards and its top faces -X: its top-left corner is the
+    // box's lower-left one (Y up), inset by the margins along the text's own axes.
+    assert_eq!(t[2].text.rotation, 90.0);
+    assert_eq!(t[2].text.position, Point::from_mm(0.5, 0.5));
+    // Only the first box has a border.
+    assert_eq!(board.graphics.len(), 1);
+}

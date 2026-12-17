@@ -636,20 +636,74 @@ impl<'d> BoardReader<'d> {
         });
     }
 
+    /// A text box: the text is anchored inside the box by its justification, inset by the
+    /// margins, and the border is drawn when enabled.
     fn read_text_box(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
+        use ecad_model::geometry::{HAlign, VAlign};
         let Some(layer) = self.layer_or_note(n) else {
             return;
         };
         let raw = n.arg_str(0).unwrap_or("");
         let mut text = common::text(n, raw);
-        if let Some(start) = common::point(n, "start") {
-            text.position = start;
-        } else if let Some(first) = common::pts(n).first() {
-            text.position = *first;
+        text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
+        let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
+            (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
+            _ => common::pts(n),
+        };
+        let corners: Vec<Point> = corners.into_iter().map(|p| place.apply(p)).collect();
+        let stroke = common::stroke(n);
+        if !corners.is_empty() {
+            // Work in the text's own frame: x along the reading direction, y up.
+            let (sin, cos) = text.rotation.to_radians().sin_cos();
+            let along = |p: Point| p.x as f64 * cos + p.y as f64 * sin;
+            let up = |p: Point| -(p.x as f64) * sin + p.y as f64 * cos;
+            let fold = |f: &dyn Fn(Point) -> f64, max: bool| {
+                corners
+                    .iter()
+                    .map(|&p| f(p))
+                    .fold(if max { f64::MIN } else { f64::MAX }, |a, b| {
+                        if max { a.max(b) } else { a.min(b) }
+                    })
+            };
+            let (x0, x1) = (fold(&along, false), fold(&along, true));
+            let (y0, y1) = (fold(&up, false), fold(&up, true));
+            // Without `margins`, KiCad's legacy margin: half the border plus 3/4 of the text
+            // height.
+            let legacy = (stroke.width.max(0) as f64 / 2.0).round()
+                + (text.style.height as f64 * 0.75).round();
+            let margins: [f64; 4] = n.child("margins").map_or([legacy; 4], |m| {
+                std::array::from_fn(|i| m.arg_f64(i).map_or(legacy, |v| common::board_mm(v) as f64))
+            });
+            let [left, top, right, bottom] = margins;
+            // Mirrored text is anchored from the other side.
+            let h = match (text.style.h_align, text.style.mirrored) {
+                (HAlign::Left, true) => HAlign::Right,
+                (HAlign::Right, true) => HAlign::Left,
+                (h, _) => h,
+            };
+            let x = match h {
+                HAlign::Left => x0 + left,
+                HAlign::Right => x1 - right,
+                HAlign::Center => (x0 + x1) / 2.0,
+            };
+            let y = match text.style.v_align {
+                VAlign::Top => y1 - top,
+                VAlign::Bottom => y0 + bottom,
+                VAlign::Middle => (y0 + y1) / 2.0,
+            };
+            text.position = Point::from_f64(x * cos - y * sin, x * sin + y * cos);
+            if n.flag("border") && stroke.width > 0 {
+                self.board.graphics.push(Graphic {
+                    layer,
+                    shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
+                    stroke,
+                    filled: false,
+                    component,
+                    net: None,
+                    clear: false,
+                });
+            }
         }
-        text.position = place.apply(text.position);
-        text.style.h_align = ecad_model::geometry::HAlign::Left;
-        text.style.v_align = ecad_model::geometry::VAlign::Top;
         if let Some(c) = component {
             text.text = substitute(&text.text, &self.board.components[c]);
         }
@@ -658,7 +712,7 @@ impl<'d> BoardReader<'d> {
             text,
             role: TextRole::Plain,
             component,
-            knockout: false,
+            knockout: n.flag("knockout"),
             frame: None,
         });
     }
