@@ -360,6 +360,12 @@ impl<'d> BoardReader<'d> {
         {
             span = LayerSpan { from: a, to: b };
         }
+        // The model has one via diameter; per-layer via sizes are not carried.
+        if n.child("padstack")
+            .is_some_and(|p| p.child("layer").is_some())
+        {
+            self.note("via padstack (per-layer sizes)");
+        }
         let [front, back] = tenting(n);
         let tented = [
             front.unwrap_or(self.default_tented[0]),
@@ -721,9 +727,17 @@ impl<'d> BoardReader<'d> {
         let mut layer_overrides = Vec::new();
         if let Some(stack) = n.child("padstack") {
             for l in stack.children("layer") {
-                let Some(layer) = l.arg_str(0).and_then(|name| self.layers.layer(name)) else {
-                    continue;
+                // In front/inner/back mode one `"Inner"` entry stands for every inner layer.
+                let targets: Vec<Layer> = match l.arg_str(0) {
+                    Some("Inner") => (1..self.layers.copper_count.saturating_sub(1))
+                        .map(Layer::Copper)
+                        .collect(),
+                    Some(name) => self.layers.layer(name).into_iter().collect(),
+                    None => Vec::new(),
                 };
+                if targets.is_empty() {
+                    continue;
+                }
                 let size = l.child("size").map_or(size, |s| {
                     Size::new(
                         mm(s.arg_f64(0).unwrap_or(0.0)),
@@ -734,14 +748,12 @@ impl<'d> BoardReader<'d> {
                 let shape = self.pad_shape(l, shape_name, size);
                 // Layer offsets are measured from the hole like the primary one.
                 let offset = common::point(l, "offset").unwrap_or_default() - shape_offset;
-                layer_overrides.push((
-                    layer,
-                    PadCopper {
-                        shape,
-                        size,
-                        offset,
-                    },
-                ));
+                let copper = PadCopper {
+                    shape,
+                    size,
+                    offset,
+                };
+                layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
             }
         }
         let net = self.net(n);

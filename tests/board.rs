@@ -365,3 +365,43 @@ fn trapezoid_pads_keep_kicads_long_side() {
     assert_eq!(side(1, false, true), mm(1.7));
     assert_eq!(side(1, false, false), mm(0.7));
 }
+
+#[test]
+fn inner_padstack_entry_applies_to_every_inner_layer() {
+    use ecad_model::board::PadShape;
+    use ecad_model::layer::Layer;
+    let design = read_board(
+        "padstack.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (footprint "P" (layer "F.Cu")
+          (pad "1" thru_hole rect (at 0 0) (size 3.048 1.524) (drill 0.8) (layers "*.Cu")
+            (padstack (mode front_inner_back)
+              (layer "Inner" (shape oval) (size 1.27 1.27))
+              (layer "B.Cu" (shape rect) (size 2 2)))))
+        (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")
+          (padstack (mode front_inner_back) (layer "Inner" (size 0.5)))))"#,
+    )
+    .unwrap();
+    let board = design.board.unwrap();
+    let pad = &board.pads[0];
+    for inner in [Layer::Copper(1), Layer::Copper(2)] {
+        let c = pad.copper_on(inner).unwrap();
+        assert_eq!(c.shape, PadShape::Oval);
+        assert_eq!(c.size.width, mm(1.27));
+    }
+    assert_eq!(
+        pad.copper_on(Layer::TOP_COPPER).unwrap().shape,
+        PadShape::Rect
+    );
+    assert_eq!(
+        pad.copper_on(Layer::TOP_COPPER).unwrap().size.width,
+        mm(3.048)
+    );
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("via padstack"))
+    );
+}
