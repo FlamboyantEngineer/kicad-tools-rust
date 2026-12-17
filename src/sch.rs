@@ -3,7 +3,7 @@
 //! KiCad stores sheets Y-down but library symbols Y-up; both end up Y-up in the model. Symbol
 //! bodies, pins and fields are transformed into sheet coordinates here, so viewers only draw.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -15,9 +15,9 @@ use ecad_model::geometry::{
 };
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration,
-    PinElectrical, SchGraphic, SchImage, SchSymbol, SchTextBox, Sheet, SheetSymbol, Wire,
+    PinElectrical, SchGraphic, SchImage, SchSymbol, SchTextBox, Sheet, SheetSymbol, UnitBody, Wire,
 };
-use ecad_model::{Design, Diagnostic, Schematic, SourceFormat};
+use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
 use crate::Error;
 use crate::common;
@@ -44,8 +44,8 @@ pub struct SheetRead {
 /// known.
 #[derive(Debug, Clone, Default)]
 struct Links {
-    /// For each placed symbol (index into `Sheet::symbols`): its `(KiCad path, reference)`s.
-    instances: Vec<(usize, Vec<(String, String)>)>,
+    /// For each placed symbol (index into `Sheet::symbols`): its instances as written.
+    instances: Vec<(usize, Vec<RawInstance>)>,
     /// KiCad 6 root `symbol_instances`: `/<sheet uuid>…/<symbol uuid>` paths without the root.
     legacy: Vec<LegacyInstance>,
     /// Items the model cannot carry, counted by diagnostic code and kind.
@@ -53,6 +53,9 @@ struct Links {
     /// For each sheet symbol (index into `Sheet::sheet_symbols`): its `(KiCad parent path,
     /// page)`s.
     pages: Vec<(usize, Vec<(String, String)>)>,
+    /// For each sheet symbol (index into `Sheet::sheet_symbols`): its own fitting states and
+    /// its variant data per KiCad parent path.
+    sheet_states: Vec<(usize, SheetState)>,
     /// The root's `sheet_instances`: `(path, page)`, paths without the root UUID.
     sheet_pages: Vec<(String, String)>,
     /// Power symbols and the label each emitted: `(symbol index, label index)`.
@@ -64,8 +67,41 @@ struct Links {
 struct LegacyInstance {
     path: String,
     reference: String,
+    unit: Option<u32>,
     value: String,
     footprint: String,
+}
+
+/// One `(path …)` of a placed symbol's `(instances (project …))`, as written.
+#[derive(Debug, Clone, Default)]
+struct RawInstance {
+    /// KiCad path: root UUID, then sheet UUIDs.
+    path: String,
+    reference: String,
+    unit: Option<u32>,
+    variants: Vec<RawVariant>,
+}
+
+/// One `(variant …)` of a symbol or sheet instance: what it changes, as KiCad reads it.
+#[derive(Debug, Clone, Default)]
+struct RawVariant {
+    name: String,
+    dnp: Option<bool>,
+    exclude_from_bom: Option<bool>,
+    exclude_from_board: Option<bool>,
+    fields: BTreeMap<String, String>,
+    /// `symbol_override`: the library symbol fitted instead.
+    symbol: Option<String>,
+}
+
+/// A sheet symbol's fitting states, which apply to everything below it, and its variant data
+/// by KiCad parent path.
+#[derive(Debug, Clone, Default)]
+struct SheetState {
+    dnp: bool,
+    exclude_from_bom: bool,
+    exclude_from_board: bool,
+    variants: Vec<(String, Vec<RawVariant>)>,
 }
 
 /// A top-level sheet of a project: its file (relative to the project folder), the root UUID
@@ -82,6 +118,8 @@ pub(crate) struct RootSheet {
 pub(crate) struct ProjectText {
     pub(crate) name: Option<String>,
     pub(crate) variables: BTreeMap<String, String>,
+    /// The project's variants in order: name and description.
+    pub(crate) variants: Vec<(String, Option<String>)>,
 }
 
 /// Reads one `.kicad_sch` file without following its child sheets. Symbol instance data is
@@ -95,17 +133,20 @@ pub fn read_schematic_sheet(
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<SheetRead, Error> {
-    let mut read = read_sheet_raw(file_name, text, diagnostics)?;
+    let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new())?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
     resolve_instances(&mut read.sheet, &read.links, &roots);
     flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
     Ok(read)
 }
 
+/// Reads one sheet file. `legacy_units` holds, by symbol uuid, the units that KiCad 6 root
+/// `symbol_instances` lists already read give its symbols.
 fn read_sheet_raw(
     file_name: &str,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
+    legacy_units: &HashMap<String, BTreeSet<u32>>,
 ) -> Result<SheetRead, Error> {
     let root = sexpr::parse(text)?;
     if !root.is("kicad_sch") {
@@ -122,13 +163,20 @@ fn read_sheet_raw(
             }
         }
     }
+    let legacy = legacy_instances(&root);
+    let mut units = legacy_units.clone();
+    add_legacy_units(&mut units, &legacy);
     let mut reader = SheetReader {
         lib,
         diagnostics,
         sheet: Sheet::default(),
         children: Vec::new(),
-        links: Links::default(),
+        links: Links {
+            legacy,
+            ..Links::default()
+        },
         version: file_version(&root),
+        legacy_units: units,
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -138,19 +186,6 @@ fn read_sheet_raw(
         .trim_end_matches(".kicad_sch")
         .to_owned();
     reader.read(&root);
-    if let Some(si) = root.child("symbol_instances") {
-        reader.links.legacy = si
-            .children("path")
-            .filter_map(|p| {
-                Some(LegacyInstance {
-                    path: p.arg_str(0)?.to_owned(),
-                    reference: p.value("reference")?.to_owned(),
-                    value: p.value("value").unwrap_or("").to_owned(),
-                    footprint: p.value("footprint").unwrap_or("").to_owned(),
-                })
-            })
-            .collect();
-    }
     if let Some(si) = root.child("sheet_instances") {
         reader.links.sheet_pages = si
             .children("path")
@@ -165,6 +200,32 @@ fn read_sheet_raw(
         generator: root.value("generator").map(str::to_owned),
         links: reader.links,
     })
+}
+
+/// The KiCad 6 root `symbol_instances` list of a file.
+fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
+    root.child("symbol_instances")
+        .into_iter()
+        .flat_map(|si| si.children("path"))
+        .filter_map(|p| {
+            Some(LegacyInstance {
+                path: p.arg_str(0)?.to_owned(),
+                reference: p.value("reference")?.to_owned(),
+                unit: p.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
+                value: p.value("value").unwrap_or("").to_owned(),
+                footprint: p.value("footprint").unwrap_or("").to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Adds the units of `legacy` to `units`, by symbol uuid (the path's last segment).
+fn add_legacy_units(units: &mut HashMap<String, BTreeSet<u32>>, legacy: &[LegacyInstance]) {
+    for entry in legacy {
+        if let (Some(unit), Some((_, uuid))) = (entry.unit, entry.path.rsplit_once('/')) {
+            units.entry(uuid.to_owned()).or_default().insert(unit);
+        }
+    }
 }
 
 /// Reads a hierarchical schematic, loading child sheets with `load`. `load` receives paths
@@ -221,6 +282,8 @@ pub(crate) fn read_hierarchy(
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    // Units that KiCad 6 root instance lists give symbols in the sheets below them.
+    let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
     for root in roots {
         let file = normalize_path(&root.file);
         if !seen.insert(file.to_ascii_lowercase()) {
@@ -233,7 +296,7 @@ pub(crate) fn read_hierarchy(
             ));
             continue;
         };
-        let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics) {
+        let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics, &legacy_units) {
             Ok(read) => read,
             Err(e) if reads.is_empty() => return Err(e),
             Err(e) => {
@@ -262,6 +325,7 @@ pub(crate) fn read_hierarchy(
         } else {
             format!("/{}", read.sheet.name)
         };
+        add_legacy_units(&mut legacy_units, &read.links.legacy);
         root_reads.push((reads.len(), prefix.clone()));
         root_ids.push((uuid, prefix));
         let mut queue = vec![read];
@@ -284,13 +348,16 @@ pub(crate) fn read_hierarchy(
                     continue;
                 }
                 match load(&child) {
-                    Some(text) => match read_sheet_raw(&child, &text, &mut design.diagnostics) {
-                        Ok(read) => queue.push(read),
-                        Err(e) => design.diagnostics.push(Diagnostic::error(
-                            "kicad.sch.unreadable-sheet",
-                            format!("{child}: {e}"),
-                        )),
-                    },
+                    Some(text) => {
+                        match read_sheet_raw(&child, &text, &mut design.diagnostics, &legacy_units)
+                        {
+                            Ok(read) => queue.push(read),
+                            Err(e) => design.diagnostics.push(Diagnostic::error(
+                                "kicad.sch.unreadable-sheet",
+                                format!("{child}: {e}"),
+                            )),
+                        }
+                    }
                     None => design.diagnostics.push(Diagnostic::warning(
                         "kicad.sch.missing-sheet",
                         format!("child sheet {child} not found"),
@@ -325,6 +392,19 @@ pub(crate) fn read_hierarchy(
     schematic.build_instances();
     apply_legacy_instances(&mut schematic, &links);
     number_pages(&mut schematic, &links, &roots, &root_reads);
+    design.variants = read_variants(&schematic, &links, &roots, &project.variants);
+    let mixed = propagate_sheet_states(&mut schematic, &links, &roots);
+    if mixed > 0 {
+        notes.insert(
+            (
+                UNSUPPORTED,
+                "symbol below a DNP or excluded sheet in only some of its sheet's instances \
+                 (kept as drawn)"
+                    .to_owned(),
+            ),
+            mixed,
+        );
+    }
     let project_name = project.name.clone().unwrap_or_else(|| {
         let base = design_name
             .rsplit(['/', '\\'])
@@ -432,6 +512,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         children: Vec::new(),
         links: Links::default(),
         version: file_version(&root),
+        legacy_units: HashMap::new(),
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -574,6 +655,8 @@ struct SheetReader<'d, 's> {
     links: Links,
     /// The file-format version; [`LATEST`] when the file names none.
     version: u32,
+    /// Units that KiCad 6 root instance lists give symbols, by symbol uuid.
+    legacy_units: HashMap<String, BTreeSet<u32>>,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -927,6 +1010,39 @@ impl<'s> SheetReader<'_, 's> {
                 .pages
                 .push((self.sheet.sheet_symbols.len(), pages));
         }
+        // A sheet's fitting states apply to every part below it.
+        let state = SheetState {
+            dnp: n
+                .child("dnp")
+                .is_some_and(|c| c.arg_str(0) == Some("yes") || c.arg_str(0) == Some("true")),
+            exclude_from_bom: n
+                .child("in_bom")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            exclude_from_board: n
+                .child("on_board")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            variants: n
+                .child("instances")
+                .into_iter()
+                .flat_map(|i| i.children("project"))
+                .flat_map(|p| p.children("path"))
+                .filter_map(|p| {
+                    let variants: Vec<RawVariant> =
+                        p.children("variant").map(|v| self.raw_variant(v)).collect();
+                    (!variants.is_empty())
+                        .then(|| (p.arg_str(0).unwrap_or("").to_owned(), variants))
+                })
+                .collect(),
+        };
+        if state.dnp
+            || state.exclude_from_bom
+            || state.exclude_from_board
+            || !state.variants.is_empty()
+        {
+            self.links
+                .sheet_states
+                .push((self.sheet.sheet_symbols.len(), state));
+        }
         // Other sheet fields are drawn as free text.
         self.sheet.texts.extend(fields);
         let fill = n
@@ -1102,18 +1218,41 @@ impl<'s> SheetReader<'_, 's> {
                 role: FieldRole::from_name(k),
             });
         }
-        let paths: Vec<(String, String)> = n
+        let paths: Vec<RawInstance> = n
             .child("instances")
             .into_iter()
             .flat_map(|i| i.children("project"))
             .flat_map(|p| p.children("path"))
             .filter_map(|path| {
-                Some((
-                    path.arg_str(0)?.to_owned(),
-                    path.value("reference")?.to_owned(),
-                ))
+                Some(RawInstance {
+                    path: path.arg_str(0)?.to_owned(),
+                    reference: path.value("reference")?.to_owned(),
+                    unit: path.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
+                    variants: path
+                        .children("variant")
+                        .map(|v| self.raw_variant(v))
+                        .collect(),
+                })
             })
             .collect();
+        // Other units that instances of this symbol show: their bodies come along, placed
+        // like the symbol.
+        let mut other_units: BTreeSet<u32> = paths.iter().filter_map(|p| p.unit).collect();
+        if let Some(units) = sym.uid.as_ref().and_then(|u| self.legacy_units.get(u)) {
+            other_units.extend(units);
+        }
+        for other in other_units {
+            if other == unit || other > sym.unit_count {
+                continue;
+            }
+            let mut body = SchSymbol::default();
+            self.instantiate(&lib_name, &mut body, xf, other, style, &alternates);
+            sym.other_units.push(UnitBody {
+                unit: other,
+                graphics: body.graphics,
+                pins: body.pins,
+            });
+        }
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
         }
@@ -1151,6 +1290,37 @@ impl<'s> SheetReader<'_, 's> {
             });
         }
         self.sheet.symbols.push(sym);
+    }
+
+    /// Reads one `(variant (name …) (dnp …) (in_bom …) (on_board …) (field …)
+    /// (symbol_override …))`. Until format 20260306 KiCad stored the BOM exclusion itself under
+    /// `in_bom`; from then on `in_bom` means "in the BOM".
+    fn raw_variant(&self, v: &Node) -> RawVariant {
+        let flag = |name: &str| {
+            v.child(name)
+                .map(|c| c.arg_str(0).is_none_or(|x| matches!(x, "yes" | "true")))
+        };
+        let in_bom = flag("in_bom");
+        RawVariant {
+            name: v.value("name").unwrap_or("").to_owned(),
+            dnp: flag("dnp"),
+            exclude_from_bom: if self.version >= VARIANT_IN_BOM_FIXED {
+                in_bom.map(|b| !b)
+            } else {
+                in_bom
+            },
+            exclude_from_board: flag("on_board").map(|b| !b),
+            fields: v
+                .children("field")
+                .filter_map(|f| {
+                    Some((
+                        f.value("name")?.to_owned(),
+                        common::unescape_text(f.value("value").unwrap_or("")),
+                    ))
+                })
+                .collect(),
+            symbol: v.value("symbol_override").map(str::to_owned),
+        }
     }
 
     /// Adds the body graphics and pins of library symbol `name` to `sym`.
@@ -1478,6 +1648,9 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
     let mut done = HashSet::new();
     for (sheet, index, path, entry) in updates {
         let sym = &mut schematic.sheets[sheet].symbols[index];
+        if let Some(unit) = entry.unit.filter(|&u| u != sym.unit) {
+            sym.instance_units.insert(path.clone(), unit);
+        }
         sym.instance_designators
             .insert(path, entry.reference.clone());
         if done.insert((sheet, index)) {
@@ -1504,6 +1677,197 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
             }
         }
     }
+}
+
+/// The fitting states `[dnp, excluded from BOM, excluded from board]` that the sheets above
+/// model instance `instance` impose, as drawn (`variant` `None`) or in a variant, and whether
+/// any of those sheets has data for that variant.
+fn sheet_states(
+    schematic: &Schematic,
+    links: &[Links],
+    roots: &HashMap<String, String>,
+    instance: usize,
+    variant: Option<&str>,
+) -> ([bool; 3], bool) {
+    let mut out = [false; 3];
+    let mut touched = false;
+    let mut at = instance;
+    while let (Some(parent), Some(symbol)) = (
+        schematic.instances[at].parent,
+        schematic.instances[at].symbol,
+    ) {
+        let parent_inst = &schematic.instances[parent];
+        if let Some((_, state)) = links[parent_inst.sheet]
+            .sheet_states
+            .iter()
+            .find(|(i, _)| *i == symbol)
+        {
+            let base = [state.dnp, state.exclude_from_bom, state.exclude_from_board];
+            let raw = variant.and_then(|name| {
+                state
+                    .variants
+                    .iter()
+                    .filter(|(path, _)| {
+                        model_path(path, roots).as_deref() == Some(parent_inst.path.as_str())
+                    })
+                    .flat_map(|(_, vs)| vs)
+                    .find(|v| v.name == name)
+            });
+            touched |= raw.is_some();
+            let own = raw.map_or(base, |v| {
+                [
+                    v.dnp.unwrap_or(base[0]),
+                    v.exclude_from_bom.unwrap_or(base[1]),
+                    v.exclude_from_board.unwrap_or(base[2]),
+                ]
+            });
+            for (o, x) in out.iter_mut().zip(own) {
+                *o |= x;
+            }
+        }
+        at = parent;
+    }
+    (out, touched)
+}
+
+/// Builds the design's variants: the project's (name and description, in its order), then
+/// any other variant name the instance data uses. A part gets an entry in a variant when its
+/// symbol instance, or a sheet above it, has data for that variant; the entry holds the
+/// effective states (the symbol's own, or the variant's, combined with the sheets' above),
+/// field overrides and the `symbol_override` as an alternate part.
+fn read_variants(
+    schematic: &Schematic,
+    links: &[Links],
+    roots: &HashMap<String, String>,
+    project: &[(String, Option<String>)],
+) -> Vec<Variant> {
+    let mut names: Vec<(String, Option<String>)> = project.to_vec();
+    let used = links.iter().flat_map(|l| {
+        l.instances
+            .iter()
+            .flat_map(|(_, raws)| raws.iter().flat_map(|r| &r.variants))
+            .chain(
+                l.sheet_states
+                    .iter()
+                    .flat_map(|(_, s)| s.variants.iter().flat_map(|(_, vs)| vs)),
+            )
+            .map(|v| &v.name)
+    });
+    for name in used {
+        if !name.is_empty() && !names.iter().any(|(n, _)| n == name) {
+            names.push((name.clone(), None));
+        }
+    }
+    let mut variants = Vec::with_capacity(names.len());
+    for (name, description) in names {
+        let mut variant = Variant::new(name.clone());
+        variant.description = description.filter(|d| !d.is_empty());
+        for (ii, inst) in schematic.instances.iter().enumerate() {
+            let sheet = &schematic.sheets[inst.sheet];
+            let raws = &links[inst.sheet].instances;
+            let (above, touched) = sheet_states(schematic, links, roots, ii, Some(&name));
+            for (si, sym) in sheet.symbols.iter().enumerate() {
+                let des = sym.designator_in(&inst.path);
+                if des.is_empty() || des.starts_with('#') || sym.power {
+                    continue;
+                }
+                let raw = raws
+                    .iter()
+                    .find(|(i, _)| *i == si)
+                    .into_iter()
+                    .flat_map(|(_, rs)| rs)
+                    .filter(|r| model_path(&r.path, roots).as_deref() == Some(inst.path.as_str()))
+                    .flat_map(|r| &r.variants)
+                    .find(|v| v.name == name);
+                if raw.is_none() && !touched {
+                    continue;
+                }
+                let own = [
+                    sym.do_not_populate,
+                    sym.exclude_from_bom,
+                    sym.exclude_from_board,
+                ];
+                let own = raw.map_or(own, |v| {
+                    [
+                        v.dnp.unwrap_or(own[0]),
+                        v.exclude_from_bom.unwrap_or(own[1]),
+                        v.exclude_from_board.unwrap_or(own[2]),
+                    ]
+                });
+                let part = variant.part_mut(des);
+                // The units of one part share its states.
+                for (slot, (o, a)) in [
+                    &mut part.dnp,
+                    &mut part.exclude_from_bom,
+                    &mut part.exclude_from_board,
+                ]
+                .into_iter()
+                .zip(own.into_iter().zip(above))
+                {
+                    *slot = Some(slot.unwrap_or(false) | o | a);
+                }
+                if let Some(raw) = raw {
+                    part.fields
+                        .extend(raw.fields.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    if let Some(lib_id) = &raw.symbol {
+                        part.alternate = Some(AlternatePart {
+                            lib_id: lib_id.clone(),
+                            library: lib_id.split_once(':').map(|(l, _)| l.to_owned()),
+                            ..AlternatePart::default()
+                        });
+                    }
+                }
+            }
+        }
+        variants.push(variant);
+    }
+    variants
+}
+
+/// Applies the fitting states of sheets (`dnp`, `in_bom no`, `on_board no`) to the symbols
+/// below them. The model keeps these states per symbol, not per instance: a symbol takes a
+/// state when every instance of its sheet lies below a sheet with that state. Returns how many
+/// symbols had a state in only some of their sheet's instances, which stay as drawn.
+fn propagate_sheet_states(
+    schematic: &mut Schematic,
+    links: &[Links],
+    roots: &HashMap<String, String>,
+) -> usize {
+    if links.iter().all(|l| l.sheet_states.is_empty()) {
+        return 0;
+    }
+    let mut per_sheet: Vec<Option<[(usize, usize); 3]>> = vec![None; schematic.sheets.len()];
+    for ii in 0..schematic.instances.len() {
+        let (states, _) = sheet_states(schematic, links, roots, ii, None);
+        let counts = per_sheet[schematic.instances[ii].sheet].get_or_insert([(0, 0); 3]);
+        for (c, s) in counts.iter_mut().zip(states) {
+            c.0 += usize::from(s);
+            c.1 += 1;
+        }
+    }
+    let mut mixed = 0;
+    for (sheet, counts) in schematic.sheets.iter_mut().zip(per_sheet) {
+        let Some(counts) = counts else {
+            continue;
+        };
+        for sym in &mut sheet.symbols {
+            let flags = [
+                &mut sym.do_not_populate,
+                &mut sym.exclude_from_bom,
+                &mut sym.exclude_from_board,
+            ];
+            let mut partial = false;
+            for (flag, (with, all)) in flags.into_iter().zip(counts) {
+                if with == all {
+                    *flag = true;
+                } else if with > 0 && !*flag {
+                    partial = true;
+                }
+            }
+            mixed += usize::from(partial);
+        }
+    }
+    mixed
 }
 
 /// Fills the `sheet_count` title block key of every sheet, and `sheet_number` for sheets used
@@ -1719,12 +2083,15 @@ fn resolve_instances(sheet: &mut Sheet, links: &Links, roots: &HashMap<String, S
             continue;
         };
         let mut first = None;
-        for (path, reference) in paths {
-            let Some(path) = model_path(path, roots) else {
+        for raw in paths {
+            let Some(path) = model_path(&raw.path, roots) else {
                 continue;
             };
-            first.get_or_insert(reference);
-            sym.instance_designators.insert(path, reference.clone());
+            first.get_or_insert(&raw.reference);
+            if let Some(unit) = raw.unit.filter(|&u| u != sym.unit) {
+                sym.instance_units.insert(path.clone(), unit);
+            }
+            sym.instance_designators.insert(path, raw.reference.clone());
         }
         if let Some(reference) = first {
             set_designator(sym, reference);
@@ -1853,6 +2220,9 @@ const SKIPPED: &str = "kicad.sch.skipped";
 const UNSUPPORTED: &str = "kicad.sch.unsupported";
 /// The version assumed for a file that names none: the newest rules apply.
 const LATEST: u32 = u32::MAX;
+/// From this format on, a variant's `in_bom` means "in the BOM" (before, it held the
+/// exclusion).
+const VARIANT_IN_BOM_FIXED: u32 = 20_260_306;
 /// From this format on, `~` is a literal name or value, not "empty".
 const LITERAL_TILDE: u32 = 20_250_318;
 /// Up to this format, sheet graphic lines of the default style were dashed.

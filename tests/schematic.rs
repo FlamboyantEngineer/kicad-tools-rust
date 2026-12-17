@@ -909,3 +909,234 @@ fn clock_low_and_falling_edge_clock_are_two_decorations() {
         [PinDecoration::ClockLow, PinDecoration::FallingEdgeClock]
     );
 }
+
+/// A resistor `R` library symbol for [`sheet_v`].
+const LIB_R: &str = r#"(symbol "Device:R" (symbol "R_1_1"
+      (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))))"#;
+
+/// A placed resistor with uuid `uid` and one instance path `path` carrying `extra`.
+fn placed_r(uid: &str, reference: &str, flags: &str, path: &str, extra: &str) -> String {
+    format!(
+        r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1) {flags} (uuid "{uid}")
+      (property "Reference" "{reference}" (at 102 49 0))
+      (property "Value" "10k" (at 102 51 0))
+      (instances (project "demo" (path "{path}" (reference "{reference}") (unit 1) {extra}))))"#
+    )
+}
+
+#[test]
+fn project_variants_name_their_parts_states_and_fields() {
+    // KS16 (R1): project variant names and descriptions, per-instance variant data.
+    let pro = r#"{"schematic": {"variants": [
+        {"name": "Lite", "description": "fewer parts"}, {"name": "Full"}]}}"#;
+    let body = [
+        placed_r(
+            "S1",
+            "R1",
+            "",
+            "/ROOT",
+            r#"(variant (name "Lite") (dnp yes) (in_bom no) (field (name "Value") (value "22k")))
+               (variant (name "Full") (on_board no))"#,
+        ),
+        placed_r(
+            "S2",
+            "R2",
+            "(dnp yes)",
+            "/ROOT",
+            r#"(variant (name "Full") (dnp no))"#,
+        ),
+        placed_r(
+            "S3",
+            "R3",
+            "",
+            "/ROOT",
+            r#"(variant (name "Extra") (symbol_override "Lib:R_Alt"))"#,
+        ),
+    ]
+    .join("\n");
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_pro", pro.to_owned()),
+        ("demo.kicad_sch", sheet_v(20_260_306, LIB_R, &body)),
+    ]
+    .into();
+    let design =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).cloned()).unwrap();
+    let names: Vec<_> = design.variants.iter().map(|v| v.name.as_str()).collect();
+    // The project's variants in its order, then names only the instances use.
+    assert_eq!(names, ["Lite", "Full", "Extra"]);
+    let [lite, full, extra] = &design.variants[..] else {
+        panic!("three variants")
+    };
+    assert_eq!(lite.description.as_deref(), Some("fewer parts"));
+    assert_eq!(full.description, None);
+    let r1 = lite.part("R1").unwrap();
+    assert_eq!(r1.dnp, Some(true));
+    // From format 20260306 `in_bom no` means "not in the BOM".
+    assert_eq!(r1.exclude_from_bom, Some(true));
+    assert_eq!(r1.exclude_from_board, Some(false));
+    assert_eq!(r1.fields["Value"], "22k");
+    assert!(lite.part("R2").is_none(), "R2 is unchanged in Lite");
+    assert_eq!(full.part("R1").unwrap().exclude_from_board, Some(true));
+    // R2 is DNP as drawn and fitted in Full.
+    assert_eq!(full.part("R2").unwrap().dnp, Some(false));
+    let alt = extra.part("R3").unwrap().alternate.as_ref().unwrap();
+    assert_eq!(alt.lib_id, "Lib:R_Alt");
+    assert_eq!(alt.library.as_deref(), Some("Lib"));
+    assert_eq!(lite.not_fitted().collect::<Vec<_>>(), ["R1"]);
+}
+
+#[test]
+fn variant_bom_flags_before_20260306_store_the_exclusion() {
+    // KS16: KiCad wrote the exclusion itself under `in_bom` until format 20260306.
+    let body = placed_r(
+        "S1",
+        "R1",
+        "",
+        "/ROOT",
+        r#"(variant (name "A") (in_bom yes)) (variant (name "B") (in_bom no))"#,
+    );
+    let read = |version: u32| {
+        kicad_tools::read_any("one.kicad_sch", &sheet_v(version, LIB_R, &body))
+            .unwrap()
+            .variants
+            .iter()
+            .map(|v| v.part("R1").unwrap().exclude_from_bom)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(20_251_028), [Some(true), Some(false)]);
+    assert_eq!(read(20_260_306), [Some(false), Some(true)]);
+}
+
+#[test]
+fn sheet_states_and_sheet_variants_reach_the_parts_below() {
+    // KS16: a sheet symbol's `(dnp yes)` / `(in_bom no)` apply to everything below it, and
+    // its variant data per instance does the same in that variant.
+    let sub = |name: &str, flags: &str, variant: &str| {
+        format!(
+            r#"(sheet (at 150 30) (size 20 10) (uuid "{name}") {flags}
+              (property "Sheetname" "{name}" (at 150 29 0))
+              (property "Sheetfile" "{name}.kicad_sch" (at 150 41 0))
+              (instances (project "demo" (path "/ROOT" (page "2") {variant}))))"#
+        )
+    };
+    let root = sheet_v(
+        20_260_306,
+        "",
+        &[
+            sub("a", "(dnp yes) (in_bom no)", ""),
+            sub("b", "", r#"(variant (name "V") (dnp yes))"#),
+        ]
+        .join("\n"),
+    );
+    let child = |uid: &str, sheet: &str, reference: &str| {
+        sheet_v(
+            20_260_306,
+            LIB_R,
+            &placed_r(uid, reference, "", &format!("/ROOT/{sheet}"), ""),
+        )
+    };
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_sch", root),
+        ("a.kicad_sch", child("SA", "a", "R10")),
+        ("b.kicad_sch", child("SB", "b", "R20")),
+    ]
+    .into();
+    let design = read_files("demo.kicad_sch", &files);
+    let schematic = design.schematic.as_ref().unwrap();
+    let sym = |file: &str| {
+        let sheet = schematic
+            .sheets
+            .iter()
+            .find(|s| s.file_name == file)
+            .unwrap();
+        &sheet.symbols[0]
+    };
+    let r10 = sym("a.kicad_sch");
+    assert!(r10.do_not_populate && r10.exclude_from_bom && !r10.exclude_from_board);
+    let r20 = sym("b.kicad_sch");
+    assert!(!r20.do_not_populate);
+    assert_eq!(design.variants.len(), 1);
+    let v = &design.variants[0];
+    assert_eq!(v.part("R20").unwrap().dnp, Some(true));
+    assert!(v.part("R10").is_none(), "{:?}", v.parts);
+}
+
+#[test]
+fn each_sheet_instance_shows_its_own_unit() {
+    // KS20 (R8): a two-unit part whose sheet is placed twice, one unit per instance.
+    let lib = r#"(symbol "L:Dual"
+        (symbol "Dual_1_1" (rectangle (start -1 -1) (end 1 1))
+          (pin input line (at -3 0 0) (length 2) (name "A") (number "1")))
+        (symbol "Dual_2_1" (circle (center 0 0) (radius 1))
+          (pin input line (at -3 0 0) (length 2) (name "B") (number "2"))
+          (pin output line (at 3 0 180) (length 2) (name "Y") (number "3"))))"#;
+    let child = sheet_v(
+        20_250_114,
+        lib,
+        r#"(symbol (lib_id "L:Dual") (at 10 10 0) (unit 1) (uuid "U")
+          (property "Reference" "U1" (at 0 0 0))
+          (instances (project "demo"
+            (path "/ROOT/s1" (reference "U1") (unit 1))
+            (path "/ROOT/s2" (reference "U1") (unit 2)))))"#,
+    );
+    let root = sheet_v(
+        20_250_114,
+        "",
+        &[
+            sheet_symbol("s1", "one", "dual.kicad_sch"),
+            sheet_symbol("s2", "two", "dual.kicad_sch"),
+        ]
+        .join("\n"),
+    );
+    let files: HashMap<&str, String> = [("demo.kicad_sch", root), ("dual.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    let schematic = design.schematic.unwrap();
+    let sym = &schematic.sheets[1].symbols[0];
+    assert_eq!(sym.unit, 1);
+    assert_eq!(sym.instance_units.get("/s2"), Some(&2));
+    assert!(!sym.instance_units.contains_key("/s1"));
+    assert_eq!(sym.other_units.len(), 1);
+    assert_eq!(sym.other_units[0].unit, 2);
+    let pins = |path: &str| -> Vec<&str> {
+        sym.pins_in(path)
+            .iter()
+            .map(|p| p.number.as_str())
+            .collect()
+    };
+    assert_eq!(pins("/s1"), ["1"]);
+    assert_eq!(pins("/s2"), ["2", "3"]);
+    assert!(matches!(
+        sym.graphics_in("/s2")[0].shape,
+        ecad_model::geometry::Shape::Circle { .. }
+    ));
+}
+
+#[test]
+fn kicad_6_root_instance_lists_give_symbols_their_unit_per_instance() {
+    // KS20: KiCad 6 keeps the unit per instance in the root's `symbol_instances`.
+    let lib = r#"(symbol "L:Dual"
+        (symbol "Dual_1_1" (pin input line (at -3 0 0) (length 2) (name "A") (number "1")))
+        (symbol "Dual_2_1" (pin input line (at -3 0 0) (length 2) (name "B") (number "2"))))"#;
+    let child = sheet_v(
+        20_211_123,
+        lib,
+        r#"(symbol (lib_id "L:Dual") (at 10 10 0) (unit 1) (uuid "U")
+          (property "Reference" "U" (id 0) (at 0 0 0)))"#,
+    );
+    let root = sheet_v(
+        20_211_123,
+        "",
+        &format!(
+            "{}\n{}\n(symbol_instances (path \"/s1/U\" (reference \"U1\") (unit 1)) (path \"/s2/U\" (reference \"U1\") (unit 2)))",
+            sheet_symbol("s1", "one", "dual.kicad_sch"),
+            sheet_symbol("s2", "two", "dual.kicad_sch"),
+        ),
+    );
+    let files: HashMap<&str, String> = [("demo.kicad_sch", root), ("dual.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    let sym = &design.schematic.unwrap().sheets[1].symbols[0];
+    assert_eq!(sym.designator, "U1");
+    assert_eq!(sym.unit_in("/s2"), 2);
+    assert_eq!(sym.pins_in("/s2")[0].number, "2");
+    assert_eq!(sym.pins_in("/s1")[0].number, "1");
+}

@@ -202,11 +202,28 @@ fn read_project_dyn(
             .iter()
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect(),
+        // KiCad 10 project variants: `schematic.variants` = [{"name", "description"}].
+        variants: project
+            .as_ref()
+            .and_then(|p| p.path(&["schematic", "variants"]))
+            .map(json::Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                let name = v.get("name")?.as_str()?.to_owned();
+                let description = v
+                    .get("description")
+                    .and_then(json::Json::as_str)
+                    .map(str::to_owned);
+                Some((name, description))
+            })
+            .collect(),
     };
     let mut found = false;
     match sch::read_hierarchy(name, &roots, &text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
+            design.variants = sch.variants;
             if let (Some(schematic), Some(ratio)) = (
                 design.schematic.as_mut(),
                 project
