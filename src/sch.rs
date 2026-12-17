@@ -14,8 +14,8 @@ use ecad_model::geometry::{
     VAlign, mm, normalize_degrees,
 };
 use ecad_model::schematic::{
-    Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
-    SchGraphic, SchImage, SchSymbol, Sheet, SheetSymbol, Wire,
+    BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration,
+    PinElectrical, SchGraphic, SchImage, SchSymbol, SchTextBox, Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, Schematic, SourceFormat};
 
@@ -775,95 +775,22 @@ impl<'s> SheetReader<'_, 's> {
         });
     }
 
-    /// Reads a text box (or a table cell): the text is anchored by its justification inside
-    /// the box, after the margins. Returns the box as `(min, max)`.
+    /// Reads a text box (or a table cell) into [`Sheet::text_boxes`]: the text is anchored by
+    /// its justification inside the box, after the margins. A cell's lines belong to its table,
+    /// so a cell has no outline. Returns the box as `(min, max)`.
     fn text_box(&mut self, n: &Node, cell: bool) -> Option<(Point, Point)> {
-        let (start, end) =
-            if let (Some(s), Some(e)) = (common::point(n, "start"), common::point(n, "end")) {
-                (s, e)
-            } else {
-                let (at, _) = common::at(n);
-                let size = n.child("size")?;
-                let size = Point::new(
-                    common::board_mm(size.arg_f64(0)?),
-                    -common::board_mm(size.arg_f64(1)?),
-                );
-                (at, at + size)
-            };
-        let (min, max) = (
-            Point::new(start.x.min(end.x), start.y.min(end.y)),
-            Point::new(start.x.max(end.x), start.y.max(end.y)),
-        );
-        let mut t = sheet_text(n);
-        let stroke = common::stroke(n);
-        let (ml, mt, mr, mb) = if let Some(m) = n.child("margins") {
-            let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
-            (v(0), v(1), v(2), v(3))
-        } else {
-            // KiCad's margin for files written before margins were saved.
-            let width = n
-                .child("stroke")
-                .and_then(|s| common::length(s, "width"))
-                .unwrap_or(DEFAULT_LINE_WIDTH);
-            let m = (width as f64 / 2.0).round() as Coord
-                + (t.style.height as f64 * 0.75).round() as Coord;
-            (m, m, m, m)
-        };
-        let vertical = (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0;
-        let mid = Point::new(min.x + (max.x - min.x) / 2, min.y + (max.y - min.y) / 2);
-        // Y-up: the box's top edge is `max.y`.
-        t.position = if vertical {
-            Point::new(
-                match t.style.v_align {
-                    VAlign::Top => min.x + ml,
-                    VAlign::Middle => mid.x,
-                    VAlign::Bottom => max.x - mr,
-                },
-                match t.style.h_align {
-                    HAlign::Left => min.y + mb,
-                    HAlign::Center => mid.y,
-                    HAlign::Right => max.y - mt,
-                },
-            )
-        } else {
-            Point::new(
-                match t.style.h_align {
-                    HAlign::Left => min.x + ml,
-                    HAlign::Center => mid.x,
-                    HAlign::Right => max.x - mr,
-                },
-                match t.style.v_align {
-                    VAlign::Top => max.y - mt,
-                    VAlign::Middle => mid.y,
-                    VAlign::Bottom => min.y + mb,
-                },
-            )
-        };
-        t.rotation = if vertical { 90.0 } else { 0.0 };
+        let (start, end) = text_box_corners(n)?;
+        let t = sheet_text(n);
+        let mut stroke = common::stroke(n);
+        if cell {
+            stroke.width = -1;
+        }
         let fill = self.fill(n);
-        // A cell's lines belong to its table; a box keeps its fill when it has no outline.
-        if !cell || fill != Fill::None {
-            self.sheet.graphics.push(SchGraphic {
-                shape: Shape::Rect {
-                    min,
-                    max,
-                    corner_radius: 0,
-                },
-                stroke: if cell {
-                    Stroke {
-                        width: -1,
-                        ..stroke
-                    }
-                } else {
-                    stroke
-                },
-                fill,
-            });
-        }
-        if !t.text.is_empty() {
-            self.sheet.texts.push(t);
-        }
-        Some((min, max))
+        let margins = text_box_margins(n, t.style.height);
+        let b = anchored_text_box(start, end, margins, t, stroke, fill);
+        let rect = (b.min, b.max);
+        self.sheet.text_boxes.push(b);
+        Some(rect)
     }
 
     /// Reads a table: its cells as text boxes, its border and its row and column separators.
@@ -1330,10 +1257,58 @@ impl<'s> SheetReader<'_, 's> {
                             });
                         }
                     }
+                    "text_box" => {
+                        if let Some(b) = self.symbol_text_box(item, xf) {
+                            sym.text_boxes.push(b);
+                        }
+                    }
                     other => self.note(SKIPPED, &format!("symbol {other}")),
                 }
             }
         }
+    }
+}
+
+impl SheetReader<'_, '_> {
+    /// A library text box placed with its symbol: the box's corners move with the symbol, each
+    /// margin stays with the edge it belongs to, and the text turns and flips its
+    /// justification as symbol fields do, so that it reads horizontally or upwards.
+    fn symbol_text_box(&mut self, n: &Node, xf: SymbolXform) -> Option<SchTextBox> {
+        let (a, b) = text_box_corners(n)?;
+        let mut t = sheet_text(n);
+        xf.place_field(&mut t);
+        let lib = text_box_margins(n, t.style.height);
+        let mut margins = BoxMargins::default();
+        for (value, (dx, dy)) in [
+            (lib.left, (-1.0, 0.0)),
+            (lib.right, (1.0, 0.0)),
+            (lib.top, (0.0, 1.0)),
+            (lib.bottom, (0.0, -1.0)),
+        ] {
+            let (vx, vy) = xf.vector(dx, dy);
+            let edge = if vx.abs() > vy.abs() {
+                if vx < 0.0 {
+                    &mut margins.left
+                } else {
+                    &mut margins.right
+                }
+            } else if vy > 0.0 {
+                &mut margins.top
+            } else {
+                &mut margins.bottom
+            };
+            *edge = value;
+        }
+        let stroke = common::stroke(n);
+        let fill = self.fill(n);
+        Some(anchored_text_box(
+            xf.apply(a),
+            xf.apply(b),
+            margins,
+            t,
+            stroke,
+            fill,
+        ))
     }
 }
 
@@ -1679,7 +1654,11 @@ fn expand_text_variables(
             };
             tb.get(key).cloned()
         };
-        for t in &mut sheet.texts {
+        let texts = sheet
+            .texts
+            .iter_mut()
+            .chain(sheet.text_boxes.iter_mut().map(|b| &mut b.text));
+        for t in texts {
             if let Some(v) = expand_vars(&t.text, &sheet_vars) {
                 t.text = v;
             }
@@ -1693,9 +1672,14 @@ fn expand_text_variables(
                     .map(|(_, v)| v.clone())
                     .or_else(|| sheet_vars(name))
             };
-            for f in &mut sym.fields {
-                if let Some(v) = expand_vars(&f.text.text, &lookup) {
-                    f.text.text = v;
+            let texts = sym
+                .fields
+                .iter_mut()
+                .map(|f| &mut f.text)
+                .chain(sym.text_boxes.iter_mut().map(|b| &mut b.text));
+            for t in texts {
+                if let Some(v) = expand_vars(&t.text, &lookup) {
+                    t.text = v;
                 }
             }
         }
@@ -1762,6 +1746,104 @@ fn set_field(sym: &mut SchSymbol, role: FieldRole, value: &str) {
                 _ => value.to_owned(),
             };
         }
+    }
+}
+
+/// The two corners of a text box as parsed (`start`/`end`, or `at` plus `size`, where a size
+/// may be negative).
+fn text_box_corners(n: &Node) -> Option<(Point, Point)> {
+    if let (Some(s), Some(e)) = (common::point(n, "start"), common::point(n, "end")) {
+        return Some((s, e));
+    }
+    let (at, _) = common::at(n);
+    let size = n.child("size")?;
+    let size = Point::new(
+        common::board_mm(size.arg_f64(0)?),
+        -common::board_mm(size.arg_f64(1)?),
+    );
+    Some((at, at + size))
+}
+
+/// A text box's `(margins l t r b)`, or KiCad's margin for files written before margins were
+/// saved: half the border width plus three quarters of the text height.
+fn text_box_margins(n: &Node, text_height: Coord) -> BoxMargins {
+    if let Some(m) = n.child("margins") {
+        let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
+        return BoxMargins {
+            left: v(0),
+            top: v(1),
+            right: v(2),
+            bottom: v(3),
+        };
+    }
+    let width = n
+        .child("stroke")
+        .and_then(|s| common::length(s, "width"))
+        .unwrap_or(DEFAULT_LINE_WIDTH);
+    BoxMargins::uniform(
+        (width as f64 / 2.0).round() as Coord + (text_height as f64 * 0.75).round() as Coord,
+    )
+}
+
+/// A text box with corners `a` and `b` (any order) whose text is anchored by its justification
+/// inside the margins, as KiCad's `SCH_TEXTBOX::GetDrawPos` places it. Text reads horizontally
+/// or upwards (0° or 90°).
+fn anchored_text_box(
+    a: Point,
+    b: Point,
+    margins: BoxMargins,
+    mut t: Text,
+    stroke: Stroke,
+    fill: Fill,
+) -> SchTextBox {
+    let (min, max) = (
+        Point::new(a.x.min(b.x), a.y.min(b.y)),
+        Point::new(a.x.max(b.x), a.y.max(b.y)),
+    );
+    let BoxMargins {
+        left,
+        top,
+        right,
+        bottom,
+    } = margins;
+    let vertical = (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0;
+    let mid = Point::new(min.x + (max.x - min.x) / 2, min.y + (max.y - min.y) / 2);
+    // Y-up: the box's top edge is `max.y`.
+    t.position = if vertical {
+        Point::new(
+            match t.style.v_align {
+                VAlign::Top => min.x + left,
+                VAlign::Middle => mid.x,
+                VAlign::Bottom => max.x - right,
+            },
+            match t.style.h_align {
+                HAlign::Left => min.y + bottom,
+                HAlign::Center => mid.y,
+                HAlign::Right => max.y - top,
+            },
+        )
+    } else {
+        Point::new(
+            match t.style.h_align {
+                HAlign::Left => min.x + left,
+                HAlign::Center => mid.x,
+                HAlign::Right => max.x - right,
+            },
+            match t.style.v_align {
+                VAlign::Top => max.y - top,
+                VAlign::Middle => mid.y,
+                VAlign::Bottom => min.y + bottom,
+            },
+        )
+    };
+    t.rotation = if vertical { 90.0 } else { 0.0 };
+    SchTextBox {
+        min,
+        max,
+        margins,
+        text: t,
+        stroke,
+        fill,
     }
 }
 
