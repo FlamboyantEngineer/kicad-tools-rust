@@ -580,3 +580,72 @@ fn zero_margins_inherit_in_files_older_than_kicad_9() {
     assert_eq!(margin("20171130"), Some(mm(0.05)));
     assert_eq!(margin("20241229"), Some(0));
 }
+
+#[test]
+fn footprint_zones_follow_the_file_frame_of_their_version() {
+    let zone = r#"(zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))
+            (polygon (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1))))"#;
+    let source = |version: &str, placement: &str| {
+        format!(
+            r#"(kicad_pcb (version {version})
+          (footprint "Z" (layer "F.Cu") {placement} {zone}))"#
+        )
+    };
+    let start = |text: &str| {
+        let board = read_board("z.kicad_pcb", text).unwrap().board.unwrap();
+        board.zones[0].outline.start
+    };
+    // New files store footprint zones in the footprint frame.
+    assert_eq!(
+        start(&source(
+            "20261031",
+            "(transform (translate 10 20) (rotate 90))"
+        )),
+        Point::from_mm(9.0, -21.0)
+    );
+    // Older files store them in board coordinates already.
+    assert_eq!(
+        start(&source("20241229", "(at 10 20 90)")),
+        Point::from_mm(-1.0, 1.0)
+    );
+}
+
+#[test]
+fn zone_rule_areas_holes_and_legacy_stroked_fills() {
+    let design = read_board(
+        "zones.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (zone (net 0) (net_name "") (layer "F.Cu") (placement (enabled yes) (sheetname "/"))
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10))))
+        (zone (net 1) (net_name "GND") (layer "F.Cu") (min_thickness 0.3)
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+          (polygon (pts (xy 2 2) (xy 3 2) (xy 3 3)))
+          (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))))
+        (zone (net 1) (net_name "GND") (layer "B.Cu") (min_thickness 0.3)
+          (filled_areas_thickness no)
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+          (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9)))))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert!(board.zones[0].keepout);
+    assert!(!board.zones[1].keepout);
+    // The stroked legacy fill reaches min_thickness / 2 beyond its stored points.
+    let bbox = |zone: usize| {
+        let mut b = ecad_model::geometry::BBox::default();
+        for poly in &board.zones[zone].fill {
+            for p in poly.outline.flatten(1000.0) {
+                b.include(p);
+            }
+        }
+        b
+    };
+    assert_eq!(bbox(1).width(), mm(8.3));
+    assert_eq!(bbox(2).width(), mm(8.0));
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("zone outline hole"))
+    );
+}

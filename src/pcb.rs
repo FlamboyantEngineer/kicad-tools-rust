@@ -101,6 +101,9 @@ impl PadMargins {
     }
 }
 
+/// The first file version that stores footprint zones in the footprint's own frame.
+const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
+
 /// KiCad's default graphic line width, 0.1 mm.
 const DEFAULT_LINE_WIDTH: Coord = 100_000;
 
@@ -242,7 +245,11 @@ impl<'d> BoardReader<'d> {
     }
 
     fn note(&mut self, what: &str) {
-        *self.unknown.entry(what.to_owned()).or_default() += 1;
+        self.note_n(what, 1);
+    }
+
+    fn note_n(&mut self, what: &str, count: usize) {
+        *self.unknown.entry(what.to_owned()).or_default() += count;
     }
 
     fn read_root(&mut self, root: &Node) {
@@ -257,7 +264,7 @@ impl<'d> BoardReader<'d> {
                 "footprint" | "module" => self.read_footprint(n),
                 "segment" | "arc" => self.read_track(n),
                 "via" => self.read_via(n),
-                "zone" => self.read_zone(n, None),
+                "zone" => self.read_zone(n, None, None),
                 "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve"
                 | "gr_bbox" => {
                     self.read_graphic(n, None, Placement::default());
@@ -398,7 +405,14 @@ impl<'d> BoardReader<'d> {
         });
     }
 
-    fn read_zone(&mut self, n: &Node, component: Option<ComponentId>) {
+    /// Reads a zone. `place` moves footprint zones of files that store them in the footprint's
+    /// own frame (version 20260616 and later); older files store them in board coordinates.
+    fn read_zone(&mut self, n: &Node, component: Option<ComponentId>, place: Option<Placement>) {
+        let place = place
+            .filter(|_| self.version >= FIRST_FP_AFFINE_TRANSFORM)
+            .unwrap_or_default();
+        let placed =
+            |pts: Vec<Point>| -> Vec<Point> { pts.into_iter().map(|p| place.apply(p)).collect() };
         let net = self.net(n);
         let mut layers: Vec<Layer> = Vec::new();
         if let Some(l) = n.value("layer") {
@@ -409,37 +423,70 @@ impl<'d> BoardReader<'d> {
                 layers.extend(self.layers.expand(name));
             }
         }
-        let outline_pts = n.child("polygon").map(common::pts).unwrap_or_default();
-        let outline = Contour::from_points(&outline_pts);
-        let keepout = n.child("keepout").is_some();
+        let mut polygons = n.children("polygon");
+        let outline_pts = polygons.next().map(common::pts).unwrap_or_default();
+        let mut outline = Contour::from_points(&placed(outline_pts));
+        // Later `polygon` nodes are holes in the outline, which the model cannot hold.
+        let holes = polygons.count();
+        if holes > 0 {
+            self.note_n("zone outline hole", holes);
+        }
+        // `placement` makes a rule area just as `keepout` does.
+        let keepout = n.child("keepout").is_some() || n.child("placement").is_some();
+        // Before 20250210 a fill without `(filled_areas_thickness no)` was stroked: the stored
+        // polygons are the centre line of a `min_thickness` wide outline.
+        let stroked = !keepout
+            && self.version < 20_250_210
+            && !n
+                .child("filled_areas_thickness")
+                .is_some_and(|t| matches!(t.arg_str(0), Some("no" | "false")));
+        let half_stroke = if stroked {
+            common::length(n, "min_thickness").unwrap_or(0) / 2
+        } else {
+            0
+        };
+        if n.child("fill_segments").is_some() {
+            self.note("zone fill_segments");
+        }
         let priority = n.number("priority").unwrap_or(0.0) as i32;
-        let name = n.value("name").map(str::to_owned);
+        let mut name = n.value("name").map(str::to_owned);
         let mut fills: HashMap<Layer, Vec<Polygon>> = HashMap::new();
         for f in n.children("filled_polygon") {
             let layer = f
                 .value("layer")
                 .and_then(|l| self.layers.layer(l))
                 .or_else(|| layers.first().copied());
-            let pts = common::pts(f);
+            let pts = placed(common::pts(f));
             if let Some(layer) = layer
                 && pts.len() >= 3
             {
-                fills
-                    .entry(layer)
-                    .or_default()
-                    .push(Polygon::simple(Contour::from_points(&pts)));
+                let fill = fills.entry(layer).or_default();
+                if half_stroke > 0 {
+                    for (i, &a) in pts.iter().enumerate() {
+                        let b = pts[(i + 1) % pts.len()];
+                        fill.push(Polygon::simple(stadium(a, b, half_stroke)));
+                    }
+                }
+                fill.push(Polygon::simple(Contour::from_points(&pts)));
             }
         }
-        for layer in layers {
+        // Every layer gets its own copy; the last one takes the original.
+        let mut layers = layers.into_iter().peekable();
+        while let Some(layer) = layers.next() {
+            let last = layers.peek().is_none();
             self.board.zones.push(Zone {
                 layer,
                 net,
-                outline: outline.clone(),
+                outline: if last {
+                    std::mem::take(&mut outline)
+                } else {
+                    outline.clone()
+                },
                 fill: fills.remove(&layer).unwrap_or_default(),
                 priority,
                 keepout,
                 component,
-                name: name.clone(),
+                name: if last { name.take() } else { name.clone() },
             });
         }
     }
@@ -564,6 +611,15 @@ impl<'d> BoardReader<'d> {
 
     fn read_footprint(&mut self, n: &Node) {
         let place = footprint_placement(n);
+        if let Some(scale) = n.child("transform").and_then(|t| t.child("scale"))
+            && [0, 1].iter().any(|&i| {
+                scale
+                    .arg_f64(i)
+                    .is_some_and(|v| v.is_finite() && v > 0.0 && (v - 1.0).abs() > 1e-9)
+            })
+        {
+            self.note("footprint scale other than 1 (drawn unscaled)");
+        }
         let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
@@ -653,7 +709,7 @@ impl<'d> BoardReader<'d> {
                     self.read_graphic(c, Some(id), place);
                 }
                 "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
-                "zone" => self.read_zone(c, Some(id)),
+                "zone" => self.read_zone(c, Some(id), Some(place)),
                 _ => {}
             }
         }
