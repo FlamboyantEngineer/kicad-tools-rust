@@ -265,3 +265,39 @@ fn legacy_vias_on_mask_leave_vias_untented() {
     assert_eq!(tented("(viasonmask false)"), [true, true]);
     assert_eq!(tented("(layerselection 0x010fc_ffffffff)"), [true, true]);
 }
+
+#[test]
+fn copper_items_with_solder_mask_keep_their_copper_and_open_the_mask() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "mask-items.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (setup (pad_to_mask_clearance 0.05))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layers "F.Cu" "F.Mask") (net 1 "A"))
+        (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layers "B.Cu" "B.Mask")
+          (solder_mask_margin 0.1))
+        (gr_rect (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (fill no)
+          (layers "F.Cu" "F.Mask"))
+        (footprint "X" (layer "B.Cu")
+          (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (fill no)
+            (layers "B.Cu" "B.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.tracks.len(), 2);
+    assert_eq!(board.tracks[0].layer, Layer::TOP_COPPER);
+    assert_eq!(board.tracks[1].layer, Layer::BOTTOM_COPPER);
+    let on = |layer| board.graphics.iter().filter(move |g| g.layer == layer);
+    assert_eq!(on(Layer::TOP_COPPER).count(), 1);
+    assert_eq!(on(Layer::BOTTOM_COPPER).count(), 1);
+    let top_mask: Vec<_> = on(Layer::SolderMask(Side::Top))
+        .map(|g| g.stroke.width)
+        .collect();
+    // Track 0.2 + 2 × 0.05 board margin; rectangle 0.1 + 2 × 0.05.
+    assert_eq!(top_mask, [mm(0.3), mm(0.2)]);
+    let bottom_mask: Vec<_> = on(Layer::SolderMask(Side::Bottom))
+        .map(|g| g.stroke.width)
+        .collect();
+    assert_eq!(bottom_mask, [mm(0.4), mm(0.2)]);
+}

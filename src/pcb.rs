@@ -6,7 +6,9 @@ use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, NetId, Pad, PadCopper,
     PadKind, PadShape, TextRole, Track, Via, Zone,
 };
-use ecad_model::geometry::{Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, mm};
+use ecad_model::geometry::{
+    Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, mm,
+};
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
 };
@@ -97,6 +99,8 @@ struct BoardReader<'d> {
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
     pad_margins: PadMargins,
+    /// The board's `pad_to_mask_clearance`, the mask expansion of tracks and shapes.
+    board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
     unknown: BTreeMap<String, usize>,
 }
@@ -144,6 +148,7 @@ impl<'d> BoardReader<'d> {
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
+            board_mask_margin: None,
             diagnostics,
             unknown: BTreeMap::new(),
         };
@@ -170,6 +175,7 @@ impl<'d> BoardReader<'d> {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
         };
+        self.board_mask_margin = self.pad_margins.mask;
         let Some(stack) = setup.child("stackup") else {
             return;
         };
@@ -233,8 +239,7 @@ impl<'d> BoardReader<'d> {
                     }
                 }
                 "footprint" | "module" => self.read_footprint(n),
-                "segment" => self.read_segment(n, None),
-                "arc" => self.read_arc_track(n, None),
+                "segment" | "arc" => self.read_track(n),
                 "via" => self.read_via(n),
                 "zone" => self.read_zone(n, None),
                 "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve"
@@ -273,39 +278,72 @@ impl<'d> BoardReader<'d> {
         }
     }
 
+    /// The item's layer: `(layer …)`, or for KiCad 9+ copper items with solder mask
+    /// `(layers "F.Cu" "F.Mask")` the copper layer (else the first layer that maps).
     fn layer_of(&self, node: &Node) -> Option<Layer> {
-        self.layers.layer(node.value("layer")?)
-    }
-
-    fn read_segment(&mut self, n: &Node, component: Option<ComponentId>) {
-        let (Some(start), Some(end), Some(layer)) = (
-            common::point(n, "start"),
-            common::point(n, "end"),
-            self.layer_of(n),
-        ) else {
-            return;
+        if let Some(name) = node.value("layer") {
+            return self.layers.layer(name);
+        }
+        let ls = node.child("layers")?;
+        let mapped = || {
+            (0..)
+                .map_while(|i| ls.arg_str(i))
+                .filter_map(|n| self.layers.layer(n))
         };
-        let net = self.net(n);
-        self.board.tracks.push(Track {
-            layer,
-            width: common::length(n, "width").unwrap_or(0),
-            shape: Shape::Line { start, end },
-            net,
-            component,
-        });
+        mapped()
+            .find(|l| matches!(l, Layer::Copper(_)))
+            .or_else(|| mapped().next())
     }
 
-    fn read_arc_track(&mut self, n: &Node, component: Option<ComponentId>) {
+    /// The mask expansion of an outer-copper item whose `(layers …)` also lists the solder
+    /// mask of its side, or `None` when it has no mask opening. `width` is the stroke width;
+    /// a negative margin never shrinks a stroke below nothing.
+    fn item_mask(&self, node: &Node, layer: Layer, width: Coord) -> Option<(Side, Coord)> {
+        let side = match layer {
+            Layer::Copper(_) => layer.side()?,
+            _ => return None,
+        };
+        let mask = Layer::SolderMask(side);
+        let ls = node.child("layers")?;
+        if !(0..)
+            .map_while(|i| ls.arg_str(i))
+            .any(|n| self.layers.layer(n) == Some(mask))
+        {
+            return None;
+        }
+        let margin = common::length(node, "solder_mask_margin")
+            .or(self.board_mask_margin)
+            .unwrap_or(0);
+        Some((side, margin.max(-width / 2)))
+    }
+
+    /// A segment or arc track.
+    fn read_track(&mut self, n: &Node) {
         let (Some(shape), Some(layer)) = (common::shape(n), self.layer_of(n)) else {
             return;
         };
+        let width = common::length(n, "width").unwrap_or(0);
         let net = self.net(n);
+        if let Some((side, margin)) = self.item_mask(n, layer, width) {
+            self.board.graphics.push(Graphic {
+                layer: Layer::SolderMask(side),
+                shape: shape.clone(),
+                stroke: Stroke {
+                    width: width + 2 * margin,
+                    ..Stroke::default()
+                },
+                filled: false,
+                component: None,
+                net: None,
+                clear: false,
+            });
+        }
         self.board.tracks.push(Track {
             layer,
-            width: common::length(n, "width").unwrap_or(0),
+            width,
             shape,
             net,
-            component,
+            component: None,
         });
     }
 
@@ -412,7 +450,8 @@ impl<'d> BoardReader<'d> {
             self.edge_shapes.push(shape.clone());
         }
         let net = self.net(n);
-        self.board.graphics.push(Graphic {
+        let mask = self.item_mask(n, layer, stroke.width);
+        let graphic = Graphic {
             clear: false,
             layer,
             shape,
@@ -420,7 +459,23 @@ impl<'d> BoardReader<'d> {
             filled,
             component,
             net,
-        });
+        };
+        // A copper shape with solder mask also opens the mask over itself, grown by the
+        // margin (a filled shape keeps at least its own outline).
+        if let Some((side, margin)) = mask {
+            let mut opening = Graphic {
+                layer: Layer::SolderMask(side),
+                net: None,
+                ..graphic.clone()
+            };
+            opening.stroke.width = if filled {
+                (graphic.stroke.width + 2 * margin).max(0)
+            } else {
+                graphic.stroke.width + 2 * margin
+            };
+            self.board.graphics.push(opening);
+        }
+        self.board.graphics.push(graphic);
     }
 
     fn read_text(
