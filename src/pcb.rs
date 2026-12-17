@@ -92,6 +92,9 @@ impl PadMargins {
     }
 }
 
+/// KiCad's default graphic line width, 0.1 mm.
+const DEFAULT_LINE_WIDTH: Coord = 100_000;
+
 struct BoardReader<'d> {
     board: Board,
     layers: LayerMap,
@@ -450,8 +453,12 @@ impl<'d> BoardReader<'d> {
             other => other,
         };
         let shape = place.shape(&local);
-        let stroke = common::stroke(n);
-        let filled = common::pcb_filled(n);
+        let mut stroke = common::stroke(n);
+        let filled = shape_filled(n, &local, layer == Layer::BoardOutline, stroke.width);
+        // Only filled shapes may have no stroke; KiCad gives the others its default width.
+        if stroke.width <= 0 && !filled {
+            stroke.width = DEFAULT_LINE_WIDTH;
+        }
         if layer == Layer::BoardOutline {
             self.edge_shapes.push(shape.clone());
         }
@@ -823,22 +830,13 @@ impl<'d> BoardReader<'d> {
                 }));
                 if let Some(prims) = n.child("primitives") {
                     for p in prims.lists() {
-                        let width = common::stroke(p).width;
-                        match common::shape(p) {
-                            Some(Shape::Polygon(poly)) => polygons.push(poly),
-                            Some(Shape::Circle { center, radius }) => {
-                                polygons.push(Polygon::simple(Contour::circle(
-                                    center,
-                                    radius + width / 2,
-                                )));
-                            }
-                            Some(Shape::Rect { min, max, .. }) => {
-                                polygons.push(Polygon::simple(Contour::rect(min, max)));
-                            }
-                            Some(Shape::Line { start, end }) => {
-                                polygons.push(Polygon::simple(stadium(start, end, width / 2)));
-                            }
-                            _ => self.note("pad primitive"),
+                        match p.head() {
+                            // Number-box and spoke proxies carry no copper.
+                            Some("gr_bbox" | "gr_vector") => {}
+                            _ => match primitive_polygons(p) {
+                                Some(more) => polygons.extend(more),
+                                None => self.note("pad primitive"),
+                            },
                         }
                     }
                 }
@@ -925,6 +923,133 @@ fn chamfered(n: &Node, size: Size) -> PadShape {
         chamfer: (ratio * size.width.min(size.height) as f64).round() as Coord,
         corners,
     }
+}
+
+/// The copper of one custom-pad primitive in the pad frame: its fill (when filled) plus its
+/// stroke of the given width, with round ends and joins as KiCad draws them.
+fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
+    let shape = common::shape(p)?;
+    let width = common::stroke(p).width.max(0);
+    let filled = shape_filled(p, &shape, false, width);
+    let hw = width / 2;
+    let mut out = Vec::new();
+    // Strokes along a closed point loop.
+    let stroke_loop = |pts: &[Point], out: &mut Vec<Polygon>| {
+        if hw > 0 {
+            for (i, &a) in pts.iter().enumerate() {
+                let b = pts[(i + 1) % pts.len()];
+                out.push(Polygon::simple(stadium(a, b, hw)));
+            }
+        }
+    };
+    match shape {
+        Shape::Line { start, end } => out.push(Polygon::simple(stadium(start, end, hw))),
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => out.push(arc_band(center, radius, start_angle, sweep, hw)),
+        Shape::Circle { center, radius } => {
+            if filled {
+                out.push(Polygon::simple(Contour::circle(center, radius + hw)));
+            } else if hw > 0 {
+                let mut ring = Polygon::simple(Contour::circle(center, radius + hw));
+                if radius > hw {
+                    ring.holes.push(Contour::circle(center, radius - hw));
+                }
+                out.push(ring);
+            }
+        }
+        Shape::Rect {
+            min,
+            max,
+            corner_radius,
+        } => {
+            let outline = if corner_radius > 0 {
+                Contour::rounded_rect(min, max, corner_radius)
+            } else {
+                Contour::rect(min, max)
+            };
+            stroke_loop(&outline.flatten(1000.0), &mut out);
+            if filled {
+                out.push(Polygon::simple(outline));
+            }
+        }
+        Shape::Polygon(poly) => {
+            stroke_loop(&poly.outline.flatten(1000.0), &mut out);
+            if filled {
+                out.push(poly);
+            }
+        }
+        Shape::Bezier { points } => {
+            let pts = ecad_model::outline::flatten_bezier(&points, 32);
+            for pair in pts.windows(2) {
+                out.push(Polygon::simple(stadium(pair[0], pair[1], hw)));
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// The outline of a thick arc with round caps: the arc of `radius` around `center` from
+/// `start_angle` over `sweep` degrees, grown by `half_width` on both sides.
+fn arc_band(
+    center: Point,
+    radius: Coord,
+    start_angle: f64,
+    sweep: f64,
+    half_width: Coord,
+) -> Polygon {
+    use ecad_model::geometry::PathSegment;
+    let at = |r: Coord, a: f64| {
+        let (s, c) = a.to_radians().sin_cos();
+        center + Point::from_f64(r as f64 * c, r as f64 * s)
+    };
+    let end_angle = start_angle + sweep;
+    let outer = radius + half_width;
+    let inner = (radius - half_width).max(0);
+    // The caps bulge along the direction of travel, so they turn the same way as the arc.
+    let cap = if sweep >= 0.0 { 180.0 } else { -180.0 };
+    let mut segments = vec![
+        PathSegment::Arc {
+            center,
+            to: at(outer, end_angle),
+            sweep,
+        },
+        PathSegment::Arc {
+            center: at(radius, end_angle),
+            to: at(inner, end_angle),
+            sweep: cap,
+        },
+    ];
+    if inner > 0 {
+        segments.push(PathSegment::Arc {
+            center,
+            to: at(inner, start_angle),
+            sweep: -sweep,
+        });
+    }
+    segments.push(PathSegment::Arc {
+        center: at(radius, start_angle),
+        to: at(outer, start_angle),
+        sweep: cap,
+    });
+    Polygon::simple(Contour {
+        start: at(outer, start_angle),
+        segments,
+    })
+}
+
+/// Whether a board shape is filled: its `fill` token, or KiCad's legacy defaults when there
+/// is none (polygons off the board edge, and zero-width rectangles and circles, are filled).
+fn shape_filled(n: &Node, shape: &Shape, on_edge: bool, width: Coord) -> bool {
+    common::pcb_fill(n).unwrap_or(match shape {
+        Shape::Polygon(_) => !on_edge,
+        Shape::Rect { .. } | Shape::Circle { .. } => width == 0,
+        _ => false,
+    })
 }
 
 /// The outline of a thick line with round caps.

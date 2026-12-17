@@ -124,12 +124,12 @@ pub fn sch_fill(node: &Node) -> Fill {
     }
 }
 
-/// Reads a board `(fill yes|solid|no|none)`.
-pub fn pcb_filled(node: &Node) -> bool {
-    matches!(node.value("fill"), Some("yes" | "solid"))
-        || node
-            .child("fill")
-            .is_some_and(|f| f.value("type").is_some_and(|t| t != "none"))
+/// Reads a board `(fill …)` token: `yes`, `solid` and the hatch fills are filled, `no` and
+/// `none` are not. `None` when the node has no `fill`.
+pub fn pcb_fill(node: &Node) -> Option<bool> {
+    let f = node.child("fill")?;
+    let value = f.arg_str(0).or_else(|| f.value("type"))?;
+    Some(!matches!(value, "no" | "none"))
 }
 
 /// Reads `(effects (font (face) (size h w) (thickness) (bold) (italic) (color)) (justify …)

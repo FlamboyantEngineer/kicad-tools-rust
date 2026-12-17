@@ -405,3 +405,84 @@ fn inner_padstack_entry_applies_to_every_inner_layer() {
             .any(|d| d.message.contains("via padstack"))
     );
 }
+
+fn polygon_area(poly: &ecad_model::geometry::Polygon) -> f64 {
+    use ecad_model::geometry::signed_area;
+    signed_area(&poly.outline.flatten(1000.0)).abs()
+        - poly
+            .holes
+            .iter()
+            .map(|h| signed_area(&h.flatten(1000.0)).abs())
+            .sum::<f64>()
+}
+
+#[test]
+fn custom_pad_primitives_keep_arcs_rings_and_stroked_outlines() {
+    use ecad_model::board::PadShape;
+    let board = read_board(
+        "custom.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "C" (layer "F.Cu")
+          (pad "1" smd custom (at 0 0) (size 0.1 0.1) (layers "F.Cu")
+            (options (clearance outline) (anchor circle))
+            (primitives (gr_arc (start 1 0) (mid 0 -1) (end -1 0) (width 0.4))))
+          (pad "2" smd custom (at 5 0) (size 0.1 0.1) (layers "F.Cu")
+            (options (clearance outline) (anchor circle))
+            (primitives
+              (gr_circle (center 0 0) (end 1 0) (width 0.2) (fill no))
+              (gr_bbox (start -1 -1) (end 1 1))
+              (gr_poly (pts (xy 2 0) (xy 3 0) (xy 3 1)) (width 0.2))))))"#,
+    )
+    .unwrap();
+    assert!(design_has_no_skips(&board));
+    let board = board.board.unwrap();
+    let PadShape::Custom { polygons } = &board.pads[0].shape else {
+        panic!("custom pad")
+    };
+    // Anchor plus one band: half circle of radius 1 (length π) × 0.4 plus two half caps.
+    assert_eq!(polygons.len(), 2);
+    let band = polygon_area(&polygons[1]);
+    let expected = std::f64::consts::PI * 1e6 * 0.4e6 + std::f64::consts::PI * 0.2e6 * 0.2e6;
+    assert!(
+        (band - expected).abs() / expected < 0.01,
+        "{band} vs {expected}"
+    );
+    let PadShape::Custom { polygons } = &board.pads[1].shape else {
+        panic!("custom pad")
+    };
+    // The unfilled circle is a ring: its centre is not copper.
+    let ring = &polygons[1];
+    assert_eq!(ring.holes.len(), 1);
+    let ring_area = polygon_area(ring);
+    let expected = std::f64::consts::PI * (1.1e6f64.powi(2) - 0.9e6f64.powi(2));
+    assert!((ring_area - expected).abs() / expected < 0.01);
+    // Anchor, ring, three edge strokes of the polygon and its fill; nothing for the number box.
+    assert_eq!(polygons.len(), 6);
+}
+
+fn design_has_no_skips(design: &ecad_model::Design) -> bool {
+    design
+        .diagnostics
+        .iter()
+        .all(|d| !d.message.contains("primitive"))
+}
+
+#[test]
+fn legacy_graphics_get_kicads_fill_and_width_defaults() {
+    let board = read_board(
+        "legacy.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer F.SilkS) (width 0.1))
+        (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer Edge.Cuts) (width 0.1))
+        (gr_circle (center 0 0) (end 1 0) (layer F.SilkS) (width 0))
+        (gr_line (start 0 0) (end 1 0) (layer F.SilkS) (width 0))
+        (gr_rect (start 0 0) (end 1 1) (layer F.SilkS) (width 0.1) (fill hatch)))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let filled: Vec<_> = board.graphics.iter().map(|g| g.filled).collect();
+    assert_eq!(filled, [true, false, true, false, true]);
+    assert_eq!(board.graphics[2].stroke.width, 0);
+    assert_eq!(board.graphics[3].stroke.width, mm(0.1));
+}
