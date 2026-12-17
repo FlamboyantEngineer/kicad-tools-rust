@@ -941,18 +941,43 @@ impl<'d> BoardReader<'d> {
     }
 
     fn finish(mut self) -> Board {
-        let o = ecad_model::outline::assemble(&self.edge_shapes, 5_000);
+        let o = ecad_model::outline::assemble(
+            &self.edge_shapes,
+            ecad_model::outline::DEFAULT_TOLERANCE,
+        );
+        let (mut outlines, mut cutouts) = (o.outlines, o.cutouts);
         if o.open_segments > 0 {
             self.diagnostics.push(Diagnostic::warning(
                 "kicad.pcb.open-outline",
                 format!(
-                    "{} Edge.Cuts drawing(s) do not form a closed outline",
-                    o.open_segments
+                    "{} Edge.Cuts drawing(s) in {} open chain(s) do not form a closed outline",
+                    o.open_segments, o.open_chains
                 ),
             ));
+            // KiCad falls back to the bounding box of the edge drawings when they do not
+            // close. Closed shapes inside it (mounting holes) stay holes, not the board.
+            let mut bbox = ecad_model::geometry::BBox::default();
+            for shape in &self.edge_shapes {
+                bbox.union(&shape.bbox());
+            }
+            let tol = ecad_model::outline::DEFAULT_TOLERANCE;
+            let spans_all = |c: &Contour| {
+                let b = c.bbox();
+                b.min.x <= bbox.min.x + tol
+                    && b.min.y <= bbox.min.y + tol
+                    && b.max.x >= bbox.max.x - tol
+                    && b.max.y >= bbox.max.y - tol
+            };
+            if !bbox.is_empty() && !outlines.iter().any(spans_all) {
+                let islands = std::mem::take(&mut cutouts);
+                cutouts = std::mem::take(&mut outlines);
+                outlines = std::iter::once(Contour::rect(bbox.min, bbox.max))
+                    .chain(islands)
+                    .collect();
+            }
         }
-        self.board.outlines = o.outlines;
-        self.board.cutouts = o.cutouts;
+        self.board.outlines = outlines;
+        self.board.cutouts = cutouts;
         for (what, count) in std::mem::take(&mut self.unknown) {
             self.diagnostics.push(Diagnostic::info(
                 "kicad.pcb.skipped",

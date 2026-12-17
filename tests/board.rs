@@ -711,3 +711,40 @@ fn footprint_files_accept_inner_copper_and_report_unknown_layers() {
             .any(|d| d.message.contains("Rescue"))
     );
 }
+
+#[test]
+fn board_edges_chain_within_ten_microns_and_open_edges_fall_back_to_their_bounding_box() {
+    let source = |gap: f64| {
+        format!(
+            r#"(kicad_pcb (version 20241229)
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 10 0) (end 10 10) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 10 10) (end 0 10) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 0 10) (end 0 {gap}) (layer "Edge.Cuts") (width 0.1))
+        (gr_circle (center 5 5) (end 6 5) (layer "Edge.Cuts") (width 0.1)))"#
+        )
+    };
+    let read = |gap| read_board("edge.kicad_pcb", &source(gap)).unwrap();
+    let closed = read(0.008);
+    let board = closed.board.as_ref().unwrap();
+    assert_eq!((board.outlines.len(), board.cutouts.len()), (1, 1));
+    assert!(
+        closed
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "kicad.pcb.open-outline")
+    );
+    let open = read(0.05);
+    let board = open.board.as_ref().unwrap();
+    assert_eq!((board.outlines.len(), board.cutouts.len()), (1, 1));
+    let bbox = board.outlines[0].bbox();
+    assert_eq!(bbox.min, Point::from_mm(0.0, -10.0));
+    assert_eq!(bbox.max, Point::from_mm(10.0, 0.0));
+    let warning: Vec<_> = open
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "kicad.pcb.open-outline")
+        .collect();
+    assert_eq!(warning.len(), 1);
+    assert!(warning[0].message.contains("1 open chain"));
+}
