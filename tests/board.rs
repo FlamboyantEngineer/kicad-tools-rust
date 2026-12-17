@@ -831,7 +831,7 @@ fn footprint_metadata_links_flags_and_canonical_properties() {
         "https://example.invalid/ds.pdf"
     );
     assert_eq!(logo.properties["description"], "A logo");
-    assert!(logo.models.is_empty());
+    assert!(logo.models.is_empty(), "{:?}", logo.models);
     let fid = &board.components[1];
     assert!(fid.exclude_from_bom && !fid.board_only);
     assert_eq!(fid.uid.as_deref(), Some("5C8E3F8A"));
