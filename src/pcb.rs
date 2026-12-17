@@ -154,7 +154,18 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_setup(&mut self, setup: &Node) {
-        self.default_tented = tenting(setup, self.default_tented);
+        // A side the board setting leaves out is not tented.
+        if setup.child("tenting").is_some() {
+            self.default_tented = tenting(setup).map(|t| t.unwrap_or(false));
+        }
+        // Files older than the `tenting` token keep the choice in the plot settings.
+        if let Some(on_mask) = setup
+            .child("pcbplotparams")
+            .and_then(|p| p.value("viasonmask"))
+        {
+            let tent = !matches!(on_mask, "true" | "yes");
+            self.default_tented = [tent; 2];
+        }
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
@@ -311,7 +322,11 @@ impl<'d> BoardReader<'d> {
         {
             span = LayerSpan { from: a, to: b };
         }
-        let tented = tenting(n, self.default_tented);
+        let [front, back] = tenting(n);
+        let tented = [
+            front.unwrap_or(self.default_tented[0]),
+            back.unwrap_or(self.default_tented[1]),
+        ];
         let net = self.net(n);
         self.board.vias.push(Via {
             position,
@@ -644,16 +659,11 @@ impl<'d> BoardReader<'d> {
         });
         let drill = drill.filter(|d| d.diameter > 0);
         let mut layer_overrides = Vec::new();
-        let mut stack_tented = [false; 2];
         if let Some(stack) = n.child("padstack") {
             for l in stack.children("layer") {
                 let Some(layer) = l.arg_str(0).and_then(|name| self.layers.layer(name)) else {
                     continue;
                 };
-                if let Some(side) = layer.side() {
-                    let i = side as usize;
-                    stack_tented[i] = tenting(l, stack_tented)[i];
-                }
                 let size = l.child("size").map_or(size, |s| {
                     Size::new(
                         mm(s.arg_f64(0).unwrap_or(0.0)),
@@ -674,11 +684,8 @@ impl<'d> BoardReader<'d> {
             }
         }
         let net = self.net(n);
-        // Pad-local tenting overrides the corresponding stack face. Board
-        // via defaults do not suppress pad openings.
-        for (open, covered) in mask.iter_mut().zip(tenting(n, stack_tented)) {
-            *open &= !covered;
-        }
+        // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
+        // `tenting` in the padstack but uses it for vias only.
         self.board.pads.push(Pad {
             component: Some(component),
             number,
@@ -811,22 +818,24 @@ fn footprint_placement(node: &Node) -> Placement {
     Placement { origin, rotation }
 }
 
-/// Bare sides name the complete set. Nested per-side flags override only that face.
-fn tenting(node: &Node, defaults: [bool; 2]) -> [bool; 2] {
+/// Reads a `(tenting …)` node as per-side optional flags.
+///
+/// The nested form `(tenting (front yes|no|none) (back …))` sets each side; `none` and a missing
+/// side leave it unset. The KiCad 9 bare-atom form names the complete set: `(tenting front)` is
+/// front covered and back open, `(tenting none)` both open.
+fn tenting(node: &Node) -> [Option<bool>; 2] {
     let Some(t) = node.child("tenting") else {
-        return defaults;
+        return [None; 2];
     };
-    let explicit = t.has_atom("front") || t.has_atom("back") || t.has_atom("none");
-    let side = |name, default| {
-        if let Some(setting) = t.child(name) {
-            !matches!(setting.arg_str(0), Some("no" | "false" | "0"))
-        } else if explicit {
-            t.has_atom(name)
-        } else {
-            default
-        }
+    if t.has_atom("front") || t.has_atom("back") || t.has_atom("none") {
+        return [Some(t.has_atom("front")), Some(t.has_atom("back"))];
+    }
+    let side = |name| match t.child(name)?.arg_str(0)? {
+        "yes" | "true" => Some(true),
+        "no" | "false" => Some(false),
+        _ => None,
     };
-    [side("front", defaults[0]), side("back", defaults[1])]
+    [side("front"), side("back")]
 }
 
 fn chamfered(n: &Node, size: Size) -> PadShape {

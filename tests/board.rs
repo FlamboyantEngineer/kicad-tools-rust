@@ -185,7 +185,7 @@ fn stackup_preserves_side_specific_coatings_and_finish_without_type_labels() {
 }
 
 #[test]
-fn pad_margins_inherit_per_field_and_tenting_keeps_the_opposite_face_open() {
+fn pad_margins_inherit_per_field_and_pad_tenting_leaves_mask_openings_alone() {
     let board = read_board(
         "pad-settings.kicad_pcb",
         r#"(kicad_pcb
@@ -210,6 +210,58 @@ fn pad_margins_inherit_per_field_and_tenting_keeps_the_opposite_face_open() {
     assert_eq!(pads[1].mask_margin, Some(0));
     assert_eq!(pads[1].paste_margin, Some(mm(-0.1)));
     assert_eq!(pads[2].mask_margin, Some(mm(0.12)));
-    assert_eq!(pads[2].mask, [true, false]);
-    assert_eq!(pads[3].mask, [false, true]);
+    // KiCad uses a pad's `tenting` for nothing: the opening comes from `(layers …)` (KP1).
+    assert_eq!(pads[2].mask, [true, true]);
+    assert_eq!(pads[3].mask, [true, true]);
+}
+
+#[test]
+fn pad_mask_openings_come_from_the_layer_set_only() {
+    let board = read_board(
+        "pad-tenting.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "chip" (layer "F.Cu")
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")
+            (tenting (front none) (back none)))
+          (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")
+            (tenting (front yes) (back yes)))
+          (pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste")
+            (tenting (front no) (back no)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let masks: Vec<_> = board.pads.iter().map(|p| p.mask).collect();
+    assert_eq!(masks, [[true, false], [true, false], [false, false]]);
+}
+
+#[test]
+fn via_tenting_none_uses_the_board_default() {
+    let source = r#"(kicad_pcb (setup (tenting (front no) (back no)))
+      (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front none) (back none)))
+      (via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front yes) (back none))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let sides: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(sides, [[false, false], [true, false]]);
+    // A side the board setting leaves out is not tented.
+    let source = r"(kicad_pcb (setup (tenting (front yes))) (via (at 1 1)))";
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    assert_eq!(board.vias[0].tented, [true, false]);
+}
+
+#[test]
+fn legacy_vias_on_mask_leave_vias_untented() {
+    let tented = |plot: &str| {
+        let source =
+            format!("(kicad_pcb (version 20171130) (setup (pcbplotparams {plot})) (via (at 1 1)))");
+        read_board("test.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap()
+            .vias[0]
+            .tented
+    };
+    assert_eq!(tented("(viasonmask true)"), [false, false]);
+    assert_eq!(tented("(viasonmask false)"), [true, true]);
+    assert_eq!(tented("(layerselection 0x010fc_ffffffff)"), [true, true]);
 }
