@@ -15,7 +15,8 @@ use ecad_model::geometry::{
 };
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration,
-    PinElectrical, SchGraphic, SchImage, SchSymbol, SchTextBox, Sheet, SheetSymbol, UnitBody, Wire,
+    PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage, SchSymbol, SchTextBox,
+    Sheet, SheetSymbol, UnitBody, Wire,
 };
 use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
@@ -748,7 +749,18 @@ impl<'s> SheetReader<'_, 's> {
                     } else {
                         0.0
                     };
-                    self.sheet.texts.push(t);
+                    // A text with a link is a hyperlink.
+                    match n
+                        .child("effects")
+                        .and_then(|e| e.value("href"))
+                        .filter(|u| !u.is_empty())
+                    {
+                        Some(url) => self.sheet.hyperlinks.push(SchHyperlink {
+                            text: t,
+                            url: url.to_owned(),
+                        }),
+                        None => self.sheet.texts.push(t),
+                    }
                 }
                 "text_box" => {
                     self.text_box(n, false);
@@ -759,10 +771,17 @@ impl<'s> SheetReader<'_, 's> {
                         let pts = common::pts(poly);
                         if pts.len() >= 3 {
                             let fill = self.fill(poly);
-                            self.sheet.graphics.push(SchGraphic {
-                                shape: Shape::Polygon(Polygon::simple(Contour::from_points(&pts))),
-                                stroke: common::stroke(poly),
-                                fill,
+                            let region = Polygon::simple(Contour::from_points(&pts));
+                            self.sheet.areas.push(SchArea {
+                                kind: SchAreaKind::RuleArea,
+                                graphic: SchGraphic {
+                                    shape: Shape::Polygon(region.clone()),
+                                    stroke: common::stroke(poly),
+                                    fill,
+                                },
+                                region,
+                                parameters: BTreeMap::new(),
+                                collapsed: false,
                             });
                         }
                     }

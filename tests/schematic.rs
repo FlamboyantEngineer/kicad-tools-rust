@@ -656,8 +656,15 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
     assert_eq!(texts, ["A", "B", "C", "D"]);
     // Cells have no outline of their own: the table draws the lines.
     assert!(sheet.text_boxes.iter().all(|b| b.stroke.is_none()));
-    // One row separator, one column separator per row, the border, and the rule area.
-    assert_eq!(sheet.graphics.len(), 2 + 2 + 1 + 1);
+    // One row separator, one column separator per row and the border.
+    assert_eq!(sheet.graphics.len(), 2 + 2 + 1);
+    // The rule area is an area, drawn as its outline.
+    assert_eq!(sheet.areas.len(), 1);
+    assert_eq!(
+        sheet.areas[0].kind,
+        ecad_model::schematic::SchAreaKind::RuleArea
+    );
+    assert_eq!(sheet.areas[0].region.outline.bbox().width(), 10_000_000);
     assert_eq!(sheet.bus_aliases["USB"], ["D_P", "D_N"]);
     let skipped: Vec<_> = diagnostics
         .iter()
@@ -724,6 +731,24 @@ fn embedded_images_take_their_size_from_the_files_density() {
         (w - 50.8).abs() < 0.001 && (h - 25.4).abs() < 0.001,
         "{w} {h}"
     );
+}
+
+#[test]
+fn texts_with_a_link_are_hyperlinks_and_directive_fields_are_parameters() {
+    let body = r#"(text "KiCad" (at 10 10 0) (effects (font (size 1.27 1.27)) (href "https://kicad.org")))
+      (text "plain" (at 10 20 0))
+      (directive_label "D" (at 0 0 0) (shape dot) (fields_autoplaced yes)
+        (property "Netclass" "Power" (at 2 0 0) (effects (font (size 1 1))))
+        (property "Component Class" "" (at 2 0 0) (effects (font (size 1 1)) (hide yes))))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
+    assert_eq!(sheet.hyperlinks.len(), 1);
+    assert_eq!(sheet.hyperlinks[0].url, "https://kicad.org");
+    assert_eq!(sheet.hyperlinks[0].text.text, "KiCad");
+    let texts: Vec<_> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["plain", "Power"]);
+    let params = &sheet.labels[0].parameters;
+    assert_eq!(params["Netclass"], "Power");
+    assert_eq!(params["Component Class"], "");
 }
 
 #[test]
