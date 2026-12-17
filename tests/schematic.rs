@@ -280,7 +280,7 @@ fn mirror_flags_follow_the_model_order_rotate_then_mirror_in_sheet_axes() {
             let body = format!(
                 r#"(symbol (lib_id "L:P") (at 100 50 {angle}) {mirror} (unit 1) (uuid "S"))"#
             );
-            let (sheet, _) = read_one(&sheet_v(20250114, lib, &body));
+            let (sheet, _) = read_one(&sheet_v(20_250_114, lib, &body));
             let sym = &sheet.symbols[0];
             let (s, c) = sym.rotation.to_radians().sin_cos();
             let (mut x, mut y) = (lib_pin.0 * c - lib_pin.1 * s, lib_pin.0 * s + lib_pin.1 * c);
@@ -310,7 +310,7 @@ fn local_power_symbols_name_a_local_net() {
         (symbol "power:LVCC" (power local) (symbol "LVCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))))"#;
     let body = r#"(symbol (lib_id "power:VCC") (at 10 10 0) (unit 1) (property "Value" "VCC" (at 10 8 0)))
         (symbol (lib_id "power:LVCC") (at 20 10 0) (unit 1) (property "Value" "VCC" (at 20 8 0)))"#;
-    let (sheet, _) = read_one(&sheet_v(20250318, lib, body));
+    let (sheet, _) = read_one(&sheet_v(20_250_318, lib, body));
     assert!(sheet.symbols.iter().all(|s| s.power));
     assert!(
         sheet
@@ -342,7 +342,7 @@ fn fields_keep_hidden_ones_roles_canonical_keys_and_show_name() {
         (property "Description" "Resistor" (at 100 50 0) (effects (hide yes)))
         (property "MPN" "ABC" (at 100 55 0) (show_name yes))
         (property private "Secret" "Internal" (at 100 56 0)))"#;
-    let (sheet, _) = read_one(&sheet_v(20250318, lib, body));
+    let (sheet, _) = read_one(&sheet_v(20_250_318, lib, body));
     assert_eq!(
         sheet.title_block.get("revision").map(String::as_str),
         Some("B")
@@ -374,11 +374,11 @@ fn tilde_is_empty_only_in_files_older_than_20250318() {
     let lib = r#"(symbol "Device:R" (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))))"#;
     let body = r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1)
         (property "Value" "~" (at 102 51 0)) (property "Footprint" "~" (at 0 0 0)))"#;
-    let (old, _) = read_one(&sheet_v(20230121, lib, body));
+    let (old, _) = read_one(&sheet_v(20_230_121, lib, body));
     assert_eq!(old.symbols[0].value, "");
     assert_eq!(old.symbols[0].footprint, None);
     assert_eq!(old.symbols[0].pins[0].name, "");
-    let (new, _) = read_one(&sheet_v(20250318, lib, body));
+    let (new, _) = read_one(&sheet_v(20_250_318, lib, body));
     assert_eq!(new.symbols[0].value, "~");
     assert_eq!(new.symbols[0].pins[0].name, "~");
 }
@@ -403,7 +403,7 @@ fn library_symbols_units_text_private_items_and_alternates() {
     let body = r#"(symbol (lib_id "L:C_100n_0402_2") (at 10 10 0) (unit 1))
       (symbol (lib_id "L:U") (at 50 50 0) (unit 1) (pin "4" (alternate "TIM1_CH1")))
       (symbol (lib_id "L:U") (at 80 50 90) (mirror y) (unit 1))"#;
-    let (sheet, _) = read_one(&sheet_v(20250114, lib, body));
+    let (sheet, _) = read_one(&sheet_v(20_250_114, lib, body));
     let c = &sheet.symbols[0];
     assert_eq!(c.unit_count, 1);
     assert_eq!(c.graphics.len(), 1);
@@ -428,11 +428,15 @@ fn library_symbols_units_text_private_items_and_alternates() {
     // KS6: body text turns with the symbol and flips its justification under a mirror.
     let turned = &sheet.symbols[2];
     let ttl = turned.fields.iter().find(|f| f.text.text == "TTL").unwrap();
-    assert_eq!(ttl.text.rotation, 0.0);
+    assert!(
+        (ttl.text.rotation - 0.0).abs() < 1e-9,
+        "{}",
+        ttl.text.rotation
+    );
     let l = turned.fields.iter().find(|f| f.text.text == "L").unwrap();
-    assert_eq!(l.text.rotation, 90.0);
+    assert!((l.text.rotation - 90.0).abs() < 1e-9, "{}", l.text.rotation);
     let (mirrored, _) = read_one(&sheet_v(
-        20250114,
+        20_250_114,
         lib,
         r#"(symbol (lib_id "L:U") (at 80 50 0) (mirror y) (unit 1))"#,
     ));
@@ -483,7 +487,7 @@ fn legacy_library_arcs_dashed_kicad_6_lines_and_open_filled_shapes() {
         (polyline (pts (xy 0 0) (xy 1 1) (xy 2 0)) (stroke (width -0.0001)) (fill (type outline)))))"#;
     let body = r#"(symbol (lib_id "L:V") (at 0 0 0) (unit 1))
       (polyline (pts (xy 0 0) (xy 10 0) (xy 10 10)) (stroke (width 0) (type default)))"#;
-    let (sheet, _) = read_one(&sheet_v(20211123, lib, body));
+    let (sheet, _) = read_one(&sheet_v(20_211_123, lib, body));
     let sym = &sheet.symbols[0];
     let Shape::Arc {
         center,
@@ -518,7 +522,7 @@ fn legacy_library_arcs_dashed_kicad_6_lines_and_open_filled_shapes() {
     assert!(poly.stroke.width < 0);
     // KS13.
     assert_eq!(sheet.graphics[0].stroke.dash, Dash::Dash);
-    let (newer, _) = read_one(&sheet_v(20230121, lib, body));
+    let (newer, _) = read_one(&sheet_v(20_230_121, lib, body));
     assert_eq!(newer.graphics[0].stroke.dash, Dash::Solid);
 }
 
@@ -532,7 +536,7 @@ fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() 
       (text_box "RB" (at 10 10 0) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify right bottom)))
       (text_box "Up" (at 10 10 90) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify left top)))
       (text_box "" (at 50 50 0) (size 10 10) (stroke (width -0.0001)) (fill (type color) (color 255 0 0 1)))"#;
-    let (sheet, _) = read_one(&sheet_v(20250114, "", body));
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
     let t = &sheet.texts[0];
     assert_eq!(
         t.position,
@@ -545,7 +549,11 @@ fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() 
     assert_eq!(sheet.texts[1].position, Point::from_mm(29.0, -19.0));
     // Vertical text: left-justified text starts at the bottom, top-justified at the left.
     assert_eq!(sheet.texts[2].position, Point::from_mm(11.0, -19.0));
-    assert_eq!(sheet.texts[2].rotation, 90.0);
+    assert!(
+        (sheet.texts[2].rotation - 90.0).abs() < 1e-9,
+        "{}",
+        sheet.texts[2].rotation
+    );
     assert_eq!(sheet.graphics.len(), 4);
     let last = &sheet.graphics[3];
     assert!(matches!(last.shape, Shape::Rect { .. }));
@@ -575,7 +583,7 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
         cell(10.0, 15.0, "C"),
         cell(30.0, 15.0, "D")
     );
-    let (sheet, diagnostics) = read_one(&sheet_v(20250114, "", &body));
+    let (sheet, diagnostics) = read_one(&sheet_v(20_250_114, "", &body));
     let texts: Vec<_> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
     assert_eq!(texts, ["A", "B", "C", "D"]);
     // One row separator, one column separator per row, the border, and the rule area.
@@ -637,11 +645,11 @@ fn embedded_images_take_their_size_from_the_files_density() {
         )
     };
     // 3700 px/m = 37 px/cm = 94 px/inch.
-    let (w, _) = width(20250114, &png, 0.465469);
+    let (w, _) = width(20_250_114, &png, 0.465_469);
     assert!((w - 132.7).abs() < 0.1, "{w}");
-    let (w, _) = width(20220101, &png, 0.465469);
-    assert!((w - 1055.0 / 300.0 * 25.4 * 0.465469).abs() < 0.01, "{w}");
-    let (w, h) = width(20250114, &jpeg, 1.0);
+    let (w, _) = width(20_220_101, &png, 0.465_469);
+    assert!((w - 1055.0 / 300.0 * 25.4 * 0.465_469).abs() < 0.01, "{w}");
+    let (w, h) = width(20_250_114, &jpeg, 1.0);
     assert!(
         (w - 50.8).abs() < 0.001 && (h - 25.4).abs() < 0.001,
         "{w} {h}"
@@ -653,8 +661,12 @@ fn sheet_text_and_labels_ignore_hide_and_mirror_and_keep_upright() {
     // KS24.
     let body = r#"(text "A" (at 10 10 180) (effects (font (size 1.27 1.27)) (justify left mirror) hide))
       (label "N" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))"#;
-    let (sheet, _) = read_one(&sheet_v(20250114, "", body));
-    assert_eq!(sheet.texts[0].rotation, 0.0);
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
+    assert!(
+        (sheet.texts[0].rotation - 0.0).abs() < 1e-9,
+        "{}",
+        sheet.texts[0].rotation
+    );
     assert!(!sheet.texts[0].style.mirrored);
     assert!(sheet.texts[0].visible);
     assert!(sheet.labels[0].text.visible);
@@ -667,7 +679,7 @@ fn diagnostic_codes_follow_the_format_document_kebab_name_grammar() {
     let body = r#"(symbol (lib_id "L:U") (at 0 0 0) (unit 1)) (symbol (lib_id "L:Missing") (at 0 0 0) (unit 1))
       (image (at 0 0) (data "!!!")) (image (at 0 0) (rotate 90) (data "AAAA")) (table (cells)) (foo)
       (directive_label "D" (shape diamond) (at 0 0 0))"#;
-    let (_, diagnostics) = read_one(&sheet_v(20250114, lib, body));
+    let (_, diagnostics) = read_one(&sheet_v(20_250_114, lib, body));
     assert!(diagnostics.len() >= 6, "{diagnostics:?}");
     let files: HashMap<&str, String> = [(
         "root.kicad_sch",
@@ -706,8 +718,106 @@ fn extreme_coordinates_neither_panic_nor_wrap() {
       (text_box "x" (at -1e300 1e300 0) (size 1e300 -1e300) (margins 1e300 1e300 1e300 1e300))
       (image (at 1e300 1e300) (scale 1e300) (data "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"))
       (junction (at 9e18 -9e18) (diameter 1e300))"#;
-    let (sheet, _) = read_one(&sheet_v(20250114, "", body));
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
     let entry = &sheet.bus_entries[0];
     assert!(entry.points[1].x > entry.points[0].x - 1);
     assert_eq!(sheet.images.len(), 1);
+}
+
+#[test]
+fn kicad_6_root_instances_set_designator_value_footprint_and_power_nets() {
+    // KS20: in the default_instance era the properties hold library defaults.
+    let lib = r#"(symbol "A:U" (symbol "U_1_1" (pin input line (at 0 0 0) (length 1) (name "I") (number "1"))))
+      (symbol "power:GND" (power) (symbol "GND_1_1" (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))))"#;
+    let body = r##"(symbol (lib_id "A:U") (at 10 10 0) (unit 1) (uuid "S1")
+        (property "Reference" "U" (at 10 8 0)) (property "Value" "" (at 10 12 0)))
+      (symbol (lib_id "power:GND") (at 30 10 0) (unit 1) (uuid "S2")
+        (property "Reference" "#PWR" (at 30 8 0) (effects (hide yes))) (property "Value" "" (at 30 12 0)))
+      (sheet_instances (path "/" (page "1")))
+      (symbol_instances
+        (path "/S1" (reference "U1") (unit 1) (value "TL072") (footprint "Pkg:SO8"))
+        (path "/S2" (reference "#PWR01") (unit 1) (value "GND") (footprint "")))"##;
+    let (sheet, _) = read_one(&sheet_v(20_220_404, lib, body));
+    let u = &sheet.symbols[0];
+    assert_eq!(u.designator, "U1");
+    assert_eq!(u.value, "TL072");
+    assert_eq!(u.footprint.as_deref(), Some("Pkg:SO8"));
+    assert_eq!(reference_text(u), "U1");
+    let value = u
+        .fields
+        .iter()
+        .find(|f| f.role == FieldRole::Value)
+        .unwrap();
+    assert_eq!(value.text.text, "TL072");
+    assert_eq!(sheet.symbols[1].designator, "#PWR01");
+    assert_eq!(sheet.labels[0].text.text, "GND");
+    assert_eq!(sheet.title_block["sheet_number"], "1");
+    assert_eq!(sheet.title_block["sheet_count"], "1");
+}
+
+#[test]
+fn page_numbers_reach_the_title_blocks() {
+    // KS21.
+    let files: HashMap<&str, String> = [
+        (
+            "root.kicad_sch",
+            sheet(
+                "ROOT",
+                r#"(sheet (at 150 30) (size 20 10) (uuid "SA")
+                    (property "Sheetname" "A" (at 150 29 0)) (property "Sheetfile" "a.kicad_sch" (at 150 41 0))
+                    (instances (project "p" (path "/ROOT" (page "7")))))
+                  (sheet_instances (path "/" (page "1")))"#,
+            ),
+        ),
+        ("a.kicad_sch", sheet("A", "")),
+    ]
+    .into();
+    let schematic = read_files("root.kicad_sch", &files).schematic.unwrap();
+    let numbers: Vec<_> = schematic
+        .sheets
+        .iter()
+        .map(|s| {
+            (
+                s.title_block["sheet_number"].as_str(),
+                s.title_block["sheet_count"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(numbers, [("1", "2"), ("7", "2")]);
+}
+
+#[test]
+fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
+    // KS14.
+    let pro = r#"{"text_variables": {"VAR": "v1", "NEST": "${VAR}!"}}"#;
+    let body = r#"(title_block (title "${PROJECTNAME} board") (rev "C"))
+      (text "${TITLE} rev ${REVISION}, ${NEST} ${UNKNOWN} \${VAR} p${#}/${##}" (at 10 10 0))
+      (label "${VAR}" (at 0 0 0))
+      (symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "S1")
+        (property "Reference" "R1" (at 102 49 0))
+        (property "Value" "${MPN}" (at 102 51 0))
+        (property "MPN" "ABC" (at 102 53 0) (effects (hide yes))))
+      (sheet_instances (path "/" (page "3")))"#;
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_pro", pro.to_owned()),
+        ("demo.kicad_sch", sheet("U1", body)),
+    ]
+    .into();
+    let design =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).cloned()).unwrap();
+    let sheet = &design.schematic.unwrap().sheets[0];
+    assert_eq!(sheet.title_block["title"], "demo board");
+    assert_eq!(
+        sheet.texts[0].text,
+        r"demo board rev C, v1! ${UNKNOWN} \${VAR} p3/1"
+    );
+    assert_eq!(sheet.labels[0].text.text, "${VAR}");
+    let sym = &sheet.symbols[0];
+    let value = sym
+        .fields
+        .iter()
+        .find(|f| f.role == FieldRole::Value)
+        .unwrap();
+    assert_eq!(value.text.text, "ABC");
+    assert_eq!(sym.properties["Value"], "${MPN}");
 }

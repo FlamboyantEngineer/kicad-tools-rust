@@ -50,6 +50,13 @@ struct Links {
     legacy: Vec<LegacyInstance>,
     /// Items the model cannot carry, counted by diagnostic code and kind.
     notes: BTreeMap<(&'static str, String), usize>,
+    /// For each sheet symbol (index into `Sheet::sheet_symbols`): its `(KiCad parent path,
+    /// page)`s.
+    pages: Vec<(usize, Vec<(String, String)>)>,
+    /// The root's `sheet_instances`: `(path, page)`, paths without the root UUID.
+    sheet_pages: Vec<(String, String)>,
+    /// Power symbols and the label each emitted: `(symbol index, label index)`.
+    power_labels: Vec<(usize, usize)>,
 }
 
 /// One entry of a KiCad 6 root `symbol_instances` list.
@@ -57,6 +64,8 @@ struct Links {
 struct LegacyInstance {
     path: String,
     reference: String,
+    value: String,
+    footprint: String,
 }
 
 /// A top-level sheet of a project: its file (relative to the project folder), the root UUID
@@ -66,6 +75,13 @@ pub(crate) struct RootSheet {
     pub(crate) file: String,
     pub(crate) uuid: Option<String>,
     pub(crate) name: Option<String>,
+}
+
+/// What a project adds to the text of its sheets: its name and its text variables.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProjectText {
+    pub(crate) name: Option<String>,
+    pub(crate) variables: BTreeMap<String, String>,
 }
 
 /// Reads one `.kicad_sch` file without following its child sheets. Symbol instance data is
@@ -129,8 +145,16 @@ fn read_sheet_raw(
                 Some(LegacyInstance {
                     path: p.arg_str(0)?.to_owned(),
                     reference: p.value("reference")?.to_owned(),
+                    value: p.value("value").unwrap_or("").to_owned(),
+                    footprint: p.value("footprint").unwrap_or("").to_owned(),
                 })
             })
+            .collect();
+    }
+    if let Some(si) = root.child("sheet_instances") {
+        reader.links.sheet_pages = si
+            .children("path")
+            .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.value("page")?.to_owned())))
             .collect();
     }
     Ok(SheetRead {
@@ -176,7 +200,7 @@ pub(crate) fn read_schematic_dyn(
         file: root_name.to_owned(),
         ..RootSheet::default()
     }];
-    read_hierarchy(root_name, &roots, true, &mut serve)
+    read_hierarchy(root_name, &roots, &ProjectText::default(), true, &mut serve)
 }
 
 /// Reads the sheets of `roots` and, when `follow` is set, every sheet below them, then builds
@@ -187,12 +211,15 @@ pub(crate) fn read_schematic_dyn(
 pub(crate) fn read_hierarchy(
     design_name: &str,
     roots: &[RootSheet],
+    project: &ProjectText,
     follow: bool,
     load: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, design_name);
     let mut reads: Vec<SheetRead> = Vec::new();
     let mut root_ids: Vec<(Option<String>, String)> = Vec::new();
+    // Index into `reads` of each root, with its instance path prefix.
+    let mut root_reads: Vec<(usize, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for root in roots {
         let file = normalize_path(&root.file);
@@ -235,6 +262,7 @@ pub(crate) fn read_hierarchy(
         } else {
             format!("/{}", read.sheet.name)
         };
+        root_reads.push((reads.len(), prefix.clone()));
         root_ids.push((uuid, prefix));
         let mut queue = vec![read];
         while let Some(mut read) = queue.pop() {
@@ -295,9 +323,18 @@ pub(crate) fn read_hierarchy(
         instances: Vec::new(),
     };
     schematic.build_instances();
-    if let Some(first) = links.first() {
-        apply_legacy_instances(&mut schematic, &first.legacy);
-    }
+    apply_legacy_instances(&mut schematic, &links);
+    number_pages(&mut schematic, &links, &roots, &root_reads);
+    let project_name = project.name.clone().unwrap_or_else(|| {
+        let base = design_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(design_name);
+        base.rsplit_once('.')
+            .map_or(base, |(stem, _)| stem)
+            .to_owned()
+    });
+    expand_text_variables(&mut schematic, &project_name, &project.variables);
     design.schematic = Some(schematic);
     flush_notes(notes, &mut design.diagnostics);
     Ok(design)
@@ -753,21 +790,18 @@ impl<'s> SheetReader<'_, 's> {
         );
         let mut t = sheet_text(n);
         let stroke = common::stroke(n);
-        let (ml, mt, mr, mb) = match n.child("margins") {
-            Some(m) => {
-                let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
-                (v(0), v(1), v(2), v(3))
-            }
-            None => {
-                // KiCad's margin for files written before margins were saved.
-                let width = n
-                    .child("stroke")
-                    .and_then(|s| common::length(s, "width"))
-                    .unwrap_or(DEFAULT_LINE_WIDTH);
-                let m = (width as f64 / 2.0).round() as Coord
-                    + (t.style.height as f64 * 0.75).round() as Coord;
-                (m, m, m, m)
-            }
+        let (ml, mt, mr, mb) = if let Some(m) = n.child("margins") {
+            let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
+            (v(0), v(1), v(2), v(3))
+        } else {
+            // KiCad's margin for files written before margins were saved.
+            let width = n
+                .child("stroke")
+                .and_then(|s| common::length(s, "width"))
+                .unwrap_or(DEFAULT_LINE_WIDTH);
+            let m = (width as f64 / 2.0).round() as Coord
+                + (t.style.height as f64 * 0.75).round() as Coord;
+            (m, m, m, m)
         };
         let vertical = (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0;
         let mid = Point::new(min.x + (max.x - min.x) / 2, min.y + (max.y - min.y) / 2);
@@ -871,12 +905,12 @@ impl<'s> SheetReader<'_, 's> {
         };
         for &(min, max) in &cells {
             if rows && max.y < top {
-                line(Point::new(min.x, max.y), max, separator.clone());
+                line(Point::new(min.x, max.y), max, separator);
             } else if header && !rows && max.y == top && min.y > bottom {
-                line(min, Point::new(max.x, min.y), border.clone());
+                line(min, Point::new(max.x, min.y), border);
             }
             if cols && min.x > left {
-                line(min, Point::new(min.x, max.y), separator.clone());
+                line(min, Point::new(min.x, max.y), separator);
             }
         }
         if external {
@@ -947,6 +981,18 @@ impl<'s> SheetReader<'_, 's> {
         if !file_name.is_empty() {
             self.children.push(file_name.clone());
         }
+        let pages: Vec<(String, String)> = n
+            .child("instances")
+            .into_iter()
+            .flat_map(|i| i.children("project"))
+            .flat_map(|p| p.children("path"))
+            .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.value("page")?.to_owned())))
+            .collect();
+        if !pages.is_empty() {
+            self.links
+                .pages
+                .push((self.sheet.sheet_symbols.len(), pages));
+        }
         // Other sheet fields are drawn as free text.
         self.sheet.texts.extend(fields);
         let fill = n
@@ -995,16 +1041,13 @@ impl<'s> SheetReader<'_, 's> {
             return;
         };
         let info = image_info(&data);
-        let (w, h) = match info.pixels {
-            Some((w, h)) => {
-                let ppi = info.ppi(self.version);
-                let size = |px: u32| common::board_mm(f64::from(px) / ppi * 25.4 * scale);
-                (size(w), size(h))
-            }
-            None => {
-                self.note(UNSUPPORTED, "image of unknown size (drawn 10 mm square)");
-                (mm(10.0), mm(10.0))
-            }
+        let (w, h) = if let Some((w, h)) = info.pixels {
+            let ppi = info.ppi(self.version);
+            let size = |px: u32| common::board_mm(f64::from(px) / ppi * 25.4 * scale);
+            (size(w), size(h))
+        } else {
+            self.note(UNSUPPORTED, "image of unknown size (drawn 10 mm square)");
+            (mm(10.0), mm(10.0))
         };
         self.sheet.images.push(SchImage {
             min: Point::new(center.x - w / 2, center.y - h / 2),
@@ -1157,6 +1200,9 @@ impl<'s> SheetReader<'_, 's> {
                 visible: false,
             };
             text.style.h_align = HAlign::Center;
+            self.links
+                .power_labels
+                .push((self.sheet.symbols.len(), self.sheet.labels.len()));
             self.sheet.labels.push(NetLabel {
                 kind: if local {
                     LabelKind::Local
@@ -1409,30 +1455,238 @@ fn read_pin(
     })
 }
 
-/// Applies a KiCad 6 root `symbol_instances` list: `/<sheet uuid>…/<symbol uuid>` → reference.
-fn apply_legacy_instances(schematic: &mut Schematic, list: &[LegacyInstance]) {
-    for entry in list {
+/// Applies a KiCad 6 root `symbol_instances` list (`/<sheet uuid>…/<symbol uuid>` →
+/// reference, unit, value, footprint). In those files the symbols' own properties may hold
+/// library defaults: the first instance of a symbol sets its designator, and non-empty values
+/// and footprints replace the properties (and the power net a power symbol names).
+fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
+    let Some(root) = links.first().filter(|l| !l.legacy.is_empty()) else {
+        return;
+    };
+    let by_path: HashMap<&str, usize> = schematic
+        .instances
+        .iter()
+        .map(|i| (i.path.as_str(), i.sheet))
+        .collect();
+    let mut by_uid: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    let mut updates = Vec::new();
+    for entry in &root.legacy {
         let Some((prefix, uuid)) = entry.path.rsplit_once('/') else {
             continue;
         };
-        let inst_path = if prefix.is_empty() {
-            "/".to_owned()
-        } else {
-            prefix.to_owned()
-        };
-        let Some(inst) = schematic.instances.iter().find(|i| i.path == inst_path) else {
+        let inst_path = if prefix.is_empty() { "/" } else { prefix };
+        let Some(&sheet) = by_path.get(inst_path) else {
             continue;
         };
-        let sheet = inst.sheet;
-        if let Some(sym) = schematic.sheets[sheet]
-            .symbols
-            .iter_mut()
-            .find(|s| s.uid.as_deref() == Some(uuid))
-        {
-            sym.instance_designators
-                .insert(inst_path, entry.reference.clone());
-            if sym.designator.is_empty() || sym.designator.ends_with('?') {
-                set_designator(sym, &entry.reference);
+        let index = by_uid.entry(sheet).or_insert_with(|| {
+            schematic.sheets[sheet]
+                .symbols
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| Some((s.uid.clone()?, i)))
+                .collect()
+        });
+        if let Some(&sym) = index.get(uuid) {
+            updates.push((sheet, sym, inst_path.to_owned(), entry));
+        }
+    }
+    let mut done = HashSet::new();
+    for (sheet, index, path, entry) in updates {
+        let sym = &mut schematic.sheets[sheet].symbols[index];
+        sym.instance_designators
+            .insert(path, entry.reference.clone());
+        if done.insert((sheet, index)) {
+            set_designator(sym, &entry.reference);
+            if !entry.value.is_empty() {
+                set_field(sym, FieldRole::Value, &entry.value);
+                sym.value.clone_from(&entry.value);
+                sym.properties
+                    .insert("Value".to_owned(), entry.value.clone());
+            }
+            if !entry.footprint.is_empty() {
+                set_field(sym, FieldRole::Footprint, &entry.footprint);
+                sym.footprint = Some(entry.footprint.clone());
+                sym.properties
+                    .insert("Footprint".to_owned(), entry.footprint.clone());
+            }
+        }
+    }
+    // Power symbols name their net by the value just set.
+    for (sheet, l) in schematic.sheets.iter_mut().zip(links) {
+        for &(sym, label) in &l.power_labels {
+            if let (Some(s), Some(l)) = (sheet.symbols.get(sym), sheet.labels.get_mut(label)) {
+                l.text.text.clone_from(&s.value);
+            }
+        }
+    }
+}
+
+/// Fills the `sheet_count` title block key of every sheet, and `sheet_number` for sheets used
+/// once, from the page numbers KiCad stores with the sheet symbols and the root.
+fn number_pages(
+    schematic: &mut Schematic,
+    links: &[Links],
+    roots: &HashMap<String, String>,
+    root_reads: &[(usize, String)],
+) {
+    let mut pages: HashMap<String, String> = HashMap::new();
+    for (sheet, l) in links.iter().enumerate() {
+        for (ss, list) in &l.pages {
+            let Some(uid) = schematic.sheets[sheet]
+                .sheet_symbols
+                .get(*ss)
+                .and_then(|s| s.uid.as_deref())
+            else {
+                continue;
+            };
+            for (path, page) in list {
+                if let Some(parent) = model_path(path, roots) {
+                    pages.insert(join_path(&parent, uid), page.clone());
+                }
+            }
+        }
+    }
+    for (read, prefix) in root_reads {
+        for (path, page) in &links[*read].sheet_pages {
+            let path = path.trim_end_matches('/');
+            if path.is_empty() {
+                pages.insert(prefix.clone(), page.clone());
+            } else if prefix == "/" {
+                // KiCad 6 roots list every sheet, by paths without the root UUID.
+                pages.entry(path.to_owned()).or_insert_with(|| page.clone());
+            }
+        }
+    }
+    let total = schematic.instances.len();
+    let mut uses: HashMap<usize, Vec<&str>> = HashMap::new();
+    for inst in &schematic.instances {
+        uses.entry(inst.sheet).or_default().push(&inst.path);
+    }
+    let numbers: Vec<Option<String>> = (0..schematic.sheets.len())
+        .map(|i| match uses.get(&i).map(Vec::as_slice) {
+            Some([path]) => pages.get(*path).cloned(),
+            _ => None,
+        })
+        .collect();
+    for (sheet, number) in schematic.sheets.iter_mut().zip(numbers) {
+        sheet
+            .title_block
+            .insert("sheet_count".to_owned(), total.to_string());
+        if let Some(number) = number {
+            sheet.title_block.insert("sheet_number".to_owned(), number);
+        }
+    }
+}
+
+/// Expands `${NAME}` in `text`, innermost first, with `lookup`. Unknown names and `\${` stay as
+/// written. `None` when nothing changed.
+fn expand_vars(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if !text.contains("${") {
+        return None;
+    }
+    let mut current = text.to_owned();
+    for _ in 0..8 {
+        let mut out = String::with_capacity(current.len());
+        let mut changed = false;
+        let mut rest = current.as_str();
+        while let Some(i) = rest.find("${") {
+            out.push_str(&rest[..i]);
+            let escaped = rest[..i].ends_with('\\');
+            let after = &rest[i + 2..];
+            let value = after.find('}').filter(|_| !escaped).and_then(|j| {
+                let name = &after[..j];
+                (!name.contains("${"))
+                    .then(|| lookup(name))
+                    .flatten()
+                    .map(|v| (j, v))
+            });
+            if let Some((j, v)) = value {
+                out.push_str(&v);
+                changed = true;
+                rest = &after[j + 1..];
+            } else {
+                out.push_str("${");
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        if !changed || out.len() > 1 << 20 {
+            break;
+        }
+        current = out;
+    }
+    (current != text).then_some(current)
+}
+
+/// Resolves text variables where the answer does not depend on the sheet instance: project
+/// variables (`.kicad_pro` `text_variables`) and `${PROJECTNAME}` in title blocks; those plus
+/// the title block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`,
+/// `${COMMENT1}`…), `${FILENAME}`, `${##}` and, for a sheet used once, `${#}` in free text and
+/// text boxes; and in symbol fields, the symbol's own fields by name first. Unknown variables
+/// (`${SHEETNAME}`, `${INTERSHEET_REFS}`, …) stay as written for an instance-aware consumer.
+/// Labels are not changed: their text is the net name.
+fn expand_text_variables(
+    schematic: &mut Schematic,
+    project_name: &str,
+    variables: &BTreeMap<String, String>,
+) {
+    let project = |name: &str| -> Option<String> {
+        if name == "PROJECTNAME" {
+            return Some(project_name.to_owned());
+        }
+        variables.get(name).cloned()
+    };
+    for sheet in &mut schematic.sheets {
+        for value in sheet.title_block.values_mut() {
+            if let Some(v) = expand_vars(value, &project) {
+                *value = v;
+            }
+        }
+        let tb = sheet.title_block.clone();
+        let file = sheet
+            .file_name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&sheet.file_name)
+            .to_owned();
+        let sheet_vars = move |name: &str| -> Option<String> {
+            let key = match name {
+                "TITLE" => "title",
+                "REVISION" => "revision",
+                "ISSUE_DATE" => "date",
+                "COMPANY" => "company",
+                "#" => "sheet_number",
+                "##" => "sheet_count",
+                "FILENAME" => return Some(file.clone()),
+                _ => {
+                    if let Some(n) = name.strip_prefix("COMMENT")
+                        && n.parse::<u8>().is_ok()
+                    {
+                        return tb.get(&format!("comment{n}")).cloned();
+                    }
+                    return project(name);
+                }
+            };
+            tb.get(key).cloned()
+        };
+        for t in &mut sheet.texts {
+            if let Some(v) = expand_vars(&t.text, &sheet_vars) {
+                t.text = v;
+            }
+        }
+        for sym in &mut sheet.symbols {
+            let properties = &sym.properties;
+            let lookup = |name: &str| -> Option<String> {
+                properties
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| sheet_vars(name))
+            };
+            for f in &mut sym.fields {
+                if let Some(v) = expand_vars(&f.text.text, &lookup) {
+                    f.text.text = v;
+                }
             }
         }
     }
@@ -1486,9 +1740,17 @@ fn resolve_instances(sheet: &mut Sheet, links: &Links, roots: &HashMap<String, S
 
 fn set_designator(sym: &mut SchSymbol, reference: &str) {
     sym.designator = reference.to_owned();
+    set_field(sym, FieldRole::Reference, reference);
+}
+
+/// Sets the text of the fields of `role`, keeping a shown name (`Value: 10k`).
+fn set_field(sym: &mut SchSymbol, role: FieldRole, value: &str) {
     for f in &mut sym.fields {
-        if f.role == FieldRole::Reference {
-            f.text.text = reference.to_owned();
+        if f.role == role {
+            f.text.text = match f.text.text.split_once(": ") {
+                Some((name, _)) if name == f.name => format!("{name}: {value}"),
+                _ => value.to_owned(),
+            };
         }
     }
 }

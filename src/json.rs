@@ -53,6 +53,13 @@ impl Json {
         }
     }
 
+    pub(crate) fn members(&self) -> &[(String, Json)] {
+        match self {
+            Json::Object(members) => members,
+            _ => &[],
+        }
+    }
+
     pub(crate) fn as_array(&self) -> &[Json] {
         match self {
             Json::Array(items) => items,

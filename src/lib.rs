@@ -86,7 +86,10 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
                 file: file_name.to_owned(),
                 ..sch::RootSheet::default()
             };
-            sch::read_hierarchy(file_name, &[root], false, &mut |_| Some(text.to_owned()))
+            let project = sch::ProjectText::default();
+            sch::read_hierarchy(file_name, &[root], &project, false, &mut |_| {
+                Some(text.to_owned())
+            })
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
         other => Err(Error::NotKicad {
@@ -183,8 +186,20 @@ fn read_project_dyn(
             ..sch::RootSheet::default()
         });
     }
+    // Text variables are expanded while reading: the model has no place for them.
+    let text = sch::ProjectText {
+        name: Some(stem.rsplit(['/', '\\']).next().unwrap_or(stem).to_owned()),
+        variables: project
+            .as_ref()
+            .and_then(|p| p.get("text_variables"))
+            .map(json::Json::members)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect(),
+    };
     let mut found = false;
-    match sch::read_hierarchy(name, &roots, true, load) {
+    match sch::read_hierarchy(name, &roots, &text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
             if let (Some(schematic), Some(ratio)) = (
