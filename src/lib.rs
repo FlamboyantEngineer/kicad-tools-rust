@@ -102,7 +102,9 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
 /// Reads a KiCad project: the schematic hierarchy and the board that share the project's name.
 ///
 /// `path` may name the `.kicad_pro`, the root `.kicad_sch` or the `.kicad_pcb`. Either half may
-/// be missing; a missing half is reported as a diagnostic.
+/// be missing; a missing half is reported as a diagnostic. The schematic's roots are the
+/// project file's top-level sheets (KiCad 10), else `<project>.kicad_sch`; the project's text
+/// variables are expanded in sheet texts, title blocks and symbol fields while reading.
 ///
 /// # Errors
 ///

@@ -428,11 +428,7 @@ fn library_symbols_units_text_private_items_and_alternates() {
     // KS6: body text turns with the symbol and flips its justification under a mirror.
     let turned = &sheet.symbols[2];
     let ttl = turned.fields.iter().find(|f| f.text.text == "TTL").unwrap();
-    assert!(
-        (ttl.text.rotation - 0.0).abs() < 1e-9,
-        "{}",
-        ttl.text.rotation
-    );
+    assert!(ttl.text.rotation.abs() < 1e-9, "{}", ttl.text.rotation);
     let l = turned.fields.iter().find(|f| f.text.text == "L").unwrap();
     assert!((l.text.rotation - 90.0).abs() < 1e-9, "{}", l.text.rotation);
     let (mirrored, _) = read_one(&sheet_v(
@@ -663,7 +659,7 @@ fn sheet_text_and_labels_ignore_hide_and_mirror_and_keep_upright() {
       (label "N" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))"#;
     let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
     assert!(
-        (sheet.texts[0].rotation - 0.0).abs() < 1e-9,
+        sheet.texts[0].rotation.abs() < 1e-9,
         "{}",
         sheet.texts[0].rotation
     );
