@@ -486,3 +486,27 @@ fn legacy_graphics_get_kicads_fill_and_width_defaults() {
     assert_eq!(board.graphics[2].stroke.width, 0);
     assert_eq!(board.graphics[3].stroke.width, mm(0.1));
 }
+
+#[test]
+fn non_plated_pads_keep_a_land_larger_than_the_hole() {
+    use ecad_model::board::PadKind;
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "npth.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "MountingHole" (layer "F.Cu")
+          (pad "" np_thru_hole circle (at 0 0) (size 6 6) (drill 3) (layers "*.Cu" "*.Mask"))
+          (pad "" np_thru_hole circle (at 10 0) (size 3 3) (drill 3) (layers "*.Cu" "*.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let land = &board.pads[0];
+    assert_eq!(land.kind, PadKind::NonPlated);
+    assert!(!land.drill.unwrap().plated);
+    assert_eq!(land.size.width, mm(6.0));
+    let copper = land.copper_on(Layer::TOP_COPPER).unwrap();
+    assert_eq!(copper.size.width, mm(6.0));
+    assert!(land.copper_on(Layer::BOTTOM_COPPER).is_some());
+    assert!(board.pads[1].copper_on(Layer::TOP_COPPER).is_none());
+}
