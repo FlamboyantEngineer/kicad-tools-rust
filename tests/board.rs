@@ -471,12 +471,12 @@ fn design_has_no_skips(design: &ecad_model::Design) -> bool {
 fn legacy_graphics_get_kicads_fill_and_width_defaults() {
     let board = read_board(
         "legacy.kicad_pcb",
-        r#"(kicad_pcb (version 20171130)
+        r"(kicad_pcb (version 20171130)
         (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer F.SilkS) (width 0.1))
         (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer Edge.Cuts) (width 0.1))
         (gr_circle (center 0 0) (end 1 0) (layer F.SilkS) (width 0))
         (gr_line (start 0 0) (end 1 0) (layer F.SilkS) (width 0))
-        (gr_rect (start 0 0) (end 1 1) (layer F.SilkS) (width 0.1) (fill hatch)))"#,
+        (gr_rect (start 0 0) (end 1 1) (layer F.SilkS) (width 0.1) (fill hatch)))",
     )
     .unwrap()
     .board
@@ -655,14 +655,14 @@ fn renamed_copper_layers_resolve_through_the_layer_table() {
     use ecad_model::layer::Layer;
     let board = read_board(
         "v5.kicad_pcb",
-        r#"(kicad_pcb (version 20171130)
+        r"(kicad_pcb (version 20171130)
         (layers (0 Top signal) (1 GND power) (2 PWR power) (31 Bottom signal)
           (36 B.SilkS user) (37 F.SilkS user hide) (44 Edge.Cuts user))
         (segment (start 0 0) (end 1 0) (width 0.2) (layer Top) (net 0))
         (segment (start 0 0) (end 1 0) (width 0.2) (layer GND) (net 0))
         (segment (start 0 0) (end 1 0) (width 0.2) (layer Bottom) (net 0))
         (module X (layer Top) (at 0 0)
-          (pad 1 smd rect (at 0 0) (size 1 1) (layers Top F.Paste F.Mask))))"#,
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Top F.Paste F.Mask))))",
     )
     .unwrap()
     .board
@@ -824,8 +824,8 @@ fn footprint_metadata_links_flags_and_canonical_properties() {
     let logo = &board.components[0];
     assert!(logo.board_only);
     assert_eq!(logo.uid.as_deref(), Some("symbol-uuid"));
-    assert_eq!(logo.rotation, 270.0);
-    assert_eq!(board.pads[0].rotation, 270.0);
+    assert!((logo.rotation - 270.0).abs() < 1e-9);
+    assert!((board.pads[0].rotation - 270.0).abs() < 1e-9);
     assert_eq!(
         logo.properties["datasheet"],
         "https://example.invalid/ds.pdf"
@@ -898,7 +898,7 @@ fn text_boxes_anchor_their_text_inside_the_box() {
     assert_eq!(t[1].text.position, Point::from_mm(5.0, -2.0));
     // Turned 90°, the text reads upwards and its top faces -X: its top-left corner is the
     // box's lower-left one (Y up), inset by the margins along the text's own axes.
-    assert_eq!(t[2].text.rotation, 90.0);
+    assert!((t[2].text.rotation - 90.0).abs() < 1e-9);
     assert_eq!(t[2].text.position, Point::from_mm(0.5, 0.5));
     // Only the first box has a border.
     assert_eq!(board.graphics.len(), 1);

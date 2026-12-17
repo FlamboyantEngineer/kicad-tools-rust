@@ -717,12 +717,12 @@ impl<'d> BoardReader<'d> {
             let x = match h {
                 HAlign::Left => x0 + left,
                 HAlign::Right => x1 - right,
-                HAlign::Center => (x0 + x1) / 2.0,
+                HAlign::Center => f64::midpoint(x0, x1),
             };
             let y = match text.style.v_align {
                 VAlign::Top => y1 - top,
                 VAlign::Bottom => y0 + bottom,
-                VAlign::Middle => (y0 + y1) / 2.0,
+                VAlign::Middle => f64::midpoint(y0, y1),
             };
             text.position = Point::from_f64(x * cos - y * sin, x * sin + y * cos);
             if n.flag("border") && stroke.width > 0 {
@@ -1223,7 +1223,7 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
         };
         infos.push(LayerInfo {
             layer,
-            name: user.map_or_else(|| name.to_owned(), |u| u.to_string()),
+            name: user.map_or_else(|| name.to_owned(), ToString::to_string),
             color: None,
         });
     }

@@ -1,4 +1,6 @@
 //! Synthetic KiCad embedded files and model geometry.
+use std::fmt::Write;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ecad_model::board::{ModelFormat, ModelSource};
 use ecad_model::geometry::{Point3, mm};
@@ -121,13 +123,17 @@ fn an_embedded_file_used_by_many_footprints_is_decoded_once_and_shared() {
     let encoded = STANDARD.encode(big_frame(&payload));
     let mut source = String::from("(kicad_pcb (version 20241229)\n");
     for i in 0..200 {
-        source.push_str(&format!(
-            "(footprint \"F{i}\" (layer \"F.Cu\") (model \"kicad-embed://body.step\"))\n"
-        ));
+        writeln!(
+            source,
+            "(footprint \"F{i}\" (layer \"F.Cu\") (model \"kicad-embed://body.step\"))"
+        )
+        .unwrap();
     }
-    source.push_str(&format!(
+    write!(
+        source,
         "(embedded_files (file (name \"body.step\") (type model) (data \"{encoded}\"))))"
-    ));
+    )
+    .unwrap();
     let board = read_board("many.kicad_pcb", &source)
         .unwrap()
         .board
