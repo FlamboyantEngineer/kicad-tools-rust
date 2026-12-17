@@ -489,6 +489,7 @@ impl SheetReader<'_, '_> {
             .and_then(common::color)
             .map_or(Fill::None, Fill::Color);
         self.sheet.sheet_symbols.push(SheetSymbol {
+            device_sheet: false,
             uid: n.value("uuid").map(str::to_owned),
             position,
             size,

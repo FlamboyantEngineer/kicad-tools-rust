@@ -435,6 +435,7 @@ impl<'d> BoardReader<'d> {
             role,
             component,
             knockout,
+            frame: None,
         });
     }
 
@@ -461,6 +462,7 @@ impl<'d> BoardReader<'d> {
             role: TextRole::Plain,
             component,
             knockout: false,
+            frame: None,
         });
     }
 
