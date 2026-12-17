@@ -20,7 +20,7 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
+fn board_store_precedes_footprint_records_and_keeps_bottom_model_values_as_written() {
     let source = STANDARD.encode(frame(b"ISO-10303-21;"));
     let (a, b) = source.split_at(7);
     let board = read_board("test.kicad_pcb",&format!(r#"(kicad_pcb
@@ -44,16 +44,19 @@ fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
             }
         );
     }
+    // The bottom frame flips the footprint about its own X axis (CONTRACT D1), so the file's
+    // offset and rotation need no compensation: they are stored as written (KiCad's positive
+    // angles turn clockwise, hence the sign).
     let back = &board.components[1].models[0];
     assert_eq!(
         back.offset,
         Point3 {
-            x: mm(-1.0),
-            y: mm(-2.0),
+            x: mm(1.0),
+            y: mm(2.0),
             z: mm(3.0)
         }
     );
-    assert!((back.rotation[2] - 150.0).abs() < 1e-9);
+    assert!((back.rotation[2] + 30.0).abs() < 1e-9);
     assert!((back.scale[0] - 2.0).abs() < 1e-9);
 }
 

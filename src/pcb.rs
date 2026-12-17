@@ -105,6 +105,15 @@ impl PadMargins {
     }
 }
 
+/// Diagnostic code for item kinds the reader skips.
+const SKIPPED: &str = "kicad.pcb.skipped";
+/// Diagnostic code for items dropped because their layer is unknown.
+const UNKNOWN_LAYER: &str = "kicad.pcb.unknown-layer";
+/// Diagnostic code for pad shapes the reader does not know.
+const UNKNOWN_PAD_SHAPE: &str = "kicad.pcb.unknown-pad-shape";
+/// Diagnostic code for details of read items that the model cannot carry.
+const UNSUPPORTED: &str = "kicad.pcb.unsupported";
+
 /// The first file version that stores footprint zones in the footprint's own frame.
 const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
 
@@ -127,7 +136,7 @@ struct BoardReader<'d> {
     /// The board's `pad_to_mask_clearance`, the mask expansion of tracks and shapes.
     board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
-    unknown: BTreeMap<String, usize>,
+    unknown: BTreeMap<(&'static str, String), usize>,
 }
 
 impl<'d> BoardReader<'d> {
@@ -233,12 +242,14 @@ impl<'d> BoardReader<'d> {
         }
     }
 
-    fn note(&mut self, what: &str) {
-        self.note_n(what, 1);
+    /// Counts one item the model does not carry. Every `(code, what)` pair becomes one
+    /// diagnostic with the count when the board is finished.
+    fn note(&mut self, code: &'static str, what: &str) {
+        self.note_n(code, what, 1);
     }
 
-    fn note_n(&mut self, what: &str, count: usize) {
-        *self.unknown.entry(what.to_owned()).or_default() += count;
+    fn note_n(&mut self, code: &'static str, what: &str, count: usize) {
+        *self.unknown.entry((code, what.to_owned())).or_default() += count;
     }
 
     fn read_root(&mut self, root: &Node) {
@@ -264,12 +275,13 @@ impl<'d> BoardReader<'d> {
                 }
                 "gr_text" => self.read_text(n, None, Placement::default(), TextRole::Plain, None),
                 "gr_text_box" => self.read_text_box(n, None, Placement::default()),
-                "dimension" => self.note("dimension"),
+                "dimension" | "table" | "image" | "target" | "point" | "barcode" => {
+                    self.note(SKIPPED, n.head().unwrap_or(""));
+                }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
                 | "generator" | "generator_version" | "page" | "property" | "embedded_fonts"
-                | "embedded_files" | "net_class" | "generated" | "target" | "image" | "table"
-                | "point" => {}
-                other => self.note(other),
+                | "embedded_files" | "net_class" | "generated" => {}
+                other => self.note(SKIPPED, other),
             }
         }
     }
@@ -331,7 +343,7 @@ impl<'d> BoardReader<'d> {
                 .or_else(|| node.child("layers").and_then(|l| l.arg_str(0)))
                 .unwrap_or("")
                 .to_owned();
-            self.note(&format!("item on unknown layer `{name}`"));
+            self.note(UNKNOWN_LAYER, &format!("item on unknown layer `{name}`"));
         }
         layer
     }
@@ -408,7 +420,10 @@ impl<'d> BoardReader<'d> {
         if n.child("padstack")
             .is_some_and(|p| p.child("layer").is_some())
         {
-            self.note("via padstack (per-layer sizes)");
+            self.note(
+                UNSUPPORTED,
+                "via padstack with per-layer sizes (outer size used)",
+            );
         }
         let [front, back] = tenting(n);
         let tented = [
@@ -450,7 +465,7 @@ impl<'d> BoardReader<'d> {
         // Later `polygon` nodes are holes in the outline, which the model cannot hold.
         let holes = polygons.count();
         if holes > 0 {
-            self.note_n("zone outline hole", holes);
+            self.note_n(UNSUPPORTED, "zone outline hole (ignored)", holes);
         }
         // `placement` makes a rule area just as `keepout` does.
         let keepout = n.child("keepout").is_some() || n.child("placement").is_some();
@@ -467,7 +482,7 @@ impl<'d> BoardReader<'d> {
             0
         };
         if n.child("fill_segments").is_some() {
-            self.note("zone fill_segments");
+            self.note(UNSUPPORTED, "zone fill_segments (ignored)");
         }
         let priority = n.number("priority").unwrap_or(0.0) as i32;
         let mut name = n.value("name").map(str::to_owned);
@@ -514,7 +529,7 @@ impl<'d> BoardReader<'d> {
 
     fn read_graphic(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
         let Some(local) = common::shape(n) else {
-            self.note(n.head().unwrap_or(""));
+            self.note(SKIPPED, n.head().unwrap_or(""));
             return;
         };
         let Some(layer) = self.layer_or_note(n) else {
@@ -657,7 +672,7 @@ impl<'d> BoardReader<'d> {
                     .is_some_and(|v| v.is_finite() && v > 0.0 && (v - 1.0).abs() > 1e-9)
             })
         {
-            self.note("footprint scale other than 1 (drawn unscaled)");
+            self.note(UNSUPPORTED, "footprint scale other than 1 (drawn unscaled)");
         }
         let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
@@ -673,51 +688,71 @@ impl<'d> BoardReader<'d> {
             footprint,
             library,
             position: place.origin,
-            rotation: place.rotation,
+            rotation: normalize_degrees(place.rotation),
             side,
+            // The schematic link is the symbol's uuid, the last segment of `path`; without
+            // one, the footprint's own id.
             uid: n
-                .value("uuid")
+                .value("path")
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+                .or_else(|| n.value("uuid"))
                 .or_else(|| n.value("tstamp"))
                 .map(str::to_owned),
             ..Component::default()
         };
-        for p in n.children("property") {
-            let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
-                continue;
-            };
-            let v = common::unescape_text(v);
-            match k {
-                "Reference" => component.designator.clone_from(&v),
-                "Value" => component.value.clone_from(&v),
+        // Metadata first: footprint texts substitute the designator and value.
+        for c in n.lists() {
+            match c.head().unwrap_or("") {
+                "property" => {
+                    let (Some(k), Some(v)) = (c.arg_str(0), c.arg_str(1)) else {
+                        continue;
+                    };
+                    let v = common::unescape_text(v);
+                    match k {
+                        "Reference" => component.designator.clone_from(&v),
+                        "Value" => component.value.clone_from(&v),
+                        _ => {}
+                    }
+                    let canonical = match k {
+                        "Description" => Some("description"),
+                        "Datasheet" => Some("datasheet"),
+                        _ => None,
+                    };
+                    if let Some(key) = canonical
+                        && !v.is_empty()
+                        && v != "~"
+                    {
+                        component.properties.insert(key.to_owned(), v.clone());
+                    }
+                    component.properties.insert(k.to_owned(), v);
+                }
+                "fp_text" => match c.arg_str(0) {
+                    Some("reference") => c
+                        .arg_str(1)
+                        .unwrap_or("")
+                        .clone_into(&mut component.designator),
+                    Some("value") => c.arg_str(1).unwrap_or("").clone_into(&mut component.value),
+                    _ => {}
+                },
+                "attr" => {
+                    component.board_only |= c.has_atom("board_only");
+                    // KiCad 5's `virtual` excluded the part from the BOM and position files.
+                    component.exclude_from_bom |=
+                        c.has_atom("exclude_from_bom") || c.has_atom("virtual");
+                    component.do_not_populate |= c.has_atom("dnp");
+                }
+                // The file's offset and rotation are stored as written, for both sides: the
+                // model frame of a bottom part is the footprint frame flipped about X.
+                "model" => match read_model(c) {
+                    Some(model) => component.models.push(model),
+                    None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                },
                 _ => {}
             }
-            component.properties.insert(k.to_owned(), v);
-        }
-        for t in n.children("fp_text") {
-            match t.arg_str(0) {
-                Some("reference") => component.designator = t.arg_str(1).unwrap_or("").to_owned(),
-                Some("value") => component.value = t.arg_str(1).unwrap_or("").to_owned(),
-                _ => {}
-            }
-        }
-        if let Some(attr) = n.child("attr") {
-            component.exclude_from_bom = attr.has_atom("exclude_from_bom");
-            component.do_not_populate = attr.has_atom("dnp");
         }
         component.exclude_from_bom |= n.flag("exclude_from_bom");
         component.do_not_populate |= n.flag("dnp");
-        for m in n.children("model") {
-            if let Some(mut model) = read_model(m) {
-                if side == Side::Bottom {
-                    // KiCad flips back-side footprints about their X axis; the model flips
-                    // about Y, which differs by a half turn about Z.
-                    model.offset.x = -model.offset.x;
-                    model.offset.y = -model.offset.y;
-                    model.rotation[2] += 180.0;
-                }
-                component.models.push(model);
-            }
-        }
         self.board.components.push(component);
         let id = self.board.components.len() - 1;
 
@@ -730,8 +765,7 @@ impl<'d> BoardReader<'d> {
                             Some("Value") => TextRole::Value,
                             _ => TextRole::Plain,
                         };
-                        let content = c.arg_str(1).map(str::to_owned);
-                        self.read_text(c, Some(id), place, role, content.as_deref());
+                        self.read_text(c, Some(id), place, role, c.arg_str(1));
                     }
                 }
                 "fp_text" => {
@@ -740,8 +774,7 @@ impl<'d> BoardReader<'d> {
                         Some("value") => TextRole::Value,
                         _ => TextRole::Plain,
                     };
-                    let content = c.arg_str(1).map(str::to_owned);
-                    self.read_text(c, Some(id), place, role, content.as_deref());
+                    self.read_text(c, Some(id), place, role, c.arg_str(1));
                 }
                 "fp_text_box" => self.read_text_box(c, Some(id), place),
                 "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
@@ -749,6 +782,8 @@ impl<'d> BoardReader<'d> {
                 }
                 "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
                 "zone" => self.read_zone(c, Some(id), Some(place)),
+                "dimension" | "table" | "barcode" | "image" | "fp_ellipse" | "fp_ellipse_arc"
+                | "point" => self.note(SKIPPED, c.head().unwrap_or("")),
                 _ => {}
             }
         }
@@ -769,6 +804,7 @@ impl<'d> BoardReader<'d> {
             _ => PadKind::Smd,
         };
         let (local, rotation) = common::at(n);
+        let rotation = normalize_degrees(rotation);
         // KiCad's `at` is the hole; `(drill … (offset x y))` moves the copper away from it, in
         // the pad's rotated frame, also on pads without a hole. The model's position is the
         // copper centre and the drill offset leads back to the hole.
@@ -965,7 +1001,7 @@ impl<'d> BoardReader<'d> {
                             Some("gr_bbox" | "gr_vector") => {}
                             _ => match primitive_polygons(p) {
                                 Some(more) => polygons.extend(more),
-                                None => self.note("pad primitive"),
+                                None => self.note(SKIPPED, "pad primitive"),
                             },
                         }
                     }
@@ -973,7 +1009,10 @@ impl<'d> BoardReader<'d> {
                 PadShape::Custom { polygons }
             }
             other => {
-                self.note(&format!("pad shape {other}"));
+                self.note(
+                    UNKNOWN_PAD_SHAPE,
+                    &format!("pad shape `{other}` (drawn as a circle)"),
+                );
                 PadShape::Circle
             }
         }
@@ -1017,11 +1056,13 @@ impl<'d> BoardReader<'d> {
         }
         self.board.outlines = outlines;
         self.board.cutouts = cutouts;
-        for (what, count) in std::mem::take(&mut self.unknown) {
-            self.diagnostics.push(Diagnostic::info(
-                "kicad.pcb.skipped",
-                format!("skipped {count} unsupported `{what}` item(s)"),
-            ));
+        for ((code, what), count) in std::mem::take(&mut self.unknown) {
+            let message = if code == SKIPPED {
+                format!("skipped {count} unsupported `{what}` item(s)")
+            } else {
+                format!("{what}: {count} item(s)")
+            };
+            self.diagnostics.push(Diagnostic::info(code, message));
         }
         self.board
     }

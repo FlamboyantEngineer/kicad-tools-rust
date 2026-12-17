@@ -799,3 +799,75 @@ fn net_zero_and_empty_names_are_no_net() {
     let nets: Vec<_> = board.tracks.iter().map(|t| t.net).collect();
     assert_eq!(nets, [None, Some(1), None, Some(1)]);
 }
+
+#[test]
+fn footprint_metadata_links_flags_and_canonical_properties() {
+    let design = read_board(
+        "meta.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "Logo" (layer "B.Cu") (at 1 2 -90)
+          (uuid "fp-uuid")
+          (path "/sheet-uuid/symbol-uuid")
+          (property "Reference" "G1")
+          (property "Datasheet" "https://example.invalid/ds.pdf")
+          (property "Description" "A logo")
+          (attr board_only exclude_from_pos_files)
+          (pad "1" smd rect (at 0 0 -450) (size 1 1) (layers "B.Cu"))
+          (dimension (type aligned) (layer "B.Fab"))
+          (table (column_count 1) (layer "B.Fab"))
+          (model (type extruded) (layer "B.Fab")))
+        (module "Fid" (layer F.Cu) (at 0 0) (tstamp 5C8E3F8A) (attr virtual))
+        (footprint "R" (layer "F.Cu") (at 0 0) (uuid "own") (property "Datasheet" "~")))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    let logo = &board.components[0];
+    assert!(logo.board_only);
+    assert_eq!(logo.uid.as_deref(), Some("symbol-uuid"));
+    assert_eq!(logo.rotation, 270.0);
+    assert_eq!(board.pads[0].rotation, 270.0);
+    assert_eq!(
+        logo.properties["datasheet"],
+        "https://example.invalid/ds.pdf"
+    );
+    assert_eq!(logo.properties["description"], "A logo");
+    assert!(logo.models.is_empty());
+    let fid = &board.components[1];
+    assert!(fid.exclude_from_bom && !fid.board_only);
+    assert_eq!(fid.uid.as_deref(), Some("5C8E3F8A"));
+    let r = &board.components[2];
+    assert_eq!(r.uid.as_deref(), Some("own"));
+    assert!(!r.properties.contains_key("datasheet"));
+    let skipped: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "kicad.pcb.skipped")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert!(skipped.iter().any(|m| m.contains("extruded")));
+}
+
+#[test]
+fn diagnostic_codes_follow_the_format_document_kebab_name_grammar() {
+    let design = read_board(
+        "diag.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_line (start 0 0) (end 1 0) (layer "Nope") (width 0.1))
+        (gr_line (start 0 0) (end 1 0) (layer "Edge.Cuts") (width 0.1))
+        (dimension (type aligned) (layer "F.Fab"))
+        (footprint "X" (layer "F.Cu") (pad "1" smd hexagon (at 0 0) (size 1 1) (layers "F.Cu"))))"#,
+    )
+    .unwrap();
+    assert!(design.diagnostics.len() >= 4);
+    for d in &design.diagnostics {
+        let parts: Vec<_> = d.code.split('.').collect();
+        assert_eq!(parts.len(), 3, "{}", d.code);
+        assert_eq!(&parts[..2], ["kicad", "pcb"]);
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+            "{}",
+            d.code
+        );
+    }
+}
