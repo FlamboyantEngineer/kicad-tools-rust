@@ -817,3 +817,19 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
     assert_eq!(value.text.text, "ABC");
     assert_eq!(sym.properties["Value"], "${MPN}");
 }
+
+#[test]
+fn clock_low_and_falling_edge_clock_are_two_decorations() {
+    // KS24: KiCad's `clock_low` and `edge_clock_high` are different shapes.
+    use ecad_model::schematic::PinDecoration;
+    let lib = r#"(symbol "L:FF" (symbol "FF_1_1"
+          (pin input clock_low (at 0 0 0) (length 2.54) (name "A") (number "1"))
+          (pin input edge_clock_high (at 0 2.54 0) (length 2.54) (name "B") (number "2"))))"#;
+    let body = r#"(symbol (lib_id "L:FF") (at 10 10 0) (unit 1))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, lib, body));
+    let decorations: Vec<_> = sheet.symbols[0].pins.iter().map(|p| p.decoration).collect();
+    assert_eq!(
+        decorations,
+        [PinDecoration::ClockLow, PinDecoration::FallingEdgeClock]
+    );
+}
