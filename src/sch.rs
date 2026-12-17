@@ -24,16 +24,60 @@ pub struct SheetRead {
     pub sheet: Sheet,
     /// Child sheet file names, as written in the sheet symbols.
     pub children: Vec<String>,
-    /// KiCad 6 root sheets list every symbol's reference by full path here.
-    pub symbol_instances: Vec<(String, String)>,
+    /// The file's own `(uuid …)`: the root of the instance paths when it is a top-level sheet.
+    pub uuid: Option<String>,
+    /// The file-format version, as written.
+    pub version: Option<String>,
+    /// The program that wrote the file.
+    pub generator: Option<String>,
+    /// Instance data that can only be resolved once the whole hierarchy is known.
+    links: Links,
 }
 
-/// Reads one `.kicad_sch` file without following its child sheets.
+/// Per-instance data of one sheet file, kept as written until the roots of the hierarchy are
+/// known.
+#[derive(Debug, Clone, Default)]
+struct Links {
+    /// For each placed symbol (index into `Sheet::symbols`): its `(KiCad path, reference)`s.
+    instances: Vec<(usize, Vec<(String, String)>)>,
+    /// KiCad 6 root `symbol_instances`: `/<sheet uuid>…/<symbol uuid>` paths without the root.
+    legacy: Vec<LegacyInstance>,
+}
+
+/// One entry of a KiCad 6 root `symbol_instances` list.
+#[derive(Debug, Clone, Default)]
+struct LegacyInstance {
+    path: String,
+    reference: String,
+}
+
+/// A top-level sheet of a project: its file (relative to the project folder), the root UUID
+/// its instance paths start with when the project names one, and its display name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RootSheet {
+    pub(crate) file: String,
+    pub(crate) uuid: Option<String>,
+    pub(crate) name: Option<String>,
+}
+
+/// Reads one `.kicad_sch` file without following its child sheets. Symbol instance data is
+/// resolved as if the file were the root of its own hierarchy.
 ///
 /// # Errors
 ///
 /// Fails when the text is not a KiCad schematic.
 pub fn read_schematic_sheet(
+    file_name: &str,
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<SheetRead, Error> {
+    let mut read = read_sheet_raw(file_name, text, diagnostics)?;
+    let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
+    resolve_instances(&mut read.sheet, &read.links, &roots);
+    Ok(read)
+}
+
+fn read_sheet_raw(
     file_name: &str,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
@@ -58,6 +102,7 @@ pub fn read_schematic_sheet(
         diagnostics,
         sheet: Sheet::default(),
         children: Vec::new(),
+        links: Links::default(),
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -67,23 +112,30 @@ pub fn read_schematic_sheet(
         .trim_end_matches(".kicad_sch")
         .to_owned();
     reader.read(&root);
-    let symbol_instances = root
-        .child("symbol_instances")
-        .map(|si| {
-            si.children("path")
-                .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.value("reference")?.to_owned())))
-                .collect()
-        })
-        .unwrap_or_default();
+    if let Some(si) = root.child("symbol_instances") {
+        reader.links.legacy = si
+            .children("path")
+            .filter_map(|p| {
+                Some(LegacyInstance {
+                    path: p.arg_str(0)?.to_owned(),
+                    reference: p.value("reference")?.to_owned(),
+                })
+            })
+            .collect();
+    }
     Ok(SheetRead {
         sheet: reader.sheet,
         children: reader.children,
-        symbol_instances,
+        uuid: root.value("uuid").map(str::to_owned),
+        version: root.value("version").map(str::to_owned),
+        generator: root.value("generator").map(str::to_owned),
+        links: reader.links,
     })
 }
 
-/// Reads a hierarchical schematic, loading child sheets with `load`, which receives a path
-/// relative to the root sheet's directory. Each child file is read once.
+/// Reads a hierarchical schematic, loading child sheets with `load`. `load` receives paths
+/// relative to the root sheet's directory: a child named relative to a sheet in a sub-folder
+/// is resolved against that sheet's folder first, as KiCad does. Each file is read once.
 ///
 /// # Errors
 ///
@@ -102,41 +154,180 @@ pub(crate) fn read_schematic_dyn(
     root_text: &str,
     load: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Design, Error> {
-    let mut design = Design::new(SourceFormat::KiCad, root_name);
-    let root = read_schematic_sheet(root_name, root_text, &mut design.diagnostics)?;
-    let legacy_instances = root.symbol_instances;
-    let mut sheets = vec![root.sheet];
-    let mut queue: Vec<String> = root.children;
+    let root = normalize_path(root_name);
+    let mut serve = |name: &str| {
+        if name == root {
+            Some(root_text.to_owned())
+        } else {
+            load(name)
+        }
+    };
+    let roots = [RootSheet {
+        file: root_name.to_owned(),
+        ..RootSheet::default()
+    }];
+    read_hierarchy(root_name, &roots, true, &mut serve)
+}
+
+/// Reads the sheets of `roots` and, when `follow` is set, every sheet below them, then builds
+/// the instances and resolves per-instance data against the roots' UUIDs.
+///
+/// Fails with the first root's error when it cannot be read; a missing first root is reported
+/// as [`Error::Io`] with [`std::io::ErrorKind::NotFound`].
+pub(crate) fn read_hierarchy(
+    design_name: &str,
+    roots: &[RootSheet],
+    follow: bool,
+    load: &mut dyn FnMut(&str) -> Option<String>,
+) -> Result<Design, Error> {
+    let mut design = Design::new(SourceFormat::KiCad, design_name);
+    let mut reads: Vec<SheetRead> = Vec::new();
+    let mut root_ids: Vec<(Option<String>, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    while let Some(file) = queue.pop() {
-        if !seen.insert(file.clone()) {
+    for root in roots {
+        let file = normalize_path(&root.file);
+        if !seen.insert(file.to_ascii_lowercase()) {
             continue;
         }
-        match load(&file) {
-            Some(text) => match read_schematic_sheet(&file, &text, &mut design.diagnostics) {
-                Ok(child) => {
-                    sheets.push(child.sheet);
-                    queue.extend(child.children);
-                }
-                Err(e) => design.diagnostics.push(Diagnostic::error(
-                    "kicad.sch.child-sheet",
+        let Some(text) = load(&file) else {
+            design.diagnostics.push(Diagnostic::warning(
+                "kicad.project.missing-sheet",
+                format!("top-level sheet {file} not found"),
+            ));
+            continue;
+        };
+        let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics) {
+            Ok(read) => read,
+            Err(e) if reads.is_empty() => return Err(e),
+            Err(e) => {
+                design.diagnostics.push(Diagnostic::error(
+                    "kicad.sch.unreadable-sheet",
                     format!("{file}: {e}"),
-                )),
-            },
-            None => design.diagnostics.push(Diagnostic::warning(
-                "kicad.sch.missing-sheet",
-                format!("child sheet {file} not found"),
-            )),
+                ));
+                continue;
+            }
+        };
+        if let Some(name) = root.name.as_deref().filter(|n| !n.is_empty()) {
+            read.sheet.name = name.to_owned();
         }
+        if reads.is_empty() {
+            design.source.version.clone_from(&read.version);
+            design.source.generator.clone_from(&read.generator);
+        }
+        // The project's UUID wins over the file's own, unless it is the nil placeholder.
+        let uuid = root
+            .uuid
+            .clone()
+            .filter(|u| u.bytes().any(|b| b != b'0' && b != b'-'))
+            .or_else(|| read.uuid.clone());
+        let prefix = if root_ids.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", read.sheet.name)
+        };
+        root_ids.push((uuid, prefix));
+        let mut queue = vec![read];
+        while let Some(mut read) = queue.pop() {
+            let dir = parent_dir(&read.sheet.file_name).to_owned();
+            let mut children = Vec::new();
+            for ss in &mut read.sheet.sheet_symbols {
+                if ss.file_name.is_empty() {
+                    continue;
+                }
+                ss.file_name = resolve_path(&dir, &ss.file_name);
+                children.push(ss.file_name.clone());
+            }
+            reads.push(read);
+            if !follow {
+                continue;
+            }
+            for child in children {
+                if !seen.insert(child.to_ascii_lowercase()) {
+                    continue;
+                }
+                match load(&child) {
+                    Some(text) => match read_sheet_raw(&child, &text, &mut design.diagnostics) {
+                        Ok(read) => queue.push(read),
+                        Err(e) => design.diagnostics.push(Diagnostic::error(
+                            "kicad.sch.unreadable-sheet",
+                            format!("{child}: {e}"),
+                        )),
+                    },
+                    None => design.diagnostics.push(Diagnostic::warning(
+                        "kicad.sch.missing-sheet",
+                        format!("child sheet {child} not found"),
+                    )),
+                }
+            }
+        }
+    }
+    if reads.is_empty() {
+        let file = roots.first().map(|r| r.file.clone()).unwrap_or_default();
+        return Err(Error::Io(
+            file,
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        ));
+    }
+    let roots = root_map(&root_ids);
+    let mut links = Vec::with_capacity(reads.len());
+    let mut sheets = Vec::with_capacity(reads.len());
+    for mut read in reads {
+        resolve_instances(&mut read.sheet, &read.links, &roots);
+        sheets.push(read.sheet);
+        links.push(read.links);
     }
     let mut schematic = Schematic {
         sheets,
         instances: Vec::new(),
     };
     schematic.build_instances();
-    apply_legacy_instances(&mut schematic, &legacy_instances);
+    if let Some(first) = links.first() {
+        apply_legacy_instances(&mut schematic, &first.legacy);
+    }
     design.schematic = Some(schematic);
     Ok(design)
+}
+
+/// Root UUID → model path prefix (`/` for the first root, `/<name>` for further top-level
+/// sheets, as [`Schematic::build_instances`] names them).
+fn root_map(roots: &[(Option<String>, String)]) -> HashMap<String, String> {
+    roots
+        .iter()
+        .filter_map(|(uuid, prefix)| Some((uuid.clone()?, prefix.clone())))
+        .collect()
+}
+
+/// The folder part of a root-relative path, without the trailing `/`.
+fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path.
+fn resolve_path(dir: &str, name: &str) -> String {
+    let name = name.replace('\\', "/");
+    let absolute = name.starts_with('/') || name.as_bytes().get(1) == Some(&b':');
+    if absolute || dir.is_empty() {
+        normalize_path(&name)
+    } else {
+        normalize_path(&format!("{dir}/{name}"))
+    }
+}
+
+/// Removes `.` segments and folds `name/..` pairs; leading `..` segments stay.
+fn normalize_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "." => {}
+            "" if !out.is_empty() => {}
+            ".." if out.last().is_some_and(|s| !s.is_empty() && *s != "..") => {
+                out.pop();
+            }
+            _ => out.push(seg),
+        }
+    }
+    out.join("/")
 }
 
 /// Reads a hierarchical schematic from disk, following child sheets.
@@ -187,6 +378,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         diagnostics: &mut design.diagnostics,
         sheet: Sheet::default(),
         children: Vec::new(),
+        links: Links::default(),
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -313,6 +505,7 @@ struct SheetReader<'d, 's> {
     diagnostics: &'d mut Vec<Diagnostic>,
     sheet: Sheet,
     children: Vec<String>,
+    links: Links,
 }
 
 impl SheetReader<'_, '_> {
@@ -607,16 +800,20 @@ impl SheetReader<'_, '_> {
             }
             sym.properties.insert(k.to_owned(), v);
         }
-        for (path, reference) in instance_paths(n) {
-            sym.instance_designators.insert(path, reference);
-        }
-        if let Some(reference) = instance_reference(n) {
-            sym.designator = reference;
-            for f in &mut sym.fields {
-                if f.name == "Reference" {
-                    f.text.text.clone_from(&sym.designator);
-                }
-            }
+        let paths: Vec<(String, String)> = n
+            .child("instances")
+            .into_iter()
+            .flat_map(|i| i.children("project"))
+            .flat_map(|p| p.children("path"))
+            .filter_map(|path| {
+                Some((
+                    path.arg_str(0)?.to_owned(),
+                    path.value("reference")?.to_owned(),
+                ))
+            })
+            .collect();
+        if !paths.is_empty() {
+            self.links.instances.push((self.sheet.symbols.len(), paths));
         }
         // A power symbol names a global net through its power-input pin. Flags such as
         // PWR_FLAG have a power-output pin and name nothing.
@@ -805,9 +1002,9 @@ fn read_pin(
 }
 
 /// Applies a KiCad 6 root `symbol_instances` list: `/<sheet uuid>…/<symbol uuid>` → reference.
-fn apply_legacy_instances(schematic: &mut Schematic, list: &[(String, String)]) {
-    for (path, reference) in list {
-        let Some((prefix, uuid)) = path.rsplit_once('/') else {
+fn apply_legacy_instances(schematic: &mut Schematic, list: &[LegacyInstance]) {
+    for entry in list {
+        let Some((prefix, uuid)) = entry.path.rsplit_once('/') else {
             continue;
         };
         let inst_path = if prefix.is_empty() {
@@ -825,48 +1022,67 @@ fn apply_legacy_instances(schematic: &mut Schematic, list: &[(String, String)]) 
             .find(|s| s.uid.as_deref() == Some(uuid))
         {
             sym.instance_designators
-                .insert(inst_path, reference.clone());
+                .insert(inst_path, entry.reference.clone());
             if sym.designator.is_empty() || sym.designator.ends_with('?') {
-                sym.designator.clone_from(reference);
+                set_designator(sym, &entry.reference);
             }
         }
     }
 }
 
-/// Converts a KiCad instance path (`/<root uuid>/<sheet uuid>…`) to a model instance path
-/// (`/` for the root, then sheet symbol uuids).
-fn model_path(kicad: &str) -> String {
-    let segs: Vec<&str> = kicad.split('/').filter(|s| !s.is_empty()).skip(1).collect();
-    format!("/{}", segs.join("/"))
-}
-
-/// Every instance reference of a placed symbol, by model instance path.
-fn instance_paths(n: &Node) -> Vec<(String, String)> {
-    let Some(instances) = n.child("instances") else {
-        return Vec::new();
+/// Converts a KiCad instance path (`/<root uuid>/<sheet uuid>…`) to a model instance path:
+/// the root's prefix (`/` for the first root), then the sheet symbol uuids. Paths of other
+/// projects (another root UUID) give `None`. When no root UUID is known, the first segment is
+/// dropped unchecked.
+fn model_path(kicad: &str, roots: &HashMap<String, String>) -> Option<String> {
+    let mut segs = kicad.split('/').filter(|s| !s.is_empty());
+    let first = segs.next();
+    let prefix = if roots.is_empty() {
+        "/"
+    } else {
+        roots.get(first?)?.as_str()
     };
-    instances
-        .children("project")
-        .flat_map(|p| p.children("path"))
-        .filter_map(|path| {
-            Some((
-                model_path(path.arg_str(0)?),
-                path.value("reference")?.to_owned(),
-            ))
-        })
-        .collect()
+    let rest: Vec<&str> = segs.collect();
+    Some(join_path(prefix, &rest.join("/")))
 }
 
-fn instance_reference(n: &Node) -> Option<String> {
-    let instances = n.child("instances")?;
-    for project in instances.children("project") {
-        for path in project.children("path") {
-            if let Some(r) = path.value("reference") {
-                return Some(r.to_owned());
-            }
+fn join_path(prefix: &str, rest: &str) -> String {
+    match (prefix, rest) {
+        (p, "") => p.to_owned(),
+        ("/", r) => format!("/{r}"),
+        (p, r) => format!("{p}/{r}"),
+    }
+}
+
+/// Sets each symbol's per-instance designators from the instance paths of this project, and
+/// its default designator (also the drawn Reference text) from the first of them. A symbol
+/// with no instance of this project keeps its `Reference` property.
+fn resolve_instances(sheet: &mut Sheet, links: &Links, roots: &HashMap<String, String>) {
+    for (index, paths) in &links.instances {
+        let Some(sym) = sheet.symbols.get_mut(*index) else {
+            continue;
+        };
+        let mut first = None;
+        for (path, reference) in paths {
+            let Some(path) = model_path(path, roots) else {
+                continue;
+            };
+            first.get_or_insert(reference);
+            sym.instance_designators.insert(path, reference.clone());
+        }
+        if let Some(reference) = first {
+            set_designator(sym, reference);
         }
     }
-    None
+}
+
+fn set_designator(sym: &mut SchSymbol, reference: &str) {
+    sym.designator = reference.to_owned();
+    for f in &mut sym.fields {
+        if f.role == FieldRole::Reference {
+            f.text.text = reference.to_owned();
+        }
+    }
 }
 
 fn wire(n: &Node) -> Wire {
