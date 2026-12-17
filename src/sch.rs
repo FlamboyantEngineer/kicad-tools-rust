@@ -1394,8 +1394,10 @@ fn pin_decoration(token: &str) -> PinDecoration {
         "inverted_clock" => PinDecoration::InvertedClock,
         "input_low" => PinDecoration::InputLow,
         "output_low" => PinDecoration::OutputLow,
-        // The model has one falling-edge decoration for both of KiCad's shapes.
-        "clock_low" | "edge_clock_high" => PinDecoration::FallingEdgeClock,
+        // A clock wedge inside with an active-low triangle outside, and the falling-edge
+        // wedge outside the body.
+        "clock_low" => PinDecoration::ClockLow,
+        "edge_clock_high" => PinDecoration::FallingEdgeClock,
         "non_logic" => PinDecoration::NonLogic,
         _ => PinDecoration::Line,
     }
