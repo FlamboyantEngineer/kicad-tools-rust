@@ -58,11 +58,35 @@ pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
     parse_node(input, bytes, &mut pos)
 }
 
+/// Skips whitespace and `#` comment lines (a `#` that is the first non-blank character of a
+/// line comments out the rest of it, as in KiCad's lexer).
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
-        *pos += 1;
+    loop {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos < bytes.len() && bytes[*pos] == b'#' && starts_line(bytes, *pos) {
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            return;
+        }
     }
 }
+
+/// Whether only blanks precede `pos` on its line.
+fn starts_line(bytes: &[u8], pos: usize) -> bool {
+    bytes[..pos]
+        .iter()
+        .rev()
+        .find(|&&b| b != b' ' && b != b'\t')
+        .is_none_or(|&b| b == b'\n' || b == b'\r')
+}
+
+/// Deepest list nesting accepted. Real files stay far below it; the limit keeps the
+/// recursive drop of a hostile tree from overflowing the stack.
+const MAX_DEPTH: usize = 1_000;
 
 fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<'a>, ParseError> {
     // An explicit stack keeps deep files from overflowing the call stack.
@@ -77,6 +101,12 @@ fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<
         }
         let node = match bytes[*pos] {
             b'(' => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(ParseError {
+                        offset: *pos,
+                        message: format!("lists nested deeper than {MAX_DEPTH} levels"),
+                    });
+                }
                 *pos += 1;
                 stack.push(Vec::new());
                 continue;
@@ -183,9 +213,10 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// The number in an atom or string.
+    /// The number in an atom or string. `nan` and infinities are not numbers here: KiCad never
+    /// writes them, and they would poison every computation that follows.
     pub fn as_f64(&self) -> Option<f64> {
-        self.as_str()?.parse().ok()
+        self.as_str()?.parse().ok().filter(|v: &f64| v.is_finite())
     }
 
     /// The keyword at the head of a list, such as `footprint` in `(footprint …)`.
@@ -245,11 +276,11 @@ impl<'a> Node<'a> {
     }
 
     /// Whether a flag is set, in any of KiCad's spellings: a bare atom `hide`, `(hide)`,
-    /// `(hide yes)`. `(hide no)` is false.
+    /// `(hide yes)`, `(hide true)`. `(hide no)` and `(hide false)` are false.
     pub fn flag(&self, name: &str) -> bool {
         self.items().iter().skip(1).any(|n| match n {
             Node::Atom(a) => *a == name,
-            Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no"),
+            Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no" && v != "false"),
             _ => false,
         })
     }
@@ -279,9 +310,11 @@ mod tests {
 
     #[test]
     fn flag_spellings() {
-        let n = parse("(t (hide yes) (dnp no))").unwrap();
+        let n = parse("(t (hide yes) (dnp no) (locked false) (bold true))").unwrap();
         assert!(n.flag("hide"));
         assert!(!n.flag("dnp"));
+        assert!(!n.flag("locked"));
+        assert!(n.flag("bold"));
     }
 
     #[test]
@@ -289,6 +322,32 @@ mod tests {
         assert!(parse("(a (b)").is_err());
         assert!(parse("(a \"open)").is_err());
         assert!(parse("   ").is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_an_abort() {
+        let deep = "(".repeat(100_000);
+        assert!(parse(&deep).is_err());
+        let ok = format!("{}{}", "(a ".repeat(500), ")".repeat(500));
+        assert!(parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn comment_lines_are_skipped() {
+        let n = parse("# generated\n  # more\n(footprint \"X\" (layer \"F.Cu\"))").unwrap();
+        assert_eq!(n.head(), Some("footprint"));
+        // A `#` inside a line is part of an atom.
+        let n = parse("(a b#c)").unwrap();
+        assert_eq!(n.arg_str(0), Some("b#c"));
+    }
+
+    #[test]
+    fn non_finite_numbers_are_rejected() {
+        let n = parse("(t nan inf -infinity NaN 1e400 2.5)").unwrap();
+        for i in 0..5 {
+            assert_eq!(n.arg_f64(i), None, "argument {i}");
+        }
+        assert_eq!(n.arg_f64(5), Some(2.5));
     }
 
     #[test]

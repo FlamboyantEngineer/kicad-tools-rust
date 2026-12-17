@@ -12,7 +12,7 @@ use crate::sexpr::Node;
 pub fn xy_at(node: &Node, first: usize) -> Point {
     let x = node.arg_f64(first).unwrap_or(0.0);
     let y = node.arg_f64(first + 1).unwrap_or(0.0);
-    Point::new(mm(x), -mm(y))
+    Point::new(board_mm(x), -board_mm(y))
 }
 
 /// Reads the point in child `name`, such as `(start x y)`.
@@ -30,7 +30,14 @@ pub fn at(node: &Node) -> (Point, f64) {
 
 /// Reads a length in millimetres from child `name`.
 pub fn length(node: &Node, name: &str) -> Option<Coord> {
-    node.number(name).map(mm)
+    node.number(name).map(board_mm)
+}
+
+/// Millimetres to nanometres, clamped to ±2.147 m as KiCad clamps board units, so that later
+/// sums and negations cannot overflow.
+pub fn board_mm(value: f64) -> Coord {
+    const LIMIT_MM: f64 = 2_147.483_637;
+    mm(value.clamp(-LIMIT_MM, LIMIT_MM))
 }
 
 /// Reads every `(xy x y)` in a `(pts …)` child, also following `(arc (start)(mid)(end))` items,
@@ -124,12 +131,12 @@ pub fn sch_fill(node: &Node) -> Fill {
     }
 }
 
-/// Reads a board `(fill yes|solid|no|none)`.
-pub fn pcb_filled(node: &Node) -> bool {
-    matches!(node.value("fill"), Some("yes" | "solid"))
-        || node
-            .child("fill")
-            .is_some_and(|f| f.value("type").is_some_and(|t| t != "none"))
+/// Reads a board `(fill …)` token: `yes`, `solid` and the hatch fills are filled, `no` and
+/// `none` are not. `None` when the node has no `fill`.
+pub fn pcb_fill(node: &Node) -> Option<bool> {
+    let f = node.child("fill")?;
+    let value = f.arg_str(0).or_else(|| f.value("type"))?;
+    Some(!matches!(value, "no" | "none"))
 }
 
 /// Reads `(effects (font (face) (size h w) (thickness) (bold) (italic) (color)) (justify …)
@@ -209,16 +216,30 @@ pub fn unescape_text(s: &str) -> String {
 
 /// Maps KiCad layer names onto model layers. The copper layer count decides which `In*.Cu`
 /// names exist.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerMap {
     /// Number of copper layers on the board.
     pub copper_count: u8,
+    /// Names the file's layer table gives its copper layers (KiCad 5 allowed renaming them),
+    /// checked before the canonical names.
+    pub aliases: Vec<(String, Layer)>,
 }
 
 impl LayerMap {
-    /// Maps one canonical layer name, such as `F.Cu`, `In2.Cu` or `B.SilkS`.
+    /// A map of the canonical names for a board with `copper_count` copper layers.
+    pub fn new(copper_count: u8) -> Self {
+        Self {
+            copper_count,
+            aliases: Vec::new(),
+        }
+    }
+
+    /// Maps one layer name, such as `F.Cu`, `In2.Cu`, `B.SilkS` or a renamed copper layer.
     pub fn layer(&self, name: &str) -> Option<Layer> {
         use Side::{Bottom, Top};
+        if let Some((_, layer)) = self.aliases.iter().find(|(n, _)| n == name) {
+            return Some(*layer);
+        }
         let l = match name {
             "F.Cu" => Layer::TOP_COPPER,
             "B.Cu" => Layer::BOTTOM_COPPER,
@@ -255,8 +276,26 @@ impl LayerMap {
         Some(l)
     }
 
-    /// Expands wildcard names used by pads: `*.Cu`, `F&B.Cu`, `*.Mask`, `*.Paste`, `*.SilkS`.
+    /// Expands wildcard names used by pads: `*.Cu`, `*In.Cu`, `F&B.Cu`, `*.Mask`, `*.Paste`,
+    /// `*.SilkS`, and the first format's `Inner{i}.Cu` (numbered from the bottom).
     pub fn expand(&self, name: &str) -> Vec<Layer> {
+        if name == "*In.Cu" {
+            return (1..self.copper_count.saturating_sub(1))
+                .map(Layer::Copper)
+                .collect();
+        }
+        if let Some(i) = name
+            .strip_prefix("Inner")
+            .and_then(|r| r.strip_suffix(".Cu"))
+            .and_then(|i| i.parse::<u8>().ok())
+            .filter(|i| (1..=14).contains(i))
+        {
+            // Inner{i} is In{15 - i}.Cu in today's numbering.
+            return self
+                .layer(&format!("In{}.Cu", 15 - i))
+                .into_iter()
+                .collect();
+        }
         if let Some(kind) = name
             .strip_prefix("*.")
             .or_else(|| name.strip_prefix("F&B."))
@@ -375,7 +414,7 @@ mod tests {
 
     #[test]
     fn layer_names() {
-        let m = LayerMap { copper_count: 4 };
+        let m = LayerMap::new(4);
         assert_eq!(m.layer("In1.Cu"), Some(Layer::Copper(1)));
         assert_eq!(m.layer("In3.Cu"), None);
         assert_eq!(m.expand("*.Cu").len(), 4);

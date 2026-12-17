@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ecad_model::board::{Board, ModelFormat, ModelSource};
@@ -30,10 +31,10 @@ pub(crate) fn resolve(root: &Node, board: &mut Board) {
     if records.is_empty() {
         return;
     }
-    // ModelSource stores owned bytes for each occurrence. Bound the aggregate
-    // allocation as well as individual files, even for repeated references.
+    // Every model that names the same file shares one decoded copy, so the total budget is
+    // charged once per distinct file, however many footprints use it.
     let mut budget = 4 * MAX_BYTES;
-    let mut cache = HashMap::new();
+    let mut cache: HashMap<&str, Option<Arc<[u8]>>> = HashMap::new();
     for model in board.components.iter_mut().flat_map(|c| &mut c.models) {
         let ModelSource::Path { path } = &model.source else {
             continue;
@@ -47,16 +48,17 @@ pub(crate) fn resolve(root: &Node, board: &mut Board) {
         let Some((&key, &record)) = records.get_key_value(name) else {
             continue;
         };
-        let Some(bytes) = cache.entry(key).or_insert_with(|| decode(record, budget)) else {
+        let bytes = cache.entry(key).or_insert_with(|| {
+            let bytes = decode(record, budget)?;
+            budget -= bytes.len();
+            Some(Arc::from(bytes))
+        });
+        let Some(bytes) = bytes else {
             continue;
         };
-        if bytes.len() > budget {
-            continue;
-        }
-        budget -= bytes.len();
         model.source = ModelSource::Embedded {
             name: name.to_owned(),
-            data: bytes.clone(),
+            data: Arc::clone(bytes),
         };
     }
 }

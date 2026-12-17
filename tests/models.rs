@@ -1,4 +1,6 @@
 //! Synthetic KiCad embedded files and model geometry.
+use std::fmt::Write;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ecad_model::board::{ModelFormat, ModelSource};
 use ecad_model::geometry::{Point3, mm};
@@ -20,7 +22,7 @@ fn frame(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
+fn board_store_precedes_footprint_records_and_keeps_bottom_model_values_as_written() {
     let source = STANDARD.encode(frame(b"ISO-10303-21;"));
     let (a, b) = source.split_at(7);
     let board = read_board("test.kicad_pcb",&format!(r#"(kicad_pcb
@@ -40,20 +42,23 @@ fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
             m.source,
             ModelSource::Embedded {
                 name: "case.step".into(),
-                data: b"ISO-10303-21;".to_vec()
+                data: b"ISO-10303-21;".as_slice().into()
             }
         );
     }
+    // The bottom frame flips the footprint about its own X axis (CONTRACT D1), so the file's
+    // offset and rotation need no compensation: they are stored as written (KiCad's positive
+    // angles turn clockwise, hence the sign).
     let back = &board.components[1].models[0];
     assert_eq!(
         back.offset,
         Point3 {
-            x: mm(-1.0),
-            y: mm(-2.0),
+            x: mm(1.0),
+            y: mm(2.0),
             z: mm(3.0)
         }
     );
-    assert!((back.rotation[2] - 150.0).abs() < 1e-9);
+    assert!((back.rotation[2] + 30.0).abs() < 1e-9);
     assert!((back.scale[0] - 2.0).abs() < 1e-9);
 }
 
@@ -78,7 +83,7 @@ fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
         footprint_model(&good),
         ModelSource::Embedded {
             name: "part.stp".into(),
-            data: b"abc".to_vec()
+            data: b"abc".as_slice().into()
         }
     );
     let mut wrong_size = good.clone();
@@ -95,4 +100,54 @@ fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
     ] {
         assert!(matches!(footprint_model(&bad), ModelSource::Path { .. }));
     }
+}
+
+// A single-segment zstd frame of raw blocks, for payloads larger than one block.
+fn big_frame(bytes: &[u8]) -> Vec<u8> {
+    let mut data = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    data.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+    let blocks: Vec<&[u8]> = bytes.chunks(128 * 1024).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        let last = u32::from(i + 1 == blocks.len());
+        let header = (u32::try_from(block.len()).unwrap() << 3) | last;
+        data.extend_from_slice(&header.to_le_bytes()[..3]);
+        data.extend_from_slice(block);
+    }
+    data
+}
+
+#[test]
+fn an_embedded_file_used_by_many_footprints_is_decoded_once_and_shared() {
+    // 700 kB × 200 placements is more than the 128 MB total budget; one decoded copy is not.
+    let payload: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let encoded = STANDARD.encode(big_frame(&payload));
+    let mut source = String::from("(kicad_pcb (version 20241229)\n");
+    for i in 0..200 {
+        writeln!(
+            source,
+            "(footprint \"F{i}\" (layer \"F.Cu\") (model \"kicad-embed://body.step\"))"
+        )
+        .unwrap();
+    }
+    write!(
+        source,
+        "(embedded_files (file (name \"body.step\") (type model) (data \"{encoded}\"))))"
+    )
+    .unwrap();
+    let board = read_board("many.kicad_pcb", &source)
+        .unwrap()
+        .board
+        .unwrap();
+    let mut first: Option<std::sync::Arc<[u8]>> = None;
+    for c in &board.components {
+        let ModelSource::Embedded { data, .. } = &c.models[0].source else {
+            panic!("{} unresolved", c.footprint);
+        };
+        assert_eq!(data.len(), payload.len());
+        match &first {
+            Some(f) => assert!(std::sync::Arc::ptr_eq(f, data)),
+            None => first = Some(data.clone()),
+        }
+    }
+    assert_eq!(&first.unwrap()[..], &payload[..]);
 }
