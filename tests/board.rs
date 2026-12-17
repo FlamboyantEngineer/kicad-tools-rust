@@ -1025,12 +1025,17 @@ fn unused_via_layers_lose_their_land_where_nothing_connects() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb (version 20241229)
       (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (net 0 "") (net 1 "GND")
       (via (at 0 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
         (zone_layer_connections "In2.Cu"))
       (via (at 5 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
         (keep_end_layers yes))
       (via (at 10 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (start_end_only yes))
       (via (at 15 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu"))
+      (via (at 20 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+        (net 1 "GND"))
+      (zone (net 1) (net_name "GND") (layer "In2.Cu")
+        (polygon (pts (xy 18 -2) (xy 22 -2) (xy 22 2) (xy 18 2))))
       (segment (start 0.1 0) (end 3 0) (width 0.2) (layer "In1.Cu"))
       (segment (start 10 0) (end 12 0) (width 0.2) (layer "In1.Cu")))"#;
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
@@ -1054,6 +1059,8 @@ fn unused_via_layers_lose_their_land_where_nothing_connects() {
     assert_eq!(lands(2), [land, none, none, land]);
     // No removal asked.
     assert_eq!(lands(3), [land; 4]);
+    // Without recorded zone connections a zone of the via's net keeps the land.
+    assert_eq!(lands(4), [none, none, land, none]);
 }
 
 #[test]
