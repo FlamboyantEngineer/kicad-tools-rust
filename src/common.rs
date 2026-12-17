@@ -209,16 +209,30 @@ pub fn unescape_text(s: &str) -> String {
 
 /// Maps KiCad layer names onto model layers. The copper layer count decides which `In*.Cu`
 /// names exist.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct LayerMap {
     /// Number of copper layers on the board.
     pub copper_count: u8,
+    /// Names the file's layer table gives its copper layers (KiCad 5 allowed renaming them),
+    /// checked before the canonical names.
+    pub aliases: Vec<(String, Layer)>,
 }
 
 impl LayerMap {
-    /// Maps one canonical layer name, such as `F.Cu`, `In2.Cu` or `B.SilkS`.
+    /// A map of the canonical names for a board with `copper_count` copper layers.
+    pub fn new(copper_count: u8) -> Self {
+        Self {
+            copper_count,
+            aliases: Vec::new(),
+        }
+    }
+
+    /// Maps one layer name, such as `F.Cu`, `In2.Cu`, `B.SilkS` or a renamed copper layer.
     pub fn layer(&self, name: &str) -> Option<Layer> {
         use Side::{Bottom, Top};
+        if let Some((_, layer)) = self.aliases.iter().find(|(n, _)| n == name) {
+            return Some(*layer);
+        }
         let l = match name {
             "F.Cu" => Layer::TOP_COPPER,
             "B.Cu" => Layer::BOTTOM_COPPER,
@@ -255,8 +269,26 @@ impl LayerMap {
         Some(l)
     }
 
-    /// Expands wildcard names used by pads: `*.Cu`, `F&B.Cu`, `*.Mask`, `*.Paste`, `*.SilkS`.
+    /// Expands wildcard names used by pads: `*.Cu`, `*In.Cu`, `F&B.Cu`, `*.Mask`, `*.Paste`,
+    /// `*.SilkS`, and the first format's `Inner{i}.Cu` (numbered from the bottom).
     pub fn expand(&self, name: &str) -> Vec<Layer> {
+        if name == "*In.Cu" {
+            return (1..self.copper_count.saturating_sub(1))
+                .map(Layer::Copper)
+                .collect();
+        }
+        if let Some(i) = name
+            .strip_prefix("Inner")
+            .and_then(|r| r.strip_suffix(".Cu"))
+            .and_then(|i| i.parse::<u8>().ok())
+            .filter(|i| (1..=14).contains(i))
+        {
+            // Inner{i} is In{15 - i}.Cu in today's numbering.
+            return self
+                .layer(&format!("In{}.Cu", 15 - i))
+                .into_iter()
+                .collect();
+        }
         if let Some(kind) = name
             .strip_prefix("*.")
             .or_else(|| name.strip_prefix("F&B."))
@@ -375,7 +407,7 @@ mod tests {
 
     #[test]
     fn layer_names() {
-        let m = LayerMap { copper_count: 4 };
+        let m = LayerMap::new(4);
         assert_eq!(m.layer("In1.Cu"), Some(Layer::Copper(1)));
         assert_eq!(m.layer("In3.Cu"), None);
         assert_eq!(m.expand("*.Cu").len(), 4);

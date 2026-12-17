@@ -649,3 +649,65 @@ fn zone_rule_areas_holes_and_legacy_stroked_fills() {
             .any(|d| d.message.contains("zone outline hole"))
     );
 }
+
+#[test]
+fn renamed_copper_layers_resolve_through_the_layer_table() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "v5.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (1 GND power) (2 PWR power) (31 Bottom signal)
+          (36 B.SilkS user) (37 F.SilkS user hide) (44 Edge.Cuts user))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer Top) (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer GND) (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer Bottom) (net 0))
+        (module X (layer Top) (at 0 0)
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Top F.Paste F.Mask))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(
+        layers,
+        [Layer::TOP_COPPER, Layer::Copper(1), Layer::BOTTOM_COPPER]
+    );
+    assert!(board.pads[0].copper.contains(Layer::TOP_COPPER));
+    // `hide` is a keyword, not a layer name.
+    let silk = board
+        .layers
+        .iter()
+        .find(|l| l.layer == Layer::Silkscreen(Side::Top))
+        .unwrap();
+    assert_eq!(silk.name, "F.SilkS");
+    let gnd = board
+        .layers
+        .iter()
+        .find(|l| l.layer == Layer::Copper(1))
+        .unwrap();
+    assert_eq!(gnd.name, "GND");
+}
+
+#[test]
+fn footprint_files_accept_inner_copper_and_report_unknown_layers() {
+    use ecad_model::layer::Layer;
+    let design = read_footprint(
+        "inner.kicad_mod",
+        r#"(footprint "M" (version 20241229)
+        (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "In5.Cu"))
+        (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "Rescue"))
+        (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*In.Cu")))"#,
+    )
+    .unwrap();
+    let board = &design.footprints[0];
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].layer, Layer::Copper(5));
+    assert_eq!(board.copper_layer_count, 7);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("Rescue"))
+    );
+}

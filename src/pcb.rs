@@ -69,6 +69,10 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     design.source.version = root.value("version").map(str::to_owned);
     let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
     reader.version = file_version(&root);
+    // A footprint file has no layer table; every copper layer it names exists.
+    let copper_count = max_inner_layer(footprint).saturating_add(2);
+    reader.layers = LayerMap::new(copper_count);
+    reader.board.copper_layer_count = copper_count;
     reader.read_footprint(footprint);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board);
@@ -128,31 +132,10 @@ impl<'d> BoardReader<'d> {
             thickness: DEFAULT_BOARD_THICKNESS,
             ..Board::default()
         };
-        let mut copper_count = 0u8;
-        let mut names = Vec::new();
-        if let Some(layers) = root.child("layers") {
-            for l in layers.lists() {
-                let canonical = l.arg_str(0).unwrap_or("");
-                if canonical.ends_with(".Cu") {
-                    copper_count = copper_count.saturating_add(1);
-                }
-                names.push((canonical.to_owned(), l.arg_str(2).map(str::to_owned)));
-            }
-        }
-        if copper_count == 0 {
-            copper_count = 2;
-        }
-        board.copper_layer_count = copper_count;
-        let layers = LayerMap { copper_count };
-        for (canonical, user) in names {
-            if let Some(layer) = layers.layer(&canonical) {
-                board.layers.push(LayerInfo {
-                    layer,
-                    name: user.unwrap_or(canonical),
-                    color: None,
-                });
-            }
-        }
+        let version = file_version(root);
+        let (layers, infos) = layer_table(root, version);
+        board.copper_layer_count = layers.copper_count;
+        board.layers = infos;
         if let Some(t) = root.child("general").and_then(|g| g.number("thickness"))
             && t > 0.0
         {
@@ -165,7 +148,7 @@ impl<'d> BoardReader<'d> {
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
-            version: file_version(root),
+            version,
             board_mask_margin: None,
             diagnostics,
             unknown: BTreeMap::new(),
@@ -318,6 +301,20 @@ impl<'d> BoardReader<'d> {
             .or_else(|| mapped().next())
     }
 
+    /// [`Self::layer_of`], noting an item dropped because its layer is unknown.
+    fn layer_or_note(&mut self, node: &Node) -> Option<Layer> {
+        let layer = self.layer_of(node);
+        if layer.is_none() {
+            let name = node
+                .value("layer")
+                .or_else(|| node.child("layers").and_then(|l| l.arg_str(0)))
+                .unwrap_or("")
+                .to_owned();
+            self.note(&format!("item on unknown layer `{name}`"));
+        }
+        layer
+    }
+
     /// The mask expansion of an outer-copper item whose `(layers …)` also lists the solder
     /// mask of its side, or `None` when it has no mask opening. `width` is the stroke width;
     /// a negative margin never shrinks a stroke below nothing.
@@ -342,7 +339,10 @@ impl<'d> BoardReader<'d> {
 
     /// A segment or arc track.
     fn read_track(&mut self, n: &Node) {
-        let (Some(shape), Some(layer)) = (common::shape(n), self.layer_of(n)) else {
+        let Some(shape) = common::shape(n) else {
+            return;
+        };
+        let Some(layer) = self.layer_or_note(n) else {
             return;
         };
         let width = common::length(n, "width").unwrap_or(0);
@@ -496,7 +496,7 @@ impl<'d> BoardReader<'d> {
             self.note(n.head().unwrap_or(""));
             return;
         };
-        let Some(layer) = self.layer_of(n) else {
+        let Some(layer) = self.layer_or_note(n) else {
             return;
         };
         // Keep all four corner arcs through arbitrary footprint rotations and outline assembly.
@@ -562,7 +562,7 @@ impl<'d> BoardReader<'d> {
         let Some(layer_node) = n.child("layer") else {
             return;
         };
-        let Some(layer) = layer_node.arg_str(0).and_then(|l| self.layers.layer(l)) else {
+        let Some(layer) = self.layer_or_note(n) else {
             return;
         };
         let knockout = layer_node.has_atom("knockout");
@@ -583,7 +583,7 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_text_box(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
-        let Some(layer) = self.layer_of(n) else {
+        let Some(layer) = self.layer_or_note(n) else {
             return;
         };
         let raw = n.arg_str(0).unwrap_or("");
@@ -978,6 +978,82 @@ fn footprint_placement(node: &Node) -> Placement {
     }
     let (origin, rotation) = common::at(node);
     Placement { origin, rotation }
+}
+
+/// Reads the `(layers …)` table: the layer map, with the names the file uses for its copper
+/// layers, and the layers to list on the board.
+///
+/// Copper layers are the entries typed `signal`, `power`, `mixed` or `jumper`, in table order:
+/// the first is the top, the last the bottom, the others inner layers (by their canonical
+/// `In{n}.Cu` name, else by position). KiCad 5 let users rename copper layers and wrote the
+/// new name everywhere, so every copper entry's name resolves to its layer.
+fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
+    let entries: Vec<&Node> = root
+        .child("layers")
+        .map(|l| l.lists().collect())
+        .unwrap_or_default();
+    let copper: Vec<&str> = entries
+        .iter()
+        .filter(|l| matches!(l.arg_str(1), Some("signal" | "power" | "mixed" | "jumper")))
+        .filter_map(|l| l.arg_str(0))
+        .collect();
+    let copper_count = u8::try_from(copper.len()).unwrap_or(u8::MAX).max(2);
+    let mut map = LayerMap::new(copper_count);
+    let last = copper.len().saturating_sub(1);
+    let mut aliases = Vec::new();
+    for (i, &name) in copper.iter().enumerate() {
+        let layer = if i == 0 {
+            Layer::TOP_COPPER
+        } else if i == last {
+            Layer::BOTTOM_COPPER
+        } else {
+            match map.layer(name) {
+                Some(l @ Layer::Copper(_)) => l,
+                _ => Layer::Copper(u8::try_from(i).unwrap_or(u8::MAX - 1)),
+            }
+        };
+        aliases.push((name.to_owned(), layer));
+    }
+    map.aliases = aliases;
+    let mut infos = Vec::new();
+    for l in &entries {
+        let Some(name) = l.arg_str(0) else {
+            continue;
+        };
+        let Some(layer) = map.layer(name) else {
+            continue;
+        };
+        // A third argument is a user name only when quoted, and only from 20200922 on;
+        // `hide` is a visibility keyword.
+        let user = match l.arg(2) {
+            Some(Node::Str(user)) if version >= 20_200_922 && !user.is_empty() => Some(user),
+            _ => None,
+        };
+        infos.push(LayerInfo {
+            layer,
+            name: user.map_or_else(|| name.to_owned(), |u| u.to_string()),
+            color: None,
+        });
+    }
+    (map, infos)
+}
+
+/// The highest `In{n}.Cu` named anywhere under `node`, for footprint files that have no layer
+/// table.
+fn max_inner_layer(node: &Node) -> u8 {
+    match node {
+        Node::List(items) => items.iter().map(max_inner_layer).max().unwrap_or(0),
+        Node::Atom(s) => inner_number(s),
+        Node::Str(s) => inner_number(s),
+    }
+}
+
+fn inner_number(name: &str) -> u8 {
+    name.strip_prefix("In")
+        .and_then(|r| r.strip_suffix(".Cu"))
+        .and_then(|n| n.parse::<u8>().ok())
+        .filter(|&n| n <= 30)
+        .unwrap_or(0)
 }
 
 /// The `(version …)` of a file, or `u64::MAX` (newest) when it has none.
