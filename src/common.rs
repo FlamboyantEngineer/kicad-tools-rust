@@ -12,7 +12,7 @@ use crate::sexpr::Node;
 pub fn xy_at(node: &Node, first: usize) -> Point {
     let x = node.arg_f64(first).unwrap_or(0.0);
     let y = node.arg_f64(first + 1).unwrap_or(0.0);
-    Point::new(mm(x), -mm(y))
+    Point::new(board_mm(x), -board_mm(y))
 }
 
 /// Reads the point in child `name`, such as `(start x y)`.
@@ -30,7 +30,14 @@ pub fn at(node: &Node) -> (Point, f64) {
 
 /// Reads a length in millimetres from child `name`.
 pub fn length(node: &Node, name: &str) -> Option<Coord> {
-    node.number(name).map(mm)
+    node.number(name).map(board_mm)
+}
+
+/// Millimetres to nanometres, clamped to ±2.147 m as KiCad clamps board units, so that later
+/// sums and negations cannot overflow.
+pub fn board_mm(value: f64) -> Coord {
+    const LIMIT_MM: f64 = 2_147.483_637;
+    mm(value.clamp(-LIMIT_MM, LIMIT_MM))
 }
 
 /// Reads every `(xy x y)` in a `(pts …)` child, also following `(arc (start)(mid)(end))` items,

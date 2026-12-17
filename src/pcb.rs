@@ -7,7 +7,7 @@ use ecad_model::board::{
     PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
 };
 use ecad_model::geometry::{
-    Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, mm, normalize_degrees,
+    Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
 };
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
@@ -152,7 +152,7 @@ impl<'d> BoardReader<'d> {
         if let Some(t) = root.child("general").and_then(|g| g.number("thickness"))
             && t > 0.0
         {
-            board.thickness = mm(t);
+            board.thickness = common::board_mm(t);
         }
         let mut reader = Self {
             board,
@@ -818,8 +818,8 @@ impl<'d> BoardReader<'d> {
             .child("size")
             .map(|s| {
                 Size::new(
-                    mm(s.arg_f64(0).unwrap_or(0.0)),
-                    mm(s.arg_f64(1).unwrap_or(0.0)),
+                    common::board_mm(s.arg_f64(0).unwrap_or(0.0)),
+                    common::board_mm(s.arg_f64(1).unwrap_or(0.0)),
                 )
             })
             .unwrap_or_default();
@@ -855,8 +855,8 @@ impl<'d> BoardReader<'d> {
         let drill = n.child("drill").map(|d| {
             let offset = -shape_offset;
             if d.has_atom("oval") {
-                let w = mm(d.arg_f64(1).unwrap_or(0.0));
-                let h = mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
+                let w = common::board_mm(d.arg_f64(1).unwrap_or(0.0));
+                let h = common::board_mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
                 Drill {
                     diameter: w.min(h),
                     slot_length: (w != h).then_some(w.max(h)),
@@ -866,7 +866,7 @@ impl<'d> BoardReader<'d> {
                 }
             } else {
                 Drill {
-                    diameter: mm(d.arg_f64(0).unwrap_or(0.0)),
+                    diameter: common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
                     slot_length: None,
                     slot_rotation: 0.0,
                     offset,
@@ -891,8 +891,8 @@ impl<'d> BoardReader<'d> {
                 }
                 let size = l.child("size").map_or(size, |s| {
                     Size::new(
-                        mm(s.arg_f64(0).unwrap_or(0.0)),
-                        mm(s.arg_f64(1).unwrap_or(0.0)),
+                        common::board_mm(s.arg_f64(0).unwrap_or(0.0)),
+                        common::board_mm(s.arg_f64(1).unwrap_or(0.0)),
                     )
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
@@ -977,8 +977,8 @@ impl<'d> BoardReader<'d> {
                 let d = n.child("rect_delta");
                 PadShape::Trapezoid {
                     delta: Size::new(
-                        mm(d.and_then(|d| d.arg_f64(0)).unwrap_or(0.0)),
-                        mm(d.and_then(|d| d.arg_f64(1)).unwrap_or(0.0)),
+                        common::board_mm(d.and_then(|d| d.arg_f64(0)).unwrap_or(0.0)),
+                        common::board_mm(d.and_then(|d| d.arg_f64(1)).unwrap_or(0.0)),
                     ),
                 }
             }
@@ -1379,9 +1379,9 @@ fn read_model(m: &Node) -> Option<Model3d> {
             25.4
         };
         model.offset = Point3 {
-            x: mm(x * scale),
-            y: mm(y * scale),
-            z: mm(z * scale),
+            x: common::board_mm(x * scale),
+            y: common::board_mm(y * scale),
+            z: common::board_mm(z * scale),
         };
     }
     if let Some(s) = xyz("scale") {
@@ -1442,6 +1442,7 @@ fn named_color(name: &str) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ecad_model::geometry::mm;
 
     const SMALL: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
       (general (thickness 1.2))
