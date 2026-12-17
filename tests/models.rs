@@ -99,3 +99,49 @@ fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
         assert!(matches!(footprint_model(&bad), ModelSource::Path { .. }));
     }
 }
+
+// A single-segment zstd frame of raw blocks, for payloads larger than one block.
+fn big_frame(bytes: &[u8]) -> Vec<u8> {
+    let mut data = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    data.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+    let blocks: Vec<&[u8]> = bytes.chunks(128 * 1024).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        let last = u32::from(i + 1 == blocks.len());
+        let header = (u32::try_from(block.len()).unwrap() << 3) | last;
+        data.extend_from_slice(&header.to_le_bytes()[..3]);
+        data.extend_from_slice(block);
+    }
+    data
+}
+
+#[test]
+fn an_embedded_file_used_by_many_footprints_is_decoded_once_and_shared() {
+    // 700 kB × 200 placements is more than the 128 MB total budget; one decoded copy is not.
+    let payload: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+    let encoded = STANDARD.encode(big_frame(&payload));
+    let mut source = String::from("(kicad_pcb (version 20241229)\n");
+    for i in 0..200 {
+        source.push_str(&format!(
+            "(footprint \"F{i}\" (layer \"F.Cu\") (model \"kicad-embed://body.step\"))\n"
+        ));
+    }
+    source.push_str(&format!(
+        "(embedded_files (file (name \"body.step\") (type model) (data \"{encoded}\"))))"
+    ));
+    let board = read_board("many.kicad_pcb", &source)
+        .unwrap()
+        .board
+        .unwrap();
+    let mut first: Option<std::sync::Arc<[u8]>> = None;
+    for c in &board.components {
+        let ModelSource::Embedded { data, .. } = &c.models[0].source else {
+            panic!("{} unresolved", c.footprint);
+        };
+        assert_eq!(data.len(), payload.len());
+        match &first {
+            Some(f) => assert!(std::sync::Arc::ptr_eq(f, data)),
+            None => first = Some(data.clone()),
+        }
+    }
+    assert_eq!(&first.unwrap()[..], &payload[..]);
+}
