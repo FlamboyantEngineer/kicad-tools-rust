@@ -1,7 +1,8 @@
 //! Reads KiCad files into the format-neutral [`ecad_model`].
 //!
 //! - [`read_board`]: `.kicad_pcb` boards;
-//! - [`read_footprint`]: `.kicad_mod` footprints;
+//! - [`read_footprint`]: `.kicad_mod` footprints, [`read_footprints`] for library files with
+//!   several;
 //! - [`read_schematic`]: `.kicad_sch` schematics, following hierarchical sheets;
 //! - [`read_symbol_library`]: `.kicad_sym` symbol libraries.
 //!
@@ -17,7 +18,7 @@ pub mod sexpr;
 
 use std::fmt;
 
-pub use pcb::{read_board, read_footprint};
+pub use pcb::{read_board, read_footprint, read_footprints};
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Why a file could not be read.
@@ -80,7 +81,9 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
         .unwrap_or("");
     match head {
         "kicad_pcb" => read_board(file_name, text),
-        "footprint" | "module" | "kicad_footprint_lib" => read_footprint(file_name, text),
+        "footprint" | "module" => read_footprint(file_name, text),
+        // A footprint library file may hold several footprints.
+        "kicad_footprint_lib" => read_footprints(file_name, text),
         "kicad_sch" => {
             let root = sch::RootSheet {
                 file: file_name.to_owned(),

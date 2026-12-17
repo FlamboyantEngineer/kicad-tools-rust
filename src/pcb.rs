@@ -44,6 +44,9 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
 
 /// Reads a `.kicad_mod` footprint into a board holding just that footprint at the origin.
 ///
+/// A `kicad_footprint_lib` file must hold exactly one footprint; use [`read_footprints`] for
+/// library files with several.
+///
 /// # Errors
 ///
 /// Fails when the text is not an S-expression or not a KiCad footprint.
@@ -61,23 +64,58 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
         }
         _ => None,
     }
-    .ok_or_else(|| Error::NotKicad {
+    .ok_or_else(|| not_a_footprint(&root))?;
+    Ok(footprint_design(file_name, &root, &[footprint]))
+}
+
+/// Reads every footprint of a `.kicad_mod` file: a single `footprint` (or `module`), or each
+/// entry of a `kicad_footprint_lib` library, in file order. Each footprint is its own board in
+/// [`Design::footprints`], at the origin.
+///
+/// # Errors
+///
+/// Fails when the text is not an S-expression, not a KiCad footprint, or a library without
+/// footprints.
+pub fn read_footprints(file_name: &str, text: &str) -> Result<Design, Error> {
+    let root = sexpr::parse(text)?;
+    let footprints: Vec<&Node> = match root.head() {
+        Some("footprint" | "module") => vec![&root],
+        Some("kicad_footprint_lib") => root.children("footprint").collect(),
+        _ => Vec::new(),
+    };
+    if footprints.is_empty() {
+        return Err(not_a_footprint(&root));
+    }
+    Ok(footprint_design(file_name, &root, &footprints))
+}
+
+fn not_a_footprint(root: &Node) -> Error {
+    Error::NotKicad {
         expected: "footprint",
         found: root.head().unwrap_or("").to_owned(),
-    })?;
+    }
+}
+
+/// One design with a board per footprint; `root` carries the version and embedded files.
+fn footprint_design<'n>(
+    file_name: &str,
+    root: &'n Node<'n>,
+    footprints: &[&'n Node<'n>],
+) -> Design {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
-    let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
-    reader.version = file_version(&root);
-    // A footprint file has no layer table; every copper layer it names exists.
-    let copper_count = max_inner_layer(footprint).saturating_add(2);
-    reader.layers = LayerMap::new(copper_count);
-    reader.board.copper_layer_count = copper_count;
-    reader.read_footprint(footprint);
-    let mut board = reader.finish();
-    crate::embedded::resolve(&root, &mut board);
-    design.footprints.push(board);
-    Ok(design)
+    for footprint in footprints {
+        let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
+        reader.version = file_version(root);
+        // A footprint file has no layer table; every copper layer it names exists.
+        let copper_count = max_inner_layer(footprint).saturating_add(2);
+        reader.layers = LayerMap::new(copper_count);
+        reader.board.copper_layer_count = copper_count;
+        reader.read_footprint(footprint);
+        design.footprints.push(reader.finish());
+    }
+    crate::embedded::resolve_footprints(root, footprints, &mut design.footprints);
+    design
 }
 
 // Mask and paste settings are inherited independently, pad over footprint over board. A
@@ -740,15 +778,7 @@ impl<'d> BoardReader<'d> {
         let knockout = layer_node.has_atom("knockout");
         let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
         let mut text = common::text(n, raw);
-        // Before KiCad 5 a size of 60 mil was left out of the file.
-        if n.child("effects")
-            .and_then(|e| e.child("font"))
-            .and_then(|f| f.child("size"))
-            .is_none()
-        {
-            text.style.height = LEGACY_TEXT_SIZE;
-            text.style.width = LEGACY_TEXT_SIZE;
-        }
+        legacy_text_size(n, &mut text);
         if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
             // KiCad 5 spellings of the text variables.
             text.text = text
@@ -791,6 +821,7 @@ impl<'d> BoardReader<'d> {
         };
         let raw = n.arg_str(0).unwrap_or("");
         let mut text = common::text(n, raw);
+        legacy_text_size(n, &mut text);
         scale_text(&mut text, place);
         text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
@@ -1340,6 +1371,20 @@ fn zone_keepout(n: &Node) -> Option<KeepOut> {
     })
 }
 
+/// KiCad's text size defaults: `(effects …)` without a font size means the legacy 60 mil
+/// (files before KiCad 5 left that size out); no `effects` at all keeps the 50 mil default.
+fn legacy_text_size(n: &Node, text: &mut ecad_model::geometry::Text) {
+    if let Some(effects) = n.child("effects")
+        && effects
+            .child("font")
+            .and_then(|f| f.child("size"))
+            .is_none()
+    {
+        text.style.height = LEGACY_TEXT_SIZE;
+        text.style.width = LEGACY_TEXT_SIZE;
+    }
+}
+
 /// Scales the size of footprint text with its footprint: width by the footprint's X scale,
 /// height by its Y scale, thickness by their mean (KiCad's footprint transform).
 fn scale_text(text: &mut ecad_model::geometry::Text, place: Placement) {
@@ -1354,7 +1399,7 @@ fn scale_text(text: &mut ecad_model::geometry::Text, place: Placement) {
 /// Scales a pad shape of `size` in the pad's own frame by `(sx, sy)` (a round pad by the
 /// mean, so that it stays round), as KiCad rescales pads with their footprint.
 fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (PadShape, Size) {
-    if (sx, sy) == (1.0, 1.0) {
+    if (sx - 1.0).abs() <= 1e-12 && (sy - 1.0).abs() <= 1e-12 {
         return (shape, size);
     }
     let (sx, sy) = if shape == PadShape::Circle {

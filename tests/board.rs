@@ -968,6 +968,8 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
         (net 0 "") (net 1 "GND") (net 2 "VCC")
         (net_class Power "power nets" (clearance 0.3) (add_net GND) (add_net VCC))
         (gr_text "T" (at 0 0) (layer F.SilkS) (effects (font (thickness 0.15))))
+        (gr_text "U" (at 0 0) (layer F.SilkS))
+        (gr_text_box "V" (start 0 0) (end 5 5) (layer F.SilkS) (effects (justify left)))
         (via (at 1 1) (size 0.6) (layers F.Cu B.Cu) (net 1)))"#,
     )
     .unwrap();
@@ -979,7 +981,10 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
             .iter()
             .all(|n| n.class.as_deref() == Some("Power"))
     );
+    // `effects` without a size: KiCad's legacy 60 mil; no `effects`: the 50 mil default.
     assert_eq!(board.texts[0].text.style.height, mm(1.524));
+    assert_eq!(board.texts[1].text.style.height, mm(1.27));
+    assert_eq!(board.texts[2].text.style.height, mm(1.524));
     assert!(
         design
             .diagnostics
@@ -1153,4 +1158,34 @@ fn footprint_scale_stretches_children_in_the_footprints_own_axes() {
         !diagnostics.iter().any(|d| d.message.contains("scale")),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn footprint_libraries_read_every_footprint_in_order() {
+    use kicad_tools::read_footprints;
+    let a = r#"(footprint "Lib:A" (pad "1" smd rect (at 1 2) (size 1 1) (layers "F.Cu")))"#;
+    let b = r#"(footprint "Lib:B" (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu"))
+      (pad "2" smd rect (at 3 0) (size 2 2) (layers "F.Cu")))"#;
+    let file = "lib.kicad_mod";
+    let library = format!("(kicad_footprint_lib (version 20261031) {a} {b})");
+    let design = read_footprints(file, &library).unwrap();
+    assert_eq!(design.source.version.as_deref(), Some("20261031"));
+    let names: Vec<_> = design
+        .footprints
+        .iter()
+        .map(|f| f.components[0].footprint.as_str())
+        .collect();
+    assert_eq!(names, ["A", "B"]);
+    assert_eq!(design.footprints[1].pads.len(), 2);
+    // Each entry reads as the same footprint on its own.
+    assert_eq!(
+        design.footprints[0],
+        read_footprint(file, a).unwrap().footprints[0]
+    );
+    // `read_any` reads the whole library; `read_footprint` still wants exactly one.
+    assert_eq!(read_any(file, &library).unwrap().footprints.len(), 2);
+    assert!(read_footprint(file, &library).is_err());
+    // A plain footprint file is a library of one; an empty library is an error.
+    assert_eq!(read_footprints(file, a).unwrap().footprints.len(), 1);
+    assert!(read_footprints(file, "(kicad_footprint_lib (version 1))").is_err());
 }
