@@ -682,6 +682,9 @@ impl<'d> BoardReader<'d> {
         };
         let shape = place.shape(&local);
         let mut stroke = common::stroke(n);
+        if place.is_scaled() && stroke.width > 0 {
+            stroke.width = common::scale_length(stroke.width, place.linear());
+        }
         let filled = shape_filled(n, &local, layer == Layer::BoardOutline, stroke.width);
         // Only filled shapes may have no stroke; KiCad gives the others its default width.
         if stroke.width <= 0 && !filled {
@@ -754,6 +757,7 @@ impl<'d> BoardReader<'d> {
                 .replace("%R", "${REFERENCE}");
         }
         text.position = place.apply(text.position);
+        scale_text(&mut text, place);
         if let Some(c) = component {
             text.text = substitute(&text.text, &self.board.components[c]);
             // Footprint text keeps upright unless `unlocked`: KiCad draws it at its angle
@@ -787,6 +791,7 @@ impl<'d> BoardReader<'d> {
         };
         let raw = n.arg_str(0).unwrap_or("");
         let mut text = common::text(n, raw);
+        scale_text(&mut text, place);
         text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
             (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
@@ -862,15 +867,6 @@ impl<'d> BoardReader<'d> {
 
     fn read_footprint(&mut self, n: &Node) {
         let place = footprint_placement(n);
-        if let Some(scale) = n.child("transform").and_then(|t| t.child("scale"))
-            && [0, 1].iter().any(|&i| {
-                scale
-                    .arg_f64(i)
-                    .is_some_and(|v| v.is_finite() && v > 0.0 && (v - 1.0).abs() > 1e-9)
-            })
-        {
-            self.note(UNSUPPORTED, "footprint scale other than 1 (drawn unscaled)");
-        }
         let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
@@ -1002,14 +998,24 @@ impl<'d> BoardReader<'d> {
         };
         let (local, rotation) = common::at(n);
         let rotation = normalize_degrees(rotation);
+        // A footprint scale acts on the pad's sizes in the pad's own frame.
+        let (lsx, lsy) = place.local_scale(rotation - place.rotation);
+        let mean = place.linear();
+        let scale_point = |p: Point| {
+            Point::new(
+                common::scale_length(p.x, lsx),
+                common::scale_length(p.y, lsy),
+            )
+        };
         // KiCad's `at` is the hole; `(drill … (offset x y))` moves the copper away from it, in
         // the pad's rotated frame, also on pads without a hole. The model's position is the
         // copper centre and the drill offset leads back to the hole.
-        let shape_offset = n
-            .child("drill")
-            .and_then(|d| d.child("offset"))
-            .map(|o| common::xy_at(o, 0))
-            .unwrap_or_default();
+        let shape_offset = scale_point(
+            n.child("drill")
+                .and_then(|d| d.child("offset"))
+                .map(|o| common::xy_at(o, 0))
+                .unwrap_or_default(),
+        );
         let position = place.apply(local) + shape_offset.rotated(Point::ZERO, rotation);
         let size = n
             .child("size")
@@ -1020,7 +1026,9 @@ impl<'d> BoardReader<'d> {
                 )
             })
             .unwrap_or_default();
+        let lib_size = size;
         let shape = self.pad_shape(n, n.arg_str(2).unwrap_or("circle"), size);
+        let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
 
         let mut copper_layers = Vec::new();
         let mut mask = [false; 2];
@@ -1054,6 +1062,7 @@ impl<'d> BoardReader<'d> {
             if d.has_atom("oval") {
                 let w = common::board_mm(d.arg_f64(1).unwrap_or(0.0));
                 let h = common::board_mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
+                let (w, h) = (common::scale_length(w, lsx), common::scale_length(h, lsy));
                 Drill {
                     diameter: w.min(h),
                     slot_length: (w != h).then_some(w.max(h)),
@@ -1063,7 +1072,10 @@ impl<'d> BoardReader<'d> {
                 }
             } else {
                 Drill {
-                    diameter: common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
+                    diameter: common::scale_length(
+                        common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
+                        mean,
+                    ),
                     slot_length: None,
                     slot_rotation: 0.0,
                     offset,
@@ -1086,7 +1098,7 @@ impl<'d> BoardReader<'d> {
                 if targets.is_empty() {
                     continue;
                 }
-                let size = l.child("size").map_or(size, |s| {
+                let size = l.child("size").map_or(lib_size, |s| {
                     Size::new(
                         common::board_mm(s.arg_f64(0).unwrap_or(0.0)),
                         common::board_mm(s.arg_f64(1).unwrap_or(0.0)),
@@ -1094,8 +1106,10 @@ impl<'d> BoardReader<'d> {
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
                 let shape = self.pad_shape(l, shape_name, size);
+                let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
                 // Layer offsets are measured from the hole like the primary one.
-                let offset = common::point(l, "offset").unwrap_or_default() - shape_offset;
+                let offset =
+                    scale_point(common::point(l, "offset").unwrap_or_default()) - shape_offset;
                 let copper = PadCopper {
                     shape,
                     size,
@@ -1326,6 +1340,76 @@ fn zone_keepout(n: &Node) -> Option<KeepOut> {
     })
 }
 
+/// Scales the size of footprint text with its footprint: width by the footprint's X scale,
+/// height by its Y scale, thickness by their mean (KiCad's footprint transform).
+fn scale_text(text: &mut ecad_model::geometry::Text, place: Placement) {
+    if place.is_scaled() {
+        let [sx, sy] = place.scale;
+        text.style.width = common::scale_length(text.style.width, sx);
+        text.style.height = common::scale_length(text.style.height, sy);
+        text.style.thickness = common::scale_length(text.style.thickness, place.linear());
+    }
+}
+
+/// Scales a pad shape of `size` in the pad's own frame by `(sx, sy)` (a round pad by the
+/// mean, so that it stays round), as KiCad rescales pads with their footprint.
+fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (PadShape, Size) {
+    if (sx, sy) == (1.0, 1.0) {
+        return (shape, size);
+    }
+    let (sx, sy) = if shape == PadShape::Circle {
+        (mean, mean)
+    } else {
+        (sx, sy)
+    };
+    let new = Size::new(
+        common::scale_length(size.width, sx),
+        common::scale_length(size.height, sy),
+    );
+    // Radii and chamfers are a ratio of the smaller side.
+    let min_factor = |v: Coord| {
+        let old = size.width.min(size.height);
+        if old > 0 {
+            common::scale_length(v, new.width.min(new.height) as f64 / old as f64)
+        } else {
+            v
+        }
+    };
+    let shape = match shape {
+        PadShape::RoundRect { corner_radius } => PadShape::RoundRect {
+            corner_radius: min_factor(corner_radius),
+        },
+        PadShape::Chamfered { chamfer, corners } => PadShape::Chamfered {
+            chamfer: min_factor(chamfer),
+            corners,
+        },
+        PadShape::Trapezoid { delta } => PadShape::Trapezoid {
+            delta: Size::new(
+                common::scale_length(delta.width, sx),
+                common::scale_length(delta.height, sy),
+            ),
+        },
+        PadShape::Custom { polygons } => {
+            let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+            PadShape::Custom {
+                polygons: polygons
+                    .into_iter()
+                    .map(|p| Polygon {
+                        outline: p.outline.scaled(sx, sy, tolerance),
+                        holes: p
+                            .holes
+                            .iter()
+                            .map(|h| h.scaled(sx, sy, tolerance))
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        }
+        other => other,
+    };
+    (shape, new)
+}
+
 /// Whether a track, arc or pad on `layer` connects to a via land of diameter `land` at
 /// `center`: a track end on the land, or pad copper covering the centre.
 fn via_connects(board: &Board, center: Point, land: Coord, layer: Layer) -> bool {
@@ -1385,10 +1469,21 @@ fn footprint_placement(node: &Node) -> Placement {
             .number("rotate")
             .filter(|a| a.is_finite())
             .unwrap_or(0.0);
-        return Placement { origin, rotation };
+        let mut place = Placement::new(origin, rotation);
+        // KiCad turns a zero, negative or non-finite scale into 1.
+        if let Some(scale) = transform.child("scale") {
+            let factor = |i| {
+                scale
+                    .arg_f64(i)
+                    .filter(|v: &f64| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+            };
+            place.scale = [factor(0), factor(1)];
+        }
+        return place;
     }
     let (origin, rotation) = common::at(node);
-    Placement { origin, rotation }
+    Placement::new(origin, rotation)
 }
 
 /// Reads the `(layers …)` table: the layer map, with the names the file uses for its copper
