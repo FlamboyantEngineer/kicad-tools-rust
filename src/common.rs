@@ -345,7 +345,7 @@ impl Placement {
 
     /// Whether the placement scales.
     pub fn is_scaled(&self) -> bool {
-        self.scale != [1.0, 1.0]
+        self.scale.iter().any(|s| (s - 1.0).abs() > 1e-12)
     }
 
     /// Moves a footprint-local point onto the board.
