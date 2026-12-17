@@ -276,11 +276,11 @@ impl<'a> Node<'a> {
     }
 
     /// Whether a flag is set, in any of KiCad's spellings: a bare atom `hide`, `(hide)`,
-    /// `(hide yes)`. `(hide no)` is false.
+    /// `(hide yes)`, `(hide true)`. `(hide no)` and `(hide false)` are false.
     pub fn flag(&self, name: &str) -> bool {
         self.items().iter().skip(1).any(|n| match n {
             Node::Atom(a) => *a == name,
-            Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no"),
+            Node::List(_) if n.is(name) => n.arg_str(0).is_none_or(|v| v != "no" && v != "false"),
             _ => false,
         })
     }
@@ -310,9 +310,11 @@ mod tests {
 
     #[test]
     fn flag_spellings() {
-        let n = parse("(t (hide yes) (dnp no))").unwrap();
+        let n = parse("(t (hide yes) (dnp no) (locked false) (bold true))").unwrap();
         assert!(n.flag("hide"));
         assert!(!n.flag("dnp"));
+        assert!(!n.flag("locked"));
+        assert!(n.flag("bold"));
     }
 
     #[test]

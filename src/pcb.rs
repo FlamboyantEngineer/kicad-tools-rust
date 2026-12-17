@@ -105,6 +105,9 @@ impl PadMargins {
     }
 }
 
+/// The board text size KiCad assumes when a file leaves it out: 60 mil.
+const LEGACY_TEXT_SIZE: Coord = 1_524_000;
+
 /// Diagnostic code for item kinds the reader skips.
 const SKIPPED: &str = "kicad.pcb.skipped";
 /// Diagnostic code for items dropped because their layer is unknown.
@@ -235,7 +238,12 @@ impl<'d> BoardReader<'d> {
             self.board.stackup.push(StackEntry {
                 layer,
                 material,
-                thickness: common::length(l, "thickness").unwrap_or(0),
+                // A dielectric with `addsublayer` lists one thickness per sublayer.
+                thickness: l
+                    .children("thickness")
+                    .filter_map(|t| t.arg_f64(0))
+                    .map(common::board_mm)
+                    .sum(),
                 name,
                 color,
             });
@@ -280,7 +288,17 @@ impl<'d> BoardReader<'d> {
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
                 | "generator" | "generator_version" | "page" | "property" | "embedded_fonts"
-                | "embedded_files" | "net_class" | "generated" => {}
+                | "embedded_files" | "generated" => {}
+                // KiCad 5 net classes; later versions keep them in the project file.
+                "net_class" => {
+                    if let Some(class) = n.arg_str(0) {
+                        for member in n.children("add_net").filter_map(|a| a.arg_str(0)) {
+                            if let Some(id) = self.intern_net(member) {
+                                self.board.nets[id].class = Some(class.to_owned());
+                            }
+                        }
+                    }
+                }
                 other => self.note(SKIPPED, other),
             }
         }
@@ -411,7 +429,6 @@ impl<'d> BoardReader<'d> {
             .unwrap_or_default();
         let mut span = LayerSpan::THROUGH;
         if names.len() == 2
-            && !n.has_atom("through")
             && let (Some(a), Some(b)) = (self.layers.layer(names[0]), self.layers.layer(names[1]))
         {
             span = LayerSpan { from: a, to: b };
@@ -431,10 +448,17 @@ impl<'d> BoardReader<'d> {
             back.unwrap_or(self.default_tented[1]),
         ];
         let net = self.net(n);
+        let drill = common::length(n, "drill").unwrap_or_else(|| {
+            self.note(
+                UNSUPPORTED,
+                "via without a drill (net class default unknown, 0 used)",
+            );
+            0
+        });
         self.board.vias.push(Via {
             position,
             diameter: common::length(n, "size").unwrap_or(0),
-            drill: common::length(n, "drill").unwrap_or(0),
+            drill,
             span,
             net,
             tented,
@@ -604,6 +628,15 @@ impl<'d> BoardReader<'d> {
         let knockout = layer_node.has_atom("knockout");
         let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
         let mut text = common::text(n, raw);
+        // Before KiCad 5 a size of 60 mil was left out of the file.
+        if n.child("effects")
+            .and_then(|e| e.child("font"))
+            .and_then(|f| f.child("size"))
+            .is_none()
+        {
+            text.style.height = LEGACY_TEXT_SIZE;
+            text.style.width = LEGACY_TEXT_SIZE;
+        }
         if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
             // KiCad 5 spellings of the text variables.
             text.text = text

@@ -903,3 +903,36 @@ fn text_boxes_anchor_their_text_inside_the_box() {
     // Only the first box has a border.
     assert_eq!(board.graphics.len(), 1);
 }
+
+#[test]
+fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
+    let design = read_board(
+        "legacy.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (setup (stackup
+          (layer "F.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 1" (type "core") (thickness 0.1) (material "FR4")
+            addsublayer (thickness 0.2) (material "FR4"))
+          (layer "B.Cu" (type "copper") (thickness 0.035))))
+        (net 0 "") (net 1 "GND") (net 2 "VCC")
+        (net_class Power "power nets" (clearance 0.3) (add_net GND) (add_net VCC))
+        (gr_text "T" (at 0 0) (layer F.SilkS) (effects (font (thickness 0.15))))
+        (via (at 1 1) (size 0.6) (layers F.Cu B.Cu) (net 1)))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert_eq!(board.stackup[1].thickness, mm(0.3));
+    assert!(
+        board
+            .nets
+            .iter()
+            .all(|n| n.class.as_deref() == Some("Power"))
+    );
+    assert_eq!(board.texts[0].text.style.height, mm(1.524));
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("via without a drill"))
+    );
+}
