@@ -7,7 +7,7 @@ use ecad_model::board::{
     PadKind, PadShape, TextRole, Track, Via, Zone,
 };
 use ecad_model::geometry::{
-    Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, mm,
+    Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, mm, normalize_degrees,
 };
 use ecad_model::layer::{
     DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
@@ -568,10 +568,28 @@ impl<'d> BoardReader<'d> {
         let knockout = layer_node.has_atom("knockout");
         let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
         let mut text = common::text(n, raw);
+        if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
+            // KiCad 5 spellings of the text variables.
+            text.text = text
+                .text
+                .replace("%V", "${VALUE}")
+                .replace("%R", "${REFERENCE}");
+        }
         text.position = place.apply(text.position);
         if let Some(c) = component {
             text.text = substitute(&text.text, &self.board.components[c]);
+            // Footprint text keeps upright unless `unlocked`: KiCad draws it at its angle
+            // folded into (-90°, 90°], with the justification as stored.
+            let unlocked =
+                n.flag("unlocked") || n.child("at").is_some_and(|a| a.has_atom("unlocked"));
+            if !unlocked {
+                text.rotation = upright(text.rotation);
+            }
+        } else {
+            // KiCad shows every board-level text; `hide` is not supported there.
+            text.visible = true;
         }
+        text.rotation = normalize_degrees(text.rotation);
         self.board.texts.push(BoardText {
             layer,
             text,
@@ -1079,6 +1097,15 @@ fn inner_number(name: &str) -> u8 {
         .and_then(|n| n.parse::<u8>().ok())
         .filter(|&n| n <= 30)
         .unwrap_or(0)
+}
+
+/// An angle folded into (-90°, 90°], as KiCad draws keep-upright footprint text.
+fn upright(degrees: f64) -> f64 {
+    let mut a = normalize_degrees(degrees);
+    if a > 90.0 && a <= 270.0 {
+        a -= 180.0;
+    }
+    a
 }
 
 /// The `(version …)` of a file, or `u64::MAX` (newest) when it has none.

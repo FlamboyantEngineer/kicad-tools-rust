@@ -748,3 +748,34 @@ fn board_edges_chain_within_ten_microns_and_open_edges_fall_back_to_their_boundi
     assert_eq!(warning.len(), 1);
     assert!(warning[0].message.contains("1 open chain"));
 }
+
+#[test]
+fn footprint_text_keeps_upright_unless_unlocked_and_board_text_keeps_its_angle() {
+    use ecad_model::geometry::{HAlign, VAlign};
+    let board = read_board(
+        "texts.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_text "G" (at 0 0 270) (layer "F.SilkS") (hide yes) (effects (font (size 1 1))))
+        (gr_text "B" (at 0 0 180) (layer "B.SilkS") (effects (font (size 1 1)) (justify left bottom)))
+        (footprint "F" (layer "F.Cu") (at 0 0)
+          (fp_text user "U" (at 0 0 180) (layer "F.SilkS") (effects (font (size 1 1)) (justify left bottom)))
+          (fp_text user "L" (at 0 0 180) (unlocked yes) (layer "F.SilkS") (effects (font (size 1 1))))
+          (fp_text user "O" (at 0 0 225 unlocked) (layer "F.SilkS") (effects (font (size 1 1))))
+          (fp_text user "R %R" (at 0 0 -90) (layer "F.SilkS") (effects (font (size 1 1)) (justify mirror)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let t = &board.texts;
+    let angles: Vec<_> = t.iter().map(|t| t.text.rotation).collect();
+    assert_eq!(angles, [270.0, 180.0, 0.0, 180.0, 225.0, 90.0]);
+    // Board text is always shown; the stored mirror flag is kept as is.
+    assert!(t[0].text.visible);
+    assert!(!t[1].text.style.mirrored);
+    assert!(t[5].text.style.mirrored);
+    // Keep-upright changes the drawn angle only, never the justification.
+    assert_eq!(t[2].text.style.h_align, HAlign::Left);
+    assert_eq!(t[2].text.style.v_align, VAlign::Bottom);
+    // The KiCad 5 `%R` is the reference variable.
+    assert_eq!(t[5].text.text, "R ");
+}
