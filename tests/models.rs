@@ -40,7 +40,7 @@ fn board_store_precedes_footprint_records_and_preserves_bottom_geometry() {
             m.source,
             ModelSource::Embedded {
                 name: "case.step".into(),
-                data: b"ISO-10303-21;".to_vec()
+                data: b"ISO-10303-21;".as_slice().into()
             }
         );
     }
@@ -78,7 +78,7 @@ fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
         footprint_model(&good),
         ModelSource::Embedded {
             name: "part.stp".into(),
-            data: b"abc".to_vec()
+            data: b"abc".as_slice().into()
         }
     );
     let mut wrong_size = good.clone();

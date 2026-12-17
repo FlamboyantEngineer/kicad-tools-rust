@@ -56,7 +56,7 @@ pub(crate) fn resolve(root: &Node, board: &mut Board) {
         budget -= bytes.len();
         model.source = ModelSource::Embedded {
             name: name.to_owned(),
-            data: bytes.clone(),
+            data: bytes.as_slice().into(),
         };
     }
 }

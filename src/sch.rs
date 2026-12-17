@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ecad_model::geometry::{Coord, Fill, HAlign, Point, Shape, Size, Stroke, Text, VAlign, mm};
 use ecad_model::schematic::{
-    Field, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
+    Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
     SchGraphic, SchImage, SchSymbol, Sheet, SheetSymbol, Wire,
 };
 use ecad_model::{Design, Diagnostic, Schematic, SourceFormat};
@@ -602,6 +602,7 @@ impl SheetReader<'_, '_> {
                 sym.fields.push(Field {
                     name: k.to_owned(),
                     text: t,
+                    role: FieldRole::from_name(k),
                 });
             }
             sym.properties.insert(k.to_owned(), v);
@@ -701,6 +702,7 @@ impl SheetReader<'_, '_> {
                             sym.fields.push(Field {
                                 name: String::new(),
                                 text: t,
+                                role: FieldRole::Other,
                             });
                         }
                     }
