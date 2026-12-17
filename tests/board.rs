@@ -185,7 +185,7 @@ fn stackup_preserves_side_specific_coatings_and_finish_without_type_labels() {
 }
 
 #[test]
-fn pad_margins_inherit_per_field_and_tenting_keeps_the_opposite_face_open() {
+fn pad_margins_inherit_per_field_and_pad_tenting_leaves_mask_openings_alone() {
     let board = read_board(
         "pad-settings.kicad_pcb",
         r#"(kicad_pcb
@@ -210,6 +210,729 @@ fn pad_margins_inherit_per_field_and_tenting_keeps_the_opposite_face_open() {
     assert_eq!(pads[1].mask_margin, Some(0));
     assert_eq!(pads[1].paste_margin, Some(mm(-0.1)));
     assert_eq!(pads[2].mask_margin, Some(mm(0.12)));
-    assert_eq!(pads[2].mask, [true, false]);
-    assert_eq!(pads[3].mask, [false, true]);
+    // KiCad uses a pad's `tenting` for nothing: the opening comes from `(layers …)` (KP1).
+    assert_eq!(pads[2].mask, [true, true]);
+    assert_eq!(pads[3].mask, [true, true]);
+}
+
+#[test]
+fn pad_mask_openings_come_from_the_layer_set_only() {
+    let board = read_board(
+        "pad-tenting.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "chip" (layer "F.Cu")
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")
+            (tenting (front none) (back none)))
+          (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")
+            (tenting (front yes) (back yes)))
+          (pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste")
+            (tenting (front no) (back no)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let masks: Vec<_> = board.pads.iter().map(|p| p.mask).collect();
+    assert_eq!(masks, [[true, false], [true, false], [false, false]]);
+}
+
+#[test]
+fn via_tenting_none_uses_the_board_default() {
+    let source = r#"(kicad_pcb (setup (tenting (front no) (back no)))
+      (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front none) (back none)))
+      (via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front yes) (back none))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let sides: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    assert_eq!(sides, [[false, false], [true, false]]);
+    // A side the board setting leaves out is not tented.
+    let source = r"(kicad_pcb (setup (tenting (front yes))) (via (at 1 1)))";
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    assert_eq!(board.vias[0].tented, [true, false]);
+}
+
+#[test]
+fn legacy_vias_on_mask_leave_vias_untented() {
+    let tented = |plot: &str| {
+        let source =
+            format!("(kicad_pcb (version 20171130) (setup (pcbplotparams {plot})) (via (at 1 1)))");
+        read_board("test.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap()
+            .vias[0]
+            .tented
+    };
+    assert_eq!(tented("(viasonmask true)"), [false, false]);
+    assert_eq!(tented("(viasonmask false)"), [true, true]);
+    assert_eq!(tented("(layerselection 0x010fc_ffffffff)"), [true, true]);
+}
+
+#[test]
+fn copper_items_with_solder_mask_keep_their_copper_and_open_the_mask() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "mask-items.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (setup (pad_to_mask_clearance 0.05))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layers "F.Cu" "F.Mask") (net 1 "A"))
+        (arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layers "B.Cu" "B.Mask")
+          (solder_mask_margin 0.1))
+        (gr_rect (start 0 0) (end 1 1) (stroke (width 0.1) (type solid)) (fill no)
+          (layers "F.Cu" "F.Mask"))
+        (footprint "X" (layer "B.Cu")
+          (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (fill no)
+            (layers "B.Cu" "B.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.tracks.len(), 2);
+    assert_eq!(board.tracks[0].layer, Layer::TOP_COPPER);
+    assert_eq!(board.tracks[1].layer, Layer::BOTTOM_COPPER);
+    let on = |layer| board.graphics.iter().filter(move |g| g.layer == layer);
+    assert_eq!(on(Layer::TOP_COPPER).count(), 1);
+    assert_eq!(on(Layer::BOTTOM_COPPER).count(), 1);
+    let top_mask: Vec<_> = on(Layer::SolderMask(Side::Top))
+        .map(|g| g.stroke.width)
+        .collect();
+    // Track 0.2 + 2 × 0.05 board margin; rectangle 0.1 + 2 × 0.05.
+    assert_eq!(top_mask, [mm(0.3), mm(0.2)]);
+    let bottom_mask: Vec<_> = on(Layer::SolderMask(Side::Bottom))
+        .map(|g| g.stroke.width)
+        .collect();
+    assert_eq!(bottom_mask, [mm(0.4), mm(0.2)]);
+}
+
+#[test]
+fn pad_shape_offset_moves_the_copper_and_leaves_the_hole_at_the_pad_origin() {
+    use ecad_model::board::Pad;
+    let board = read_board(
+        "offset.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "Q" (layer "F.Cu") (at 10 10 90)
+          (pad "1" thru_hole rect (at 1 0 90) (size 1.1 1.8) (drill 0.75 (offset 0 0.4))
+            (layers "*.Cu" "*.Mask"))
+          (pad "2" smd rect (at 3 0 90) (size 1 1) (drill (offset 0.5 0)) (layers "F.Cu"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let hole = |p: &Pad| p.position + p.drill.unwrap().offset.rotated(Point::ZERO, p.rotation);
+    let pad = &board.pads[0];
+    // The placed `at`: footprint (10, -10) Y-up, local (1, 0) turned 90° → (10, -9).
+    let at = Point::from_mm(10.0, -9.0);
+    assert_eq!(hole(pad), at);
+    // The file offset (0, 0.4) is (0, -0.4) Y-up; turned by the pad's 90° it is (0.4, 0).
+    assert_eq!(pad.position, Point::from_mm(10.4, -9.0));
+    assert_eq!(pad.drill.unwrap().offset, Point::from_mm(0.0, 0.4));
+    let smd = &board.pads[1];
+    assert!(smd.drill.is_none());
+    // Local (3, 0) turned 90° → (10, -7); offset (0.5, 0) turned 90° → (0, 0.5).
+    assert_eq!(smd.position, Point::from_mm(10.0, -6.5));
+}
+
+#[test]
+fn trapezoid_pads_keep_kicads_long_side() {
+    use ecad_model::layer::Layer;
+    // Pads `a2` and `b2` of KiCad's qa/data/pcbnew/padstacks_normal.kicad_pcb.
+    let board = read_board(
+        "trapezoid.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "T" (layer "F.Cu") (at 0 0)
+          (pad "a2" smd trapezoid (at 0 2) (size 1.3 1.1) (rect_delta 0.2 0) (layers "F.Cu"))
+          (pad "b2" smd trapezoid (at 2 2) (size 1.2 1.2) (rect_delta 0 0.5) (layers "F.Cu"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    // Length of the polygon side at the extreme of one axis, in the pad frame (Y up).
+    let side = |pad: usize, along_x: bool, at_min: bool| {
+        let copper = board.pads[pad].copper_on(Layer::TOP_COPPER).unwrap();
+        let pts = copper.polygons()[0].outline.flatten(1000.0);
+        let key = |p: &Point| if along_x { p.x } else { p.y };
+        let other = |p: &Point| if along_x { p.y } else { p.x };
+        let edge = if at_min {
+            pts.iter().map(key).min().unwrap()
+        } else {
+            pts.iter().map(key).max().unwrap()
+        };
+        let on: Vec<_> = pts.iter().filter(|p| key(p) == edge).map(other).collect();
+        on.iter().max().unwrap() - on.iter().min().unwrap()
+    };
+    // KiCad: a2 is 1.3 mm tall on its left (−X) side and 0.9 mm on its right.
+    assert_eq!(side(0, true, true), mm(1.3));
+    assert_eq!(side(0, true, false), mm(0.9));
+    // b2 is 1.7 mm wide at the bottom of the screen (−Y up) and 0.7 mm at the top.
+    assert_eq!(side(1, false, true), mm(1.7));
+    assert_eq!(side(1, false, false), mm(0.7));
+}
+
+#[test]
+fn inner_padstack_entry_applies_to_every_inner_layer() {
+    use ecad_model::board::PadShape;
+    use ecad_model::layer::Layer;
+    let design = read_board(
+        "padstack.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (footprint "P" (layer "F.Cu")
+          (pad "1" thru_hole rect (at 0 0) (size 3.048 1.524) (drill 0.8) (layers "*.Cu")
+            (padstack (mode front_inner_back)
+              (layer "Inner" (shape oval) (size 1.27 1.27))
+              (layer "B.Cu" (shape rect) (size 2 2)))))
+        (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")
+          (padstack (mode front_inner_back) (layer "Inner" (size 0.5)))))"#,
+    )
+    .unwrap();
+    let board = design.board.unwrap();
+    let pad = &board.pads[0];
+    for inner in [Layer::Copper(1), Layer::Copper(2)] {
+        let c = pad.copper_on(inner).unwrap();
+        assert_eq!(c.shape, PadShape::Oval);
+        assert_eq!(c.size.width, mm(1.27));
+    }
+    assert_eq!(
+        pad.copper_on(Layer::TOP_COPPER).unwrap().shape,
+        PadShape::Rect
+    );
+    assert_eq!(
+        pad.copper_on(Layer::TOP_COPPER).unwrap().size.width,
+        mm(3.048)
+    );
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("via padstack"))
+    );
+}
+
+fn polygon_area(poly: &ecad_model::geometry::Polygon) -> f64 {
+    use ecad_model::geometry::signed_area;
+    signed_area(&poly.outline.flatten(1000.0)).abs()
+        - poly
+            .holes
+            .iter()
+            .map(|h| signed_area(&h.flatten(1000.0)).abs())
+            .sum::<f64>()
+}
+
+#[test]
+fn custom_pad_primitives_keep_arcs_rings_and_stroked_outlines() {
+    use ecad_model::board::PadShape;
+    let board = read_board(
+        "custom.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "C" (layer "F.Cu")
+          (pad "1" smd custom (at 0 0) (size 0.1 0.1) (layers "F.Cu")
+            (options (clearance outline) (anchor circle))
+            (primitives (gr_arc (start 1 0) (mid 0 -1) (end -1 0) (width 0.4))))
+          (pad "2" smd custom (at 5 0) (size 0.1 0.1) (layers "F.Cu")
+            (options (clearance outline) (anchor circle))
+            (primitives
+              (gr_circle (center 0 0) (end 1 0) (width 0.2) (fill no))
+              (gr_bbox (start -1 -1) (end 1 1))
+              (gr_poly (pts (xy 2 0) (xy 3 0) (xy 3 1)) (width 0.2))))))"#,
+    )
+    .unwrap();
+    assert!(design_has_no_skips(&board));
+    let board = board.board.unwrap();
+    let PadShape::Custom { polygons } = &board.pads[0].shape else {
+        panic!("custom pad")
+    };
+    // Anchor plus one band: half circle of radius 1 (length π) × 0.4 plus two half caps.
+    assert_eq!(polygons.len(), 2);
+    let band = polygon_area(&polygons[1]);
+    let expected = std::f64::consts::PI * 1e6 * 0.4e6 + std::f64::consts::PI * 0.2e6 * 0.2e6;
+    assert!(
+        (band - expected).abs() / expected < 0.01,
+        "{band} vs {expected}"
+    );
+    let PadShape::Custom { polygons } = &board.pads[1].shape else {
+        panic!("custom pad")
+    };
+    // The unfilled circle is a ring: its centre is not copper.
+    let ring = &polygons[1];
+    assert_eq!(ring.holes.len(), 1);
+    let ring_area = polygon_area(ring);
+    let expected = std::f64::consts::PI * (1.1e6f64.powi(2) - 0.9e6f64.powi(2));
+    assert!((ring_area - expected).abs() / expected < 0.01);
+    // Anchor, ring, three edge strokes of the polygon and its fill; nothing for the number box.
+    assert_eq!(polygons.len(), 6);
+}
+
+fn design_has_no_skips(design: &ecad_model::Design) -> bool {
+    design
+        .diagnostics
+        .iter()
+        .all(|d| !d.message.contains("primitive"))
+}
+
+#[test]
+fn legacy_graphics_get_kicads_fill_and_width_defaults() {
+    let board = read_board(
+        "legacy.kicad_pcb",
+        r"(kicad_pcb (version 20171130)
+        (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer F.SilkS) (width 0.1))
+        (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer Edge.Cuts) (width 0.1))
+        (gr_circle (center 0 0) (end 1 0) (layer F.SilkS) (width 0))
+        (gr_line (start 0 0) (end 1 0) (layer F.SilkS) (width 0))
+        (gr_rect (start 0 0) (end 1 1) (layer F.SilkS) (width 0.1) (fill hatch)))",
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let filled: Vec<_> = board.graphics.iter().map(|g| g.filled).collect();
+    assert_eq!(filled, [true, false, true, false, true]);
+    assert_eq!(board.graphics[2].stroke.width, 0);
+    assert_eq!(board.graphics[3].stroke.width, mm(0.1));
+}
+
+#[test]
+fn non_plated_pads_keep_a_land_larger_than_the_hole() {
+    use ecad_model::board::PadKind;
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "npth.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "MountingHole" (layer "F.Cu")
+          (pad "" np_thru_hole circle (at 0 0) (size 6 6) (drill 3) (layers "*.Cu" "*.Mask"))
+          (pad "" np_thru_hole circle (at 10 0) (size 3 3) (drill 3) (layers "*.Cu" "*.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let land = &board.pads[0];
+    assert_eq!(land.kind, PadKind::NonPlated);
+    assert!(!land.drill.unwrap().plated);
+    assert_eq!(land.size.width, mm(6.0));
+    let copper = land.copper_on(Layer::TOP_COPPER).unwrap();
+    assert_eq!(copper.size.width, mm(6.0));
+    assert!(land.copper_on(Layer::BOTTOM_COPPER).is_some());
+    assert!(board.pads[1].copper_on(Layer::TOP_COPPER).is_none());
+}
+
+#[test]
+fn copperless_apertures_have_no_inherited_margins() {
+    let board = read_board(
+        "apertures.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+      (setup (pad_to_mask_clearance 0.1) (pad_to_paste_clearance -0.05))
+      (footprint "Test:Stencil" (layer "F.Cu") (solder_mask_margin 0.2)
+        (pad "" smd rect (at 0 0) (size 1 1) (layers "F.Paste"))
+        (pad "" smd rect (at 2 0) (size 1 1) (layers "F.Mask"))
+        (pad "1" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    for pad in &board.pads[..2] {
+        assert_eq!((pad.mask_margin, pad.paste_margin), (Some(0), Some(0)));
+    }
+    assert_eq!(board.pads[2].mask_margin, Some(mm(0.2)));
+    assert_eq!(board.pads[2].paste_margin, Some(mm(-0.05)));
+}
+
+#[test]
+fn paste_ratio_inherits_and_folds_into_the_margin() {
+    let board = read_board(
+        "ratio.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+      (setup (pad_to_paste_clearance_ratio -0.1))
+      (footprint "A" (layer "F.Cu")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))
+        (pad "2" smd rect (at 2 0) (size 1 2) (layers "F.Cu" "F.Paste")
+          (solder_paste_margin 0.05) (solder_paste_margin_ratio -0.2))
+        (pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Paste")
+          (solder_paste_margin_ratio -0.5)))
+      (footprint "B" (layer "F.Cu") (solder_paste_ratio -1)
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let pads = &board.pads;
+    assert_eq!(pads[0].paste_margin, Some(mm(-0.1)));
+    assert_eq!(pads[0].paste, [true, false]);
+    // 0.05 + round(1 mm × -0.2).
+    assert_eq!(pads[1].paste_margin, Some(mm(-0.15)));
+    assert_eq!(pads[2].paste, [false, false]);
+    assert_eq!(pads[2].paste_margin, Some(mm(-0.5)));
+    assert_eq!(pads[3].paste, [false, false]);
+}
+
+#[test]
+fn zero_margins_inherit_in_files_older_than_kicad_9() {
+    let source = |version: &str| {
+        format!(
+            r#"(kicad_pcb (version {version}) (setup (pad_to_mask_clearance 0.05))
+          (footprint "A" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0))))"#
+        )
+    };
+    let margin = |version| {
+        read_board("m.kicad_pcb", &source(version))
+            .unwrap()
+            .board
+            .unwrap()
+            .pads[0]
+            .mask_margin
+    };
+    assert_eq!(margin("20171130"), Some(mm(0.05)));
+    assert_eq!(margin("20241229"), Some(0));
+}
+
+#[test]
+fn footprint_zones_follow_the_file_frame_of_their_version() {
+    let zone = r#"(zone (net 0) (net_name "") (layer "F.Cu") (keepout (tracks not_allowed))
+            (polygon (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1))))"#;
+    let source = |version: &str, placement: &str| {
+        format!(
+            r#"(kicad_pcb (version {version})
+          (footprint "Z" (layer "F.Cu") {placement} {zone}))"#
+        )
+    };
+    let start = |text: &str| {
+        let board = read_board("z.kicad_pcb", text).unwrap().board.unwrap();
+        board.zones[0].outline.start
+    };
+    // New files store footprint zones in the footprint frame.
+    assert_eq!(
+        start(&source(
+            "20261031",
+            "(transform (translate 10 20) (rotate 90))"
+        )),
+        Point::from_mm(9.0, -21.0)
+    );
+    // Older files store them in board coordinates already.
+    assert_eq!(
+        start(&source("20241229", "(at 10 20 90)")),
+        Point::from_mm(-1.0, 1.0)
+    );
+}
+
+#[test]
+fn zone_rule_areas_holes_and_legacy_stroked_fills() {
+    let design = read_board(
+        "zones.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (zone (net 0) (net_name "") (layer "F.Cu") (placement (enabled yes) (sheetname "/"))
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10))))
+        (zone (net 1) (net_name "GND") (layer "F.Cu") (min_thickness 0.3)
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+          (polygon (pts (xy 2 2) (xy 3 2) (xy 3 3)))
+          (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9))))
+        (zone (net 1) (net_name "GND") (layer "B.Cu") (min_thickness 0.3)
+          (filled_areas_thickness no)
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+          (filled_polygon (pts (xy 1 1) (xy 9 1) (xy 9 9) (xy 1 9)))))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert!(board.zones[0].keepout);
+    assert!(!board.zones[1].keepout);
+    // The stroked legacy fill reaches min_thickness / 2 beyond its stored points.
+    let bbox = |zone: usize| {
+        let mut b = ecad_model::geometry::BBox::default();
+        for poly in &board.zones[zone].fill {
+            for p in poly.outline.flatten(1000.0) {
+                b.include(p);
+            }
+        }
+        b
+    };
+    assert_eq!(bbox(1).width(), mm(8.3));
+    assert_eq!(bbox(2).width(), mm(8.0));
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("zone outline hole"))
+    );
+}
+
+#[test]
+fn renamed_copper_layers_resolve_through_the_layer_table() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "v5.kicad_pcb",
+        r"(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (1 GND power) (2 PWR power) (31 Bottom signal)
+          (36 B.SilkS user) (37 F.SilkS user hide) (44 Edge.Cuts user))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer Top) (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer GND) (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer Bottom) (net 0))
+        (module X (layer Top) (at 0 0)
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Top F.Paste F.Mask))))",
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.copper_layer_count, 4);
+    let layers: Vec<_> = board.tracks.iter().map(|t| t.layer).collect();
+    assert_eq!(
+        layers,
+        [Layer::TOP_COPPER, Layer::Copper(1), Layer::BOTTOM_COPPER]
+    );
+    assert!(board.pads[0].copper.contains(Layer::TOP_COPPER));
+    // `hide` is a keyword, not a layer name.
+    let silk = board
+        .layers
+        .iter()
+        .find(|l| l.layer == Layer::Silkscreen(Side::Top))
+        .unwrap();
+    assert_eq!(silk.name, "F.SilkS");
+    let gnd = board
+        .layers
+        .iter()
+        .find(|l| l.layer == Layer::Copper(1))
+        .unwrap();
+    assert_eq!(gnd.name, "GND");
+}
+
+#[test]
+fn footprint_files_accept_inner_copper_and_report_unknown_layers() {
+    use ecad_model::layer::Layer;
+    let design = read_footprint(
+        "inner.kicad_mod",
+        r#"(footprint "M" (version 20241229)
+        (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "In5.Cu"))
+        (fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "Rescue"))
+        (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*In.Cu")))"#,
+    )
+    .unwrap();
+    let board = &design.footprints[0];
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].layer, Layer::Copper(5));
+    assert_eq!(board.copper_layer_count, 7);
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("Rescue"))
+    );
+}
+
+#[test]
+fn board_edges_chain_within_ten_microns_and_open_edges_fall_back_to_their_bounding_box() {
+    let source = |gap: f64| {
+        format!(
+            r#"(kicad_pcb (version 20241229)
+        (gr_line (start 0 0) (end 10 0) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 10 0) (end 10 10) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 10 10) (end 0 10) (layer "Edge.Cuts") (width 0.1))
+        (gr_line (start 0 10) (end 0 {gap}) (layer "Edge.Cuts") (width 0.1))
+        (gr_circle (center 5 5) (end 6 5) (layer "Edge.Cuts") (width 0.1)))"#
+        )
+    };
+    let read = |gap| read_board("edge.kicad_pcb", &source(gap)).unwrap();
+    let closed = read(0.008);
+    let board = closed.board.as_ref().unwrap();
+    assert_eq!((board.outlines.len(), board.cutouts.len()), (1, 1));
+    assert!(
+        closed
+            .diagnostics
+            .iter()
+            .all(|d| d.code != "kicad.pcb.open-outline")
+    );
+    let open = read(0.05);
+    let board = open.board.as_ref().unwrap();
+    assert_eq!((board.outlines.len(), board.cutouts.len()), (1, 1));
+    let bbox = board.outlines[0].bbox();
+    assert_eq!(bbox.min, Point::from_mm(0.0, -10.0));
+    assert_eq!(bbox.max, Point::from_mm(10.0, 0.0));
+    let warning: Vec<_> = open
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "kicad.pcb.open-outline")
+        .collect();
+    assert_eq!(warning.len(), 1);
+    assert!(warning[0].message.contains("1 open chain"));
+}
+
+#[test]
+fn footprint_text_keeps_upright_unless_unlocked_and_board_text_keeps_its_angle() {
+    use ecad_model::geometry::{HAlign, VAlign};
+    let board = read_board(
+        "texts.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_text "G" (at 0 0 270) (layer "F.SilkS") (hide yes) (effects (font (size 1 1))))
+        (gr_text "B" (at 0 0 180) (layer "B.SilkS") (effects (font (size 1 1)) (justify left bottom)))
+        (footprint "F" (layer "F.Cu") (at 0 0)
+          (fp_text user "U" (at 0 0 180) (layer "F.SilkS") (effects (font (size 1 1)) (justify left bottom)))
+          (fp_text user "L" (at 0 0 180) (unlocked yes) (layer "F.SilkS") (effects (font (size 1 1))))
+          (fp_text user "O" (at 0 0 225 unlocked) (layer "F.SilkS") (effects (font (size 1 1))))
+          (fp_text user "R %R" (at 0 0 -90) (layer "F.SilkS") (effects (font (size 1 1)) (justify mirror)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let t = &board.texts;
+    let angles: Vec<_> = t.iter().map(|t| t.text.rotation).collect();
+    assert_eq!(angles, [270.0, 180.0, 0.0, 180.0, 225.0, 90.0]);
+    // Board text is always shown; the stored mirror flag is kept as is.
+    assert!(t[0].text.visible);
+    assert!(!t[1].text.style.mirrored);
+    assert!(t[5].text.style.mirrored);
+    // Keep-upright changes the drawn angle only, never the justification.
+    assert_eq!(t[2].text.style.h_align, HAlign::Left);
+    assert_eq!(t[2].text.style.v_align, VAlign::Bottom);
+    // The KiCad 5 `%R` is the reference variable.
+    assert_eq!(t[5].text.text, "R ");
+}
+
+#[test]
+fn net_zero_and_empty_names_are_no_net() {
+    let board = read_board(
+        "nets.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (net 0 "") (net 1 "GND") (net 2 "/A{slash}B")
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 2))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net ""))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "/A{slash}B")))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let names: Vec<_> = board.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["GND", "/A/B"]);
+    let nets: Vec<_> = board.tracks.iter().map(|t| t.net).collect();
+    assert_eq!(nets, [None, Some(1), None, Some(1)]);
+}
+
+#[test]
+fn footprint_metadata_links_flags_and_canonical_properties() {
+    let design = read_board(
+        "meta.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "Logo" (layer "B.Cu") (at 1 2 -90)
+          (uuid "fp-uuid")
+          (path "/sheet-uuid/symbol-uuid")
+          (property "Reference" "G1")
+          (property "Datasheet" "https://example.invalid/ds.pdf")
+          (property "Description" "A logo")
+          (attr board_only exclude_from_pos_files)
+          (pad "1" smd rect (at 0 0 -450) (size 1 1) (layers "B.Cu"))
+          (dimension (type aligned) (layer "B.Fab"))
+          (table (column_count 1) (layer "B.Fab"))
+          (model (type extruded) (layer "B.Fab")))
+        (module "Fid" (layer F.Cu) (at 0 0) (tstamp 5C8E3F8A) (attr virtual))
+        (footprint "R" (layer "F.Cu") (at 0 0) (uuid "own") (property "Datasheet" "~")))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    let logo = &board.components[0];
+    assert!(logo.board_only);
+    assert_eq!(logo.uid.as_deref(), Some("symbol-uuid"));
+    assert!((logo.rotation - 270.0).abs() < 1e-9);
+    assert!((board.pads[0].rotation - 270.0).abs() < 1e-9);
+    assert_eq!(
+        logo.properties["datasheet"],
+        "https://example.invalid/ds.pdf"
+    );
+    assert_eq!(logo.properties["description"], "A logo");
+    assert!(logo.models.is_empty(), "{:?}", logo.models);
+    let fid = &board.components[1];
+    assert!(fid.exclude_from_bom && !fid.board_only);
+    assert_eq!(fid.uid.as_deref(), Some("5C8E3F8A"));
+    let r = &board.components[2];
+    assert_eq!(r.uid.as_deref(), Some("own"));
+    assert!(!r.properties.contains_key("datasheet"));
+    let skipped: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "kicad.pcb.skipped")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert!(skipped.iter().any(|m| m.contains("extruded")));
+}
+
+#[test]
+fn diagnostic_codes_follow_the_format_document_kebab_name_grammar() {
+    let design = read_board(
+        "diag.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_line (start 0 0) (end 1 0) (layer "Nope") (width 0.1))
+        (gr_line (start 0 0) (end 1 0) (layer "Edge.Cuts") (width 0.1))
+        (dimension (type aligned) (layer "F.Fab"))
+        (footprint "X" (layer "F.Cu") (pad "1" smd hexagon (at 0 0) (size 1 1) (layers "F.Cu"))))"#,
+    )
+    .unwrap();
+    assert!(design.diagnostics.len() >= 4);
+    for d in &design.diagnostics {
+        let parts: Vec<_> = d.code.split('.').collect();
+        assert_eq!(parts.len(), 3, "{}", d.code);
+        assert_eq!(&parts[..2], ["kicad", "pcb"]);
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_lowercase() || c == '-'),
+            "{}",
+            d.code
+        );
+    }
+}
+
+#[test]
+fn text_boxes_anchor_their_text_inside_the_box() {
+    use ecad_model::geometry::{HAlign, VAlign};
+    let board = read_board(
+        "tbox.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (gr_text_box "T" (start 0 0) (end 10 4) (margins 1 1 1 1) (layer "F.SilkS")
+          (effects (font (size 1 1)) (justify right bottom)) (border yes)
+          (stroke (width 0.1) (type solid)))
+        (gr_text_box "C" (start 0 0) (end 10 4) (margins 1 1 1 1) (layer "F.SilkS")
+          (effects (font (size 1 1))))
+        (gr_text_box "R" (pts (xy 0 0) (xy 0 -10) (xy 4 -10) (xy 4 0)) (angle 90)
+          (margins 0.5 0.5 0.5 0.5) (layer "F.SilkS") (effects (font (size 1 1)) (justify left top))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let t = &board.texts;
+    assert_eq!(t[0].text.position, Point::from_mm(9.0, -3.0));
+    assert_eq!(
+        (t[0].text.style.h_align, t[0].text.style.v_align),
+        (HAlign::Right, VAlign::Bottom)
+    );
+    assert_eq!(t[1].text.position, Point::from_mm(5.0, -2.0));
+    // Turned 90°, the text reads upwards and its top faces -X: its top-left corner is the
+    // box's lower-left one (Y up), inset by the margins along the text's own axes.
+    assert!((t[2].text.rotation - 90.0).abs() < 1e-9);
+    assert_eq!(t[2].text.position, Point::from_mm(0.5, 0.5));
+    // Only the first box has a border.
+    assert_eq!(board.graphics.len(), 1);
+}
+
+#[test]
+fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
+    let design = read_board(
+        "legacy.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (setup (stackup
+          (layer "F.Cu" (type "copper") (thickness 0.035))
+          (layer "dielectric 1" (type "core") (thickness 0.1) (material "FR4")
+            addsublayer (thickness 0.2) (material "FR4"))
+          (layer "B.Cu" (type "copper") (thickness 0.035))))
+        (net 0 "") (net 1 "GND") (net 2 "VCC")
+        (net_class Power "power nets" (clearance 0.3) (add_net GND) (add_net VCC))
+        (gr_text "T" (at 0 0) (layer F.SilkS) (effects (font (thickness 0.15))))
+        (via (at 1 1) (size 0.6) (layers F.Cu B.Cu) (net 1)))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert_eq!(board.stackup[1].thickness, mm(0.3));
+    assert!(
+        board
+            .nets
+            .iter()
+            .all(|n| n.class.as_deref() == Some("Power"))
+    );
+    assert_eq!(board.texts[0].text.style.height, mm(1.524));
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("via without a drill"))
+    );
 }
