@@ -526,14 +526,30 @@ fn legacy_library_arcs_dashed_kicad_6_lines_and_open_filled_shapes() {
 fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() {
     // KS7, KS11.
     use ecad_model::Point;
-    use ecad_model::geometry::{Fill, HAlign, Shape, VAlign};
+    use ecad_model::geometry::{Fill, HAlign, VAlign, mm};
+    use ecad_model::schematic::BoxMargins;
     let body = r#"(text_box "Supply" (at 175.26 193.04 0) (size -39.37 16.51) (margins 0.9525 0.9525 0.9525 0.9525)
         (stroke (width 0) (type solid)) (fill (type none)) (effects (font (size 1.27 1.27)) (justify left top)))
       (text_box "RB" (at 10 10 0) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify right bottom)))
       (text_box "Up" (at 10 10 90) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify left top)))
       (text_box "" (at 50 50 0) (size 10 10) (stroke (width -0.0001)) (fill (type color) (color 255 0 0 1)))"#;
     let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
-    let t = &sheet.texts[0];
+    // R7: each box is one `SchTextBox`, with its size and margins; nothing else is emitted.
+    assert!(sheet.texts.is_empty(), "{:?}", sheet.texts);
+    assert!(sheet.graphics.is_empty(), "{:?}", sheet.graphics);
+    let boxes = &sheet.text_boxes;
+    assert_eq!(boxes.len(), 4);
+    // A negative size spans to the left of `at`.
+    assert_eq!(
+        (boxes[0].min, boxes[0].max),
+        (
+            Point::from_mm(135.89, -(193.04 + 16.51)),
+            Point::from_mm(175.26, -193.04)
+        )
+    );
+    assert_eq!(boxes[0].margins, BoxMargins::uniform(mm(0.9525)));
+    assert_eq!(boxes[0].wrap_width(), mm(39.37 - 2.0 * 0.9525));
+    let t = &boxes[0].text;
     assert_eq!(
         t.position,
         Point::from_mm(135.89 + 0.9525, -(193.04 + 0.9525))
@@ -542,19 +558,71 @@ fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() 
         (t.style.h_align, t.style.v_align),
         (HAlign::Left, VAlign::Top)
     );
-    assert_eq!(sheet.texts[1].position, Point::from_mm(29.0, -19.0));
+    assert_eq!(boxes[1].text.position, Point::from_mm(29.0, -19.0));
     // Vertical text: left-justified text starts at the bottom, top-justified at the left.
-    assert_eq!(sheet.texts[2].position, Point::from_mm(11.0, -19.0));
+    assert_eq!(boxes[2].text.position, Point::from_mm(11.0, -19.0));
     assert!(
-        (sheet.texts[2].rotation - 90.0).abs() < 1e-9,
+        (boxes[2].text.rotation - 90.0).abs() < 1e-9,
         "{}",
-        sheet.texts[2].rotation
+        boxes[2].text.rotation
     );
-    assert_eq!(sheet.graphics.len(), 4);
-    let last = &sheet.graphics[3];
-    assert!(matches!(last.shape, Shape::Rect { .. }));
+    assert_eq!(boxes[2].wrap_width(), mm(10.0 - 2.0));
+    // Without a border the fill stays.
+    let last = &boxes[3];
     assert!(matches!(last.fill, Fill::Color(_)));
     assert!(last.stroke.is_none());
+    // Without `margins`: half the border plus 3/4 of the text height.
+    assert_eq!(last.margins, BoxMargins::uniform(mm(1.27 * 0.75) - 50));
+}
+
+#[test]
+fn library_text_boxes_turn_with_their_symbol() {
+    // R7: a text box inside a library symbol, placed turned by 90°.
+    use ecad_model::Point;
+    use ecad_model::geometry::{HAlign, mm};
+    use ecad_model::schematic::BoxMargins;
+    let lib = r#"(symbol "L:Box" (symbol "Box_0_1"
+          (text_box "Note" (at 0 2 0) (size 10 2) (margins 1 0.5 2 0.25)
+            (stroke (width 0) (type default)) (fill (type none))
+            (effects (font (size 1 1)) (justify left top)))
+          (text_box private "hidden" (at 0 0 0) (size 1 1))))"#;
+    let body = r#"(symbol (lib_id "L:Box") (at 50 50 0) (unit 1))
+      (symbol (lib_id "L:Box") (at 50 50 90) (unit 1))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, lib, body));
+    let flat = &sheet.symbols[0].text_boxes;
+    assert_eq!(flat.len(), 1, "private boxes are not drawn");
+    // Library Y is up and KiCad negates the size with it: the box runs from y = 2 up to
+    // y = 4 above the symbol at (50, -50).
+    assert_eq!(
+        (flat[0].min, flat[0].max),
+        (Point::from_mm(50.0, -48.0), Point::from_mm(60.0, -46.0))
+    );
+    assert_eq!(flat[0].text.position, Point::from_mm(51.0, -46.5));
+    let turned = &sheet.symbols[1].text_boxes[0];
+    assert_eq!(
+        (turned.min, turned.max),
+        (Point::from_mm(46.0, -50.0), Point::from_mm(48.0, -40.0))
+    );
+    // The library's left margin now sits at the bottom, its top margin on the left.
+    assert_eq!(
+        turned.margins,
+        BoxMargins {
+            left: mm(0.5),
+            top: mm(2.0),
+            right: mm(0.25),
+            bottom: mm(1.0),
+        }
+    );
+    assert!((turned.text.rotation - 90.0).abs() < 1e-9);
+    assert_eq!(turned.text.style.h_align, HAlign::Left);
+    assert_eq!(turned.text.position, Point::from_mm(46.5, -49.0));
+    assert!(
+        sheet.symbols[0]
+            .fields
+            .iter()
+            .all(|f| f.text.text != "Note"),
+        "not also a field"
+    );
 }
 
 #[test]
@@ -580,8 +648,14 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
         cell(30.0, 15.0, "D")
     );
     let (sheet, diagnostics) = read_one(&sheet_v(20_250_114, "", &body));
-    let texts: Vec<_> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
+    let texts: Vec<_> = sheet
+        .text_boxes
+        .iter()
+        .map(|t| t.text.text.as_str())
+        .collect();
     assert_eq!(texts, ["A", "B", "C", "D"]);
+    // Cells have no outline of their own: the table draws the lines.
+    assert!(sheet.text_boxes.iter().all(|b| b.stroke.is_none()));
     // One row separator, one column separator per row, the border, and the rule area.
     assert_eq!(sheet.graphics.len(), 2 + 2 + 1 + 1);
     assert_eq!(sheet.bus_aliases["USB"], ["D_P", "D_N"]);
@@ -789,6 +863,7 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
     let body = r#"(title_block (title "${PROJECTNAME} board") (rev "C"))
       (text "${TITLE} rev ${REVISION}, ${NEST} ${UNKNOWN} \${VAR} p${#}/${##}" (at 10 10 0))
       (label "${VAR}" (at 0 0 0))
+      (text_box "${VAR} box" (at 0 0 0) (size 10 5))
       (symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "S1")
         (property "Reference" "R1" (at 102 49 0))
         (property "Value" "${MPN}" (at 102 51 0))
@@ -808,6 +883,7 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
         r"demo board rev C, v1! ${UNKNOWN} \${VAR} p3/1"
     );
     assert_eq!(sheet.labels[0].text.text, "${VAR}");
+    assert_eq!(sheet.text_boxes[0].text.text, "v1 box");
     let sym = &sheet.symbols[0];
     let value = sym
         .fields
