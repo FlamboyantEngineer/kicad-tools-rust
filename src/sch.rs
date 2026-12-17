@@ -747,11 +747,16 @@ impl<'s> SheetReader<'_, 's> {
             }
             s => label_shape(s).unwrap_or(LabelShape::None),
         };
-        // A directive label's fields (net class, component class, …) are what it shows.
+        // A directive label's fields (net class, component class, …) are what it shows, and
+        // its parameters.
+        let mut parameters = BTreeMap::new();
         for p in n.children("property") {
             let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
                 continue;
             };
+            if kind == LabelKind::Directive && k != "Intersheetrefs" {
+                parameters.insert(k.to_owned(), common::unescape_text(v));
+            }
             if k == "Intersheetrefs" || v.is_empty() {
                 continue;
             }
@@ -766,6 +771,7 @@ impl<'s> SheetReader<'_, 's> {
             text,
             graphics: Vec::new(),
             length: common::length(n, "length"),
+            parameters,
         });
     }
 
@@ -975,6 +981,7 @@ impl<'s> SheetReader<'_, 's> {
                     text,
                     graphics: Vec::new(),
                     length: None,
+                    parameters: BTreeMap::new(),
                 }
             })
             .collect();
@@ -1213,6 +1220,7 @@ impl<'s> SheetReader<'_, 's> {
                 text,
                 graphics: Vec::new(),
                 length: None,
+                parameters: BTreeMap::new(),
             });
         }
         self.sheet.symbols.push(sym);
