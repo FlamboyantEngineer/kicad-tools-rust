@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, NetId, Pad, PadCopper,
-    PadKind, PadShape, TextRole, Track, Via, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, NetId, NetInterner, Pad,
+    PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, mm, normalize_degrees,
@@ -115,6 +115,10 @@ struct BoardReader<'d> {
     board: Board,
     layers: LayerMap,
     net_numbers: HashMap<i64, NetId>,
+    nets: NetInterner,
+    /// Net ids by the name as the file spells it (still escaped), so that repeated lookups
+    /// neither unescape nor allocate.
+    raw_nets: HashMap<String, Option<NetId>>,
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
     pad_margins: PadMargins,
@@ -145,6 +149,8 @@ impl<'d> BoardReader<'d> {
             board,
             layers,
             net_numbers: HashMap::new(),
+            nets: NetInterner::default(),
+            raw_nets: HashMap::new(),
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
@@ -240,8 +246,12 @@ impl<'d> BoardReader<'d> {
             match n.head().unwrap_or("") {
                 "net" => {
                     if let (Some(num), Some(name)) = (n.arg_f64(0), n.arg_str(1)) {
-                        let id = self.board.intern_net(&common::unescape_text(name));
-                        self.net_numbers.insert(num as i64, id);
+                        // Net 0 and empty names are "no net".
+                        if num as i64 != 0
+                            && let Some(id) = self.intern_net(name)
+                        {
+                            self.net_numbers.insert(num as i64, id);
+                        }
                     }
                 }
                 "footprint" | "module" => self.read_footprint(n),
@@ -276,12 +286,23 @@ impl<'d> BoardReader<'d> {
                     return Some(*id);
                 }
                 let name = net.arg_str(1)?;
-                Some(self.board.intern_net(&common::unescape_text(name)))
+                self.intern_net(name)
             }
-            Node::Str(name) if name.is_empty() => None,
-            Node::Str(name) => Some(self.board.intern_net(&common::unescape_text(name))),
+            Node::Str(name) => self.intern_net(name),
             Node::List(_) => None,
         }
+    }
+
+    /// The net called `raw` (as escaped in the file), added when new; `None` for no name.
+    fn intern_net(&mut self, raw: &str) -> Option<NetId> {
+        if let Some(&id) = self.raw_nets.get(raw) {
+            return id;
+        }
+        let id = self
+            .nets
+            .intern(&mut self.board, &common::unescape_text(raw));
+        self.raw_nets.insert(raw.to_owned(), id);
+        id
     }
 
     /// The item's layer: `(layer …)`, or for KiCad 9+ copper items with solder mask

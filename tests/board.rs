@@ -779,3 +779,23 @@ fn footprint_text_keeps_upright_unless_unlocked_and_board_text_keeps_its_angle()
     // The KiCad 5 `%R` is the reference variable.
     assert_eq!(t[5].text.text, "R ");
 }
+
+#[test]
+fn net_zero_and_empty_names_are_no_net() {
+    let board = read_board(
+        "nets.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (net 0 "") (net 1 "GND") (net 2 "/A{slash}B")
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 0))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net 2))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net ""))
+        (segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (net "/A{slash}B")))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let names: Vec<_> = board.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["GND", "/A/B"]);
+    let nets: Vec<_> = board.tracks.iter().map(|t| t.net).collect();
+    assert_eq!(nets, [None, Some(1), None, Some(1)]);
+}
