@@ -6,7 +6,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ecad_model::geometry::{Coord, Fill, HAlign, Point, Shape, Size, Stroke, Text, VAlign, mm};
+use base64::Engine;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use ecad_model::geometry::{
+    Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
+    VAlign, mm, normalize_degrees,
+};
 use ecad_model::schematic::{
     Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration, PinElectrical,
     SchGraphic, SchImage, SchSymbol, Sheet, SheetSymbol, Wire,
@@ -42,6 +48,8 @@ struct Links {
     instances: Vec<(usize, Vec<(String, String)>)>,
     /// KiCad 6 root `symbol_instances`: `/<sheet uuid>…/<symbol uuid>` paths without the root.
     legacy: Vec<LegacyInstance>,
+    /// Items the model cannot carry, counted by diagnostic code and kind.
+    notes: BTreeMap<(&'static str, String), usize>,
 }
 
 /// One entry of a KiCad 6 root `symbol_instances` list.
@@ -74,6 +82,7 @@ pub fn read_schematic_sheet(
     let mut read = read_sheet_raw(file_name, text, diagnostics)?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
     resolve_instances(&mut read.sheet, &read.links, &roots);
+    flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
     Ok(read)
 }
 
@@ -103,6 +112,7 @@ fn read_sheet_raw(
         sheet: Sheet::default(),
         children: Vec::new(),
         links: Links::default(),
+        version: file_version(&root),
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -271,8 +281,12 @@ pub(crate) fn read_hierarchy(
     let roots = root_map(&root_ids);
     let mut links = Vec::with_capacity(reads.len());
     let mut sheets = Vec::with_capacity(reads.len());
+    let mut notes = BTreeMap::new();
     for mut read in reads {
         resolve_instances(&mut read.sheet, &read.links, &roots);
+        for (key, count) in std::mem::take(&mut read.links.notes) {
+            *notes.entry(key).or_default() += count;
+        }
         sheets.push(read.sheet);
         links.push(read.links);
     }
@@ -285,6 +299,7 @@ pub(crate) fn read_hierarchy(
         apply_legacy_instances(&mut schematic, &first.legacy);
     }
     design.schematic = Some(schematic);
+    flush_notes(notes, &mut design.diagnostics);
     Ok(design)
 }
 
@@ -348,7 +363,8 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
     })
 }
 
-/// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1.
+/// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1; its
+/// properties become fields at their library positions.
 ///
 /// # Errors
 ///
@@ -363,46 +379,59 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     }
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
+    design.source.generator = root.value("generator").map(str::to_owned);
     let mut lib = HashMap::new();
+    let mut names = Vec::new();
     for s in root.children("symbol") {
         if let Some(name) = s.arg_str(0) {
             lib.insert(name, s);
+            names.push(name);
         }
     }
-    let names: Vec<String> = root
-        .children("symbol")
-        .filter_map(|s| s.arg_str(0).map(str::to_owned))
-        .collect();
     let mut reader = SheetReader {
         lib,
         diagnostics: &mut design.diagnostics,
         sheet: Sheet::default(),
         children: Vec::new(),
         links: Links::default(),
+        version: file_version(&root),
     };
     let mut symbols = Vec::new();
     for name in names {
         let mut sym = SchSymbol {
-            lib_id: name.clone(),
+            lib_id: name.to_owned(),
             unit: 1,
             ..SchSymbol::default()
         };
-        reader.instantiate(&name, &mut sym, SymbolXform::default(), 1, 1);
-        if let Some(def) = reader.lib.get(name.as_str()) {
+        let xf = SymbolXform::default();
+        sym.power = reader.power_kind(name).is_some();
+        reader.instantiate(name, &mut sym, xf, 1, 1, &HashMap::new());
+        // Properties of the symbol, then those it inherits from its parents.
+        let mut seen = HashSet::new();
+        for def in reader.chain(name) {
             for p in def.children("property") {
-                if let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) {
-                    sym.properties.insert(k.to_owned(), v.to_owned());
-                    match k {
-                        "Reference" => sym.designator = v.to_owned(),
-                        "Value" => sym.value = v.to_owned(),
-                        "Footprint" if !v.is_empty() => sym.footprint = Some(v.to_owned()),
-                        _ => {}
-                    }
+                let Some((private, key, value)) = reader.property(p) else {
+                    continue;
+                };
+                if !seen.insert(key.to_owned()) {
+                    continue;
                 }
+                let mut t = field_text(p, key, &value);
+                t.position = xf.apply(t.position);
+                t.visible &= !private;
+                xf.place_field(&mut t);
+                apply_property(&mut sym, key, &value);
+                sym.fields.push(Field {
+                    name: key.to_owned(),
+                    text: t,
+                    role: FieldRole::from_name(key),
+                });
             }
         }
         symbols.push(sym);
     }
+    let notes = std::mem::take(&mut reader.links.notes);
+    flush_notes(notes, &mut design.diagnostics);
     design.symbols = symbols;
     Ok(design)
 }
@@ -506,9 +535,34 @@ struct SheetReader<'d, 's> {
     sheet: Sheet,
     children: Vec<String>,
     links: Links,
+    /// The file-format version; [`LATEST`] when the file names none.
+    version: u32,
 }
 
-impl SheetReader<'_, '_> {
+/// Head keywords of a sheet that carry nothing to draw or connect.
+const SHEET_METADATA: &[&str] = &[
+    "version",
+    "generator",
+    "generator_version",
+    "host",
+    "uuid",
+    "paper",
+    "page",
+    "title_block",
+    "lib_symbols",
+    "sheet_instances",
+    "symbol_instances",
+    "embedded_fonts",
+    "embedded_files",
+    "group",
+];
+
+impl<'s> SheetReader<'_, 's> {
+    /// Counts one item the model cannot carry; reported once per kind at the end.
+    fn note(&mut self, code: &'static str, what: &str) {
+        *self.links.notes.entry((code, what.to_owned())).or_default() += 1;
+    }
+
     fn read(&mut self, root: &Node) {
         if let Some(p) = root.child("paper") {
             self.sheet.paper = paper_size(p);
@@ -528,6 +582,8 @@ impl SheetReader<'_, '_> {
                     }
                     Some(k) => {
                         if let Some(v) = f.arg_str(0) {
+                            // Canonical key names: KiCad writes the revision as `rev`.
+                            let k = if k == "rev" { "revision" } else { k };
                             self.sheet.title_block.insert(k.to_owned(), v.to_owned());
                         }
                     }
@@ -565,55 +621,275 @@ impl SheetReader<'_, '_> {
                 "hierarchical_label" => self.label(n, LabelKind::Hierarchical),
                 "directive_label" | "netclass_flag" => self.label(n, LabelKind::Directive),
                 "text" => {
-                    let t = common::text(n, n.arg_str(0).unwrap_or(""));
+                    let mut t = sheet_text(n);
+                    // KiCad keeps free text upright: 180° reads as 0°, 270° as 90°.
+                    t.rotation = if (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0 {
+                        90.0
+                    } else {
+                        0.0
+                    };
                     self.sheet.texts.push(t);
                 }
                 "text_box" => {
-                    if let Some(g) = sheet_graphic_box(n) {
-                        self.sheet.graphics.push(g);
-                    }
-                    let mut t = common::text(n, n.arg_str(0).unwrap_or(""));
-                    if let Some(start) = common::point(n, "start") {
-                        t.position = start;
-                    }
-                    t.style.h_align = HAlign::Left;
-                    t.style.v_align = ecad_model::geometry::VAlign::Top;
-                    self.sheet.texts.push(t);
+                    self.text_box(n, false);
                 }
-                "polyline" | "rectangle" | "circle" | "arc" | "bezier" => {
-                    if let Some(shape) = common::shape(n) {
+                "table" => self.table(n),
+                "rule_area" => {
+                    if let Some(poly) = n.child("polyline") {
+                        let pts = common::pts(poly);
+                        if pts.len() >= 3 {
+                            let fill = self.fill(poly);
+                            self.sheet.graphics.push(SchGraphic {
+                                shape: Shape::Polygon(Polygon::simple(Contour::from_points(&pts))),
+                                stroke: common::stroke(poly),
+                                fill,
+                            });
+                        }
+                    }
+                }
+                "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse" => {
+                    if let Some(shape) = sch_shape(n, false) {
+                        let mut stroke = common::stroke(n);
+                        // KiCad 6 drew sheet graphic lines dashed by default.
+                        if n.is("polyline")
+                            && self.version <= DASHED_DEFAULT_UNTIL
+                            && n.child("stroke")
+                                .and_then(|s| s.value("type"))
+                                .is_none_or(|t| t == "default")
+                        {
+                            stroke.dash = Dash::Dash;
+                        }
+                        let fill = self.fill(n);
                         self.sheet.graphics.push(SchGraphic {
                             shape,
-                            stroke: common::stroke(n),
-                            fill: common::sch_fill(n),
+                            stroke,
+                            fill,
                         });
                     }
                 }
                 "sheet" => self.read_sheet_symbol(n),
                 "image" => self.read_image(n),
-                _ => {}
+                "bus_alias" => {
+                    if let Some(name) = n.arg_str(0) {
+                        let members = n
+                            .child("members")
+                            .map(|m| {
+                                m.items()
+                                    .iter()
+                                    .skip(1)
+                                    .filter_map(Node::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.sheet.bus_aliases.insert(name.to_owned(), members);
+                    }
+                }
+                head if SHEET_METADATA.contains(&head) => {}
+                other => self.note(SKIPPED, other),
             }
         }
     }
 
+    /// Reads a fill, counting the hatch patterns the model cannot draw.
+    fn fill(&mut self, n: &Node) -> Fill {
+        if let Some(t) = n.child("fill").and_then(|f| f.value("type"))
+            && t.ends_with("hatch")
+        {
+            self.note(UNSUPPORTED, &format!("{t} fill (drawn unfilled)"));
+        }
+        common::sch_fill(n)
+    }
+
     fn label(&mut self, n: &Node, kind: LabelKind) {
-        let text = common::text(n, n.arg_str(0).unwrap_or(""));
+        let text = sheet_text(n);
         let shape = match n.value("shape") {
-            Some("input") => LabelShape::Input,
-            Some("output") => LabelShape::Output,
-            Some("bidirectional") => LabelShape::Bidirectional,
-            Some("tri_state") => LabelShape::TriState,
-            Some("passive") => LabelShape::Passive,
-            Some("dot") => LabelShape::PowerCircle,
-            _ => LabelShape::None,
+            Some(s @ ("round" | "diamond" | "rectangle")) => {
+                self.note(UNSUPPORTED, &format!("directive label shape `{s}`"));
+                LabelShape::None
+            }
+            s => label_shape(s).unwrap_or(LabelShape::None),
         };
+        // A directive label's fields (net class, component class, …) are what it shows.
+        for p in n.children("property") {
+            let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
+                continue;
+            };
+            if k == "Intersheetrefs" || v.is_empty() {
+                continue;
+            }
+            let t = sch_text(p, v);
+            if t.visible {
+                self.sheet.texts.push(t);
+            }
+        }
         self.sheet.labels.push(NetLabel {
             kind,
             shape,
             text,
             graphics: Vec::new(),
-            length: None,
+            length: common::length(n, "length"),
         });
+    }
+
+    /// Reads a text box (or a table cell): the text is anchored by its justification inside
+    /// the box, after the margins. Returns the box as `(min, max)`.
+    fn text_box(&mut self, n: &Node, cell: bool) -> Option<(Point, Point)> {
+        let (start, end) =
+            if let (Some(s), Some(e)) = (common::point(n, "start"), common::point(n, "end")) {
+                (s, e)
+            } else {
+                let (at, _) = common::at(n);
+                let size = n.child("size")?;
+                let size = Point::new(
+                    common::board_mm(size.arg_f64(0)?),
+                    -common::board_mm(size.arg_f64(1)?),
+                );
+                (at, at + size)
+            };
+        let (min, max) = (
+            Point::new(start.x.min(end.x), start.y.min(end.y)),
+            Point::new(start.x.max(end.x), start.y.max(end.y)),
+        );
+        let mut t = sheet_text(n);
+        let stroke = common::stroke(n);
+        let (ml, mt, mr, mb) = match n.child("margins") {
+            Some(m) => {
+                let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
+                (v(0), v(1), v(2), v(3))
+            }
+            None => {
+                // KiCad's margin for files written before margins were saved.
+                let width = n
+                    .child("stroke")
+                    .and_then(|s| common::length(s, "width"))
+                    .unwrap_or(DEFAULT_LINE_WIDTH);
+                let m = (width as f64 / 2.0).round() as Coord
+                    + (t.style.height as f64 * 0.75).round() as Coord;
+                (m, m, m, m)
+            }
+        };
+        let vertical = (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0;
+        let mid = Point::new(min.x + (max.x - min.x) / 2, min.y + (max.y - min.y) / 2);
+        // Y-up: the box's top edge is `max.y`.
+        t.position = if vertical {
+            Point::new(
+                match t.style.v_align {
+                    VAlign::Top => min.x + ml,
+                    VAlign::Middle => mid.x,
+                    VAlign::Bottom => max.x - mr,
+                },
+                match t.style.h_align {
+                    HAlign::Left => min.y + mb,
+                    HAlign::Center => mid.y,
+                    HAlign::Right => max.y - mt,
+                },
+            )
+        } else {
+            Point::new(
+                match t.style.h_align {
+                    HAlign::Left => min.x + ml,
+                    HAlign::Center => mid.x,
+                    HAlign::Right => max.x - mr,
+                },
+                match t.style.v_align {
+                    VAlign::Top => max.y - mt,
+                    VAlign::Middle => mid.y,
+                    VAlign::Bottom => min.y + mb,
+                },
+            )
+        };
+        t.rotation = if vertical { 90.0 } else { 0.0 };
+        let fill = self.fill(n);
+        // A cell's lines belong to its table; a box keeps its fill when it has no outline.
+        if !cell || fill != Fill::None {
+            self.sheet.graphics.push(SchGraphic {
+                shape: Shape::Rect {
+                    min,
+                    max,
+                    corner_radius: 0,
+                },
+                stroke: if cell {
+                    Stroke {
+                        width: -1,
+                        ..stroke
+                    }
+                } else {
+                    stroke
+                },
+                fill,
+            });
+        }
+        if !t.text.is_empty() {
+            self.sheet.texts.push(t);
+        }
+        Some((min, max))
+    }
+
+    /// Reads a table: its cells as text boxes, its border and its row and column separators.
+    fn table(&mut self, n: &Node) {
+        let setting = |group: &str, key: &str| {
+            n.child(group)
+                .and_then(|g| g.child(key))
+                .is_none_or(|c| c.arg_str(0) != Some("no"))
+        };
+        let (external, header) = (setting("border", "external"), setting("border", "header"));
+        let (rows, cols) = (setting("separators", "rows"), setting("separators", "cols"));
+        let border = n.child("border").map(common::stroke).unwrap_or_default();
+        let separator = n
+            .child("separators")
+            .map(common::stroke)
+            .unwrap_or_default();
+        let mut cells = Vec::new();
+        for cell in n
+            .child("cells")
+            .into_iter()
+            .flat_map(|c| c.children("table_cell"))
+        {
+            // Cells covered by a neighbour's span are not drawn.
+            if cell.child("span").is_some_and(|s| {
+                s.arg_f64(0).is_some_and(|c| c < 1.0) || s.arg_f64(1).is_some_and(|r| r < 1.0)
+            }) {
+                continue;
+            }
+            if let Some(rect) = self.text_box(cell, true) {
+                cells.push(rect);
+            }
+        }
+        let Some(left) = cells.iter().map(|c| c.0.x).min() else {
+            return;
+        };
+        let top = cells.iter().map(|c| c.1.y).max().unwrap_or_default();
+        let right = cells.iter().map(|c| c.1.x).max().unwrap_or_default();
+        let bottom = cells.iter().map(|c| c.0.y).min().unwrap_or_default();
+        let mut line = |start: Point, end: Point, stroke: Stroke| {
+            self.sheet.graphics.push(SchGraphic {
+                shape: Shape::Line { start, end },
+                stroke,
+                fill: Fill::None,
+            });
+        };
+        for &(min, max) in &cells {
+            if rows && max.y < top {
+                line(Point::new(min.x, max.y), max, separator.clone());
+            } else if header && !rows && max.y == top && min.y > bottom {
+                line(min, Point::new(max.x, min.y), border.clone());
+            }
+            if cols && min.x > left {
+                line(min, Point::new(min.x, max.y), separator.clone());
+            }
+        }
+        if external {
+            self.sheet.graphics.push(SchGraphic {
+                shape: Shape::Rect {
+                    min: Point::new(left, bottom),
+                    max: Point::new(right, top),
+                    corner_radius: 0,
+                },
+                stroke: border,
+                fill: Fill::None,
+            });
+        }
     }
 
     fn read_sheet_symbol(&mut self, n: &Node) {
@@ -622,8 +898,8 @@ impl SheetReader<'_, '_> {
             .child("size")
             .map(|s| {
                 Size::new(
-                    mm(s.arg_f64(0).unwrap_or(0.0)),
-                    mm(s.arg_f64(1).unwrap_or(0.0)),
+                    common::board_mm(s.arg_f64(0).unwrap_or(0.0)),
+                    common::board_mm(s.arg_f64(1).unwrap_or(0.0)),
                 )
             })
             .unwrap_or_default();
@@ -633,7 +909,7 @@ impl SheetReader<'_, '_> {
         let mut fields = Vec::new();
         for p in n.children("property") {
             let v = p.arg_str(1).unwrap_or("");
-            let t = common::text(p, v);
+            let t = sch_text(p, v);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
                     name = v.to_owned();
@@ -653,16 +929,12 @@ impl SheetReader<'_, '_> {
         let pins = n
             .children("pin")
             .map(|p| {
-                let shape = match p.arg_str(1) {
-                    Some("input") => LabelShape::Input,
-                    Some("output") => LabelShape::Output,
-                    Some("bidirectional") => LabelShape::Bidirectional,
-                    Some("tri_state") => LabelShape::TriState,
-                    _ => LabelShape::Passive,
-                };
+                let shape = label_shape(p.arg_str(1))
+                    .filter(|s| *s != LabelShape::PowerCircle)
+                    .unwrap_or(LabelShape::Passive);
                 // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
-                let mut text = common::text(p, p.arg_str(0).unwrap_or(""));
-                text.rotation = ecad_model::geometry::normalize_degrees(text.rotation + 180.0);
+                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""));
+                text.rotation = normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
                     shape,
@@ -698,7 +970,13 @@ impl SheetReader<'_, '_> {
 
     fn read_image(&mut self, n: &Node) {
         let (center, _) = common::at(n);
-        let scale = n.number("scale").unwrap_or(1.0);
+        // KiCad replaces a zero or non-normal scale by 1.
+        let scale = n.number("scale").filter(|s| s.is_normal()).unwrap_or(1.0);
+        if n.number("rotate")
+            .is_some_and(|r| r.rem_euclid(360.0) != 0.0)
+        {
+            self.note(UNSUPPORTED, "image rotation");
+        }
         let Some(data_node) = n.child("data") else {
             return;
         };
@@ -707,28 +985,76 @@ impl SheetReader<'_, '_> {
             .iter()
             .skip(1)
             .filter_map(Node::as_str)
+            .flat_map(str::split_ascii_whitespace)
             .collect();
-        let Some(data) = base64_decode(&b64) else {
+        let Ok(data) = BASE64.decode(b64.as_bytes()) else {
             self.diagnostics.push(Diagnostic::warning(
-                "kicad.sch.image",
+                "kicad.sch.invalid-image",
                 "embedded image is not valid base64",
             ));
             return;
         };
-        let (mime, px) = image_info(&data);
-        // KiCad assumes 300 pixels per inch for embedded bitmaps.
-        let (w, h) = px.map_or((mm(10.0), mm(10.0)), |(w, h)| {
-            (
-                mm(f64::from(w) / 300.0 * 25.4 * scale),
-                mm(f64::from(h) / 300.0 * 25.4 * scale),
-            )
-        });
+        let info = image_info(&data);
+        let (w, h) = match info.pixels {
+            Some((w, h)) => {
+                let ppi = info.ppi(self.version);
+                let size = |px: u32| common::board_mm(f64::from(px) / ppi * 25.4 * scale);
+                (size(w), size(h))
+            }
+            None => {
+                self.note(UNSUPPORTED, "image of unknown size (drawn 10 mm square)");
+                (mm(10.0), mm(10.0))
+            }
+        };
         self.sheet.images.push(SchImage {
             min: Point::new(center.x - w / 2, center.y - h / 2),
             max: Point::new(center.x + w / 2, center.y + h / 2),
-            mime: mime.to_owned(),
+            mime: info.mime.to_owned(),
             data,
         });
+    }
+
+    /// The symbols `name` is derived from, itself first: `extends` may chain.
+    fn chain(&self, name: &str) -> Vec<&'s Node<'s>> {
+        let mut chain: Vec<&'s Node<'s>> = Vec::new();
+        let mut next = self.lib.get(name).copied();
+        while let Some(def) = next {
+            if chain.len() >= 16 || chain.iter().any(|d| std::ptr::eq(*d, def)) {
+                break;
+            }
+            chain.push(def);
+            next = def.value("extends").and_then(|p| self.lib.get(p).copied());
+        }
+        chain
+    }
+
+    /// `Some(local)` when library symbol `name` (or the symbol it derives from) is a power
+    /// symbol: `(power)`, `(power global)` or `(power local)`.
+    fn power_kind(&self, name: &str) -> Option<bool> {
+        self.chain(name).into_iter().find_map(|d| {
+            d.child("power")
+                .map(|p| p.arg_str(0) == Some("local"))
+                .or_else(|| d.has_atom("power").then_some(false))
+        })
+    }
+
+    /// Splits `(property [private] "name" "value" …)`. Before format 20250318 a value of `~`
+    /// meant "empty".
+    fn property<'n>(&self, p: &'n Node) -> Option<(bool, &'n str, String)> {
+        let private = p.arg(0).is_some_and(|a| matches!(a, Node::Atom("private")));
+        let first = usize::from(private);
+        let key = p.arg_str(first)?;
+        let value = p.arg_str(first + 1)?;
+        Some((private, key, self.tilde(value)))
+    }
+
+    /// The text KiCad reads for a name or value: `~` is empty in files older than 20250318.
+    fn tilde(&self, s: &str) -> String {
+        if self.version < LITERAL_TILDE && s == "~" {
+            String::new()
+        } else {
+            common::unescape_text(s)
+        }
     }
 
     fn read_symbol(&mut self, n: &Node) {
@@ -749,12 +1075,14 @@ impl SheetReader<'_, '_> {
             .number("body_style")
             .or_else(|| n.number("convert"))
             .unwrap_or(1.0) as u32;
+        let power = self.power_kind(&lib_name);
         let mut sym = SchSymbol {
             lib_id: lib_id.clone(),
             position: origin,
             rotation,
-            mirror_x: xf.mirror_y,
-            mirror_y: xf.mirror_x,
+            // Rotate first, then mirror in sheet axes: KiCad's `mirror x` flips Y.
+            mirror_x: xf.mirror_x,
+            mirror_y: xf.mirror_y,
             unit,
             exclude_from_bom: n
                 .child("in_bom")
@@ -764,6 +1092,7 @@ impl SheetReader<'_, '_> {
                 .is_some_and(|b| b.arg_str(0) == Some("no")),
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
+            power: power.is_some(),
             ..SchSymbol::default()
         };
         if !self.lib.contains_key(lib_name.as_str()) {
@@ -772,33 +1101,29 @@ impl SheetReader<'_, '_> {
                 format!("symbol {lib_name} is not embedded in the schematic"),
             ));
         }
-        self.instantiate(&lib_name, &mut sym, xf, unit, style);
-        let power = self
-            .lib
-            .get(lib_name.as_str())
-            .is_some_and(|d| d.child("power").is_some() || d.has_atom("power"));
+        // Alternate pin functions chosen on this placement, by pin number.
+        let alternates: HashMap<&str, &str> = n
+            .children("pin")
+            .filter_map(|p| Some((p.arg_str(0)?, p.value("alternate")?)))
+            .collect();
+        self.instantiate(&lib_name, &mut sym, xf, unit, style, &alternates);
 
         for p in n.children("property") {
-            let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
+            let Some((private, k, v)) = self.property(p) else {
                 continue;
             };
-            let v = common::unescape_text(v);
-            match k {
-                "Reference" => sym.designator.clone_from(&v),
-                "Value" => sym.value.clone_from(&v),
-                "Footprint" if !v.is_empty() => sym.footprint = Some(v.clone()),
-                _ => {}
+            let mut t = field_text(p, k, &v);
+            if p.child("at").is_none() {
+                t.position = origin;
             }
-            let mut t = common::text(p, &v);
-            if t.visible && !v.is_empty() && p.child("at").is_some() {
-                xf.place_field(&mut t);
-                sym.fields.push(Field {
-                    name: k.to_owned(),
-                    text: t,
-                    role: FieldRole::from_name(k),
-                });
-            }
-            sym.properties.insert(k.to_owned(), v);
+            t.visible &= !private;
+            xf.place_field(&mut t);
+            apply_property(&mut sym, k, &v);
+            sym.fields.push(Field {
+                name: k.to_owned(),
+                text: t,
+                role: FieldRole::from_name(k),
+            });
         }
         let paths: Vec<(String, String)> = n
             .child("instances")
@@ -815,27 +1140,29 @@ impl SheetReader<'_, '_> {
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
         }
-        // A power symbol names a global net through its power-input pin. Flags such as
-        // PWR_FLAG have a power-output pin and name nothing.
+        // A power symbol names a net through its power-input pin: a global one everywhere, a
+        // local one (`(power local)`) on its sheet only. Flags such as PWR_FLAG have a
+        // power-output pin and name nothing.
         let power_pin = sym
             .pins
             .iter()
-            .find(|p| p.electrical == ecad_model::schematic::PinElectrical::PowerIn)
+            .find(|p| p.electrical == PinElectrical::PowerIn)
             .map(|p| p.position);
-        if power {
-            sym.properties.insert("power".into(), "yes".into());
-        }
-        if power && let Some(at) = power_pin {
+        if let (Some(local), Some(at)) = (power, power_pin) {
             let mut text = Text {
                 text: sym.value.clone(),
                 position: at,
                 rotation: 0.0,
-                style: ecad_model::geometry::TextStyle::default(),
+                style: TextStyle::default(),
                 visible: false,
             };
             text.style.h_align = HAlign::Center;
             self.sheet.labels.push(NetLabel {
-                kind: LabelKind::Power,
+                kind: if local {
+                    LabelKind::Local
+                } else {
+                    LabelKind::Power
+                },
                 shape: LabelShape::None,
                 text,
                 graphics: Vec::new(),
@@ -853,48 +1180,66 @@ impl SheetReader<'_, '_> {
         xf: SymbolXform,
         unit: u32,
         style: u32,
+        alternates: &HashMap<&str, &str>,
     ) {
-        let Some(&def) = self.lib.get(name) else {
+        let chain = self.chain(name);
+        let Some(&body) = chain.last() else {
             return;
         };
-        // `extends` symbols borrow their parent's drawing.
-        let body = match def.value("extends").and_then(|p| self.lib.get(p)) {
-            Some(&parent) => parent,
-            None => def,
-        };
-        let pin_names = def.child("pin_names").or_else(|| body.child("pin_names"));
+        let pin_names = chain.iter().find_map(|d| d.child("pin_names"));
         let show_names = !pin_names.is_some_and(|p| p.flag("hide"));
         let name_offset = pin_names
             .and_then(|p| p.number("offset"))
-            .map_or(mm(0.508), mm);
-        let show_numbers = !def
-            .child("pin_numbers")
-            .or_else(|| body.child("pin_numbers"))
-            .is_some_and(|p| p.flag("hide"));
-        let units: Vec<&Node> = std::iter::once(body)
-            .chain(body.children("symbol"))
-            .collect();
-        sym.unit_count = units
+            .map_or(mm(0.508), common::board_mm);
+        let show_numbers = !chain
             .iter()
-            .map(|u| unit_of(u.arg_str(0).unwrap_or("")).0)
-            .max()
-            .unwrap_or(0);
-        for u in units {
-            let (u_unit, u_style) = unit_of(u.arg_str(0).unwrap_or(""));
+            .find_map(|d| d.child("pin_numbers"))
+            .is_some_and(|p| p.flag("hide"));
+        // Sub-symbols are named `<item name>_<unit>_<body style>`; the body itself holds
+        // items common to every unit and style.
+        let body_name = body.arg_str(0).unwrap_or("");
+        let item_name = body_name.rsplit_once(':').map_or(body_name, |(_, s)| s);
+        let units: Vec<(&Node, (u32, u32))> = std::iter::once((body, (0, 0)))
+            .chain(body.children("symbol").map(|u| {
+                let n = common::unescape_text(u.arg_str(0).unwrap_or(""));
+                (u, sub_symbol_unit(&n, item_name))
+            }))
+            .collect();
+        sym.unit_count = units.iter().map(|(_, (u, _))| *u).max().unwrap_or(0).max(1);
+        for (u, (u_unit, u_style)) in units {
             if u_unit != 0 && u_unit != unit || u_style != 0 && u_style != style {
                 continue;
             }
             for item in u.lists() {
+                let private = item
+                    .arg(0)
+                    .is_some_and(|a| matches!(a, Node::Atom("private")));
                 match item.head().unwrap_or("") {
                     "pin" => {
-                        if let Some(pin) = read_pin(item, xf, show_names, show_numbers, name_offset)
-                        {
+                        let pin = read_pin(
+                            item,
+                            xf,
+                            PinOptions {
+                                show_names,
+                                show_numbers,
+                                name_offset,
+                                literal_tilde: self.version >= LITERAL_TILDE,
+                            },
+                            alternates,
+                        );
+                        if let Some(pin) = pin {
                             sym.pins.push(pin);
                         }
                     }
+                    // Private items are shown in the symbol editor only.
+                    _ if private => {}
                     "text" => {
-                        let mut t = common::text(item, item.arg_str(0).unwrap_or(""));
+                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""));
+                        // Library text angles are tenths of a degree.
+                        t.rotation /= 10.0;
                         t.position = xf.apply(t.position);
+                        t.style.mirrored = false;
+                        xf.place_field(&mut t);
                         if t.visible {
                             sym.fields.push(Field {
                                 name: String::new(),
@@ -903,20 +1248,50 @@ impl SheetReader<'_, '_> {
                             });
                         }
                     }
-                    "symbol" | "property" | "pin_names" | "pin_numbers" => {}
-                    _ => {
-                        if let Some(shape) = common::shape(item) {
+                    "symbol"
+                    | "property"
+                    | "pin_names"
+                    | "pin_numbers"
+                    | "power"
+                    | "exclude_from_sim"
+                    | "in_bom"
+                    | "on_board"
+                    | "in_pos_files"
+                    | "duplicate_pin_numbers_are_jumpers"
+                    | "jumper_pin_groups"
+                    | "embedded_fonts"
+                    | "embedded_files"
+                    | "extends"
+                    | "body_styles"
+                    | "unit_name"
+                    | "keywords"
+                    | "fp_filters" => {}
+                    "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse" => {
+                        if let Some(shape) = sch_shape(item, true) {
+                            let fill = self.fill(item);
                             sym.graphics.push(SchGraphic {
                                 shape: xf.shape(&shape),
                                 stroke: common::stroke(item),
-                                fill: common::sch_fill(item),
+                                fill,
                             });
                         }
                     }
+                    other => self.note(SKIPPED, &format!("symbol {other}")),
                 }
             }
         }
     }
+}
+
+/// Unit and body style of a sub-symbol named `<item>_<unit>_<style>`.
+fn sub_symbol_unit(name: &str, item: &str) -> (u32, u32) {
+    if let Some(rest) = name.strip_prefix(item).and_then(|r| r.strip_prefix('_'))
+        && let Some((u, s)) = rest.split_once('_')
+        && let (Ok(u), Ok(s)) = (u.parse(), s.parse())
+    {
+        return (u, s);
+    }
+    unit_of(name)
 }
 
 /// Splits `R_1_2` into unit 1, body style 2. The library name may itself contain underscores.
@@ -930,12 +1305,53 @@ fn unit_of(name: &str) -> (u32, u32) {
     }
 }
 
-fn read_pin(
-    n: &Node,
-    xf: SymbolXform,
+/// How a symbol shows its pins, and how the file spells an empty name.
+#[derive(Debug, Clone, Copy)]
+struct PinOptions {
     show_names: bool,
     show_numbers: bool,
     name_offset: Coord,
+    /// `~` is a literal name (format 20250318 and later), not "empty".
+    literal_tilde: bool,
+}
+
+fn pin_electrical(token: &str) -> PinElectrical {
+    match token {
+        "input" => PinElectrical::Input,
+        "output" => PinElectrical::Output,
+        "bidirectional" => PinElectrical::Bidirectional,
+        "tri_state" => PinElectrical::TriState,
+        "unspecified" => PinElectrical::Unspecified,
+        "power_in" => PinElectrical::PowerIn,
+        "power_out" => PinElectrical::PowerOut,
+        "open_collector" => PinElectrical::OpenCollector,
+        "open_emitter" => PinElectrical::OpenEmitter,
+        // `unconnected` is the name before format 20210123.
+        "no_connect" | "unconnected" => PinElectrical::NoConnect,
+        "free" => PinElectrical::Free,
+        _ => PinElectrical::Passive,
+    }
+}
+
+fn pin_decoration(token: &str) -> PinDecoration {
+    match token {
+        "inverted" => PinDecoration::Inverted,
+        "clock" => PinDecoration::Clock,
+        "inverted_clock" => PinDecoration::InvertedClock,
+        "input_low" => PinDecoration::InputLow,
+        "output_low" => PinDecoration::OutputLow,
+        // The model has one falling-edge decoration for both of KiCad's shapes.
+        "clock_low" | "edge_clock_high" => PinDecoration::FallingEdgeClock,
+        "non_logic" => PinDecoration::NonLogic,
+        _ => PinDecoration::Line,
+    }
+}
+
+fn read_pin(
+    n: &Node,
+    xf: SymbolXform,
+    options: PinOptions,
+    alternates: &HashMap<&str, &str>,
 ) -> Option<Pin> {
     let at = n.child("at")?;
     let parsed = common::xy_at(at, 0);
@@ -950,51 +1366,43 @@ fn read_pin(
     );
     let position = xf.apply(parsed);
     let body = xf.apply(Point::new(lib_end.x, -lib_end.y));
-    let electrical = match n.arg_str(0).unwrap_or("") {
-        "input" => PinElectrical::Input,
-        "output" => PinElectrical::Output,
-        "bidirectional" => PinElectrical::Bidirectional,
-        "tri_state" => PinElectrical::TriState,
-        "unspecified" => PinElectrical::Unspecified,
-        "power_in" => PinElectrical::PowerIn,
-        "power_out" => PinElectrical::PowerOut,
-        "open_collector" => PinElectrical::OpenCollector,
-        "open_emitter" => PinElectrical::OpenEmitter,
-        "no_connect" => PinElectrical::NoConnect,
-        "free" => PinElectrical::Free,
-        _ => PinElectrical::Passive,
-    };
-    let decoration = match n.arg_str(1).unwrap_or("line") {
-        "inverted" => PinDecoration::Inverted,
-        "clock" => PinDecoration::Clock,
-        "inverted_clock" => PinDecoration::InvertedClock,
-        "input_low" => PinDecoration::InputLow,
-        "output_low" => PinDecoration::OutputLow,
-        "clock_low" | "edge_clock_high" => PinDecoration::FallingEdgeClock,
-        "non_logic" => PinDecoration::NonLogic,
-        _ => PinDecoration::Line,
+    let text = |node: Option<&Node>| {
+        let s = node.and_then(|x| x.arg_str(0)).unwrap_or("");
+        if !options.literal_tilde && s == "~" {
+            String::new()
+        } else {
+            s.to_owned()
+        }
     };
     let name_node = n.child("name");
     let number_node = n.child("number");
+    let number = text(number_node);
+    let mut name = text(name_node);
+    let mut electrical = pin_electrical(n.arg_str(0).unwrap_or(""));
+    let mut decoration = pin_decoration(n.arg_str(1).unwrap_or("line"));
+    // An alternate function chosen on the placed symbol replaces name, type and shape.
+    if let Some(&chosen) = alternates.get(number.as_str())
+        && let Some(alt) = n
+            .children("alternate")
+            .find(|a| a.arg_str(0) == Some(chosen))
+    {
+        name = chosen.to_owned();
+        electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
+        decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
+    }
     let size_of = |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x).0.height);
     Some(Pin {
-        number: number_node
-            .and_then(|x| x.arg_str(0))
-            .unwrap_or("")
-            .to_owned(),
-        name: name_node
-            .and_then(|x| x.arg_str(0))
-            .unwrap_or("")
-            .to_owned(),
+        number,
+        name,
         position,
         direction: body.angle_from(position),
         length,
         electrical,
         decoration,
         hidden: n.flag("hide"),
-        show_name: show_names && name_node.is_none_or(|x| common::effects(x).1),
-        show_number: show_numbers && number_node.is_none_or(|x| common::effects(x).1),
-        name_offset,
+        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x).1),
+        show_number: options.show_numbers && number_node.is_none_or(|x| common::effects(x).1),
+        name_offset: options.name_offset,
         name_size: size_of(name_node),
         number_size: size_of(number_node),
         color: None,
@@ -1085,38 +1493,154 @@ fn set_designator(sym: &mut SchSymbol, reference: &str) {
     }
 }
 
+/// Diagnostic code for item kinds the reader skips.
+const SKIPPED: &str = "kicad.sch.skipped";
+/// Diagnostic code for details of read items the model cannot carry.
+const UNSUPPORTED: &str = "kicad.sch.unsupported";
+/// The version assumed for a file that names none: the newest rules apply.
+const LATEST: u32 = u32::MAX;
+/// From this format on, `~` is a literal name or value, not "empty".
+const LITERAL_TILDE: u32 = 20_250_318;
+/// Up to this format, sheet graphic lines of the default style were dashed.
+const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
+/// Up to this format, embedded images were sized at 300 pixels per inch.
+const IMAGE_300_PPI_UNTIL: u32 = 20_230_121;
+/// From this format on, an image's density is used unrounded (pixels per centimetre).
+const IMAGE_EXACT_PPI_FROM: u32 = 20_260_623;
+/// KiCad's default schematic line width, 6 mil.
+const DEFAULT_LINE_WIDTH: Coord = 152_400;
+
+/// Base64 as KiCad writes it, also accepting payloads without padding.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// The `(version N)` of a file; [`LATEST`] when absent.
+fn file_version(root: &Node) -> u32 {
+    root.number("version")
+        .filter(|v| *v >= 0.0 && *v < f64::from(u32::MAX))
+        .map_or(LATEST, |v| v as u32)
+}
+
+/// Turns the counted notes into one diagnostic per kind.
+fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Diagnostic>) {
+    for ((code, what), count) in notes {
+        let message = if code == SKIPPED {
+            format!("skipped {count} unsupported `{what}` item(s)")
+        } else {
+            format!("{what}: {count} item(s)")
+        };
+        out.push(Diagnostic::info(code, message));
+    }
+}
+
+/// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
+/// `mirror` justification are ignored).
+fn sheet_text(n: &Node) -> Text {
+    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""));
+    t.visible = true;
+    t
+}
+
+/// [`common::text`] without the `mirror` justification, which schematics ignore.
+fn sch_text(n: &Node, content: &str) -> Text {
+    let mut t = common::text(n, content);
+    t.style.mirrored = false;
+    t
+}
+
+/// The text of a symbol field, `name: value` when the field shows its name. `value` is
+/// already unescaped.
+fn field_text(p: &Node, key: &str, value: &str) -> Text {
+    let (position, rotation) = common::at(p);
+    let (mut style, visible) = common::effects(p);
+    style.mirrored = false;
+    let text = if p.flag("show_name") {
+        format!("{key}: {value}")
+    } else {
+        value.to_owned()
+    };
+    Text {
+        text,
+        position,
+        rotation,
+        style,
+        visible,
+    }
+}
+
+/// Records a symbol property: the designator, value and footprint it names, the canonical
+/// `description` / `datasheet` keys, and the property under its own name.
+fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
+    match key {
+        "Reference" => sym.designator = value.to_owned(),
+        "Value" => sym.value = value.to_owned(),
+        "Footprint" if !value.is_empty() => sym.footprint = Some(value.to_owned()),
+        _ => {}
+    }
+    let canonical = match key {
+        "Description" => Some("description"),
+        "Datasheet" => Some("datasheet"),
+        _ => None,
+    };
+    if let Some(c) = canonical
+        && !value.is_empty()
+        && value != "~"
+    {
+        sym.properties.insert(c.to_owned(), value.to_owned());
+    }
+    sym.properties.insert(key.to_owned(), value.to_owned());
+}
+
+/// The outline of a label, global label or sheet pin.
+fn label_shape(token: Option<&str>) -> Option<LabelShape> {
+    Some(match token? {
+        "input" => LabelShape::Input,
+        "output" => LabelShape::Output,
+        "bidirectional" => LabelShape::Bidirectional,
+        "tri_state" => LabelShape::TriState,
+        "passive" => LabelShape::Passive,
+        "dot" => LabelShape::PowerCircle,
+        _ => return None,
+    })
+}
+
+/// The shape of a schematic drawing in the parsed (Y-flipped) frame. Adds what only
+/// schematics have to [`common::shape`]: pre-6.0 library arcs given by centre and end points,
+/// and ellipses. `lib` says whether the file frame is a library symbol's (Y-up).
+fn sch_shape(n: &Node, lib: bool) -> Option<Shape> {
+    match n.head()? {
+        "arc" if n.child("mid").is_none() => {
+            let Some(center) = n.child("radius").and_then(|r| common::point(r, "at")) else {
+                return common::shape(n);
+            };
+            // `(radius (at …) (length …) (angles …))`: the arc runs between the end points on
+            // the side that spans at most half a turn.
+            let start = common::point(n, "start")?;
+            let end = common::point(n, "end")?;
+            let turn = (end.angle_from(center) - start.angle_from(center)).rem_euclid(360.0);
+            Some(Shape::arc_from_points(center, start, end, turn <= 180.0))
+        }
+        "ellipse" => {
+            let rotation = n.number("rotation_angle").unwrap_or(0.0);
+            Some(Shape::Ellipse {
+                center: common::point(n, "center")?,
+                radius_x: common::length(n, "major_radius")?,
+                radius_y: common::length(n, "minor_radius")?,
+                // The parsed frame of a library item is mirrored against the drawing.
+                rotation: if lib { -rotation } else { rotation },
+            })
+        }
+        _ => common::shape(n),
+    }
+}
+
 fn wire(n: &Node) -> Wire {
     Wire {
         points: common::pts(n),
         stroke: common::stroke(n),
     }
-}
-
-fn sheet_graphic_box(n: &Node) -> Option<SchGraphic> {
-    let (start, end) =
-        if let (Some(s), Some(e)) = (common::point(n, "start"), common::point(n, "end")) {
-            (s, e)
-        } else {
-            let (at, _) = common::at(n);
-            let size = n.child("size")?;
-            (
-                at,
-                at + Point::new(mm(size.arg_f64(0)?), -mm(size.arg_f64(1)?)),
-            )
-        };
-    let stroke = common::stroke(n);
-    if stroke.width < 0 {
-        return None;
-    }
-    Some(SchGraphic {
-        shape: Shape::Rect {
-            min: Point::new(start.x.min(end.x), start.y.min(end.y)),
-            max: Point::new(start.x.max(end.x), start.y.max(end.y)),
-            corner_radius: 0,
-        },
-        stroke: Stroke { ..stroke },
-        fill: common::sch_fill(n),
-    })
 }
 
 fn paper_size(p: &Node) -> Option<Size> {
@@ -1142,65 +1666,125 @@ fn paper_size(p: &Node) -> Option<Size> {
     } else {
         (w, h)
     };
-    Some(Size::new(mm(w), mm(h)))
+    Some(Size::new(common::board_mm(w), common::board_mm(h)))
 }
 
-/// Decodes standard base64, ignoring whitespace.
-pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            c if c.is_ascii_whitespace() => continue,
-            _ => return None,
+/// What the header of an embedded image says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageInfo {
+    /// MIME type, `application/octet-stream` when unknown.
+    pub mime: &'static str,
+    /// Width and height in pixels.
+    pub pixels: Option<(u32, u32)>,
+    /// Resolution stored in the file.
+    pub density: Option<Density>,
+}
+
+/// An image resolution as the file stores it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Density {
+    /// Pixels per centimetre (PNG `pHYs` in pixels per metre / 100, JFIF unit 2).
+    PerCm(f64),
+    /// Pixels per inch, or per unit of an unspecified unit (JFIF units 1 and 0).
+    PerInch(f64),
+}
+
+impl ImageInfo {
+    /// The pixels per inch KiCad sizes the image with in a file of format `version`: 300 up to
+    /// 20230121; then the image's own density, whose pixels per centimetre were truncated to
+    /// an integer before 20260623; 300 when the image has none.
+    pub fn ppi(&self, version: u32) -> f64 {
+        const DEFAULT: f64 = 300.0;
+        if version <= IMAGE_300_PPI_UNTIL {
+            return DEFAULT;
+        }
+        let exact = match self.density {
+            Some(Density::PerCm(d)) if d > 1.0 => (d * 2.54).round(),
+            Some(Density::PerInch(d)) if d > 1.0 => d.round(),
+            _ => DEFAULT,
         };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
+        if version >= IMAGE_EXACT_PPI_FROM {
+            return exact;
+        }
+        match self.density {
+            Some(Density::PerCm(d)) if d.trunc() > 1.0 => (d.trunc() * 2.54).round(),
+            Some(Density::PerInch(d)) if d.trunc() > 1.0 => d.trunc(),
+            _ => exact,
         }
     }
-    Some(out)
 }
 
-/// Guesses the MIME type and pixel size of an image from its header.
-pub fn image_info(data: &[u8]) -> (&'static str, Option<(u32, u32)>) {
+/// Reads the MIME type, pixel size and resolution of an image from its header.
+pub fn image_info(data: &[u8]) -> ImageInfo {
+    let mut info = ImageInfo {
+        mime: "application/octet-stream",
+        pixels: None,
+        density: None,
+    };
+    let be16 = |b: &[u8]| u32::from(u16::from_be_bytes([b[0], b[1]]));
+    let be32 = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
     if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len() >= 24 {
-        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        return ("image/png", Some((w, h)));
-    }
-    if data.starts_with(&[0xFF, 0xD8]) {
-        return ("image/jpeg", None);
-    }
-    if data.starts_with(b"BM") && data.len() >= 26 {
+        info.mime = "image/png";
+        info.pixels = Some((be32(&data[16..]), be32(&data[20..])));
+        // Walk the chunks up to the image data looking for `pHYs`.
+        let mut pos = 8;
+        while let Some(head) = data.get(pos..pos + 8) {
+            let len = be32(head) as usize;
+            let body = pos + 8;
+            match &head[4..] {
+                b"pHYs" => {
+                    if let Some(c) = data.get(body..body + 9)
+                        && c[8] == 1
+                    {
+                        info.density = Some(Density::PerCm(f64::from(be32(c)) / 100.0));
+                    }
+                    break;
+                }
+                b"IDAT" | b"IEND" => break,
+                _ => {}
+            }
+            pos = body.saturating_add(len).saturating_add(4);
+        }
+    } else if data.starts_with(&[0xFF, 0xD8]) {
+        info.mime = "image/jpeg";
+        // Walk the marker segments: JFIF density in APP0, size in the start of frame.
+        let mut pos = 2;
+        while let Some(&[0xFF, marker, h, l]) = data.get(pos..pos + 4) {
+            let len = be16(&[h, l]) as usize;
+            let body = data
+                .get(pos + 4..(pos + 2 + len).min(data.len()))
+                .unwrap_or(&[]);
+            match marker {
+                0xE0 if body.len() >= 12 && body.starts_with(b"JFIF\0") => {
+                    let d = f64::from(be16(&body[8..]));
+                    info.density = Some(match body[7] {
+                        2 => Density::PerCm(d),
+                        _ => Density::PerInch(d),
+                    });
+                }
+                0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) && body.len() >= 5 => {
+                    info.pixels = Some((be16(&body[3..]), be16(&body[1..])));
+                    break;
+                }
+                0xD9 | 0xDA => break,
+                _ => {}
+            }
+            pos += 2 + len;
+        }
+    } else if data.starts_with(b"BM") && data.len() >= 26 {
         let w = u32::from_le_bytes([data[18], data[19], data[20], data[21]]);
         let h = i32::from_le_bytes([data[22], data[23], data[24], data[25]]).unsigned_abs();
-        return ("image/bmp", Some((w, h)));
+        info.mime = "image/bmp";
+        info.pixels = Some((w, h));
+    } else if data.starts_with(b"GIF8") && data.len() >= 10 {
+        info.mime = "image/gif";
+        info.pixels = Some((
+            u32::from(u16::from_le_bytes([data[6], data[7]])),
+            u32::from(u16::from_le_bytes([data[8], data[9]])),
+        ));
     }
-    if data.starts_with(b"GIF8") && data.len() >= 10 {
-        return (
-            "image/gif",
-            Some((
-                u32::from(u16::from_le_bytes([data[6], data[7]])),
-                u32::from(u16::from_le_bytes([data[8], data[9]])),
-            )),
-        );
-    }
-    ("application/octet-stream", None)
+    info
 }
-
-/// Keeps `BTreeMap` in the public API surface of this module for title blocks.
-pub type TitleBlock = BTreeMap<String, String>;
 
 #[cfg(test)]
 mod tests {
@@ -1310,10 +1894,5 @@ mod tests {
         assert_eq!(unit_of("Device:R_1_1"), (1, 1));
         assert_eq!(unit_of("My_Part_2_0"), (2, 0));
         assert_eq!(unit_of("R"), (0, 0));
-    }
-
-    #[test]
-    fn base64_round_trip() {
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
     }
 }

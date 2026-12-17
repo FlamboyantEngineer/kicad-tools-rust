@@ -96,7 +96,7 @@ fn board_model_is_unchanged() {
 
 #[test]
 fn schematic_model_is_unchanged() {
-    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x9a95_88c4_b6fa_2452);
+    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x5f52_e9fb_b301_393d);
 }
 
 #[test]
@@ -115,5 +115,5 @@ fn footprint_and_symbol_library_models_are_unchanged() {
         (property "Reference" "D" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
         (symbol "LED_0_1" (polyline (pts (xy -1.27 -1.27) (xy -1.27 1.27) (xy 1.27 0) (xy -1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline))))
         (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
-    assert_model("leds.kicad_sym", lib, 0x3e01_9e5b_00e2_d65a);
+    assert_model("leds.kicad_sym", lib, 0x0d93_de52_294b_d306);
 }
