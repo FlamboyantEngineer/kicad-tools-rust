@@ -301,3 +301,31 @@ fn copper_items_with_solder_mask_keep_their_copper_and_open_the_mask() {
         .collect();
     assert_eq!(bottom_mask, [mm(0.4), mm(0.2)]);
 }
+
+#[test]
+fn pad_shape_offset_moves_the_copper_and_leaves_the_hole_at_the_pad_origin() {
+    use ecad_model::board::Pad;
+    let board = read_board(
+        "offset.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "Q" (layer "F.Cu") (at 10 10 90)
+          (pad "1" thru_hole rect (at 1 0 90) (size 1.1 1.8) (drill 0.75 (offset 0 0.4))
+            (layers "*.Cu" "*.Mask"))
+          (pad "2" smd rect (at 3 0 90) (size 1 1) (drill (offset 0.5 0)) (layers "F.Cu"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let hole = |p: &Pad| p.position + p.drill.unwrap().offset.rotated(Point::ZERO, p.rotation);
+    let pad = &board.pads[0];
+    // The placed `at`: footprint (10, -10) Y-up, local (1, 0) turned 90° → (10, -9).
+    let at = Point::from_mm(10.0, -9.0);
+    assert_eq!(hole(pad), at);
+    // The file offset (0, 0.4) is (0, -0.4) Y-up; turned by the pad's 90° it is (0.4, 0).
+    assert_eq!(pad.position, Point::from_mm(10.4, -9.0));
+    assert_eq!(pad.drill.unwrap().offset, Point::from_mm(0.0, 0.4));
+    let smd = &board.pads[1];
+    assert!(smd.drill.is_none());
+    // Local (3, 0) turned 90° → (10, -7); offset (0.5, 0) turned 90° → (0, 0.5).
+    assert_eq!(smd.position, Point::from_mm(10.0, -6.5));
+}

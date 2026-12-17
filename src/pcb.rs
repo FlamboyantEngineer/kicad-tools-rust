@@ -648,7 +648,15 @@ impl<'d> BoardReader<'d> {
             _ => PadKind::Smd,
         };
         let (local, rotation) = common::at(n);
-        let position = place.apply(local);
+        // KiCad's `at` is the hole; `(drill … (offset x y))` moves the copper away from it, in
+        // the pad's rotated frame, also on pads without a hole. The model's position is the
+        // copper centre and the drill offset leads back to the hole.
+        let shape_offset = n
+            .child("drill")
+            .and_then(|d| d.child("offset"))
+            .map(|o| common::xy_at(o, 0))
+            .unwrap_or_default();
+        let position = place.apply(local) + shape_offset.rotated(Point::ZERO, rotation);
         let size = n
             .child("size")
             .map(|s| {
@@ -688,10 +696,7 @@ impl<'d> BoardReader<'d> {
             LayerSpan { from: l, to: l }
         };
         let drill = n.child("drill").map(|d| {
-            let offset = d
-                .child("offset")
-                .map(|o| common::xy_at(o, 0))
-                .unwrap_or_default();
+            let offset = -shape_offset;
             if d.has_atom("oval") {
                 let w = mm(d.arg_f64(1).unwrap_or(0.0));
                 let h = mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
@@ -727,7 +732,8 @@ impl<'d> BoardReader<'d> {
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
                 let shape = self.pad_shape(l, shape_name, size);
-                let offset = common::point(l, "offset").unwrap_or_default();
+                // Layer offsets are measured from the hole like the primary one.
+                let offset = common::point(l, "offset").unwrap_or_default() - shape_offset;
                 layer_overrides.push((
                     layer,
                     PadCopper {
