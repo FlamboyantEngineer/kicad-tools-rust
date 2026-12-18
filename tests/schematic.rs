@@ -1250,3 +1250,119 @@ fn kicad_6_root_instance_lists_give_symbols_their_unit_per_instance() {
     assert_eq!(sym.pins_in("/s2")[0].number, "2");
     assert_eq!(sym.pins_in("/s1")[0].number, "1");
 }
+
+#[test]
+fn stacked_pin_numbers_become_one_pin_per_number() {
+    // RC K4-2: `[1,2,5-6]` is one drawn pin standing for four pads.
+    let lib = r#"(symbol "L:U" (symbol "U_1_1"
+        (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "[1,2,5-6]"))
+        (pin passive line (at 0 5.08 0) (length 2.54) (name "A") (number "3"))))"#;
+    let body =
+        r#"(symbol (lib_id "L:U") (at 10 10 0) (unit 1) (property "Reference" "U1" (at 10 8 0)))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_901, lib, body));
+    let pins = &sheet.symbols[0].pins;
+    let numbers: Vec<_> = pins.iter().map(|p| p.number.as_str()).collect();
+    assert_eq!(numbers, ["1", "2", "5", "6", "3"]);
+    assert!(pins.iter().all(|p| p.name == "GND" || p.number == "3"));
+    assert!(pins[..4].iter().all(|p| p.position == pins[0].position));
+    // Only the first of the stack draws its name and number.
+    let shown: Vec<_> = pins.iter().map(|p| (p.show_name, p.show_number)).collect();
+    assert_eq!(
+        shown,
+        [
+            (true, true),
+            (false, false),
+            (false, false),
+            (false, false),
+            (true, true)
+        ]
+    );
+    // KiCad expands the notation in files of any version; a malformed list stays as written.
+    let (sheet, _) = read_one(&sheet_v(20_240_910, lib, body));
+    assert_eq!(sheet.symbols[0].pins.len(), 5);
+    let lib = lib.replace("[1,2,5-6]", "[1,6-2]");
+    let (sheet, diagnostics) = read_one(&sheet_v(20_250_901, &lib, body));
+    assert_eq!(sheet.symbols[0].pins[0].number, "[1,6-2]");
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("stacked")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn legacy_power_symbols_take_their_net_from_the_hidden_pin() {
+    // RC K4-4: before format 20230221 KiCad renames the value to the hidden power pin's name.
+    let lib = r#"(symbol "power:+3V3" (power) (symbol "+3V3_0_1"
+        (pin power_in line (at 0 0 90) (length 0) hide (name "+3V3") (number "1"))))"#;
+    let body = r##"(symbol (lib_id "power:+3V3") (at 10 10 0) (unit 1)
+        (property "Reference" "#PWR01" (at 10 8 0))
+        (property "Value" "+3V3A" (at 10 6 0)))"##;
+    let (sheet, diagnostics) = read_one(&sheet_v(20_211_123, lib, body));
+    assert_eq!(sheet.labels[0].text.text, "+3V3");
+    assert_eq!(sheet.symbols[0].value, "+3V3");
+    let value = sheet.symbols[0]
+        .fields
+        .iter()
+        .find(|f| f.role == FieldRole::Value)
+        .unwrap();
+    assert_eq!(value.text.text, "+3V3");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("power symbol value")),
+        "{diagnostics:?}"
+    );
+    // KiCad 7 and later files keep the value as the net name.
+    let (sheet, _) = read_one(&sheet_v(20_230_221, lib, body));
+    assert_eq!(sheet.labels[0].text.text, "+3V3A");
+}
+
+#[test]
+fn zero_length_pins_keep_their_direction() {
+    // RC K4-10: the direction of a pin without length comes from its written angle.
+    let lib = r#"(symbol "L:Z" (symbol "Z_1_1"
+        (pin passive line (at 0 0 0) (length 0) (name "A") (number "1"))
+        (pin passive line (at 0 0 90) (length 0) (name "B") (number "2"))
+        (pin passive line (at 0 0 180) (length 0) (name "C") (number "3"))
+        (pin passive line (at 0 0 270) (length 0) (name "D") (number "4"))))"#;
+    for (rotation, mirror) in [(0.0, ""), (90.0, ""), (0.0, "(mirror y)")] {
+        let body = format!(
+            r#"(symbol (lib_id "L:Z") (at 10 10 {rotation}) {mirror} (unit 1) (property "Reference" "Z1" (at 10 8 0)))"#
+        );
+        let (sheet, _) = read_one(&sheet_v(20_250_318, lib, &body));
+        let directions: Vec<f64> = sheet.symbols[0].pins.iter().map(|p| p.direction).collect();
+        let expected: Vec<f64> = [0.0, 90.0, 180.0, 270.0]
+            .iter()
+            .map(|&a: &f64| {
+                let a = a + rotation;
+                if mirror.is_empty() { a } else { 180.0 - a }.rem_euclid(360.0)
+            })
+            .collect();
+        for (d, e) in directions.iter().zip(&expected) {
+            assert!(
+                (d - e).abs() < 1e-6,
+                "{rotation} {mirror}: {directions:?} vs {expected:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pin_maps_are_reported() {
+    // RC K4-12: alternate pin-to-pad maps are not applied, and say so.
+    let lib = r#"(symbol "L:U" (pin_maps (pin_map "ALT" (entry "1" "2") (entry "2" "1")))
+        (symbol "U_1_1" (pin passive line (at 0 0 0) (length 2.54) (name "A") (number "1"))))"#;
+    let body = r#"(symbol (lib_id "L:U") (at 10 10 0) (unit 1) (property "Reference" "U1" (at 10 8 0))
+        (pin_map_override (mode named_map) (map "ALT")))"#;
+    let (_, diagnostics) = read_one(&sheet_v(20_260_629, lib, body));
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("pin_maps")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("pin_map_override")),
+        "{diagnostics:?}"
+    );
+}

@@ -42,7 +42,7 @@ pub fn board_mm(value: f64) -> Coord {
 }
 
 /// The ±2.147 m board limit of [`board_mm`], in nanometres.
-const BOARD_LIMIT: Coord = 2_147_483_637_000;
+const BOARD_LIMIT: Coord = 2_147_483_637;
 
 /// A coordinate clamped to the board limit of [`board_mm`].
 pub fn board_coord(value: Coord) -> Coord {
@@ -168,10 +168,12 @@ pub fn effects(node: &Node) -> (TextStyle, bool) {
     };
     if let Some(font) = e.child("font") {
         if let Some(size) = font.child("size") {
-            style.height = mm(size.arg_f64(0).unwrap_or(1.27));
-            style.width = mm(size.arg_f64(1).unwrap_or(1.27));
+            // Clamped to the board limit and made non-negative: a huge or negative size would
+            // otherwise overflow text extents later.
+            style.height = board_mm(size.arg_f64(0).unwrap_or(1.27)).abs();
+            style.width = board_mm(size.arg_f64(1).unwrap_or(1.27)).abs();
         }
-        style.thickness = length(font, "thickness").unwrap_or(0);
+        style.thickness = length(font, "thickness").unwrap_or(0).max(0);
         style.bold = font.flag("bold");
         style.italic = font.flag("italic");
         style.font = font.value("face").map(str::to_owned);
@@ -600,6 +602,22 @@ mod tests {
             panic!()
         };
         assert_eq!(start, Point::from_mm(1.0, -2.0));
+    }
+
+    #[test]
+    fn board_limit_matches_board_mm() {
+        assert_eq!(board_mm(1e9), BOARD_LIMIT);
+        assert_eq!(board_mm(-1e300), -BOARD_LIMIT);
+        assert_eq!(board_coord(i64::MAX), BOARD_LIMIT);
+    }
+
+    #[test]
+    fn font_sizes_are_clamped() {
+        let n = parse("(t (effects (font (size 1e300 -2) (thickness -1))))").unwrap();
+        let (style, _) = effects(&n);
+        assert_eq!(style.height, BOARD_LIMIT);
+        assert_eq!(style.width, mm(2.0));
+        assert_eq!(style.thickness, 0);
     }
 
     #[test]

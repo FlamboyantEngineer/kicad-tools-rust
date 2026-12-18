@@ -1246,6 +1246,234 @@ fn footprint_libraries_read_every_footprint_in_order() {
     assert!(read_footprints(file, "(kicad_footprint_lib (version 1))").is_err());
 }
 
+/// RC K4-8: the board-level paste ratio is clamped like the pad-level one.
+#[test]
+fn board_paste_ratio_is_clamped() {
+    for (ratio, expected) in [("1e300", Some(1.0)), ("-7", Some(-1.0)), ("nan", None)] {
+        let source = format!(
+            r#"(kicad_pcb (version 20241229)
+          (setup (pad_to_paste_clearance_ratio {ratio}))
+          (footprint "A" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))))"#
+        );
+        let board = read_board("ratio.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap();
+        assert_eq!(board.pads[0].paste_margin_ratio, expected, "{ratio}");
+    }
+}
+
+/// RC K4-3: a footprint text box stores its angle relative to the footprint.
+#[test]
+fn footprint_text_box_angle_is_relative_to_the_footprint() {
+    let board = read_board(
+        "fptbox.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "A" (layer "F.Cu") (at 100 100 90)
+          (fp_text_box "T" (start 0 0) (end 10 4) (angle 0) (margins 0.5 0.5 0.5 0.5)
+            (layer "F.SilkS") (effects (font (size 1 1)) (justify left top)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let text = &board.texts.last().unwrap().text;
+    assert!((text.rotation - 90.0).abs() < 1e-9, "{}", text.rotation);
+    // Local box (0..10, 0..-4) turned 90° CCW about (100, -100): x 100..104, y -100..-90.
+    // Reading up with its top facing -X, the top-left corner is (100, -100), inset by 0.5.
+    assert_eq!(text.position, Point::from_mm(100.5, -99.5));
+}
+
+/// RC K4-11: text boxes older than the `border` token keep their border.
+#[test]
+fn kicad7_text_boxes_keep_their_border() {
+    let board = read_board(
+        "tbox7.kicad_pcb",
+        r#"(kicad_pcb (version 20221018)
+        (gr_text_box "B" (start 0 0) (end 10 4) (layer "F.SilkS")
+          (effects (font (size 1 1))) (stroke (width 0.15) (type solid)))
+        (gr_text_box "N" (start 0 0) (end 10 4) (layer "F.SilkS")
+          (effects (font (size 1 1)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].stroke.width, mm(0.15));
+}
+
+/// RC K4-1: a through-hole pad has a land only on the copper layers it lists.
+#[test]
+fn through_hole_pads_have_lands_only_on_listed_copper_layers() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "tht.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+        (footprint "A" (layer "F.Cu")
+          (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "B.Cu" "B.Mask"))
+          (pad "2" thru_hole circle (at 5 0) (size 2 2) (drill 1) (layers "F&B.Cu" "*.Mask"))
+          (pad "3" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let land = |pad: usize, layer: Layer| {
+        board.pads[pad]
+            .copper_on(layer)
+            .map(|c| c.size.width)
+            .unwrap()
+    };
+    let inner = [Layer::Copper(1), Layer::Copper(2)];
+    // "B.Cu" only: the hole on every other layer.
+    assert_eq!(land(0, Layer::BOTTOM_COPPER), mm(2.0));
+    for l in inner.iter().copied().chain([Layer::TOP_COPPER]) {
+        assert_eq!(land(0, l), mm(1.0), "{l:?}");
+    }
+    // "F&B.Cu": outer lands, inner holes.
+    assert_eq!(land(1, Layer::TOP_COPPER), mm(2.0));
+    assert_eq!(land(1, Layer::BOTTOM_COPPER), mm(2.0));
+    for l in inner {
+        assert_eq!(land(1, l), mm(1.0), "{l:?}");
+    }
+    // "*.Cu": lands everywhere, no overrides.
+    assert!(
+        board.pads[2].layer_overrides.is_empty(),
+        "{:?}",
+        board.pads[2].layer_overrides
+    );
+}
+
+/// RC K4-5: the footprint side follows the board's own name for the bottom layer.
+#[test]
+fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
+    let board = read_board(
+        "k5.kicad_pcb",
+        "(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (31 Bottom signal) (44 Edge.Cuts user))
+        (module R (layer Bottom) (at 0 0)
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Bottom))))",
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.components[0].side, Side::Bottom);
+}
+
+/// RC K4-6: huge pads with `remove_unused_layers` stay cheap: the connection grid no longer
+/// fills one cell per 2 mm of every pad (this took minutes before).
+#[test]
+fn huge_pads_with_unused_layer_removal_read_quickly() {
+    use ecad_model::layer::Layer;
+    use std::fmt::Write;
+    let mut source = String::from(
+        r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (footprint "L:J" (layer "F.Cu") (at 0 0)"#,
+    );
+    for i in 0..16 {
+        write!(
+            source,
+            r#"(pad "{i}" thru_hole circle (at {x} {y}) (size 1000 1000) (drill 1)
+              (layers "*.Cu" "*.Mask") (remove_unused_layers yes))"#,
+            x = (i % 4) * 1050 - 1575,
+            y = (i / 4) * 1050 - 1575
+        )
+        .unwrap();
+    }
+    source.push_str(
+        r#") (segment (start -1575 -1575) (end -1574 -1575) (width 0.2) (layer "In1.Cu")))"#,
+    );
+    let start = std::time::Instant::now();
+    let board = read_board("huge.kicad_pcb", &source)
+        .unwrap()
+        .board
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // The track ends inside the first pad on In1; In2 has nothing.
+    assert_eq!(
+        board.pads[0]
+            .copper_on(Layer::Copper(1))
+            .unwrap()
+            .size
+            .width,
+        mm(1000.0)
+    );
+    assert_eq!(
+        board.pads[1]
+            .copper_on(Layer::Copper(1))
+            .unwrap()
+            .size
+            .width,
+        mm(1.0)
+    );
+    assert_eq!(
+        board.pads[0]
+            .copper_on(Layer::Copper(2))
+            .unwrap()
+            .size
+            .width,
+        mm(1.0)
+    );
+}
+
+/// RC K4-12: ellipses and elliptical arcs (board version 20260508) are read, so an elliptical
+/// board edge closes; an extruded 3D body gives the component its height.
+#[test]
+fn ellipses_and_extruded_bodies_are_read() {
+    let design = read_board(
+        "ellipse.kicad_pcb",
+        r#"(kicad_pcb (version 20260508)
+        (gr_ellipse (center 10 20) (major_radius 5) (minor_radius 3) (rotation_angle 30)
+          (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        (gr_ellipse_arc (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0)
+          (start_angle 0) (end_angle 90) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+        (footprint "A" (layer "F.Cu") (at 50 50 90)
+          (fp_ellipse (center 1 0) (major_radius 2) (minor_radius 1) (rotation_angle 0)
+            (stroke (width 0.1) (type solid)) (fill no) (layer "F.SilkS"))
+          (model (type extruded) (overall_height 1.5) (body_pcb_gap 0.1))))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert!(
+        !design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("ellipse")),
+        "{:?}",
+        design.diagnostics
+    );
+    assert_eq!(board.outlines.len(), 1);
+    let Shape::Ellipse {
+        center,
+        radius_x,
+        radius_y,
+        rotation,
+    } = board.graphics[0].shape
+    else {
+        panic!("{:?}", board.graphics[0].shape)
+    };
+    assert_eq!(center, Point::from_mm(10.0, -20.0));
+    assert_eq!((radius_x, radius_y), (mm(5.0), mm(3.0)));
+    // 30° from +X towards +Y in the Y-down file is clockwise in the model.
+    assert!((rotation - 330.0).abs() < 1e-9, "{rotation}");
+    let Shape::Polyline { points } = &board.graphics[1].shape else {
+        panic!("{:?}", board.graphics[1].shape)
+    };
+    assert_eq!(points[0], Point::from_mm(2.0, 0.0));
+    assert_eq!(*points.last().unwrap(), Point::from_mm(0.0, -1.0));
+    // The footprint ellipse is placed and turned with its footprint.
+    let Shape::Ellipse {
+        center, rotation, ..
+    } = board.graphics[2].shape
+    else {
+        panic!("{:?}", board.graphics[2].shape)
+    };
+    assert_eq!(center, Point::from_mm(50.0, -49.0));
+    assert!((rotation - 90.0).abs() < 1e-9, "{rotation}");
+    assert_eq!(board.components[0].height, Some(mm(1.5)));
+}
+
 #[test]
 fn routed_lengths_die_lengths_and_stackup_permittivity() {
     let text = r#"(kicad_pcb (version 20240108) (generator "pcbnew")

@@ -266,6 +266,9 @@ fn read_project_dyn(
             board.update_lengths();
         }
         design.diagnostics.extend(pcb.diagnostics);
+        if let (Some(board), Some(project)) = (design.board.as_mut(), project.as_ref()) {
+            apply_net_classes(board, project, &mut design.diagnostics);
+        }
         if design.source.version.is_none() {
             design.source.version = pcb.source.version;
             design.source.generator = pcb.source.generator;
@@ -284,5 +287,127 @@ fn read_project_dyn(
             name.to_owned(),
             std::io::Error::from(std::io::ErrorKind::NotFound),
         ))
+    }
+}
+
+/// Gives the board's nets the net classes of a KiCad 6+ project (`net_settings` in the
+/// `.kicad_pro`), to nets the board did not already class: the KiCad 6 member lists of
+/// `classes[].nets`, then `netclass_assignments` (net name to a class, or to a list of
+/// classes of which the first is kept), then the first matching `netclass_patterns` entry.
+/// Patterns match as KiCad's anchored wildcards (`*`, `?`); patterns meant as regular
+/// expressions are not applied and get one diagnostic.
+fn apply_net_classes(
+    board: &mut ecad_model::board::Board,
+    project: &json::Json,
+    diagnostics: &mut Vec<ecad_model::Diagnostic>,
+) {
+    let Some(settings) = project.get("net_settings") else {
+        return;
+    };
+    let mut by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for class in settings
+        .get("classes")
+        .map_or(&[][..], json::Json::as_array)
+    {
+        let Some(name) = class.get("name").and_then(json::Json::as_str) else {
+            continue;
+        };
+        for net in class.get("nets").map_or(&[][..], json::Json::as_array) {
+            if let Some(net) = net.as_str() {
+                by_name.entry(net).or_insert(name);
+            }
+        }
+    }
+    for (net, class) in settings
+        .get("netclass_assignments")
+        .map_or(&[][..], json::Json::members)
+    {
+        let class = class
+            .as_str()
+            .or_else(|| class.as_array().first().and_then(json::Json::as_str));
+        if let Some(class) = class {
+            by_name.insert(net.as_str(), class);
+        }
+    }
+    let patterns: Vec<(&str, &str)> = settings
+        .get("netclass_patterns")
+        .map_or(&[][..], json::Json::as_array)
+        .iter()
+        .filter_map(|p| Some((p.get("pattern")?.as_str()?, p.get("netclass")?.as_str()?)))
+        .collect();
+    let mut regex_like = 0;
+    for net in &mut board.nets {
+        if net.class.is_some() {
+            continue;
+        }
+        let class = by_name.get(net.name.as_str()).copied().or_else(|| {
+            patterns
+                .iter()
+                .find(|(pattern, _)| wildcard_match(pattern, &net.name))
+                .map(|&(_, class)| class)
+        });
+        net.class = class.map(str::to_owned);
+    }
+    for (pattern, _) in &patterns {
+        if pattern.contains(['.', '[', '(', '|', '^', '$', '\\', '{'])
+            && !board.nets.iter().any(|n| wildcard_match(pattern, &n.name))
+        {
+            regex_like += 1;
+        }
+    }
+    if regex_like > 0 {
+        diagnostics.push(ecad_model::Diagnostic::warning(
+            "kicad.project.unsupported",
+            format!(
+                "{regex_like} net class pattern(s) look like regular expressions; only wildcard \
+                 patterns are applied"
+            ),
+        ));
+    }
+}
+
+/// Whether `text` matches `pattern` as a whole, where `*` stands for any run of characters and
+/// `?` for any one character (KiCad's anchored wildcard match, case-sensitive).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    // Iterative matching with one backtrack point for the last `*`: linear in practice and
+    // never exponential.
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wildcard_match;
+
+    #[test]
+    fn wildcards_match_whole_names() {
+        assert!(wildcard_match("GND", "GND"));
+        assert!(!wildcard_match("GND", "AGND"));
+        assert!(!wildcard_match("gnd", "GND"));
+        assert!(wildcard_match("*GND", "AGND"));
+        assert!(wildcard_match("/12V*", "/12Vext"));
+        assert!(wildcard_match("D?", "D0"));
+        assert!(!wildcard_match("D?", "D10"));
+        assert!(wildcard_match("a*b*c", "aXbYbZc"));
+        assert!(wildcard_match("*", ""));
+        assert!(!wildcard_match("?", ""));
     }
 }
