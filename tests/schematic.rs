@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ecad_model::Design;
-use ecad_model::schematic::{FieldRole, SchSymbol};
+use ecad_model::schematic::{FieldRole, PartStates, SchSymbol};
 
 /// A schematic file with the given root uuid and body items.
 fn sheet(uuid: &str, body: &str) -> String {
@@ -359,7 +359,10 @@ fn fields_keep_hidden_ones_roles_canonical_keys_and_show_name() {
     assert_eq!(fp.role, FieldRole::Footprint);
     assert_eq!(field("Value").role, FieldRole::Value);
     assert!(!field("Value").text.style.mirrored);
-    assert_eq!(field("MPN").text.text, "MPN: ABC");
+    // KS17: the value stays the text; the field says it shows its name (drawn `MPN: ABC`).
+    assert_eq!(field("MPN").text.text, "ABC");
+    assert!(field("MPN").show_name);
+    assert!(!field("Value").show_name);
     assert_eq!(sym.properties["MPN"], "ABC");
     assert!(!field("Secret").text.visible);
     assert_eq!(sym.properties["Secret"], "Internal");
@@ -1084,6 +1087,52 @@ fn sheet_states_and_sheet_variants_reach_the_parts_below() {
     let v = &design.variants[0];
     assert_eq!(v.part("R20").unwrap().dnp, Some(true));
     assert!(v.part("R10").is_none(), "{:?}", v.parts);
+}
+
+#[test]
+fn a_sheet_used_below_a_dnp_sheet_and_elsewhere_is_fitted_per_instance() {
+    // KS16: one child sheet placed twice, once by a `(dnp yes)` sheet symbol. As drawn, only
+    // the parts of that instance are not fitted (`SCH_SHEET_PATH::GetDNP`).
+    let placed = |uid: &str, flags: &str| {
+        format!(
+            r#"(sheet (at 150 30) (size 20 10) (uuid "{uid}") {flags}
+              (property "Sheetname" "{uid}" (at 150 29 0))
+              (property "Sheetfile" "child.kicad_sch" (at 150 41 0)))"#
+        )
+    };
+    let root = sheet_v(
+        20_260_306,
+        "",
+        &[placed("u1", "(dnp yes) (on_board no)"), placed("u2", "")].join("\n"),
+    );
+    let child = sheet_v(
+        20_260_306,
+        LIB_R,
+        r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "R")
+          (property "Reference" "R5" (at 102 49 0))
+          (property "Value" "10k" (at 102 51 0))
+          (instances (project "demo"
+            (path "/ROOT/u1" (reference "R5") (unit 1))
+            (path "/ROOT/u2" (reference "R6") (unit 1)))))"#,
+    );
+    let files: HashMap<&str, String> =
+        [("demo.kicad_sch", root), ("child.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    assert!(
+        !design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("only some")),
+        "{:?}",
+        design.diagnostics
+    );
+    let schematic = design.schematic.unwrap();
+    let sym = &schematic.sheets[1].symbols[0];
+    assert!(!sym.do_not_populate && !sym.exclude_from_board);
+    let under = sym.states_in("/u1");
+    assert!(under.dnp && under.exclude_from_board && !under.exclude_from_bom);
+    assert_eq!(sym.states_in("/u2"), PartStates::default());
+    assert!(!sym.instance_states.contains_key("/u2"));
 }
 
 #[test]
