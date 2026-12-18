@@ -1349,10 +1349,10 @@ fn through_hole_pads_have_lands_only_on_listed_copper_layers() {
 fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
     let board = read_board(
         "k5.kicad_pcb",
-        r#"(kicad_pcb (version 20171130)
+        "(kicad_pcb (version 20171130)
         (layers (0 Top signal) (31 Bottom signal) (44 Edge.Cuts user))
         (module R (layer Bottom) (at 0 0)
-          (pad 1 smd rect (at 0 0) (size 1 1) (layers Bottom))))"#,
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Bottom))))",
     )
     .unwrap()
     .board
@@ -1365,18 +1365,21 @@ fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
 #[test]
 fn huge_pads_with_unused_layer_removal_read_quickly() {
     use ecad_model::layer::Layer;
+    use std::fmt::Write;
     let mut source = String::from(
         r#"(kicad_pcb (version 20241229)
       (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
       (footprint "L:J" (layer "F.Cu") (at 0 0)"#,
     );
     for i in 0..16 {
-        source.push_str(&format!(
+        write!(
+            source,
             r#"(pad "{i}" thru_hole circle (at {x} {y}) (size 1000 1000) (drill 1)
               (layers "*.Cu" "*.Mask") (remove_unused_layers yes))"#,
             x = (i % 4) * 1050 - 1575,
             y = (i / 4) * 1050 - 1575
-        ));
+        )
+        .unwrap();
     }
     source.push_str(
         r#") (segment (start -1575 -1575) (end -1574 -1575) (width 0.2) (layer "In1.Cu")))"#,
