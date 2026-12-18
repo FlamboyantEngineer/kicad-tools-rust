@@ -2078,11 +2078,11 @@ fn expand_text_variables(
     notes: &mut BTreeMap<(&'static str, String), usize>,
 ) {
     let mut too_large = 0;
-    let project = |name: &str| -> Option<String> {
+    let project = |name: &str| -> Option<&str> {
         if name == "PROJECTNAME" {
-            return Some(project_name.to_owned());
+            return Some(project_name);
         }
-        variables.get(name).cloned()
+        variables.get(name).map(String::as_str)
     };
     for sheet in &mut schematic.sheets {
         for value in sheet.title_block.values_mut() {
@@ -2090,24 +2090,24 @@ fn expand_text_variables(
                 *value = v;
             }
         }
-        let tb = sheet.title_block.clone();
+        let tb = &sheet.title_block;
         let file = sheet
             .file_name
             .rsplit('/')
             .next()
-            .unwrap_or(&sheet.file_name)
-            .to_owned();
-        let sheet_vars = move |name: &str| -> Option<String> {
+            .unwrap_or(&sheet.file_name);
+        let sheet_vars = |name: &str| -> Option<&str> {
             match name {
-                "#" => tb.get("sheet_number").cloned(),
-                "##" => tb.get("sheet_count").cloned(),
-                "FILENAME" => Some(file.clone()),
-                _ => common::title_block_var(&tb, name).or_else(|| project(name)),
+                "#" => tb.get("sheet_number").map(String::as_str),
+                "##" => tb.get("sheet_count").map(String::as_str),
+                "FILENAME" => Some(file),
+                _ => common::title_block_var(tb, name).or_else(|| project(name)),
             }
         };
         let texts = sheet
             .texts
             .iter_mut()
+            .chain(sheet.hyperlinks.iter_mut().map(|h| &mut h.text))
             .chain(sheet.text_boxes.iter_mut().map(|b| &mut b.text));
         for t in texts {
             if let Some(v) = common::expand_vars(&t.text, &sheet_vars, &mut too_large) {
@@ -2116,11 +2116,11 @@ fn expand_text_variables(
         }
         for sym in &mut sheet.symbols {
             let properties = &sym.properties;
-            let lookup = |name: &str| -> Option<String> {
+            let lookup = |name: &str| -> Option<&str> {
                 properties
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, v)| v.as_str())
                     .or_else(|| sheet_vars(name))
             };
             let texts = sym
@@ -2193,6 +2193,8 @@ fn resolve_instances(sheet: &mut Sheet, links: &Links, roots: &HashMap<String, S
 
 fn set_designator(sym: &mut SchSymbol, reference: &str) {
     sym.designator = reference.to_owned();
+    sym.properties
+        .insert("Reference".to_owned(), reference.to_owned());
     set_field(sym, FieldRole::Reference, reference);
 }
 

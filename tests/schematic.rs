@@ -54,6 +54,25 @@ fn reference_text(sym: &SchSymbol) -> &str {
 }
 
 #[test]
+fn instance_reference_reaches_properties_and_field_variables() {
+    let text = sheet(
+        "ROOT",
+        r#"
+        (text "See ${PROJECTNAME}" (at 0 0 0) (effects (href "https://example.com/")))
+        (symbol (lib_id "Device:R") (at 0 0) (unit 1) (uuid "S1")
+            (property "Reference" "R?" (at 0 0))
+            (property "Value" "Part ${REFERENCE}" (at 0 1))
+            (instances (project "demo" (path "/ROOT" (reference "R14") (unit 1)))))"#,
+    );
+    let design = kicad_tools::read_any("demo.kicad_sch", &text).unwrap();
+    let sheet = &design.schematic.unwrap().sheets[0];
+    let sym = &sheet.symbols[0];
+    assert_eq!(sym.properties["Reference"], "R14");
+    assert_eq!(sym.fields[1].text.text, "Part R14");
+    assert_eq!(sheet.hyperlinks[0].text.text, "See demo");
+}
+
+#[test]
 fn instance_data_of_other_projects_is_ignored() {
     // KS1: the first project listed is a stale one with another root UUID.
     let text = sheet(

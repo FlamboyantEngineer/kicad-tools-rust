@@ -488,51 +488,53 @@ pub(crate) const MAX_EXPANDED_TEXT: usize = 1 << 20;
 /// Expands `${NAME}` in `text`, innermost first, with `lookup`. Unknown names and `\${` stay as
 /// written. `None` when nothing changed, or when the result would grow past
 /// [`MAX_EXPANDED_TEXT`]: then the text stays as written and `too_large` is counted up.
-pub(crate) fn expand_vars(
+pub(crate) fn expand_vars<'a>(
     text: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
     too_large: &mut usize,
 ) -> Option<String> {
     if !text.contains("${") {
         return None;
     }
-    let mut current = text.to_owned();
+    let mut current = std::borrow::Cow::Borrowed(text);
     for _ in 0..8 {
-        let mut out = String::with_capacity(current.len());
+        let mut out = String::with_capacity(current.len().min(MAX_EXPANDED_TEXT));
+        let mut append = |piece: &str| {
+            if piece.len() > MAX_EXPANDED_TEXT - out.len() {
+                *too_large += 1;
+                return None;
+            }
+            out.push_str(piece);
+            Some(())
+        };
         let mut changed = false;
-        let mut rest = current.as_str();
+        let mut rest = current.as_ref();
         while let Some(i) = rest.find("${") {
-            out.push_str(&rest[..i]);
+            append(&rest[..i])?;
             let escaped = rest[..i].ends_with('\\');
             let after = &rest[i + 2..];
-            let value = after.find('}').filter(|_| !escaped).and_then(|j| {
-                let name = &after[..j];
-                (!name.contains("${"))
-                    .then(|| lookup(name))
-                    .flatten()
-                    .map(|v| (j, v))
-            });
+            // Stop at an inner variable. Repeated openers must not rescan the whole suffix.
+            let value = after
+                .match_indices(['$', '}'])
+                .find(|(j, c)| *c == "}" || after[*j..].starts_with("${"))
+                .filter(|(_, c)| !escaped && *c == "}")
+                .and_then(|(j, _)| lookup(&after[..j]).map(|v| (j, v)));
             if let Some((j, v)) = value {
-                // Checked before growing, so that the memory stays bounded by the cap.
-                if out.len() + v.len() > MAX_EXPANDED_TEXT {
-                    *too_large += 1;
-                    return None;
-                }
-                out.push_str(&v);
+                append(v)?;
                 changed = true;
                 rest = &after[j + 1..];
             } else {
-                out.push_str("${");
+                append("${")?;
                 rest = after;
             }
         }
-        out.push_str(rest);
-        if !changed {
+        append(rest)?;
+        if !changed || out == current {
             break;
         }
-        current = out;
+        current = std::borrow::Cow::Owned(out);
     }
-    (current != text).then_some(current)
+    (current != text).then(|| current.into_owned())
 }
 
 /// Reads a `(title_block …)` into canonical keys: `title`, `revision` (KiCad writes `rev`),
@@ -560,7 +562,7 @@ pub(crate) fn title_block(tb: &Node) -> BTreeMap<String, String> {
 
 /// The title block variables: `${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}` and
 /// `${COMMENT<N>}`. `None` for other names and for fields the title block leaves out.
-pub(crate) fn title_block_var(tb: &BTreeMap<String, String>, name: &str) -> Option<String> {
+pub(crate) fn title_block_var<'a>(tb: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     let key = match name {
         "TITLE" => "title",
         "REVISION" => "revision",
@@ -569,10 +571,10 @@ pub(crate) fn title_block_var(tb: &BTreeMap<String, String>, name: &str) -> Opti
         _ => {
             let n = name.strip_prefix("COMMENT")?;
             n.parse::<u8>().ok()?;
-            return tb.get(&format!("comment{n}")).cloned();
+            return tb.get(&format!("comment{n}")).map(String::as_str);
         }
     };
-    tb.get(key).cloned()
+    tb.get(key).map(String::as_str)
 }
 
 #[cfg(test)]

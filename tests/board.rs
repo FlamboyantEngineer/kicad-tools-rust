@@ -6,6 +6,35 @@ use ecad_model::layer::Side;
 use kicad_tools::{read_any, read_board, read_footprint};
 
 #[test]
+fn footprint_text_and_boxes_expand_fields_in_any_order_with_a_size_limit() {
+    let source = format!(
+        r#"(footprint "R" (layer "F.Cu")
+            (property "Reference" "R1")
+            (property "A" "value")
+            (property "B" "${{A}}")
+            (property "Bulk" "{bulk}")
+            (property "Huge" "{huge}")
+            (fp_text user "\${{REFERENCE}} ${{B}}" (layer "F.SilkS"))
+            (fp_text_box "${{REFERENCE}} ${{B}}" (layer "F.SilkS") (start 0 0) (end 10 5))
+            (fp_text user "${{Huge}}!" (layer "F.SilkS")))"#,
+        bulk = "x".repeat(1024),
+        huge = "${Bulk}".repeat(1024),
+    );
+    let design = read_footprint("R.kicad_mod", &source).unwrap();
+    let texts = &design.footprints[0].texts;
+    assert_eq!(texts[0].text.text, r"\${REFERENCE} value");
+    assert_eq!(texts[1].text.text, "R1 value");
+    // Expanding Huge would fit exactly, but the trailing '!' would not.
+    assert_eq!(texts[2].text.text, "${Huge}!");
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("text variable expansion too large"))
+    );
+}
+
+#[test]
 fn footprint_transforms_place_components_and_local_geometry_once() {
     let source = r#"(kicad_pcb (version 20261031)
       (footprint "Test:Device" (layer "F.Cu")
