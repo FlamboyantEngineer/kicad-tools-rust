@@ -1301,3 +1301,61 @@ fn kicad7_text_boxes_keep_their_border() {
     assert_eq!(board.graphics.len(), 1);
     assert_eq!(board.graphics[0].stroke.width, mm(0.15));
 }
+
+/// RC K4-1: a through-hole pad has a land only on the copper layers it lists.
+#[test]
+fn through_hole_pads_have_lands_only_on_listed_copper_layers() {
+    use ecad_model::layer::Layer;
+    let board = read_board(
+        "tht.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+        (footprint "A" (layer "F.Cu")
+          (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "B.Cu" "B.Mask"))
+          (pad "2" thru_hole circle (at 5 0) (size 2 2) (drill 1) (layers "F&B.Cu" "*.Mask"))
+          (pad "3" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let land = |pad: usize, layer: Layer| {
+        board.pads[pad]
+            .copper_on(layer)
+            .map(|c| c.size.width)
+            .unwrap()
+    };
+    let inner = [Layer::Copper(1), Layer::Copper(2)];
+    // "B.Cu" only: the hole on every other layer.
+    assert_eq!(land(0, Layer::BOTTOM_COPPER), mm(2.0));
+    for l in inner.iter().copied().chain([Layer::TOP_COPPER]) {
+        assert_eq!(land(0, l), mm(1.0), "{l:?}");
+    }
+    // "F&B.Cu": outer lands, inner holes.
+    assert_eq!(land(1, Layer::TOP_COPPER), mm(2.0));
+    assert_eq!(land(1, Layer::BOTTOM_COPPER), mm(2.0));
+    for l in inner {
+        assert_eq!(land(1, l), mm(1.0), "{l:?}");
+    }
+    // "*.Cu": lands everywhere, no overrides.
+    assert!(
+        board.pads[2].layer_overrides.is_empty(),
+        "{:?}",
+        board.pads[2].layer_overrides
+    );
+}
+
+/// RC K4-5: the footprint side follows the board's own name for the bottom layer.
+#[test]
+fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
+    let board = read_board(
+        "k5.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (31 Bottom signal) (44 Edge.Cuts user))
+        (module R (layer Bottom) (at 0 0)
+          (pad 1 smd rect (at 0 0) (size 1 1) (layers Bottom))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.components[0].side, Side::Bottom);
+}

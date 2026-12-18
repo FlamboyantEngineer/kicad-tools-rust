@@ -990,8 +990,9 @@ impl<'d> BoardReader<'d> {
             Some((l, f)) => ((!l.is_empty()).then(|| l.to_owned()), f.to_owned()),
             None => (None, lib_id.to_owned()),
         };
-        let side = match n.value("layer") {
-            Some("B.Cu") => Side::Bottom,
+        // KiCad 5 writes the board's own name for the layer, such as `Bottom`.
+        let side = match n.value("layer").and_then(|name| self.layers.layer(name)) {
+            Some(Layer::BOTTOM_COPPER) => Side::Bottom,
             _ => Side::Top,
         };
         let mut component = Component {
@@ -1235,6 +1236,32 @@ impl<'d> BoardReader<'d> {
                 layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
             }
         }
+        // A through-hole pad spans the board, but KiCad puts its land only on the copper layers
+        // it lists (`"F&B.Cu"`, or `"B.Cu"` alone on single-sided boards); every other copper
+        // layer keeps just the hole.
+        if copper.is_some()
+            && !copper_layers.is_empty()
+            && matches!(kind, PadKind::ThroughHole | PadKind::NonPlated)
+        {
+            let unlisted: Vec<Layer> = self
+                .board
+                .copper_layers()
+                .into_iter()
+                .filter(|l| !copper_layers.contains(l))
+                .collect();
+            if !unlisted.is_empty() {
+                let land = drill.as_ref().map_or(
+                    PadCopper {
+                        shape: PadShape::Circle,
+                        size: Size::default(),
+                        offset: Point::ZERO,
+                    },
+                    hole_land,
+                );
+                layer_overrides.retain(|(l, _)| !unlisted.contains(l));
+                layer_overrides.extend(unlisted.into_iter().map(|l| (l, land.clone())));
+            }
+        }
         let (mask_margin, paste_margin, paste_margin_ratio) = if copper.is_none() {
             // Mask and stencil apertures without copper are exactly their own size.
             (Some(0), Some(0), None)
@@ -1457,24 +1484,7 @@ impl<'d> BoardReader<'d> {
                     let Some(drill) = &pad.drill else {
                         continue;
                     };
-                    let size = match drill.slot_length {
-                        Some(len)
-                            if (drill.slot_rotation.rem_euclid(180.0) - 90.0).abs() < 1e-9 =>
-                        {
-                            Size::new(drill.diameter, len)
-                        }
-                        Some(len) => Size::new(len, drill.diameter),
-                        None => Size::new(drill.diameter, drill.diameter),
-                    };
-                    let land = PadCopper {
-                        shape: if drill.slot_length.is_some() {
-                            PadShape::Oval
-                        } else {
-                            PadShape::Circle
-                        },
-                        size,
-                        offset: drill.offset,
-                    };
+                    let land = hole_land(drill);
                     for layer in removed {
                         pad.layer_overrides.retain(|(l, _)| *l != layer);
                         pad.layer_overrides.push((layer, land.clone()));
@@ -1840,6 +1850,27 @@ fn point_in_ring(ring: &[Point], p: Point) -> bool {
 
 /// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
 /// Children use this same origin and rotation, while 3D offsets remain local to the component.
+/// Copper the size of a hole, centred on it: a land without annular ring, as KiCad leaves a
+/// plated hole on a copper layer where the pad has no land.
+fn hole_land(drill: &Drill) -> PadCopper {
+    let size = match drill.slot_length {
+        Some(len) if (drill.slot_rotation.rem_euclid(180.0) - 90.0).abs() < 1e-9 => {
+            Size::new(drill.diameter, len)
+        }
+        Some(len) => Size::new(len, drill.diameter),
+        None => Size::new(drill.diameter, drill.diameter),
+    };
+    PadCopper {
+        shape: if drill.slot_length.is_some() {
+            PadShape::Oval
+        } else {
+            PadShape::Circle
+        },
+        size,
+        offset: drill.offset,
+    }
+}
+
 fn footprint_placement(node: &Node) -> Placement {
     if let Some(transform) = node.child("transform")
         && node.child("at").is_none()
