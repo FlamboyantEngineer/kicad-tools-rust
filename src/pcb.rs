@@ -1658,6 +1658,17 @@ fn cell(p: Point) -> (i64, i64) {
     (p.x.div_euclid(CELL), p.y.div_euclid(CELL))
 }
 
+/// Most grid cells one item or query may cover; larger ones are scanned linearly instead, so
+/// that the work stays bounded whatever sizes the file gives.
+const MAX_CELLS: i64 = 64 * 64;
+
+/// The cells from `lo` to `hi` inclusive, or `None` when they are more than [`MAX_CELLS`].
+fn cells(lo: (i64, i64), hi: (i64, i64)) -> Option<impl Iterator<Item = (i64, i64)>> {
+    let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
+    (count <= MAX_CELLS)
+        .then(|| (lo.0..=hi.0).flat_map(move |x| (lo.1..=hi.1).map(move |y| (x, y))))
+}
+
 /// A vertex ring with its bounding box, for repeated point tests.
 struct Ring {
     bbox: ecad_model::geometry::BBox,
@@ -1690,7 +1701,11 @@ type ZoneRings = (Ring, Vec<Ring>);
 /// copper, and copper zones by net.
 struct Connections {
     ends: HashMap<(Layer, (i64, i64)), Vec<Point>>,
+    /// Every track and arc end by layer, for queries too large for the grid.
+    all_ends: HashMap<Layer, Vec<Point>>,
     pads: HashMap<(Layer, (i64, i64)), Vec<usize>>,
+    /// Pad rings too large for the grid, by layer; every query scans them.
+    large_pads: HashMap<Layer, Vec<usize>>,
     /// Pad copper outlines, with the index of their pad in `Board.pads`.
     pad_rings: Vec<(Ring, usize)>,
     zones: HashMap<(Layer, NetId), Vec<ZoneRings>>,
@@ -1699,6 +1714,7 @@ struct Connections {
 impl Connections {
     fn new(board: &Board) -> Self {
         let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
+        let mut all_ends: HashMap<_, Vec<Point>> = HashMap::new();
         for t in &board.tracks {
             let points = match t.shape {
                 Shape::Line { start, end } => [start, end],
@@ -1718,9 +1734,11 @@ impl Connections {
             };
             for p in points {
                 ends.entry((t.layer, cell(p))).or_default().push(p);
+                all_ends.entry(t.layer).or_default().push(p);
             }
         }
         let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut large_pads: HashMap<_, Vec<usize>> = HashMap::new();
         let mut pad_rings = Vec::new();
         for (pad_index, pad) in board.pads.iter().enumerate() {
             let Some(span) = pad.copper else {
@@ -1735,13 +1753,13 @@ impl Connections {
                 };
                 for poly in pad.placed_polygons(&copper, 0) {
                     let ring = Ring::new(&poly.outline);
-                    let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
-                    for x in lo.0..=hi.0 {
-                        for y in lo.1..=hi.1 {
-                            pads.entry((layer, (x, y)))
-                                .or_default()
-                                .push(pad_rings.len());
+                    match cells(cell(ring.bbox.min), cell(ring.bbox.max)) {
+                        Some(covered) => {
+                            for c in covered {
+                                pads.entry((layer, c)).or_default().push(pad_rings.len());
+                            }
                         }
+                        None => large_pads.entry(layer).or_default().push(pad_rings.len()),
                     }
                     pad_rings.push((ring, pad_index));
                 }
@@ -1758,10 +1776,36 @@ impl Connections {
         }
         Self {
             ends,
+            all_ends,
             pads,
+            large_pads,
             pad_rings,
             zones,
         }
+    }
+
+    /// Whether any track or arc end on `layer` between the corners `lo` and `hi` passes `hit`:
+    /// through the grid cells, or through every end of the layer when the box covers too many
+    /// cells.
+    fn any_end(&self, layer: Layer, lo: Point, hi: Point, hit: impl Fn(Point) -> bool) -> bool {
+        match cells(cell(lo), cell(hi)) {
+            Some(mut covered) => covered.any(|c| {
+                self.ends
+                    .get(&(layer, c))
+                    .is_some_and(|ps| ps.iter().any(|&p| hit(p)))
+            }),
+            None => self
+                .all_ends
+                .get(&layer)
+                .is_some_and(|ps| ps.iter().any(|&p| hit(p))),
+        }
+    }
+
+    /// Indices into `pad_rings` of the rings on `layer` that may cover `p`.
+    fn pads_at(&self, layer: Layer, p: Point) -> impl Iterator<Item = usize> + '_ {
+        let grid = self.pads.get(&(layer, cell(p))).into_iter().flatten();
+        let large = self.large_pads.get(&layer).into_iter().flatten();
+        grid.chain(large).copied()
     }
 
     /// Whether a track or arc on `layer` ends on a land of diameter `land` at `center`, or pad
@@ -1769,24 +1813,12 @@ impl Connections {
     fn connects(&self, center: Point, land: Coord, layer: Layer) -> bool {
         let reach = land as f64 / 2.0;
         let r = land / 2;
-        let (lo, hi) = (
-            cell(center - Point::new(r, r)),
-            cell(center + Point::new(r, r)),
-        );
-        for x in lo.0..=hi.0 {
-            for y in lo.1..=hi.1 {
-                if self
-                    .ends
-                    .get(&(layer, (x, y)))
-                    .is_some_and(|ps| ps.iter().any(|p| p.distance(center) <= reach))
-                {
-                    return true;
-                }
-            }
+        let (lo, hi) = (center - Point::new(r, r), center + Point::new(r, r));
+        if self.any_end(layer, lo, hi, |p| p.distance(center) <= reach) {
+            return true;
         }
-        self.pads
-            .get(&(layer, cell(center)))
-            .is_some_and(|ids| ids.iter().any(|&i| self.pad_rings[i].0.contains(center)))
+        self.pads_at(layer, center)
+            .any(|i| self.pad_rings[i].0.contains(center))
     }
 
     /// Whether a track or arc on `layer` ends on the copper of pad `pad` there, or another
@@ -1800,24 +1832,13 @@ impl Connections {
             .map(|p| Ring::new(&p.outline))
             .collect();
         for ring in &own {
-            let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
-            for x in lo.0..=hi.0 {
-                for y in lo.1..=hi.1 {
-                    if self
-                        .ends
-                        .get(&(layer, (x, y)))
-                        .is_some_and(|ps| ps.iter().any(|&p| ring.contains(p)))
-                    {
-                        return true;
-                    }
-                }
+            if self.any_end(layer, ring.bbox.min, ring.bbox.max, |p| ring.contains(p)) {
+                return true;
             }
         }
-        self.pads.get(&(layer, cell(hole))).is_some_and(|ids| {
-            ids.iter().any(|&i| {
-                let (ring, owner) = &self.pad_rings[i];
-                *owner != pad && ring.contains(hole)
-            })
+        self.pads_at(layer, hole).any(|i| {
+            let (ring, owner) = &self.pad_rings[i];
+            *owner != pad && ring.contains(hole)
         })
     }
 
