@@ -1359,3 +1359,57 @@ fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
     .unwrap();
     assert_eq!(board.components[0].side, Side::Bottom);
 }
+
+/// RC K4-6: huge pads with `remove_unused_layers` stay cheap: the connection grid no longer
+/// fills one cell per 2 mm of every pad (this took minutes before).
+#[test]
+fn huge_pads_with_unused_layer_removal_read_quickly() {
+    use ecad_model::layer::Layer;
+    let mut source = String::from(
+        r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (footprint "L:J" (layer "F.Cu") (at 0 0)"#,
+    );
+    for i in 0..16 {
+        source.push_str(&format!(
+            r#"(pad "{i}" thru_hole circle (at {x} {y}) (size 1000 1000) (drill 1)
+              (layers "*.Cu" "*.Mask") (remove_unused_layers yes))"#,
+            x = (i % 4) * 1050 - 1575,
+            y = (i / 4) * 1050 - 1575
+        ));
+    }
+    source.push_str(
+        r#") (segment (start -1575 -1575) (end -1574 -1575) (width 0.2) (layer "In1.Cu")))"#,
+    );
+    let start = std::time::Instant::now();
+    let board = read_board("huge.kicad_pcb", &source)
+        .unwrap()
+        .board
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // The track ends inside the first pad on In1; In2 has nothing.
+    assert_eq!(
+        board.pads[0]
+            .copper_on(Layer::Copper(1))
+            .unwrap()
+            .size
+            .width,
+        mm(1000.0)
+    );
+    assert_eq!(
+        board.pads[1]
+            .copper_on(Layer::Copper(1))
+            .unwrap()
+            .size
+            .width,
+        mm(1.0)
+    );
+    assert_eq!(
+        board.pads[0]
+            .copper_on(Layer::Copper(2))
+            .unwrap()
+            .size
+            .width,
+        mm(1.0)
+    );
+}
