@@ -117,3 +117,50 @@ fn footprint_and_symbol_library_models_are_unchanged() {
         (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
     assert_model("leds.kicad_sym", lib, 0x7360_ba04_571e_702d);
 }
+
+/// KC1 (round 3): board texts expand the title block, the file and project names, their own
+/// layer and the project's text variables, as KiCad shows them; footprint fields come first.
+#[test]
+fn board_text_variables_expand() {
+    let pro = r#"{"text_variables": {"MYVAR": "v1", "TITLE": "not used"}}"#;
+    let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user "F.Silkscreen"))
+  (title_block (title "Demo") (rev "B") (date "2026-12-18") (company "ACME") (comment 2 "c2"))
+  (gr_text "${TITLE} rev ${REVISION} ${ISSUE_DATE} ${COMPANY} ${COMMENT2} ${PROJECTNAME} ${FILENAME} ${LAYER} ${MYVAR} ${UNKNOWN}"
+    (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))
+  (gr_text_box "${MYVAR} box" (start 0 0) (end 10 5) (layer "F.SilkS") (effects (font (size 1 1))))
+  (footprint "L:R" (layer "F.Cu") (at 0 0)
+    (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+    (property "MYVAR" "own" (at 0 0) (layer "F.SilkS"))
+    (fp_text user "${REFERENCE} ${MYVAR} ${REVISION}" (at 0 1) (layer "F.SilkS"))))"#;
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_pro", pro.to_owned()),
+        ("demo.kicad_pcb", pcb.to_owned()),
+    ]
+    .into();
+    let d = kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).cloned())
+        .expect("project");
+    let board = d.board.expect("board");
+    let texts: Vec<&str> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert!(
+        texts.contains(
+            &"Demo rev B 2026-12-18 ACME c2 demo demo.kicad_pcb F.Silkscreen v1 ${UNKNOWN}"
+        ),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"v1 box"), "{texts:?}");
+    assert!(texts.contains(&"R1 own B"), "{texts:?}");
+    // Read on its own, the board still knows its title block and file name.
+    let d = kicad_tools::read_board("boards/demo.kicad_pcb", pcb).unwrap();
+    let board = d.board.unwrap();
+    assert!(
+        board
+            .texts
+            .iter()
+            .any(|t| t.text.text.starts_with("Demo rev B ")
+                && t.text.text.contains(" demo demo.kicad_pcb ")
+                && t.text.text.ends_with("${MYVAR} ${UNKNOWN}")),
+        "{:?}",
+        board.texts
+    );
+}

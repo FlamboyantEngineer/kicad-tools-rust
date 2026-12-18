@@ -16,6 +16,7 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
 use crate::common::{self, LayerMap, Placement};
+use crate::sch::ProjectText;
 use crate::sexpr::{self, Node};
 
 /// Reads a `.kicad_pcb` file.
@@ -24,6 +25,15 @@ use crate::sexpr::{self, Node};
 ///
 /// Fails when the text is not an S-expression or not a KiCad board.
 pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
+    read_board_with(file_name, text, &ProjectText::default())
+}
+
+/// [`read_board`] with the project's name and text variables, which board texts may use.
+pub(crate) fn read_board_with(
+    file_name: &str,
+    text: &str,
+    project: &ProjectText,
+) -> Result<Design, Error> {
     let root = sexpr::parse(text)?;
     if !root.is("kicad_pcb") {
         return Err(Error::NotKicad {
@@ -35,6 +45,20 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut reader = BoardReader::new(&root, &mut design.diagnostics);
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    reader.vars = Some(BoardVars {
+        title_block: root
+            .child("title_block")
+            .map(common::title_block)
+            .unwrap_or_default(),
+        file_name: base.to_owned(),
+        project_name: project.name.clone().unwrap_or_else(|| {
+            base.rsplit_once('.')
+                .map_or(base, |(stem, _)| stem)
+                .to_owned()
+        }),
+        variables: project.variables.clone(),
+    });
     reader.read_root(&root);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board);
@@ -185,8 +209,22 @@ struct UnusedLayers {
     flashed: Option<Vec<Layer>>,
 }
 
+/// What board texts may refer to as `${NAME}`, besides the fields of their footprint.
+struct BoardVars {
+    /// The board's title block, with the keys of [`common::title_block`].
+    title_block: BTreeMap<String, String>,
+    /// `${FILENAME}`: the board file name.
+    file_name: String,
+    /// `${PROJECTNAME}`.
+    project_name: String,
+    /// The project's text variables.
+    variables: BTreeMap<String, String>,
+}
+
 struct BoardReader<'d> {
     board: Board,
+    /// Text variables of a board file; `None` when reading footprint files.
+    vars: Option<BoardVars>,
     /// Vias with unconnected-layer removal.
     unused_layers: Vec<UnusedLayers>,
     layers: LayerMap,
@@ -223,6 +261,7 @@ impl<'d> BoardReader<'d> {
         }
         let mut reader = Self {
             board,
+            vars: None,
             unused_layers: Vec::new(),
             layers,
             net_numbers: HashMap::new(),
@@ -323,6 +362,36 @@ impl<'d> BoardReader<'d> {
 
     fn note_n(&mut self, code: &'static str, what: &str, count: usize) {
         *self.unknown.entry((code, what.to_owned())).or_default() += count;
+    }
+
+    /// Expands the board's text variables in a text on `layer`, as KiCad shows it: the title
+    /// block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT<N>}`),
+    /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables. Unknown names
+    /// stay as written. Footprint fields are substituted before.
+    fn expand_vars(&mut self, text: &mut String, layer: Layer) {
+        let Some(vars) = &self.vars else {
+            return;
+        };
+        let layers = &self.board.layers;
+        let lookup = |name: &str| -> Option<String> {
+            match name {
+                "FILENAME" => Some(vars.file_name.clone()),
+                "PROJECTNAME" => Some(vars.project_name.clone()),
+                "LAYER" => layers
+                    .iter()
+                    .find(|l| l.layer == layer)
+                    .map(|l| l.name.clone()),
+                _ => common::title_block_var(&vars.title_block, name)
+                    .or_else(|| vars.variables.get(name).cloned()),
+            }
+        };
+        let mut too_large = 0;
+        if let Some(v) = common::expand_vars(text, &lookup, &mut too_large) {
+            *text = v;
+        }
+        if too_large > 0 {
+            self.note_n(UNSUPPORTED, "text variable expansion too large", too_large);
+        }
     }
 
     fn read_root(&mut self, root: &Node) {
@@ -802,6 +871,7 @@ impl<'d> BoardReader<'d> {
             // KiCad shows every board-level text; `hide` is not supported there.
             text.visible = true;
         }
+        self.expand_vars(&mut text.text, layer);
         text.rotation = normalize_degrees(text.rotation);
         self.board.texts.push(BoardText {
             layer,
@@ -887,6 +957,7 @@ impl<'d> BoardReader<'d> {
         if let Some(c) = component {
             text.text = substitute(&text.text, &self.board.components[c]);
         }
+        self.expand_vars(&mut text.text, layer);
         self.board.texts.push(BoardText {
             layer,
             text,
