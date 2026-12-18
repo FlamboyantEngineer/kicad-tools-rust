@@ -159,15 +159,19 @@ impl PadMargins {
             .number("solder_paste_margin_ratio")
             .or_else(|| node.number("solder_paste_ratio"))
             .filter(|&r| !(legacy && r == 0.0))
-            // A ratio beyond ±100 % has no meaning; clamping keeps the sizes in range.
-            .filter(|r| r.is_finite())
-            .map(|r| r.clamp(-1.0, 1.0));
+            .and_then(paste_ratio);
         Self {
             mask: set(common::length(node, "solder_mask_margin")).or(self.mask),
             paste: set(common::length(node, "solder_paste_margin")).or(self.paste),
             paste_ratio: ratio.or(self.paste_ratio),
         }
     }
+}
+
+/// A paste margin ratio as written, clamped: a ratio beyond ±100 % has no meaning, and
+/// clamping keeps the derived sizes in range. `None` when it is not finite.
+fn paste_ratio(ratio: f64) -> Option<f64> {
+    ratio.is_finite().then(|| ratio.clamp(-1.0, 1.0))
 }
 
 /// The board text size KiCad assumes when a file leaves it out: 60 mil.
@@ -307,7 +311,9 @@ impl<'d> BoardReader<'d> {
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
-            paste_ratio: setup.number("pad_to_paste_clearance_ratio"),
+            paste_ratio: setup
+                .number("pad_to_paste_clearance_ratio")
+                .and_then(paste_ratio),
         };
         self.board_mask_margin = self.pad_margins.mask;
         let Some(stack) = setup.child("stackup") else {
@@ -881,7 +887,16 @@ impl<'d> BoardReader<'d> {
         let mut text = common::text(n, raw);
         legacy_text_size(n, &mut text);
         scale_text(&mut text, place);
-        text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
+        // Unlike footprint texts, a footprint text box stores its angle relative to the
+        // footprint (KiCad rotates it by the footprint orientation after reading). KiCad draws
+        // text boxes at their angle, without the keep-upright fold of plain texts.
+        let own = n.number("angle").filter(|a| a.is_finite()).unwrap_or(0.0);
+        let parent = if component.is_some() {
+            place.rotation
+        } else {
+            0.0
+        };
+        text.rotation = normalize_degrees(own + parent);
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
             (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
             _ => common::pts(n),
@@ -928,7 +943,16 @@ impl<'d> BoardReader<'d> {
                 VAlign::Middle => f64::midpoint(y0, y1),
             };
             text.position = Point::from_f64(x * cos - y * sin, x * sin + y * cos);
-            if n.flag("border") && stroke.width > 0 {
+            // The `border` token came with file version 20230825; before it, KiCad enables
+            // the border whenever the stroke has a width of zero or more.
+            let border = if self.version < 20_230_825 {
+                n.child("stroke")
+                    .and_then(|s| s.number("width"))
+                    .is_some_and(|w| w >= 0.0)
+            } else {
+                n.flag("border")
+            };
+            if border && stroke.width > 0 {
                 self.board.graphics.push(Graphic {
                     layer,
                     shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
