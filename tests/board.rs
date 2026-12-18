@@ -1245,3 +1245,59 @@ fn footprint_libraries_read_every_footprint_in_order() {
     assert_eq!(read_footprints(file, a).unwrap().footprints.len(), 1);
     assert!(read_footprints(file, "(kicad_footprint_lib (version 1))").is_err());
 }
+
+/// RC K4-8: the board-level paste ratio is clamped like the pad-level one.
+#[test]
+fn board_paste_ratio_is_clamped() {
+    for (ratio, expected) in [("1e300", Some(1.0)), ("-7", Some(-1.0)), ("nan", None)] {
+        let source = format!(
+            r#"(kicad_pcb (version 20241229)
+          (setup (pad_to_paste_clearance_ratio {ratio}))
+          (footprint "A" (layer "F.Cu")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))))"#
+        );
+        let board = read_board("ratio.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap();
+        assert_eq!(board.pads[0].paste_margin_ratio, expected, "{ratio}");
+    }
+}
+
+/// RC K4-3: a footprint text box stores its angle relative to the footprint.
+#[test]
+fn footprint_text_box_angle_is_relative_to_the_footprint() {
+    let board = read_board(
+        "fptbox.kicad_pcb",
+        r#"(kicad_pcb (version 20241229)
+        (footprint "A" (layer "F.Cu") (at 100 100 90)
+          (fp_text_box "T" (start 0 0) (end 10 4) (angle 0) (margins 0.5 0.5 0.5 0.5)
+            (layer "F.SilkS") (effects (font (size 1 1)) (justify left top)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    let text = &board.texts.last().unwrap().text;
+    assert!((text.rotation - 90.0).abs() < 1e-9, "{}", text.rotation);
+    // Local box (0..10, 0..-4) turned 90° CCW about (100, -100): x 100..104, y -100..-90.
+    // Reading up with its top facing -X, the top-left corner is (100, -100), inset by 0.5.
+    assert_eq!(text.position, Point::from_mm(100.5, -99.5));
+}
+
+/// RC K4-11: text boxes older than the `border` token keep their border.
+#[test]
+fn kicad7_text_boxes_keep_their_border() {
+    let board = read_board(
+        "tbox7.kicad_pcb",
+        r#"(kicad_pcb (version 20221018)
+        (gr_text_box "B" (start 0 0) (end 10 4) (layer "F.SilkS")
+          (effects (font (size 1 1))) (stroke (width 0.15) (type solid)))
+        (gr_text_box "N" (start 0 0) (end 10 4) (layer "F.SilkS")
+          (effects (font (size 1 1)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(board.graphics.len(), 1);
+    assert_eq!(board.graphics[0].stroke.width, mm(0.15));
+}
