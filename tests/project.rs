@@ -117,3 +117,101 @@ fn footprint_and_symbol_library_models_are_unchanged() {
         (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
     assert_model("leds.kicad_sym", lib, 0x7360_ba04_571e_702d);
 }
+
+/// KC1 (round 3): board texts expand the title block, the file and project names, their own
+/// layer and the project's text variables, as KiCad shows them; footprint fields come first.
+#[test]
+fn board_text_variables_expand() {
+    let pro = r#"{"text_variables": {"MYVAR": "v1", "TITLE": "not used"}}"#;
+    let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user "F.Silkscreen"))
+  (title_block (title "Demo") (rev "B") (date "2026-12-18") (company "ACME") (comment 2 "c2"))
+  (gr_text "${TITLE} rev ${REVISION} ${ISSUE_DATE} ${COMPANY} ${COMMENT2} ${PROJECTNAME} ${FILENAME} ${LAYER} ${MYVAR} ${UNKNOWN}"
+    (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))
+  (gr_text_box "${MYVAR} box" (start 0 0) (end 10 5) (layer "F.SilkS") (effects (font (size 1 1))))
+  (footprint "L:R" (layer "F.Cu") (at 0 0)
+    (property "Reference" "R1" (at 0 0) (layer "F.SilkS"))
+    (property "MYVAR" "own" (at 0 0) (layer "F.SilkS"))
+    (fp_text user "${REFERENCE} ${MYVAR} ${REVISION}" (at 0 1) (layer "F.SilkS"))))"#;
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_pro", pro.to_owned()),
+        ("demo.kicad_pcb", pcb.to_owned()),
+    ]
+    .into();
+    let d = kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).cloned())
+        .expect("project");
+    let board = d.board.expect("board");
+    let texts: Vec<&str> = board.texts.iter().map(|t| t.text.text.as_str()).collect();
+    assert!(
+        texts.contains(
+            &"Demo rev B 2026-12-18 ACME c2 demo demo.kicad_pcb F.Silkscreen v1 ${UNKNOWN}"
+        ),
+        "{texts:?}"
+    );
+    assert!(texts.contains(&"v1 box"), "{texts:?}");
+    assert!(texts.contains(&"R1 own B"), "{texts:?}");
+    // Read on its own, the board still knows its title block and file name.
+    let d = kicad_tools::read_board("boards/demo.kicad_pcb", pcb).unwrap();
+    let board = d.board.unwrap();
+    assert!(
+        board
+            .texts
+            .iter()
+            .any(|t| t.text.text.starts_with("Demo rev B ")
+                && t.text.text.contains(" demo demo.kicad_pcb ")
+                && t.text.text.ends_with("${MYVAR} ${UNKNOWN}")),
+        "{:?}",
+        board.texts
+    );
+}
+
+/// MD7 (round 3): the schematic keeps the Footprint field as written (`Lib:Name`); the board
+/// splits the same id into `Component.footprint` (`Name`, never prefixed) and
+/// `Component.library` (`Lib`), so the part after the colon is the same on both sides.
+#[test]
+fn schematic_and_board_footprints_use_the_documented_forms() {
+    let sch = r#"(kicad_sch (version 20231120) (generator "eeschema") (uuid "R00T") (paper "A4")
+  (lib_symbols (symbol "Device:R" (symbol "R_1_1")))
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "S1")
+    (property "Reference" "R1" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (property "Footprint" "Resistor_SMD:R_0603_1608Metric" (at 0 0 0)))
+  (symbol (lib_id "Device:R") (at 20 10 0) (unit 1) (uuid "S2")
+    (property "Reference" "R2" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (property "Footprint" "R_0805" (at 0 0 0))))"#;
+    let pcb = r#"(kicad_pcb (version 20240108) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 0 0) (path "/S1")
+    (property "Reference" "R1") (property "Value" "10k"))
+  (footprint "R_0805" (layer "F.Cu") (at 5 0) (path "/S2")
+    (property "Reference" "R2") (property "Value" "10k"))
+  (footprint ":Odd" (layer "F.Cu") (at 9 0)))"#;
+    let files: HashMap<&str, &str> = [("demo.kicad_sch", sch), ("demo.kicad_pcb", pcb)].into();
+    let d =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).map(|s| (*s).to_owned()))
+            .expect("project");
+    let symbols = &d.schematic.as_ref().unwrap().sheets[0].symbols;
+    let sch_fp: Vec<Option<&str>> = symbols.iter().map(|s| s.footprint.as_deref()).collect();
+    assert_eq!(
+        sch_fp,
+        [Some("Resistor_SMD:R_0603_1608Metric"), Some("R_0805")]
+    );
+    let board = d.board.unwrap();
+    let parts: Vec<(&str, Option<&str>)> = board
+        .components
+        .iter()
+        .map(|c| (c.footprint.as_str(), c.library.as_deref()))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("R_0603_1608Metric", Some("Resistor_SMD")),
+            ("R_0805", None),
+            ("Odd", None)
+        ]
+    );
+    for (sym, comp) in symbols.iter().zip(&board.components) {
+        let fp = sym.footprint.as_deref().unwrap();
+        assert_eq!(fp.rsplit(':').next(), Some(comp.footprint.as_str()));
+    }
+}

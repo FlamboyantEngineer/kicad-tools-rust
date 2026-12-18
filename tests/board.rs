@@ -1063,6 +1063,55 @@ fn unused_via_layers_lose_their_land_where_nothing_connects() {
     assert_eq!(lands(4), [none, none, land, none]);
 }
 
+/// KC2 (round 3): through-hole pads honour `remove_unused_layers` / `keep_end_layers` like
+/// vias; a removed land becomes copper the size of the hole, and a track ending anywhere on the
+/// pad's copper keeps the land.
+#[test]
+fn unused_pad_layers_lose_their_land_where_nothing_connects() {
+    use ecad_model::board::{PadCopper, PadShape};
+    use ecad_model::geometry::Size;
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (footprint "L:J" (layer "F.Cu") (at 0 0)
+        (pad "1" thru_hole rect (at 0 0) (size 2 1) (drill 0.8) (layers "*.Cu" "*.Mask")
+          (remove_unused_layers yes) (keep_end_layers yes))
+        (pad "2" thru_hole oval (at 10 0) (size 3 2) (drill oval 2 1) (layers "*.Cu" "*.Mask")
+          (remove_unused_layers yes))
+        (pad "3" thru_hole circle (at 20 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (segment (start 0.9 0) (end 3 0) (width 0.2) (layer "In1.Cu")))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let copper = |i: usize| -> Vec<Option<PadCopper>> {
+        [
+            Layer::TOP_COPPER,
+            Layer::Copper(1),
+            Layer::Copper(2),
+            Layer::BOTTOM_COPPER,
+        ]
+        .iter()
+        .map(|&l| board.pads[i].copper_on(l))
+        .collect()
+    };
+    let full = |shape: PadShape, w: f64, h: f64| {
+        Some(PadCopper {
+            shape,
+            size: Size::new(mm(w), mm(h)),
+            offset: Point::ZERO,
+        })
+    };
+    let rect = full(PadShape::Rect, 2.0, 1.0);
+    let hole = full(PadShape::Circle, 0.8, 0.8);
+    // Track ends on the copper (outside the hole) on In1; outer layers kept.
+    assert_eq!(copper(0), [rect.clone(), rect.clone(), hole, rect.clone()]);
+    let slot = full(PadShape::Oval, 2.0, 1.0);
+    assert_eq!(copper(1), [slot.clone(), slot.clone(), slot.clone(), slot]);
+    assert!(
+        board.pads[2].layer_overrides.is_empty(),
+        "{:?}",
+        board.pads[2].layer_overrides
+    );
+}
+
 #[test]
 fn rule_areas_keep_their_restrictions_and_segment_fills_become_strokes() {
     let board = read_board(
