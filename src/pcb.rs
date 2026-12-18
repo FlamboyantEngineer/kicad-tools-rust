@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
-    Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, ViaMask, Zone,
+    Pad, PadCopper, PadKind, PadShape, PinLength, TextRole, Track, ValueSource, Via, ViaMask, Zone,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
@@ -62,8 +62,34 @@ pub(crate) fn read_board_with(
     reader.read_root(&root);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board);
+    board.diff_pairs = ecad_model::length::infer_diff_pairs(&board);
+    board.update_lengths();
     design.board = Some(board);
     Ok(design)
+}
+
+/// A stack-up value of a dielectric with `addsublayer` sublayers: KiCad lists one value per
+/// sublayer next to its thickness, so the result is the thickness-weighted mean (the plain
+/// mean when no thickness is given).
+fn weighted(layer: &Node, key: &str) -> Option<f64> {
+    let values: Vec<f64> = layer
+        .children(key)
+        .filter_map(|v| v.arg_f64(0))
+        .filter(|v| v.is_finite())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
+    let thick: Vec<f64> = layer
+        .children("thickness")
+        .filter_map(|t| t.arg_f64(0))
+        .collect();
+    let total: f64 = thick.iter().take(values.len()).sum();
+    if thick.len() >= values.len() && total > 0.0 {
+        Some(values.iter().zip(&thick).map(|(v, t)| v * t).sum::<f64>() / total)
+    } else {
+        Some(values.iter().sum::<f64>() / values.len() as f64)
+    }
 }
 
 /// Reads a `.kicad_mod` footprint into a board holding just that footprint at the origin.
@@ -366,6 +392,8 @@ impl<'d> BoardReader<'d> {
                     .sum(),
                 name,
                 color,
+                dielectric_constant: weighted(l, "epsilon_r"),
+                loss_tangent: weighted(l, "loss_tangent"),
             });
         }
     }
@@ -1301,6 +1329,16 @@ impl<'d> BoardReader<'d> {
             )
         };
         let net = self.net(n);
+        // `(die_length <mm>)` and `(die_delay <ps>)`: KiCad writes the delay in picoseconds
+        // (files up to 20250926 read it as a length, which gives the same number of ps).
+        let die_length = common::length(n, "die_length").filter(|&v| v != 0);
+        let die_delay = n.number("die_delay").filter(|v| v.is_finite() && *v != 0.0);
+        let die = (die_length.is_some() || die_delay.is_some()).then(|| PinLength {
+            length: die_length.unwrap_or(0),
+            delay_ps: die_delay,
+            source: ValueSource::File,
+            note: String::new(),
+        });
         if kind == PadKind::ThroughHole {
             self.queue_unused_layers(n, LandOf::Pad(self.board.pads.len()));
         }
@@ -1323,6 +1361,7 @@ impl<'d> BoardReader<'d> {
             paste_margin_ratio,
             drill,
             net,
+            die,
         });
     }
 
