@@ -428,7 +428,7 @@ impl<'d> BoardReader<'d> {
                 "via" => self.read_via(n),
                 "zone" => self.read_zone(n, None, None),
                 "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve"
-                | "gr_bbox" => {
+                | "gr_bbox" | "gr_ellipse" | "gr_ellipse_arc" => {
                     self.read_graphic(n, None, Placement::default());
                 }
                 "gr_text" => self.read_text(n, None, Placement::default(), TextRole::Plain, None),
@@ -761,7 +761,7 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_graphic(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
-        let Some(local) = common::shape(n) else {
+        let Some(local) = common::shape(n).or_else(|| ellipse(n)) else {
             self.note(SKIPPED, n.head().unwrap_or(""));
             return;
         };
@@ -1057,7 +1057,15 @@ impl<'d> BoardReader<'d> {
                 // model frame of a bottom part is the footprint frame flipped about X.
                 "model" => match read_model(c) {
                     Some(model) => component.models.push(model),
-                    None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                    // A generated body with no file, `(model (type extruded) …)`: its overall
+                    // height is the component's height.
+                    None => match common::length(c, "overall_height").filter(|&h| h > 0) {
+                        Some(h) => {
+                            component.height.get_or_insert(h);
+                            self.note(UNSUPPORTED, "extruded 3D body (read as a height only)");
+                        }
+                        None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                    },
                 },
                 _ => {}
             }
@@ -1088,13 +1096,15 @@ impl<'d> BoardReader<'d> {
                     self.read_text(c, Some(id), place, role, c.arg_str(1));
                 }
                 "fp_text_box" => self.read_text_box(c, Some(id), place),
-                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
+                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve"
+                | "fp_ellipse" | "fp_ellipse_arc" => {
                     self.read_graphic(c, Some(id), place);
                 }
                 "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
                 "zone" => self.read_zone(c, Some(id), Some(place)),
-                "dimension" | "table" | "barcode" | "image" | "fp_ellipse" | "fp_ellipse_arc"
-                | "point" => self.note(SKIPPED, c.head().unwrap_or("")),
+                "dimension" | "table" | "barcode" | "image" | "point" => {
+                    self.note(SKIPPED, c.head().unwrap_or(""));
+                }
                 _ => {}
             }
         }
@@ -2167,6 +2177,59 @@ fn arc_band(
 
 /// Whether a board shape is filled: its `fill` token, or KiCad's legacy defaults when there
 /// is none (polygons off the board edge, and zero-width rectangles and circles, are filled).
+/// Reads a `gr_ellipse`/`fp_ellipse` (a [`Shape::Ellipse`]) or `gr_ellipse_arc`/
+/// `fp_ellipse_arc` (a [`Shape::Polyline`]), as KiCad's `SHAPE_ELLIPSE` evaluates them: the
+/// point at parameter `t` is `center + R(rotation)·(major·cos t, minor·sin t)` in the file's
+/// Y-down frame, and an arc runs from `start_angle` up to `end_angle`.
+fn ellipse(n: &Node) -> Option<Shape> {
+    let kind = n.head()?.split_once('_')?.1;
+    if !matches!(kind, "ellipse" | "ellipse_arc") {
+        return None;
+    }
+    let c = n.child("center")?;
+    let (cx, cy) = (c.arg_f64(0)?, c.arg_f64(1)?);
+    let major = common::length(n, "major_radius")?.max(0);
+    let minor = common::length(n, "minor_radius")?.max(0);
+    let finite = |name| n.number(name).filter(|a: &f64| a.is_finite());
+    let rotation = finite("rotation_angle").unwrap_or(0.0);
+    let center = Point::new(common::board_mm(cx), -common::board_mm(cy));
+    if kind == "ellipse" {
+        // Turning +X towards +Y in the Y-down file is clockwise in the model's Y-up frame.
+        return Some(Shape::Ellipse {
+            center,
+            radius_x: major,
+            radius_y: minor,
+            rotation: normalize_degrees(-rotation),
+        });
+    }
+    let start = finite("start_angle").unwrap_or(0.0);
+    let mut end = finite("end_angle").unwrap_or(360.0);
+    while end <= start {
+        end += 360.0;
+    }
+    let sweep = (end - start).min(360.0);
+    let (sin_r, cos_r) = rotation.to_radians().sin_cos();
+    let (a, b) = (major as f64, minor as f64);
+    // Chords within the outline tolerance of the larger radius (error ≈ r·dθ²/8), at least
+    // one point per 5° and at most one per 0.1°.
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+    let step = (8.0 * tolerance / a.max(b).max(1.0))
+        .sqrt()
+        .to_degrees()
+        .clamp(0.1, 5.0);
+    let steps = ((sweep / step).ceil() as usize).max(2);
+    let points = (0..=steps)
+        .map(|i| {
+            let t = (start + sweep * i as f64 / steps as f64).to_radians();
+            let (st, ct) = t.sin_cos();
+            let (x, y) = (a * ct, b * st);
+            let (dx, dy) = (x * cos_r - y * sin_r, x * sin_r + y * cos_r);
+            center + Point::from_f64(dx, -dy)
+        })
+        .collect();
+    Some(Shape::Polyline { points })
+}
+
 fn shape_filled(n: &Node, shape: &Shape, on_edge: bool, width: Coord) -> bool {
     common::pcb_fill(n).unwrap_or(match shape {
         Shape::Polygon(_) => !on_edge,

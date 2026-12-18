@@ -1413,3 +1413,60 @@ fn huge_pads_with_unused_layer_removal_read_quickly() {
         mm(1.0)
     );
 }
+
+/// RC K4-12: ellipses and elliptical arcs (board version 20260508) are read, so an elliptical
+/// board edge closes; an extruded 3D body gives the component its height.
+#[test]
+fn ellipses_and_extruded_bodies_are_read() {
+    let design = read_board(
+        "ellipse.kicad_pcb",
+        r#"(kicad_pcb (version 20260508)
+        (gr_ellipse (center 10 20) (major_radius 5) (minor_radius 3) (rotation_angle 30)
+          (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts"))
+        (gr_ellipse_arc (center 0 0) (major_radius 2) (minor_radius 1) (rotation_angle 0)
+          (start_angle 0) (end_angle 90) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+        (footprint "A" (layer "F.Cu") (at 50 50 90)
+          (fp_ellipse (center 1 0) (major_radius 2) (minor_radius 1) (rotation_angle 0)
+            (stroke (width 0.1) (type solid)) (fill no) (layer "F.SilkS"))
+          (model (type extruded) (overall_height 1.5) (body_pcb_gap 0.1))))"#,
+    )
+    .unwrap();
+    let board = design.board.as_ref().unwrap();
+    assert!(
+        !design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("ellipse")),
+        "{:?}",
+        design.diagnostics
+    );
+    assert_eq!(board.outlines.len(), 1);
+    let Shape::Ellipse {
+        center,
+        radius_x,
+        radius_y,
+        rotation,
+    } = board.graphics[0].shape
+    else {
+        panic!("{:?}", board.graphics[0].shape)
+    };
+    assert_eq!(center, Point::from_mm(10.0, -20.0));
+    assert_eq!((radius_x, radius_y), (mm(5.0), mm(3.0)));
+    // 30° from +X towards +Y in the Y-down file is clockwise in the model.
+    assert!((rotation - 330.0).abs() < 1e-9, "{rotation}");
+    let Shape::Polyline { points } = &board.graphics[1].shape else {
+        panic!("{:?}", board.graphics[1].shape)
+    };
+    assert_eq!(points[0], Point::from_mm(2.0, 0.0));
+    assert_eq!(*points.last().unwrap(), Point::from_mm(0.0, -1.0));
+    // The footprint ellipse is placed and turned with its footprint.
+    let Shape::Ellipse {
+        center, rotation, ..
+    } = board.graphics[2].shape
+    else {
+        panic!("{:?}", board.graphics[2].shape)
+    };
+    assert_eq!(center, Point::from_mm(50.0, -49.0));
+    assert!((rotation - 90.0).abs() < 1e-9, "{rotation}");
+    assert_eq!(board.components[0].height, Some(mm(1.5)));
+}
