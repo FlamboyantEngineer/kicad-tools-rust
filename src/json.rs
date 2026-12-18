@@ -191,10 +191,16 @@ impl Parser<'_> {
                             if (0xD800..0xDC00).contains(&code)
                                 && self.bytes[self.pos..].starts_with(b"\\u")
                             {
+                                // Only a low surrogate pairs up; anything else is decoded on
+                                // its own after a replacement character.
+                                let at = self.pos;
                                 self.pos += 2;
                                 let low = self.hex4()?;
-                                code =
-                                    0x10000 + ((code - 0xD800) << 10) + (low.wrapping_sub(0xDC00));
+                                if (0xDC00..0xE000).contains(&low) {
+                                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                } else {
+                                    self.pos = at;
+                                }
                             }
                             char::from_u32(code).unwrap_or('\u{fffd}')
                         }
@@ -218,6 +224,16 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KC5 (round 3): a high surrogate followed by an escape that is not a low surrogate.
+    #[test]
+    fn unpaired_surrogates_become_replacement_characters() {
+        let j =
+            Json::parse(r#"{"a": "\uD800\u0041", "b": "\uDBFF\uFFFF", "c": "\uD800x"}"#).unwrap();
+        assert_eq!(j.get("a").and_then(Json::as_str), Some("\u{fffd}A"));
+        assert_eq!(j.get("b").and_then(Json::as_str), Some("\u{fffd}\u{ffff}"));
+        assert_eq!(j.get("c").and_then(Json::as_str), Some("\u{fffd}x"));
+    }
 
     #[test]
     fn reads_nested_values_and_escapes() {
