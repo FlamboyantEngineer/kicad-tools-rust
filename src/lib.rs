@@ -220,7 +220,8 @@ fn read_project_dyn(
             .collect(),
     };
     let mut found = false;
-    match sch::read_hierarchy(name, &roots, &text, true, load) {
+    let project_text = text;
+    match sch::read_hierarchy(name, &roots, &project_text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
             design.variants = sch.variants;
@@ -249,7 +250,7 @@ fn read_project_dyn(
         Err(e) => return Err(e),
     }
     if let Some(text) = load(&pcb_name) {
-        let pcb = pcb::read_board(&pcb_name, &text)?;
+        let pcb = pcb::read_board_with(&pcb_name, &text, &project_text)?;
         design.board = pcb.board;
         design.diagnostics.extend(pcb.diagnostics);
         if design.source.version.is_none() {
