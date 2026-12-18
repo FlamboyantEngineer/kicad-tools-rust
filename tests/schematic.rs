@@ -922,6 +922,42 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
     assert_eq!(sym.properties["Value"], "${MPN}");
 }
 
+/// KC4 (round 3): an expansion that would grow past 1 MiB stops before it allocates more,
+/// leaves the text as written and is noted once.
+#[test]
+fn oversized_text_variable_expansion_is_left_as_written() {
+    let body = format!(
+        r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "S1")
+        (property "Reference" "R1" (at 102 49 0))
+        (property "Value" "${{B}}" (at 102 51 0))
+        (property "A" "{a}" (at 102 53 0) (effects (hide yes)))
+        (property "B" "{b}" (at 102 55 0) (effects (hide yes))))
+      (text "small ${{UNKNOWN}}" (at 10 10 0))"#,
+        a = "x".repeat(2_000),
+        b = "${A}".repeat(1_000),
+    );
+    let design = kicad_tools::read_any("vars.kicad_sch", &sheet("U1", &body)).unwrap();
+    let sheet = &design.schematic.as_ref().unwrap().sheets[0];
+    let sym = &sheet.symbols[0];
+    let field = |name: &str| {
+        &sym.fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .text
+            .text
+    };
+    assert_eq!(field("Value"), "${B}");
+    assert_eq!(sheet.texts[0].text, "small ${UNKNOWN}");
+    let notes: Vec<_> = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.message.contains("text variable expansion too large"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", design.diagnostics);
+    assert_eq!(notes[0].code, "kicad.sch.unsupported");
+}
+
 #[test]
 fn clock_low_and_falling_edge_clock_are_two_decorations() {
     // KS24: KiCad's `clock_low` and `edge_clock_high` are different shapes.

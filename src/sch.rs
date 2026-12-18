@@ -404,7 +404,12 @@ pub(crate) fn read_hierarchy(
             .map_or(base, |(stem, _)| stem)
             .to_owned()
     });
-    expand_text_variables(&mut schematic, &project_name, &project.variables);
+    expand_text_variables(
+        &mut schematic,
+        &project_name,
+        &project.variables,
+        &mut notes,
+    );
     design.schematic = Some(schematic);
     flush_notes(notes, &mut design.diagnostics);
     Ok(design)
@@ -682,25 +687,7 @@ impl<'s> SheetReader<'_, 's> {
             }
         }
         if let Some(tb) = root.child("title_block") {
-            for f in tb.lists() {
-                match f.head() {
-                    Some("comment") => {
-                        if let (Some(n), Some(v)) = (f.arg_str(0), f.arg_str(1)) {
-                            self.sheet
-                                .title_block
-                                .insert(format!("comment{n}"), v.to_owned());
-                        }
-                    }
-                    Some(k) => {
-                        if let Some(v) = f.arg_str(0) {
-                            // Canonical key names: KiCad writes the revision as `rev`.
-                            let k = if k == "rev" { "revision" } else { k };
-                            self.sheet.title_block.insert(k.to_owned(), v.to_owned());
-                        }
-                    }
-                    None => {}
-                }
-            }
+            self.sheet.title_block.extend(common::title_block(tb));
         }
         for n in root.lists() {
             match n.head().unwrap_or("") {
@@ -1953,46 +1940,6 @@ fn number_pages(
     }
 }
 
-/// Expands `${NAME}` in `text`, innermost first, with `lookup`. Unknown names and `\${` stay as
-/// written. `None` when nothing changed.
-fn expand_vars(text: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if !text.contains("${") {
-        return None;
-    }
-    let mut current = text.to_owned();
-    for _ in 0..8 {
-        let mut out = String::with_capacity(current.len());
-        let mut changed = false;
-        let mut rest = current.as_str();
-        while let Some(i) = rest.find("${") {
-            out.push_str(&rest[..i]);
-            let escaped = rest[..i].ends_with('\\');
-            let after = &rest[i + 2..];
-            let value = after.find('}').filter(|_| !escaped).and_then(|j| {
-                let name = &after[..j];
-                (!name.contains("${"))
-                    .then(|| lookup(name))
-                    .flatten()
-                    .map(|v| (j, v))
-            });
-            if let Some((j, v)) = value {
-                out.push_str(&v);
-                changed = true;
-                rest = &after[j + 1..];
-            } else {
-                out.push_str("${");
-                rest = after;
-            }
-        }
-        out.push_str(rest);
-        if !changed || out.len() > 1 << 20 {
-            break;
-        }
-        current = out;
-    }
-    (current != text).then_some(current)
-}
-
 /// Resolves text variables where the answer does not depend on the sheet instance: project
 /// variables (`.kicad_pro` `text_variables`) and `${PROJECTNAME}` in title blocks; those plus
 /// the title block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`,
@@ -2004,7 +1951,9 @@ fn expand_text_variables(
     schematic: &mut Schematic,
     project_name: &str,
     variables: &BTreeMap<String, String>,
+    notes: &mut BTreeMap<(&'static str, String), usize>,
 ) {
+    let mut too_large = 0;
     let project = |name: &str| -> Option<String> {
         if name == "PROJECTNAME" {
             return Some(project_name.to_owned());
@@ -2013,7 +1962,7 @@ fn expand_text_variables(
     };
     for sheet in &mut schematic.sheets {
         for value in sheet.title_block.values_mut() {
-            if let Some(v) = expand_vars(value, &project) {
+            if let Some(v) = common::expand_vars(value, &project, &mut too_large) {
                 *value = v;
             }
         }
@@ -2025,31 +1974,19 @@ fn expand_text_variables(
             .unwrap_or(&sheet.file_name)
             .to_owned();
         let sheet_vars = move |name: &str| -> Option<String> {
-            let key = match name {
-                "TITLE" => "title",
-                "REVISION" => "revision",
-                "ISSUE_DATE" => "date",
-                "COMPANY" => "company",
-                "#" => "sheet_number",
-                "##" => "sheet_count",
-                "FILENAME" => return Some(file.clone()),
-                _ => {
-                    if let Some(n) = name.strip_prefix("COMMENT")
-                        && n.parse::<u8>().is_ok()
-                    {
-                        return tb.get(&format!("comment{n}")).cloned();
-                    }
-                    return project(name);
-                }
-            };
-            tb.get(key).cloned()
+            match name {
+                "#" => tb.get("sheet_number").cloned(),
+                "##" => tb.get("sheet_count").cloned(),
+                "FILENAME" => Some(file.clone()),
+                _ => common::title_block_var(&tb, name).or_else(|| project(name)),
+            }
         };
         let texts = sheet
             .texts
             .iter_mut()
             .chain(sheet.text_boxes.iter_mut().map(|b| &mut b.text));
         for t in texts {
-            if let Some(v) = expand_vars(&t.text, &sheet_vars) {
+            if let Some(v) = common::expand_vars(&t.text, &sheet_vars, &mut too_large) {
                 t.text = v;
             }
         }
@@ -2068,11 +2005,16 @@ fn expand_text_variables(
                 .map(|f| &mut f.text)
                 .chain(sym.text_boxes.iter_mut().map(|b| &mut b.text));
             for t in texts {
-                if let Some(v) = expand_vars(&t.text, &lookup) {
+                if let Some(v) = common::expand_vars(&t.text, &lookup, &mut too_large) {
                     t.text = v;
                 }
             }
         }
+    }
+    if too_large > 0 {
+        *notes
+            .entry((UNSUPPORTED, "text variable expansion too large".to_owned()))
+            .or_default() += too_large;
     }
 }
 
