@@ -959,8 +959,11 @@ impl<'d> BoardReader<'d> {
         let place = footprint_placement(n);
         let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
+        // The footprint name never carries the library: `Lib:Name` gives `Name` and the
+        // library `Lib`, while a schematic symbol keeps its Footprint field as written
+        // (`Lib:Name`), so the part after the colon matches on both sides.
         let (library, footprint) = match lib_id.split_once(':') {
-            Some((l, f)) => (Some(l.to_owned()), f.to_owned()),
+            Some((l, f)) => ((!l.is_empty()).then(|| l.to_owned()), f.to_owned()),
             None => (None, lib_id.to_owned()),
         };
         let side = match n.value("layer") {

@@ -164,3 +164,54 @@ fn board_text_variables_expand() {
         board.texts
     );
 }
+
+/// MD7 (round 3): the schematic keeps the Footprint field as written (`Lib:Name`); the board
+/// splits the same id into `Component.footprint` (`Name`, never prefixed) and
+/// `Component.library` (`Lib`), so the part after the colon is the same on both sides.
+#[test]
+fn schematic_and_board_footprints_use_the_documented_forms() {
+    let sch = r#"(kicad_sch (version 20231120) (generator "eeschema") (uuid "R00T") (paper "A4")
+  (lib_symbols (symbol "Device:R" (symbol "R_1_1")))
+  (symbol (lib_id "Device:R") (at 10 10 0) (unit 1) (uuid "S1")
+    (property "Reference" "R1" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (property "Footprint" "Resistor_SMD:R_0603_1608Metric" (at 0 0 0)))
+  (symbol (lib_id "Device:R") (at 20 10 0) (unit 1) (uuid "S2")
+    (property "Reference" "R2" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (property "Footprint" "R_0805" (at 0 0 0))))"#;
+    let pcb = r#"(kicad_pcb (version 20240108) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (footprint "Resistor_SMD:R_0603_1608Metric" (layer "F.Cu") (at 0 0) (path "/S1")
+    (property "Reference" "R1") (property "Value" "10k"))
+  (footprint "R_0805" (layer "F.Cu") (at 5 0) (path "/S2")
+    (property "Reference" "R2") (property "Value" "10k"))
+  (footprint ":Odd" (layer "F.Cu") (at 9 0)))"#;
+    let files: HashMap<&str, &str> = [("demo.kicad_sch", sch), ("demo.kicad_pcb", pcb)].into();
+    let d =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).map(|s| (*s).to_owned()))
+            .expect("project");
+    let symbols = &d.schematic.as_ref().unwrap().sheets[0].symbols;
+    let sch_fp: Vec<Option<&str>> = symbols.iter().map(|s| s.footprint.as_deref()).collect();
+    assert_eq!(
+        sch_fp,
+        [Some("Resistor_SMD:R_0603_1608Metric"), Some("R_0805")]
+    );
+    let board = d.board.unwrap();
+    let parts: Vec<(&str, Option<&str>)> = board
+        .components
+        .iter()
+        .map(|c| (c.footprint.as_str(), c.library.as_deref()))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("R_0603_1608Metric", Some("Resistor_SMD")),
+            ("R_0805", None),
+            ("Odd", None)
+        ]
+    );
+    for (sym, comp) in symbols.iter().zip(&board.components) {
+        let fp = sym.footprint.as_deref().unwrap();
+        assert_eq!(fp.rsplit(':').next(), Some(comp.footprint.as_str()));
+    }
+}

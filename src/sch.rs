@@ -2264,6 +2264,8 @@ fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
     match key {
         "Reference" => sym.designator = value.to_owned(),
         "Value" => sym.value = value.to_owned(),
+        // As written, library prefix included (`Lib:Name`); the board reader keeps the
+        // library apart (`Component.footprint` = `Name`, `Component.library` = `Lib`).
         "Footprint" if !value.is_empty() => sym.footprint = Some(value.to_owned()),
         _ => {}
     }
