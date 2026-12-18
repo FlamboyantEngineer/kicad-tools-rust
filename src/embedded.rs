@@ -12,10 +12,11 @@ use crate::sexpr::Node;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-pub(crate) fn resolve(root: &Node, board: &mut Board) {
-    // Footprints can have a metadata-only record while the board contains the payload.
+/// Model records by file name, from the `embedded_files` tables of `parents`; the first
+/// record of a name wins.
+fn records<'n, 'a>(parents: impl Iterator<Item = &'n Node<'a>>) -> HashMap<&'n str, &'n Node<'a>> {
     let mut records = HashMap::new();
-    for parent in std::iter::once(root).chain(root.children("footprint")) {
+    for parent in parents {
         for file in parent
             .children("embedded_files")
             .flat_map(|table| table.children("file"))
@@ -28,38 +29,80 @@ pub(crate) fn resolve(root: &Node, board: &mut Board) {
             }
         }
     }
-    if records.is_empty() {
-        return;
-    }
-    // Every model that names the same file shares one decoded copy, so the total budget is
-    // charged once per distinct file, however many footprints use it.
-    let mut budget = 4 * MAX_BYTES;
-    let mut cache: HashMap<&str, Option<Arc<[u8]>>> = HashMap::new();
-    for model in board.components.iter_mut().flat_map(|c| &mut c.models) {
-        let ModelSource::Path { path } = &model.source else {
-            continue;
-        };
-        let Some(name) = path.strip_prefix("kicad-embed://") else {
-            continue;
-        };
-        if model.format == ModelFormat::Unknown || !model.visible {
-            continue;
+    records
+}
+
+/// Decoded payloads shared by every model that names the same record, with the total budget
+/// charged once per distinct record.
+struct Payloads<'n> {
+    budget: usize,
+    cache: HashMap<*const Node<'n>, Option<Arc<[u8]>>>,
+}
+
+impl<'n> Payloads<'n> {
+    fn new() -> Self {
+        Self {
+            budget: 4 * MAX_BYTES,
+            cache: HashMap::new(),
         }
-        let Some((&key, &record)) = records.get_key_value(name) else {
-            continue;
-        };
-        let bytes = cache.entry(key).or_insert_with(|| {
-            let bytes = decode(record, budget)?;
-            budget -= bytes.len();
-            Some(Arc::from(bytes))
-        });
-        let Some(bytes) = bytes else {
-            continue;
-        };
-        model.source = ModelSource::Embedded {
-            name: name.to_owned(),
-            data: Arc::clone(bytes),
-        };
+    }
+
+    /// Points the board's embedded models at their payloads in `records`.
+    fn apply(&mut self, records: &HashMap<&str, &'n Node<'n>>, board: &mut Board) {
+        for model in board.components.iter_mut().flat_map(|c| &mut c.models) {
+            let ModelSource::Path { path } = &model.source else {
+                continue;
+            };
+            let Some(name) = path.strip_prefix("kicad-embed://") else {
+                continue;
+            };
+            if model.format == ModelFormat::Unknown || !model.visible {
+                continue;
+            }
+            let Some(&record) = records.get(name) else {
+                continue;
+            };
+            let budget = &mut self.budget;
+            let bytes = self
+                .cache
+                .entry(std::ptr::from_ref(record))
+                .or_insert_with(|| {
+                    let bytes = decode(record, *budget)?;
+                    *budget -= bytes.len();
+                    Some(Arc::from(bytes))
+                });
+            let Some(bytes) = bytes else {
+                continue;
+            };
+            model.source = ModelSource::Embedded {
+                name: name.to_owned(),
+                data: Arc::clone(bytes),
+            };
+        }
+    }
+}
+
+pub(crate) fn resolve(root: &Node, board: &mut Board) {
+    // Footprints can have a metadata-only record while the board contains the payload.
+    let records = records(std::iter::once(root).chain(root.children("footprint")));
+    if !records.is_empty() {
+        Payloads::new().apply(&records, board);
+    }
+}
+
+/// Resolves the models of a footprint file: `boards[i]` was read from `footprints[i]`, whose
+/// own records come before those of the file's header.
+pub(crate) fn resolve_footprints<'n>(
+    root: &'n Node<'n>,
+    footprints: &[&'n Node<'n>],
+    boards: &mut [Board],
+) {
+    let mut payloads = Payloads::new();
+    for (footprint, board) in footprints.iter().zip(boards) {
+        let records = records([*footprint, root].into_iter());
+        if !records.is_empty() {
+            payloads.apply(&records, board);
+        }
     }
 }
 

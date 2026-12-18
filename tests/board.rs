@@ -1,5 +1,6 @@
 //! Board placement and layer settings across KiCad file generations.
 
+use ecad_model::board::KeepOut;
 use ecad_model::geometry::{Contour, PathSegment, Point, Shape, mm};
 use ecad_model::layer::Side;
 use kicad_tools::{read_any, read_board, read_footprint};
@@ -105,11 +106,11 @@ fn wrapped_footprint_libraries_contain_exactly_one_definition() {
 #[test]
 fn via_tenting_inherits_defaults_independently_on_each_side() {
     let source = r"(kicad_pcb (setup (tenting (front no) (back yes)))
-      (via (at 1 1)) (via (at 2 2) (tenting (front yes)))
-      (via (at 3 3) (tenting (back no))) (via (at 4 4) (tenting front))
-      (via (at 5 5) (tenting none)))";
+      (via (at 1 1) (size 0.6)) (via (at 2 2) (size 0.6) (tenting (front yes)))
+      (via (at 3 3) (size 0.6) (tenting (back no))) (via (at 4 4) (size 0.6) (tenting front))
+      (via (at 5 5) (size 0.6) (tenting none)))";
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
-    let sides: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    let sides: Vec<_> = board.vias.iter().map(tented_sides).collect();
     assert_eq!(
         sides,
         [
@@ -124,7 +125,7 @@ fn via_tenting_inherits_defaults_independently_on_each_side() {
 
 #[test]
 fn copperless_apertures_keep_only_their_explicit_layers() {
-    use ecad_model::layer::{Layer, LayerSpan};
+    use ecad_model::layer::Layer;
     let board = read_board(
         "apertures.kicad_pcb",
         r#"(kicad_pcb
@@ -138,15 +139,27 @@ fn copperless_apertures_keep_only_their_explicit_layers() {
     .board
     .unwrap();
     let pads = &board.pads;
-    assert_eq!(pads[0].copper, LayerSpan::NONE);
+    assert_eq!(pads[0].copper, None);
     assert_eq!(pads[0].paste, [false, true]);
     assert_eq!(pads[0].mask, [false, false]);
-    assert_eq!(pads[1].copper, LayerSpan::NONE);
+    assert_eq!(pads[1].copper, None);
     assert_eq!(pads[1].mask, [false, true]);
     assert_eq!(pads[1].paste, [false, false]);
-    assert!(pads[2].copper.contains(Layer::BOTTOM_COPPER));
-    assert!(!pads[2].copper.contains(Layer::TOP_COPPER));
-    assert!(pads[3].copper.contains(Layer::TOP_COPPER));
+    assert!(
+        pads[2]
+            .copper
+            .is_some_and(|c| c.contains(Layer::BOTTOM_COPPER))
+    );
+    assert!(
+        !pads[2]
+            .copper
+            .is_some_and(|c| c.contains(Layer::TOP_COPPER))
+    );
+    assert!(
+        pads[3]
+            .copper
+            .is_some_and(|c| c.contains(Layer::TOP_COPPER))
+    );
 }
 
 #[test]
@@ -241,25 +254,27 @@ fn via_tenting_none_uses_the_board_default() {
       (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front none) (back none)))
       (via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front yes) (back none))))"#;
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
-    let sides: Vec<_> = board.vias.iter().map(|v| v.tented).collect();
+    let sides: Vec<_> = board.vias.iter().map(tented_sides).collect();
     assert_eq!(sides, [[false, false], [true, false]]);
     // A side the board setting leaves out is not tented.
-    let source = r"(kicad_pcb (setup (tenting (front yes))) (via (at 1 1)))";
+    let source = r"(kicad_pcb (setup (tenting (front yes))) (via (at 1 1) (size 0.6)))";
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
-    assert_eq!(board.vias[0].tented, [true, false]);
+    assert_eq!(tented_sides(&board.vias[0]), [true, false]);
 }
 
 #[test]
 fn legacy_vias_on_mask_leave_vias_untented() {
     let tented = |plot: &str| {
-        let source =
-            format!("(kicad_pcb (version 20171130) (setup (pcbplotparams {plot})) (via (at 1 1)))");
-        read_board("test.kicad_pcb", &source)
-            .unwrap()
-            .board
-            .unwrap()
-            .vias[0]
-            .tented
+        let source = format!(
+            "(kicad_pcb (version 20171130) (setup (pcbplotparams {plot})) (via (at 1 1) (size 0.6)))"
+        );
+        tented_sides(
+            &read_board("test.kicad_pcb", &source)
+                .unwrap()
+                .board
+                .unwrap()
+                .vias[0],
+        )
     };
     assert_eq!(tented("(viasonmask true)"), [false, false]);
     assert_eq!(tented("(viasonmask false)"), [true, true]);
@@ -398,11 +413,20 @@ fn inner_padstack_entry_applies_to_every_inner_layer() {
         pad.copper_on(Layer::TOP_COPPER).unwrap().size.width,
         mm(3.048)
     );
+    // The via's inner layers get their own land; the outer ones keep the via size.
+    let via = &board.vias[0];
+    for inner in [Layer::Copper(1), Layer::Copper(2)] {
+        assert_eq!(via.diameter_on(inner), Some(mm(0.5)));
+    }
+    assert_eq!(via.diameter_on(Layer::TOP_COPPER), Some(mm(0.6)));
+    assert_eq!(via.diameter_on(Layer::BOTTOM_COPPER), Some(mm(0.6)));
     assert!(
-        design
+        !design
             .diagnostics
             .iter()
-            .any(|d| d.message.contains("via padstack"))
+            .any(|d| d.message.contains("via padstack")),
+        "{:?}",
+        design.diagnostics
     );
 }
 
@@ -533,7 +557,7 @@ fn copperless_apertures_have_no_inherited_margins() {
 }
 
 #[test]
-fn paste_ratio_inherits_and_folds_into_the_margin() {
+fn paste_ratio_inherits_and_grows_each_axis_by_its_own_size() {
     let board = read_board(
         "ratio.kicad_pcb",
         r#"(kicad_pcb (version 20241229)
@@ -551,12 +575,22 @@ fn paste_ratio_inherits_and_folds_into_the_margin() {
     .board
     .unwrap();
     let pads = &board.pads;
-    assert_eq!(pads[0].paste_margin, Some(mm(-0.1)));
+    let margins = |i: usize| {
+        let pad = &pads[i];
+        pad.paste_margins(&pad.copper_on(ecad_model::layer::Layer::TOP_COPPER).unwrap())
+    };
+    // The ratio is kept apart from the margin and applies to each axis' own size.
+    assert_eq!(pads[0].paste_margin, None);
+    assert_eq!(pads[0].paste_margin_ratio, Some(-0.1));
+    assert_eq!(margins(0), (mm(-0.1), mm(-0.1)));
     assert_eq!(pads[0].paste, [true, false]);
-    // 0.05 + round(1 mm × -0.2).
-    assert_eq!(pads[1].paste_margin, Some(mm(-0.15)));
+    // 0.05 + round(1 mm × -0.2) across, 0.05 + round(2 mm × -0.2) along.
+    assert_eq!(pads[1].paste_margin, Some(mm(0.05)));
+    assert_eq!(margins(1), (mm(-0.15), mm(-0.35)));
+    assert_eq!(pads[1].paste, [true, false]);
+    // An aperture that closes up on an axis leaves no paste.
     assert_eq!(pads[2].paste, [false, false]);
-    assert_eq!(pads[2].paste_margin, Some(mm(-0.5)));
+    assert_eq!(pads[2].paste_margin_ratio, Some(-0.5));
     assert_eq!(pads[3].paste, [false, false]);
 }
 
@@ -628,8 +662,8 @@ fn zone_rule_areas_holes_and_legacy_stroked_fills() {
     )
     .unwrap();
     let board = design.board.as_ref().unwrap();
-    assert!(board.zones[0].keepout);
-    assert!(!board.zones[1].keepout);
+    assert_eq!(board.zones[0].keepout, Some(KeepOut::NONE));
+    assert_eq!(board.zones[1].keepout, None);
     // The stroked legacy fill reaches min_thickness / 2 beyond its stored points.
     let bbox = |zone: usize| {
         let mut b = ecad_model::geometry::BBox::default();
@@ -642,11 +676,24 @@ fn zone_rule_areas_holes_and_legacy_stroked_fills() {
     };
     assert_eq!(bbox(1).width(), mm(8.3));
     assert_eq!(bbox(2).width(), mm(8.0));
+    // The second `polygon` is a hole in the outline.
+    assert_eq!(board.zones[1].holes.len(), 1);
+    assert_eq!(
+        board.zones[1].holes[0].bbox().min,
+        Point::from_mm(2.0, -3.0)
+    );
     assert!(
-        design
+        board.zones[2].holes.is_empty(),
+        "{:?}",
+        board.zones[2].holes
+    );
+    assert!(
+        !design
             .diagnostics
             .iter()
-            .any(|d| d.message.contains("zone outline hole"))
+            .any(|d| d.message.contains("zone outline hole")),
+        "{:?}",
+        design.diagnostics
     );
 }
 
@@ -673,7 +720,11 @@ fn renamed_copper_layers_resolve_through_the_layer_table() {
         layers,
         [Layer::TOP_COPPER, Layer::Copper(1), Layer::BOTTOM_COPPER]
     );
-    assert!(board.pads[0].copper.contains(Layer::TOP_COPPER));
+    assert!(
+        board.pads[0]
+            .copper
+            .is_some_and(|c| c.contains(Layer::TOP_COPPER))
+    );
     // `hide` is a keyword, not a layer name.
     let silk = board
         .layers
@@ -917,6 +968,8 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
         (net 0 "") (net 1 "GND") (net 2 "VCC")
         (net_class Power "power nets" (clearance 0.3) (add_net GND) (add_net VCC))
         (gr_text "T" (at 0 0) (layer F.SilkS) (effects (font (thickness 0.15))))
+        (gr_text "U" (at 0 0) (layer F.SilkS))
+        (gr_text_box "V" (start 0 0) (end 5 5) (layer F.SilkS) (effects (justify left)))
         (via (at 1 1) (size 0.6) (layers F.Cu B.Cu) (net 1)))"#,
     )
     .unwrap();
@@ -928,11 +981,218 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
             .iter()
             .all(|n| n.class.as_deref() == Some("Power"))
     );
+    // `effects` without a size: KiCad's legacy 60 mil; no `effects`: the 50 mil default.
     assert_eq!(board.texts[0].text.style.height, mm(1.524));
+    assert_eq!(board.texts[1].text.style.height, mm(1.27));
+    assert_eq!(board.texts[2].text.style.height, mm(1.524));
     assert!(
         design
             .diagnostics
             .iter()
             .any(|d| d.message.contains("via without a drill"))
     );
+}
+
+/// Whether each side of a via is tented, top first.
+fn tented_sides(via: &ecad_model::board::Via) -> [bool; 2] {
+    [via.tented(Side::Top), via.tented(Side::Bottom)]
+}
+
+#[test]
+fn via_mask_openings_grow_the_land_by_the_board_margin_on_sides_they_reach() {
+    use ecad_model::board::ViaMask;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "B.Cu" signal))
+      (setup (pad_to_mask_clearance 0.05) (tenting (front no) (back yes)))
+      (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu"))
+      (via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (tenting (front yes) (back no)))
+      (via blind (at 3 3) (size 0.6) (drill 0.3) (layers "In1.Cu" "B.Cu") (tenting (front no) (back no))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let open = ViaMask::Open { diameter: mm(0.7) };
+    assert_eq!(board.vias[0].mask, [open, ViaMask::Covered]);
+    assert_eq!(board.vias[1].mask, [ViaMask::Covered, open]);
+    // A blind via that does not reach the top opens no mask there.
+    assert_eq!(board.vias[2].mask, [ViaMask::Covered, open]);
+    // A negative margin never shrinks the opening below nothing.
+    let source = r#"(kicad_pcb (setup (pad_to_mask_clearance -1) (tenting (front no) (back no)))
+      (via (at 1 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu")))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    assert_eq!(board.vias[0].mask, [ViaMask::Covered; 2]);
+}
+
+#[test]
+fn unused_via_layers_lose_their_land_where_nothing_connects() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (net 0 "") (net 1 "GND")
+      (via (at 0 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+        (zone_layer_connections "In2.Cu"))
+      (via (at 5 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+        (keep_end_layers yes))
+      (via (at 10 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (start_end_only yes))
+      (via (at 15 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu"))
+      (via (at 20 0) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+        (net 1 "GND"))
+      (zone (net 1) (net_name "GND") (layer "In2.Cu")
+        (polygon (pts (xy 18 -2) (xy 22 -2) (xy 22 2) (xy 18 2))))
+      (segment (start 0.1 0) (end 3 0) (width 0.2) (layer "In1.Cu"))
+      (segment (start 10 0) (end 12 0) (width 0.2) (layer "In1.Cu")))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let lands = |i: usize| -> Vec<Option<ecad_model::geometry::Coord>> {
+        [
+            Layer::TOP_COPPER,
+            Layer::Copper(1),
+            Layer::Copper(2),
+            Layer::BOTTOM_COPPER,
+        ]
+        .iter()
+        .map(|&l| board.vias[i].diameter_on(l))
+        .collect()
+    };
+    let (land, none) = (Some(mm(0.6)), Some(mm(0.3)));
+    // Track on In1, zone connection on In2, nothing on the outer layers.
+    assert_eq!(lands(0), [none, land, land, none]);
+    // The end layers stay.
+    assert_eq!(lands(1), [land, none, none, land]);
+    // Only the end layers, even where a track ends on the via.
+    assert_eq!(lands(2), [land, none, none, land]);
+    // No removal asked.
+    assert_eq!(lands(3), [land; 4]);
+    // Without recorded zone connections a zone of the via's net keeps the land.
+    assert_eq!(lands(4), [none, none, land, none]);
+}
+
+#[test]
+fn rule_areas_keep_their_restrictions_and_segment_fills_become_strokes() {
+    let board = read_board(
+        "zones.kicad_pcb",
+        r#"(kicad_pcb (version 20171130)
+        (zone (net 0) (net_name "") (layer "F.Cu")
+          (keepout (tracks not_allowed) (vias allowed) (copperpour not_allowed))
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10))))
+        (zone (net 0) (net_name "") (layer "F.Cu")
+          (keepout (tracks allowed) (vias not_allowed) (pads not_allowed) (copperpour allowed)
+            (footprints not_allowed))
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10))))
+        (zone (net 1) (net_name "GND") (layer "B.Cu") (min_thickness 0.2)
+          (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
+          (fill_segments (pts (xy 1 1) (xy 9 1)) (pts (xy 1 2) (xy 9 2)))))"#,
+    )
+    .unwrap()
+    .board
+    .unwrap();
+    assert_eq!(
+        board.zones[0].keepout,
+        Some(KeepOut {
+            tracks: true,
+            vias: false,
+            pads: false,
+            pours: true,
+            footprints: false,
+        })
+    );
+    assert_eq!(
+        board.zones[1].keepout,
+        Some(KeepOut {
+            tracks: false,
+            vias: true,
+            pads: true,
+            pours: false,
+            footprints: true,
+        })
+    );
+    let fill = &board.zones[2].fill;
+    assert_eq!(fill.len(), 2);
+    let b = fill[0].outline.bbox();
+    assert_eq!(
+        (b.min, b.max),
+        (Point::from_mm(0.9, -1.1), Point::from_mm(9.1, -0.9))
+    );
+}
+
+#[test]
+fn footprint_scale_stretches_children_in_the_footprints_own_axes() {
+    use ecad_model::board::PadShape;
+    let source = r#"(kicad_pcb (version 20261031)
+      (footprint "Test:Scaled" (layer "F.Cu")
+        (transform (translate 10 0) (rotate 90) (scale 2 1))
+        (property "Reference" "U1" (at 0 0 90) (layer "F.SilkS")
+          (effects (font (size 1 1) (thickness 0.1))))
+        (pad "1" smd rect (at 1 0 90) (size 1 1) (layers "F.Cu"))
+        (pad "2" smd rect (at 0 0 180) (size 1 2) (layers "F.Cu"))
+        (pad "3" thru_hole circle (at 0 1 90) (size 1 1) (drill 0.5) (layers "*.Cu"))
+        (fp_circle (center 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    // Pad 1 at local (1, 0): scaled to (2, 0), turned 90° to (0, 2), moved to (10, 2).
+    let p1 = &board.pads[0];
+    assert_eq!(p1.position, Point::from_mm(10.0, 2.0));
+    assert_eq!((p1.size.width, p1.size.height), (mm(2.0), mm(1.0)));
+    // A pad turned 90° against the footprint sees the scale with its axes swapped.
+    let p2 = &board.pads[1];
+    assert_eq!((p2.size.width, p2.size.height), (mm(1.0), mm(4.0)));
+    // Round pads and holes take the mean scale so they stay round.
+    let p3 = &board.pads[2];
+    assert_eq!(p3.shape, PadShape::Circle);
+    assert_eq!(p3.size.width, mm(1.5));
+    assert_eq!(p3.drill.unwrap().diameter, mm(0.75));
+    // The circle becomes an ellipse along the footprint's axes, turned with it.
+    let circle = board
+        .graphics
+        .iter()
+        .find(|g| matches!(g.shape, Shape::Ellipse { .. }))
+        .expect("scaled circle");
+    let Shape::Ellipse {
+        center,
+        radius_x,
+        radius_y,
+        rotation,
+    } = circle.shape
+    else {
+        unreachable!()
+    };
+    assert_eq!(center, Point::from_mm(10.0, 0.0));
+    assert_eq!((radius_x, radius_y), (mm(2.0), mm(1.0)));
+    assert!((rotation - 90.0).abs() < 1e-9, "{rotation}");
+    assert_eq!(circle.stroke.width, mm(0.15));
+    // Text: width by the X scale, height by the Y scale, thickness by the mean.
+    let text = &board.texts[0].text;
+    assert_eq!((text.style.width, text.style.height), (mm(2.0), mm(1.0)));
+    assert_eq!(text.style.thickness, mm(0.15));
+    // The scale is applied, not reported.
+    let diagnostics = read_board("test.kicad_pcb", source).unwrap().diagnostics;
+    assert!(
+        !diagnostics.iter().any(|d| d.message.contains("scale")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn footprint_libraries_read_every_footprint_in_order() {
+    use kicad_tools::read_footprints;
+    let a = r#"(footprint "Lib:A" (pad "1" smd rect (at 1 2) (size 1 1) (layers "F.Cu")))"#;
+    let b = r#"(footprint "Lib:B" (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu"))
+      (pad "2" smd rect (at 3 0) (size 2 2) (layers "F.Cu")))"#;
+    let file = "lib.kicad_mod";
+    let library = format!("(kicad_footprint_lib (version 20261031) {a} {b})");
+    let design = read_footprints(file, &library).unwrap();
+    assert_eq!(design.source.version.as_deref(), Some("20261031"));
+    let names: Vec<_> = design
+        .footprints
+        .iter()
+        .map(|f| f.components[0].footprint.as_str())
+        .collect();
+    assert_eq!(names, ["A", "B"]);
+    assert_eq!(design.footprints[1].pads.len(), 2);
+    // Each entry reads as the same footprint on its own.
+    assert_eq!(
+        design.footprints[0],
+        read_footprint(file, a).unwrap().footprints[0]
+    );
+    // `read_any` reads the whole library; `read_footprint` still wants exactly one.
+    assert_eq!(read_any(file, &library).unwrap().footprints.len(), 2);
+    assert!(read_footprint(file, &library).is_err());
+    // A plain footprint file is a library of one; an empty library is an error.
+    assert_eq!(read_footprints(file, a).unwrap().footprints.len(), 1);
+    assert!(read_footprints(file, "(kicad_footprint_lib (version 1))").is_err());
 }
