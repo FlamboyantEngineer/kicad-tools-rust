@@ -1434,7 +1434,9 @@ impl<'d> BoardReader<'d> {
                         continue;
                     };
                     let size = match drill.slot_length {
-                        Some(len) if drill.slot_rotation.rem_euclid(180.0) == 90.0 => {
+                        Some(len)
+                            if (drill.slot_rotation.rem_euclid(180.0) - 90.0).abs() < 1e-9 =>
+                        {
                             Size::new(drill.diameter, len)
                         }
                         Some(len) => Size::new(len, drill.diameter),
