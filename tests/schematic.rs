@@ -1253,7 +1253,7 @@ fn kicad_6_root_instance_lists_give_symbols_their_unit_per_instance() {
 
 #[test]
 fn stacked_pin_numbers_become_one_pin_per_number() {
-    // RC K4-2: from format 20250901 `[1,2,5-6]` is one drawn pin standing for four pads.
+    // RC K4-2: `[1,2,5-6]` is one drawn pin standing for four pads.
     let lib = r#"(symbol "L:U" (symbol "U_1_1"
         (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "[1,2,5-6]"))
         (pin passive line (at 0 5.08 0) (length 2.54) (name "A") (number "3"))))"#;
@@ -1277,9 +1277,16 @@ fn stacked_pin_numbers_become_one_pin_per_number() {
             (true, true)
         ]
     );
-    // Older files keep the brackets as a literal number.
-    let (sheet, _) = read_one(&sheet_v(20_250_318, lib, body));
-    assert_eq!(sheet.symbols[0].pins[0].number, "[1,2,5-6]");
+    // KiCad expands the notation in files of any version; a malformed list stays as written.
+    let (sheet, _) = read_one(&sheet_v(20_240_910, lib, body));
+    assert_eq!(sheet.symbols[0].pins.len(), 5);
+    let lib = lib.replace("[1,2,5-6]", "[1,6-2]");
+    let (sheet, diagnostics) = read_one(&sheet_v(20_250_901, &lib, body));
+    assert_eq!(sheet.symbols[0].pins[0].number, "[1,6-2]");
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("stacked")),
+        "{diagnostics:?}"
+    );
 }
 
 #[test]

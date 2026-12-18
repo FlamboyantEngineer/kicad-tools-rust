@@ -1473,11 +1473,13 @@ impl<'s> SheetReader<'_, 's> {
 }
 
 impl SheetReader<'_, '_> {
-    /// Adds a pin to `sym`. From format 20250901 a stacked number such as `[1,2,5-6]` is one
+    /// Adds a pin to `sym`. A stacked number such as `[1,2,5-6]` (format 20250901) is one
     /// drawn pin standing for several pads: it becomes one pin per number at the same place,
-    /// the first showing the name and number, the others drawing no text.
+    /// the first showing the name and number, the others drawing no text. KiCad expands the
+    /// notation wherever it finds it, whatever the file's version (its own QA files use it in
+    /// older versions), so the reader does too.
     fn push_pin(&mut self, sym: &mut SchSymbol, pin: Pin) {
-        if self.version < STACKED_PINS || !pin.number.starts_with('[') {
+        if !pin.number.starts_with('[') {
             sym.pins.push(pin);
             return;
         }
@@ -2315,8 +2317,6 @@ const LATEST: u32 = u32::MAX;
 const VARIANT_IN_BOM_FIXED: u32 = 20_260_306;
 /// From this format on, `~` is a literal name or value, not "empty".
 const LITERAL_TILDE: u32 = 20_250_318;
-/// From this format on, a pin number may be a stacked list such as `[1,2,5-6]`.
-const STACKED_PINS: u32 = 20_250_901;
 /// Before this format, KiCad renames a legacy power symbol's value to its hidden power pin's
 /// name when loading (`FixLegacyPowerSymbolMismatches`).
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
