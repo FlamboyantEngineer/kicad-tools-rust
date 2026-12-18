@@ -1367,23 +1367,99 @@ fn zero_length_pins_keep_their_direction() {
 }
 
 #[test]
-fn pin_maps_are_reported() {
-    // RC K4-12: alternate pin-to-pad maps are not applied, and say so.
-    let lib = r#"(symbol "L:U" (pin_maps (pin_map "ALT" (entry "1" "2") (entry "2" "1")))
-        (symbol "U_1_1" (pin passive line (at 0 0 0) (length 2.54) (name "A") (number "1"))))"#;
-    let body = r#"(symbol (lib_id "L:U") (at 10 10 0) (unit 1) (property "Reference" "U1" (at 10 8 0))
-        (pin_map_override (mode named_map) (map "ALT")))"#;
-    let (_, diagnostics) = read_one(&sheet_v(20_260_629, lib, body));
+fn pin_map_edits_match_the_exported_pads_without_renumbering_the_drawing() {
+    // Reduced from our 10.99.0 schematic. In kicad-cli sch export netlist --format kicadxml
+    // CAP+ has pad nodes 9, 6 and 7. Next is on pad 1 but its net still ends in -Pad2.
+    let (sheet, diagnostics) = read_one(include_str!("fixtures/pin-map.kicad_sch"));
+    let pins = &sheet.symbols[0].pins;
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0].number, "1");
+    assert_eq!(pins[0].pad_numbers(), ["9", "6", "7"]);
+    assert_eq!(pins[1].number, "2");
+    assert_eq!(pins[1].pad_numbers(), ["1"]);
+    assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["1"]);
     assert!(
-        diagnostics.iter().any(|d| d.message.contains("pin_maps")),
-        "{diagnostics:?}"
-    );
-    assert!(
-        diagnostics
+        !diagnostics
             .iter()
-            .any(|d| d.message.contains("pin_map_override")),
+            .any(|d| d.message.contains("pin_map") || d.message.contains("associated_footprints")),
         "{diagnostics:?}"
     );
+}
+
+#[test]
+fn malformed_mapped_stacks_keep_the_physical_target() {
+    // 10.99.0 exports this pad name literally when the range prefixes disagree.
+    let source = include_str!("fixtures/pin-map.kicad_sch").replace("[9,6-7]", "[ZZ9-10]");
+    let (sheet, diagnostics) = read_one(&source);
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), ["[ZZ9-10]"]);
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("stacked")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn oversized_mapped_stacks_respect_the_pin_expansion_limit() {
+    // The same bound applies to comma-separated values as to ranges.
+    let stack = format!("[{}1]", "2,".repeat(4096));
+    let source = include_str!("fixtures/pin-map.kicad_sch").replace("[9,6-7]", &stack);
+    let (sheet, diagnostics) = read_one(&source);
+    assert!(
+        diagnostics.iter().any(|d| d.message.contains("stacked")),
+        "{diagnostics:?}"
+    );
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), [stack]);
+}
+
+#[test]
+fn maps_look_up_the_logical_stack_before_expanding_pad_targets() {
+    let source = include_str!("fixtures/pin-map.kicad_sch")
+        .replace(r#" (edit "1" "[9,6-7]")"#, "")
+        .replace(
+            r#"(name "CAP+") (number "1")"#,
+            r#"(name "CAP+") (number "[1,4]")"#,
+        );
+    // A mapping for "1" does not apply to the distinct logical pin "[1,4]".
+    let (sheet, _) = read_one(&source);
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), ["1"]);
+    assert_eq!(sheet.symbols[0].pins[1].pad_numbers(), ["4"]);
+    let (sheet, _) = read_one(&source.replace(r#"(entry "1" "2")"#, r#"(entry "[1,4]" "2")"#));
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), ["2"]);
+    assert_eq!(sheet.symbols[0].pins.len(), 2);
+}
+
+#[test]
+fn footprint_associations_and_override_modes_choose_the_active_map() {
+    let source = include_str!("fixtures/pin-map.kicad_sch");
+    let override_node = r#"(pin_map_override (mode named_map) (map "ALT") (edit "1" "[9,6-7]"))"#;
+    for (mode, first, second) in [
+        ("", "2", "1"),
+        (
+            r#"(pin_map_override (mode library_default) (edit "1" "9"))"#,
+            "9",
+            "1",
+        ),
+        (
+            r#"(pin_map_override (mode identity) (edit "1" "9"))"#,
+            "1",
+            "2",
+        ),
+        (
+            r#"(pin_map_override (mode named_map) (map "missing"))"#,
+            "2",
+            "1",
+        ),
+    ] {
+        let (sheet, _) = read_one(&source.replace(override_node, mode));
+        let pins = &sheet.symbols[0].pins;
+        assert_eq!(pins[0].pad_numbers(), [first], "{mode}");
+        assert_eq!(pins[1].pad_numbers(), [second], "{mode}");
+    }
+    let unmatched = source.replace(r#"(footprint "Test:U2""#, r#"(footprint "Test:u2""#);
+    let (sheet, _) = read_one(&unmatched.replace(override_node, ""));
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), ["1"]);
+    let (sheet, _) = read_one(&unmatched);
+    assert_eq!(sheet.symbols[0].pins[1].pad_numbers(), ["1"]);
 }
 
 #[test]

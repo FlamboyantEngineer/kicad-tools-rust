@@ -525,7 +525,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         };
         let xf = SymbolXform::default();
         sym.power = reader.power_kind(name).is_some();
-        reader.instantiate(name, &mut sym, xf, 1, 1, &HashMap::new());
+        reader.instantiate(name, &mut sym, xf, 1, 1, &PinSelection::default());
         // Properties of the symbol, then those it inherits from its parents.
         let mut seen = HashSet::new();
         for def in reader.chain(name) {
@@ -1197,18 +1197,8 @@ impl<'s> SheetReader<'_, 's> {
                 format!("symbol {lib_name} is not embedded in the schematic"),
             ));
         }
-        // Alternate pin functions chosen on this placement, by pin number.
-        let alternates: HashMap<&str, &str> = n
-            .children("pin")
-            .filter_map(|p| Some((p.arg_str(0)?, p.value("alternate")?)))
-            .collect();
-        self.instantiate(&lib_name, &mut sym, xf, unit, style, &alternates);
-        if n.child("pin_map_override").is_some() {
-            self.note(
-                UNSUPPORTED,
-                "symbol pin_map_override (alternate pin-to-pad maps; pins keep their numbers)",
-            );
-        }
+        let selection = self.pin_selection(&lib_name, n);
+        self.instantiate(&lib_name, &mut sym, xf, unit, style, &selection);
         // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
         // still renames the value of such an old symbol to that pin's name when loading it.
         let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
@@ -1278,7 +1268,7 @@ impl<'s> SheetReader<'_, 's> {
                 continue;
             }
             let mut body = SchSymbol::default();
-            self.instantiate(&lib_name, &mut body, xf, other, style, &alternates);
+            self.instantiate(&lib_name, &mut body, xf, other, style, &selection);
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -1355,6 +1345,82 @@ impl<'s> SheetReader<'_, 's> {
         }
     }
 
+    /// Resolve the logical pin functions and physical pad assignments for this placement.
+    /// A library association requires an exact footprint ID. A missing named map falls
+    /// back to that association. Identity mode ignores both associations and edits.
+    fn pin_selection<'a>(&mut self, name: &str, n: &'a Node) -> PinSelection<'a>
+    where
+        's: 'a,
+    {
+        let mut selection = PinSelection {
+            alternates: n
+                .children("pin")
+                .filter_map(|p| Some((p.arg_str(0)?, p.value("alternate")?)))
+                .collect(),
+            ..PinSelection::default()
+        };
+        let requested = n.child("pin_map_override");
+        let mode = requested
+            .and_then(|r| r.value("mode"))
+            .unwrap_or("library_default");
+        match mode {
+            "identity" => return selection,
+            "named_map" | "library_default" => {}
+            _ => {
+                self.note(
+                    UNSUPPORTED,
+                    "unknown pin_map_override mode (using pin numbers)",
+                );
+                return selection;
+            }
+        }
+        let chain = self.chain(name);
+        let lookup = |id: &str| {
+            chain
+                .iter()
+                .filter_map(|def| def.child("pin_maps"))
+                .flat_map(|maps| maps.children("pin_map"))
+                .find(|map| map.arg_str(0) == Some(id))
+        };
+        let mut active = None;
+        if mode == "named_map" {
+            active = requested.and_then(|r| r.value("map")).and_then(lookup);
+            if active.is_none() {
+                self.note(UNSUPPORTED, "missing named pin map (using library default)");
+            }
+        }
+        if active.is_none()
+            && let Some(associations) = chain
+                .iter()
+                .find_map(|def| def.child("associated_footprints"))
+            && let Some(id) = n
+                .children("property")
+                .find(|p| p.arg_str(0) == Some("Footprint"))
+                .and_then(|p| p.arg_str(1))
+        {
+            active = associations
+                .children("footprint")
+                .find(|fp| fp.arg_str(0) == Some(id))
+                .and_then(|fp| fp.value("map"))
+                .and_then(lookup);
+        }
+        if let Some(map) = active {
+            selection.pads.extend(
+                map.children("entry")
+                    .filter_map(|e| Some((e.arg_str(0)?, e.arg_str(1)?))),
+            );
+        }
+        if let Some(requested) = requested {
+            // KiCad takes the first edit for a pin.
+            for edit in requested.items().iter().rev().filter(|n| n.is("edit")) {
+                if let (Some(pin), Some(pad)) = (edit.arg_str(0), edit.arg_str(1)) {
+                    selection.pads.insert(pin, pad);
+                }
+            }
+        }
+        selection
+    }
+
     /// Adds the body graphics and pins of library symbol `name` to `sym`.
     fn instantiate(
         &mut self,
@@ -1363,7 +1429,7 @@ impl<'s> SheetReader<'_, 's> {
         xf: SymbolXform,
         unit: u32,
         style: u32,
-        alternates: &HashMap<&str, &str>,
+        selection: &PinSelection,
     ) {
         let chain = self.chain(name);
         let Some(&body) = chain.last() else {
@@ -1408,10 +1474,10 @@ impl<'s> SheetReader<'_, 's> {
                                 name_offset,
                                 literal_tilde: self.version >= LITERAL_TILDE,
                             },
-                            alternates,
+                            &selection.alternates,
                         );
                         if let Some(pin) = pin {
-                            self.push_pin(sym, pin);
+                            self.push_pin(sym, pin, &selection.pads);
                         }
                     }
                     // Private items are shown in the symbol editor only.
@@ -1436,6 +1502,8 @@ impl<'s> SheetReader<'_, 's> {
                     | "property"
                     | "pin_names"
                     | "pin_numbers"
+                    | "pin_maps"
+                    | "associated_footprints"
                     | "power"
                     | "exclude_from_sim"
                     | "in_bom"
@@ -1465,10 +1533,6 @@ impl<'s> SheetReader<'_, 's> {
                             sym.text_boxes.push(b);
                         }
                     }
-                    "pin_maps" => self.note(
-                        UNSUPPORTED,
-                        "symbol pin_maps (alternate pin-to-pad maps; pins keep their numbers)",
-                    ),
                     other => self.note(SKIPPED, &format!("symbol {other}")),
                 }
             }
@@ -1482,7 +1546,24 @@ impl SheetReader<'_, '_> {
     /// the first showing the name and number, the others drawing no text. KiCad expands the
     /// notation wherever it finds it, whatever the file's version (its own QA files use it in
     /// older versions), so the reader does too.
-    fn push_pin(&mut self, sym: &mut SchSymbol, pin: Pin) {
+    fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
+        // Look up the complete logical number before expanding stacks. A mapped
+        // stack is one drawn pin driving several physical pads.
+        if let Some(&target) = pads.get(pin.number.as_str())
+            && target != pin.number
+        {
+            pin.pad_numbers = expand_stacked_pin_number(target).unwrap_or_else(|| {
+                if target.starts_with('[') {
+                    self.note(
+                        UNSUPPORTED,
+                        "malformed stacked pad mapping (kept as written)",
+                    );
+                }
+                vec![target.to_owned()]
+            });
+            sym.pins.push(pin);
+            return;
+        }
         if !pin.number.starts_with('[') {
             sym.pins.push(pin);
             return;
@@ -1568,6 +1649,13 @@ fn unit_of(name: &str) -> (u32, u32) {
         (Some(u), Some(s)) => (u, s),
         _ => (0, 0),
     }
+}
+
+/// Choices on a symbol placement, indexed by logical pin number.
+#[derive(Default)]
+struct PinSelection<'a> {
+    alternates: HashMap<&'a str, &'a str>,
+    pads: HashMap<&'a str, &'a str>,
 }
 
 /// How a symbol shows its pins, and how the file spells an empty name.
@@ -1660,6 +1748,7 @@ fn read_pin(
     let size_of = |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x).0.height);
     Some(Pin {
         number,
+        pad_numbers: Vec::new(),
         name,
         position,
         // A zero-length pin has no body end to point at: its direction is the written angle
@@ -1674,6 +1763,7 @@ fn read_pin(
         electrical,
         decoration,
         hidden: n.flag("hide"),
+        hidden_net: None,
         show_name: options.show_names && name_node.is_none_or(|x| common::effects(x).1),
         show_number: options.show_numbers && number_node.is_none_or(|x| common::effects(x).1),
         name_offset: options.name_offset,
@@ -1712,6 +1802,9 @@ fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
             continue;
         }
         let Some(dash) = item.iter().position(|&(c, escaped)| c == '-' && !escaped) else {
+            if out.len() == MAX_STACKED_PINS {
+                return None;
+            }
             out.push(literal.trim().to_owned());
             continue;
         };
@@ -1723,13 +1816,13 @@ fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
         };
         let (prefix, start) = split(&text(&item[..dash]))?;
         let (end_prefix, end) = split(&text(&item[dash + 1..]))?;
-        if prefix != end_prefix || start > end || end - start >= MAX_STACKED_PINS as u64 {
+        if prefix != end_prefix
+            || start > end
+            || end - start >= (MAX_STACKED_PINS - out.len()) as u64
+        {
             return None;
         }
         out.extend((start..=end).map(|v| format!("{prefix}{v}")));
-        if out.len() > MAX_STACKED_PINS {
-            return None;
-        }
     }
     (!out.is_empty()).then_some(out)
 }
