@@ -185,15 +185,19 @@ impl PadMargins {
             .number("solder_paste_margin_ratio")
             .or_else(|| node.number("solder_paste_ratio"))
             .filter(|&r| !(legacy && r == 0.0))
-            // A ratio beyond ±100 % has no meaning; clamping keeps the sizes in range.
-            .filter(|r| r.is_finite())
-            .map(|r| r.clamp(-1.0, 1.0));
+            .and_then(paste_ratio);
         Self {
             mask: set(common::length(node, "solder_mask_margin")).or(self.mask),
             paste: set(common::length(node, "solder_paste_margin")).or(self.paste),
             paste_ratio: ratio.or(self.paste_ratio),
         }
     }
+}
+
+/// A paste margin ratio as written, clamped: a ratio beyond ±100 % has no meaning, and
+/// clamping keeps the derived sizes in range. `None` when it is not finite.
+fn paste_ratio(ratio: f64) -> Option<f64> {
+    ratio.is_finite().then(|| ratio.clamp(-1.0, 1.0))
 }
 
 /// The board text size KiCad assumes when a file leaves it out: 60 mil.
@@ -333,7 +337,9 @@ impl<'d> BoardReader<'d> {
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
-            paste_ratio: setup.number("pad_to_paste_clearance_ratio"),
+            paste_ratio: setup
+                .number("pad_to_paste_clearance_ratio")
+                .and_then(paste_ratio),
         };
         self.board_mask_margin = self.pad_margins.mask;
         let Some(stack) = setup.child("stackup") else {
@@ -450,7 +456,7 @@ impl<'d> BoardReader<'d> {
                 "via" => self.read_via(n),
                 "zone" => self.read_zone(n, None, None),
                 "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve"
-                | "gr_bbox" => {
+                | "gr_bbox" | "gr_ellipse" | "gr_ellipse_arc" => {
                     self.read_graphic(n, None, Placement::default());
                 }
                 "gr_text" => self.read_text(n, None, Placement::default(), TextRole::Plain, None),
@@ -783,7 +789,7 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_graphic(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
-        let Some(local) = common::shape(n) else {
+        let Some(local) = common::shape(n).or_else(|| ellipse(n)) else {
             self.note(SKIPPED, n.head().unwrap_or(""));
             return;
         };
@@ -909,7 +915,16 @@ impl<'d> BoardReader<'d> {
         let mut text = common::text(n, raw);
         legacy_text_size(n, &mut text);
         scale_text(&mut text, place);
-        text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
+        // Unlike footprint texts, a footprint text box stores its angle relative to the
+        // footprint (KiCad rotates it by the footprint orientation after reading). KiCad draws
+        // text boxes at their angle, without the keep-upright fold of plain texts.
+        let own = n.number("angle").filter(|a| a.is_finite()).unwrap_or(0.0);
+        let parent = if component.is_some() {
+            place.rotation
+        } else {
+            0.0
+        };
+        text.rotation = normalize_degrees(own + parent);
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
             (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
             _ => common::pts(n),
@@ -956,7 +971,16 @@ impl<'d> BoardReader<'d> {
                 VAlign::Middle => f64::midpoint(y0, y1),
             };
             text.position = Point::from_f64(x * cos - y * sin, x * sin + y * cos);
-            if n.flag("border") && stroke.width > 0 {
+            // The `border` token came with file version 20230825; before it, KiCad enables
+            // the border whenever the stroke has a width of zero or more.
+            let border = if self.version < 20_230_825 {
+                n.child("stroke")
+                    .and_then(|s| s.number("width"))
+                    .is_some_and(|w| w >= 0.0)
+            } else {
+                n.flag("border")
+            };
+            if border && stroke.width > 0 {
                 self.board.graphics.push(Graphic {
                     layer,
                     shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
@@ -994,8 +1018,9 @@ impl<'d> BoardReader<'d> {
             Some((l, f)) => ((!l.is_empty()).then(|| l.to_owned()), f.to_owned()),
             None => (None, lib_id.to_owned()),
         };
-        let side = match n.value("layer") {
-            Some("B.Cu") => Side::Bottom,
+        // KiCad 5 writes the board's own name for the layer, such as `Bottom`.
+        let side = match n.value("layer").and_then(|name| self.layers.layer(name)) {
+            Some(Layer::BOTTOM_COPPER) => Side::Bottom,
             _ => Side::Top,
         };
         let mut component = Component {
@@ -1060,7 +1085,15 @@ impl<'d> BoardReader<'d> {
                 // model frame of a bottom part is the footprint frame flipped about X.
                 "model" => match read_model(c) {
                     Some(model) => component.models.push(model),
-                    None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                    // A generated body with no file, `(model (type extruded) …)`: its overall
+                    // height is the component's height.
+                    None => match common::length(c, "overall_height").filter(|&h| h > 0) {
+                        Some(h) => {
+                            component.height.get_or_insert(h);
+                            self.note(UNSUPPORTED, "extruded 3D body (read as a height only)");
+                        }
+                        None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                    },
                 },
                 _ => {}
             }
@@ -1091,13 +1124,15 @@ impl<'d> BoardReader<'d> {
                     self.read_text(c, Some(id), place, role, c.arg_str(1));
                 }
                 "fp_text_box" => self.read_text_box(c, Some(id), place),
-                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve" => {
+                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve"
+                | "fp_ellipse" | "fp_ellipse_arc" => {
                     self.read_graphic(c, Some(id), place);
                 }
                 "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
                 "zone" => self.read_zone(c, Some(id), Some(place)),
-                "dimension" | "table" | "barcode" | "image" | "fp_ellipse" | "fp_ellipse_arc"
-                | "point" => self.note(SKIPPED, c.head().unwrap_or("")),
+                "dimension" | "table" | "barcode" | "image" | "point" => {
+                    self.note(SKIPPED, c.head().unwrap_or(""));
+                }
                 _ => {}
             }
         }
@@ -1237,6 +1272,32 @@ impl<'d> BoardReader<'d> {
                     offset,
                 };
                 layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
+            }
+        }
+        // A through-hole pad spans the board, but KiCad puts its land only on the copper layers
+        // it lists (`"F&B.Cu"`, or `"B.Cu"` alone on single-sided boards); every other copper
+        // layer keeps just the hole.
+        if copper.is_some()
+            && !copper_layers.is_empty()
+            && matches!(kind, PadKind::ThroughHole | PadKind::NonPlated)
+        {
+            let unlisted: Vec<Layer> = self
+                .board
+                .copper_layers()
+                .into_iter()
+                .filter(|l| !copper_layers.contains(l))
+                .collect();
+            if !unlisted.is_empty() {
+                let land = drill.as_ref().map_or(
+                    PadCopper {
+                        shape: PadShape::Circle,
+                        size: Size::default(),
+                        offset: Point::ZERO,
+                    },
+                    hole_land,
+                );
+                layer_overrides.retain(|(l, _)| !unlisted.contains(l));
+                layer_overrides.extend(unlisted.into_iter().map(|l| (l, land.clone())));
             }
         }
         let (mask_margin, paste_margin, paste_margin_ratio) = if copper.is_none() {
@@ -1472,24 +1533,7 @@ impl<'d> BoardReader<'d> {
                     let Some(drill) = &pad.drill else {
                         continue;
                     };
-                    let size = match drill.slot_length {
-                        Some(len)
-                            if (drill.slot_rotation.rem_euclid(180.0) - 90.0).abs() < 1e-9 =>
-                        {
-                            Size::new(drill.diameter, len)
-                        }
-                        Some(len) => Size::new(len, drill.diameter),
-                        None => Size::new(drill.diameter, drill.diameter),
-                    };
-                    let land = PadCopper {
-                        shape: if drill.slot_length.is_some() {
-                            PadShape::Oval
-                        } else {
-                            PadShape::Circle
-                        },
-                        size,
-                        offset: drill.offset,
-                    };
+                    let land = hole_land(drill);
                     for layer in removed {
                         pad.layer_overrides.retain(|(l, _)| *l != layer);
                         pad.layer_overrides.push((layer, land.clone()));
@@ -1663,6 +1707,17 @@ fn cell(p: Point) -> (i64, i64) {
     (p.x.div_euclid(CELL), p.y.div_euclid(CELL))
 }
 
+/// Most grid cells one item or query may cover; larger ones are scanned linearly instead, so
+/// that the work stays bounded whatever sizes the file gives.
+const MAX_CELLS: i64 = 64 * 64;
+
+/// The cells from `lo` to `hi` inclusive, or `None` when they are more than [`MAX_CELLS`].
+fn cells(lo: (i64, i64), hi: (i64, i64)) -> Option<impl Iterator<Item = (i64, i64)>> {
+    let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
+    (count <= MAX_CELLS)
+        .then(|| (lo.0..=hi.0).flat_map(move |x| (lo.1..=hi.1).map(move |y| (x, y))))
+}
+
 /// A vertex ring with its bounding box, for repeated point tests.
 struct Ring {
     bbox: ecad_model::geometry::BBox,
@@ -1695,7 +1750,11 @@ type ZoneRings = (Ring, Vec<Ring>);
 /// copper, and copper zones by net.
 struct Connections {
     ends: HashMap<(Layer, (i64, i64)), Vec<Point>>,
+    /// Every track and arc end by layer, for queries too large for the grid.
+    all_ends: HashMap<Layer, Vec<Point>>,
     pads: HashMap<(Layer, (i64, i64)), Vec<usize>>,
+    /// Pad rings too large for the grid, by layer; every query scans them.
+    large_pads: HashMap<Layer, Vec<usize>>,
     /// Pad copper outlines, with the index of their pad in `Board.pads`.
     pad_rings: Vec<(Ring, usize)>,
     zones: HashMap<(Layer, NetId), Vec<ZoneRings>>,
@@ -1704,6 +1763,7 @@ struct Connections {
 impl Connections {
     fn new(board: &Board) -> Self {
         let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
+        let mut all_ends: HashMap<_, Vec<Point>> = HashMap::new();
         for t in &board.tracks {
             let points = match t.shape {
                 Shape::Line { start, end } => [start, end],
@@ -1723,9 +1783,11 @@ impl Connections {
             };
             for p in points {
                 ends.entry((t.layer, cell(p))).or_default().push(p);
+                all_ends.entry(t.layer).or_default().push(p);
             }
         }
         let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut large_pads: HashMap<_, Vec<usize>> = HashMap::new();
         let mut pad_rings = Vec::new();
         for (pad_index, pad) in board.pads.iter().enumerate() {
             let Some(span) = pad.copper else {
@@ -1740,13 +1802,13 @@ impl Connections {
                 };
                 for poly in pad.placed_polygons(&copper, 0) {
                     let ring = Ring::new(&poly.outline);
-                    let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
-                    for x in lo.0..=hi.0 {
-                        for y in lo.1..=hi.1 {
-                            pads.entry((layer, (x, y)))
-                                .or_default()
-                                .push(pad_rings.len());
+                    match cells(cell(ring.bbox.min), cell(ring.bbox.max)) {
+                        Some(covered) => {
+                            for c in covered {
+                                pads.entry((layer, c)).or_default().push(pad_rings.len());
+                            }
                         }
+                        None => large_pads.entry(layer).or_default().push(pad_rings.len()),
                     }
                     pad_rings.push((ring, pad_index));
                 }
@@ -1763,10 +1825,36 @@ impl Connections {
         }
         Self {
             ends,
+            all_ends,
             pads,
+            large_pads,
             pad_rings,
             zones,
         }
+    }
+
+    /// Whether any track or arc end on `layer` between the corners `lo` and `hi` passes `hit`:
+    /// through the grid cells, or through every end of the layer when the box covers too many
+    /// cells.
+    fn any_end(&self, layer: Layer, lo: Point, hi: Point, hit: impl Fn(Point) -> bool) -> bool {
+        match cells(cell(lo), cell(hi)) {
+            Some(mut covered) => covered.any(|c| {
+                self.ends
+                    .get(&(layer, c))
+                    .is_some_and(|ps| ps.iter().any(|&p| hit(p)))
+            }),
+            None => self
+                .all_ends
+                .get(&layer)
+                .is_some_and(|ps| ps.iter().any(|&p| hit(p))),
+        }
+    }
+
+    /// Indices into `pad_rings` of the rings on `layer` that may cover `p`.
+    fn pads_at(&self, layer: Layer, p: Point) -> impl Iterator<Item = usize> + '_ {
+        let grid = self.pads.get(&(layer, cell(p))).into_iter().flatten();
+        let large = self.large_pads.get(&layer).into_iter().flatten();
+        grid.chain(large).copied()
     }
 
     /// Whether a track or arc on `layer` ends on a land of diameter `land` at `center`, or pad
@@ -1774,24 +1862,12 @@ impl Connections {
     fn connects(&self, center: Point, land: Coord, layer: Layer) -> bool {
         let reach = land as f64 / 2.0;
         let r = land / 2;
-        let (lo, hi) = (
-            cell(center - Point::new(r, r)),
-            cell(center + Point::new(r, r)),
-        );
-        for x in lo.0..=hi.0 {
-            for y in lo.1..=hi.1 {
-                if self
-                    .ends
-                    .get(&(layer, (x, y)))
-                    .is_some_and(|ps| ps.iter().any(|p| p.distance(center) <= reach))
-                {
-                    return true;
-                }
-            }
+        let (lo, hi) = (center - Point::new(r, r), center + Point::new(r, r));
+        if self.any_end(layer, lo, hi, |p| p.distance(center) <= reach) {
+            return true;
         }
-        self.pads
-            .get(&(layer, cell(center)))
-            .is_some_and(|ids| ids.iter().any(|&i| self.pad_rings[i].0.contains(center)))
+        self.pads_at(layer, center)
+            .any(|i| self.pad_rings[i].0.contains(center))
     }
 
     /// Whether a track or arc on `layer` ends on the copper of pad `pad` there, or another
@@ -1805,24 +1881,13 @@ impl Connections {
             .map(|p| Ring::new(&p.outline))
             .collect();
         for ring in &own {
-            let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
-            for x in lo.0..=hi.0 {
-                for y in lo.1..=hi.1 {
-                    if self
-                        .ends
-                        .get(&(layer, (x, y)))
-                        .is_some_and(|ps| ps.iter().any(|&p| ring.contains(p)))
-                    {
-                        return true;
-                    }
-                }
+            if self.any_end(layer, ring.bbox.min, ring.bbox.max, |p| ring.contains(p)) {
+                return true;
             }
         }
-        self.pads.get(&(layer, cell(hole))).is_some_and(|ids| {
-            ids.iter().any(|&i| {
-                let (ring, owner) = &self.pad_rings[i];
-                *owner != pad && ring.contains(hole)
-            })
+        self.pads_at(layer, hole).any(|i| {
+            let (ring, owner) = &self.pad_rings[i];
+            *owner != pad && ring.contains(hole)
         })
     }
 
@@ -1855,6 +1920,27 @@ fn point_in_ring(ring: &[Point], p: Point) -> bool {
 
 /// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
 /// Children use this same origin and rotation, while 3D offsets remain local to the component.
+/// Copper the size of a hole, centred on it: a land without annular ring, as KiCad leaves a
+/// plated hole on a copper layer where the pad has no land.
+fn hole_land(drill: &Drill) -> PadCopper {
+    let size = match drill.slot_length {
+        Some(len) if (drill.slot_rotation.rem_euclid(180.0) - 90.0).abs() < 1e-9 => {
+            Size::new(drill.diameter, len)
+        }
+        Some(len) => Size::new(len, drill.diameter),
+        None => Size::new(drill.diameter, drill.diameter),
+    };
+    PadCopper {
+        shape: if drill.slot_length.is_some() {
+            PadShape::Oval
+        } else {
+            PadShape::Circle
+        },
+        size,
+        offset: drill.offset,
+    }
+}
+
 fn footprint_placement(node: &Node) -> Placement {
     if let Some(transform) = node.child("transform")
         && node.child("at").is_none()
@@ -2130,6 +2216,59 @@ fn arc_band(
 
 /// Whether a board shape is filled: its `fill` token, or KiCad's legacy defaults when there
 /// is none (polygons off the board edge, and zero-width rectangles and circles, are filled).
+/// Reads a `gr_ellipse`/`fp_ellipse` (a [`Shape::Ellipse`]) or `gr_ellipse_arc`/
+/// `fp_ellipse_arc` (a [`Shape::Polyline`]), as KiCad's `SHAPE_ELLIPSE` evaluates them: the
+/// point at parameter `t` is `center + R(rotation)·(major·cos t, minor·sin t)` in the file's
+/// Y-down frame, and an arc runs from `start_angle` up to `end_angle`.
+fn ellipse(n: &Node) -> Option<Shape> {
+    let kind = n.head()?.split_once('_')?.1;
+    if !matches!(kind, "ellipse" | "ellipse_arc") {
+        return None;
+    }
+    let c = n.child("center")?;
+    let (cx, cy) = (c.arg_f64(0)?, c.arg_f64(1)?);
+    let major = common::length(n, "major_radius")?.max(0);
+    let minor = common::length(n, "minor_radius")?.max(0);
+    let finite = |name| n.number(name).filter(|a: &f64| a.is_finite());
+    let rotation = finite("rotation_angle").unwrap_or(0.0);
+    let center = Point::new(common::board_mm(cx), -common::board_mm(cy));
+    if kind == "ellipse" {
+        // Turning +X towards +Y in the Y-down file is clockwise in the model's Y-up frame.
+        return Some(Shape::Ellipse {
+            center,
+            radius_x: major,
+            radius_y: minor,
+            rotation: normalize_degrees(-rotation),
+        });
+    }
+    let start = finite("start_angle").unwrap_or(0.0);
+    let mut end = finite("end_angle").unwrap_or(360.0);
+    while end <= start {
+        end += 360.0;
+    }
+    let sweep = (end - start).min(360.0);
+    let (sin_r, cos_r) = rotation.to_radians().sin_cos();
+    let (a, b) = (major as f64, minor as f64);
+    // Chords within the outline tolerance of the larger radius (error ≈ r·dθ²/8), at least
+    // one point per 5° and at most one per 0.1°.
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+    let step = (8.0 * tolerance / a.max(b).max(1.0))
+        .sqrt()
+        .to_degrees()
+        .clamp(0.1, 5.0);
+    let steps = ((sweep / step).ceil() as usize).max(2);
+    let points = (0..=steps)
+        .map(|i| {
+            let t = (start + sweep * i as f64 / steps as f64).to_radians();
+            let (st, ct) = t.sin_cos();
+            let (x, y) = (a * ct, b * st);
+            let (dx, dy) = (x * cos_r - y * sin_r, x * sin_r + y * cos_r);
+            center + Point::from_f64(dx, -dy)
+        })
+        .collect();
+    Some(Shape::Polyline { points })
+}
+
 fn shape_filled(n: &Node, shape: &Shape, on_edge: bool, width: Coord) -> bool {
     common::pcb_fill(n).unwrap_or(match shape {
         Shape::Polygon(_) => !on_edge,
