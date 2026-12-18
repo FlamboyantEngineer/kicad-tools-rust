@@ -16,6 +16,10 @@ let design = kicad_tools::read_any("board.kicad_pcb", &std::fs::read_to_string(p
 let project = kicad_tools::read_project(std::path::Path::new("design.kicad_pro"))?;
 ```
 
+For symbols with KiCad 10.99 pin maps, `Pin.number` is the logical number
+shown on the schematic. Use `Pin::pad_numbers()` to match its physical pads.
+The reader applies the footprint association, selected map and placement edits.
+
 ## Building
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
