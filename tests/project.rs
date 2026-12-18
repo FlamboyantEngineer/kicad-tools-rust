@@ -215,3 +215,48 @@ fn schematic_and_board_footprints_use_the_documented_forms() {
         assert_eq!(fp.rsplit(':').next(), Some(comp.footprint.as_str()));
     }
 }
+
+#[test]
+fn project_net_classes_reach_the_board_nets() {
+    // RC K4-13: KiCad 6+ keeps net classes in the project: assignments first, then patterns.
+    let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+  (net 0 "") (net 1 "GND") (net 2 "/12Vext") (net 3 "VCC") (net 4 "D0") (net 5 "SIG")
+  (net 6 "Old"))"#;
+    let pro = r#"{"net_settings": {
+      "classes": [{"name": "Default"}, {"name": "power"}, {"name": "data"},
+                  {"name": "legacy", "nets": ["Old"]}],
+      "netclass_assignments": {"VCC": ["data", "power"]},
+      "netclass_patterns": [
+        {"netclass": "power", "pattern": "GND"},
+        {"netclass": "power", "pattern": "/12V*"},
+        {"netclass": "power", "pattern": "VCC"},
+        {"netclass": "data", "pattern": "D?"},
+        {"netclass": "data", "pattern": "^S[0-9]+$"}]}}"#;
+    let files: HashMap<&str, &str> = [("demo.kicad_pro", pro), ("demo.kicad_pcb", pcb)].into();
+    let d =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).map(|s| (*s).to_owned()))
+            .expect("project");
+    let board = d.board.as_ref().expect("board");
+    let class = |name: &str| {
+        board
+            .nets
+            .iter()
+            .find(|n| n.name == name)
+            .and_then(|n| n.class.as_deref())
+    };
+    assert_eq!(class("GND"), Some("power"));
+    assert_eq!(class("/12Vext"), Some("power"));
+    // The assignment wins over the pattern; of several classes the first is kept.
+    assert_eq!(class("VCC"), Some("data"));
+    assert_eq!(class("D0"), Some("data"));
+    assert_eq!(class("SIG"), None);
+    assert_eq!(class("Old"), Some("legacy"));
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|x| x.message.contains("regular expressions")),
+        "{:?}",
+        d.diagnostics
+    );
+}
