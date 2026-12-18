@@ -6,6 +6,7 @@ use ecad_model::geometry::{
 use ecad_model::layer::{Layer, Side};
 
 use crate::sexpr::Node;
+use std::collections::BTreeMap;
 
 /// Reads `(at x y [angle])`-style coordinates at argument `first`, flipping Y into the model's
 /// Y-up frame.
@@ -476,6 +477,100 @@ pub fn shape(node: &Node) -> Option<Shape> {
         }
         _ => None,
     }
+}
+
+/// Longest text that text-variable expansion may produce; a longer result leaves the text as
+/// written.
+pub(crate) const MAX_EXPANDED_TEXT: usize = 1 << 20;
+
+/// Expands `${NAME}` in `text`, innermost first, with `lookup`. Unknown names and `\${` stay as
+/// written. `None` when nothing changed, or when the result would grow past
+/// [`MAX_EXPANDED_TEXT`]: then the text stays as written and `too_large` is counted up.
+pub(crate) fn expand_vars(
+    text: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    too_large: &mut usize,
+) -> Option<String> {
+    if !text.contains("${") {
+        return None;
+    }
+    let mut current = text.to_owned();
+    for _ in 0..8 {
+        let mut out = String::with_capacity(current.len());
+        let mut changed = false;
+        let mut rest = current.as_str();
+        while let Some(i) = rest.find("${") {
+            out.push_str(&rest[..i]);
+            let escaped = rest[..i].ends_with('\\');
+            let after = &rest[i + 2..];
+            let value = after.find('}').filter(|_| !escaped).and_then(|j| {
+                let name = &after[..j];
+                (!name.contains("${"))
+                    .then(|| lookup(name))
+                    .flatten()
+                    .map(|v| (j, v))
+            });
+            if let Some((j, v)) = value {
+                // Checked before growing, so that the memory stays bounded by the cap.
+                if out.len() + v.len() > MAX_EXPANDED_TEXT {
+                    *too_large += 1;
+                    return None;
+                }
+                out.push_str(&v);
+                changed = true;
+                rest = &after[j + 1..];
+            } else {
+                out.push_str("${");
+                rest = after;
+            }
+        }
+        out.push_str(rest);
+        if !changed {
+            break;
+        }
+        current = out;
+    }
+    (current != text).then_some(current)
+}
+
+/// Reads a `(title_block …)` into canonical keys: `title`, `revision` (KiCad writes `rev`),
+/// `date`, `company` and `comment<N>`.
+pub(crate) fn title_block(tb: &Node) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for f in tb.lists() {
+        match f.head() {
+            Some("comment") => {
+                if let (Some(n), Some(v)) = (f.arg_str(0), f.arg_str(1)) {
+                    out.insert(format!("comment{n}"), v.to_owned());
+                }
+            }
+            Some(k) => {
+                if let Some(v) = f.arg_str(0) {
+                    let k = if k == "rev" { "revision" } else { k };
+                    out.insert(k.to_owned(), v.to_owned());
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// The title block variables: `${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}` and
+/// `${COMMENT<N>}`. `None` for other names and for fields the title block leaves out.
+pub(crate) fn title_block_var(tb: &BTreeMap<String, String>, name: &str) -> Option<String> {
+    let key = match name {
+        "TITLE" => "title",
+        "REVISION" => "revision",
+        "ISSUE_DATE" => "date",
+        "COMPANY" => "company",
+        _ => {
+            let n = name.strip_prefix("COMMENT")?;
+            n.parse::<u8>().ok()?;
+            return tb.get(&format!("comment{n}")).cloned();
+        }
+    };
+    tb.get(key).cloned()
 }
 
 #[cfg(test)]
