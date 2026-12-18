@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, Model3d, NetId, NetInterner, Pad,
-    PadCopper, PadKind, PadShape, TextRole, Track, Via, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
+    Pad, PadCopper, PadKind, PadShape, TextRole, Track, Via, ViaMask, Zone,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
@@ -44,6 +44,9 @@ pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
 
 /// Reads a `.kicad_mod` footprint into a board holding just that footprint at the origin.
 ///
+/// A `kicad_footprint_lib` file must hold exactly one footprint; use [`read_footprints`] for
+/// library files with several.
+///
 /// # Errors
 ///
 /// Fails when the text is not an S-expression or not a KiCad footprint.
@@ -61,23 +64,58 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
         }
         _ => None,
     }
-    .ok_or_else(|| Error::NotKicad {
+    .ok_or_else(|| not_a_footprint(&root))?;
+    Ok(footprint_design(file_name, &root, &[footprint]))
+}
+
+/// Reads every footprint of a `.kicad_mod` file: a single `footprint` (or `module`), or each
+/// entry of a `kicad_footprint_lib` library, in file order. Each footprint is its own board in
+/// [`Design::footprints`], at the origin.
+///
+/// # Errors
+///
+/// Fails when the text is not an S-expression, not a KiCad footprint, or a library without
+/// footprints.
+pub fn read_footprints(file_name: &str, text: &str) -> Result<Design, Error> {
+    let root = sexpr::parse(text)?;
+    let footprints: Vec<&Node> = match root.head() {
+        Some("footprint" | "module") => vec![&root],
+        Some("kicad_footprint_lib") => root.children("footprint").collect(),
+        _ => Vec::new(),
+    };
+    if footprints.is_empty() {
+        return Err(not_a_footprint(&root));
+    }
+    Ok(footprint_design(file_name, &root, &footprints))
+}
+
+fn not_a_footprint(root: &Node) -> Error {
+    Error::NotKicad {
         expected: "footprint",
         found: root.head().unwrap_or("").to_owned(),
-    })?;
+    }
+}
+
+/// One design with a board per footprint; `root` carries the version and embedded files.
+fn footprint_design<'n>(
+    file_name: &str,
+    root: &'n Node<'n>,
+    footprints: &[&'n Node<'n>],
+) -> Design {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
-    let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
-    reader.version = file_version(&root);
-    // A footprint file has no layer table; every copper layer it names exists.
-    let copper_count = max_inner_layer(footprint).saturating_add(2);
-    reader.layers = LayerMap::new(copper_count);
-    reader.board.copper_layer_count = copper_count;
-    reader.read_footprint(footprint);
-    let mut board = reader.finish();
-    crate::embedded::resolve(&root, &mut board);
-    design.footprints.push(board);
-    Ok(design)
+    for footprint in footprints {
+        let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
+        reader.version = file_version(root);
+        // A footprint file has no layer table; every copper layer it names exists.
+        let copper_count = max_inner_layer(footprint).saturating_add(2);
+        reader.layers = LayerMap::new(copper_count);
+        reader.board.copper_layer_count = copper_count;
+        reader.read_footprint(footprint);
+        design.footprints.push(reader.finish());
+    }
+    crate::embedded::resolve_footprints(root, footprints, &mut design.footprints);
+    design
 }
 
 // Mask and paste settings are inherited independently, pad over footprint over board. A
@@ -123,8 +161,31 @@ const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
 /// KiCad's default graphic line width, 0.1 mm.
 const DEFAULT_LINE_WIDTH: Coord = 100_000;
 
+/// KiCad's choice of which copper layers of a via keep their land when nothing connects there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unconnected {
+    /// `remove_unused_layers`: every unconnected layer loses its land.
+    RemoveAll,
+    /// `keep_end_layers` as well: the span's two end layers always keep theirs.
+    KeepEnds,
+    /// `start_end_only`: only the two end layers have a land.
+    StartEndOnly,
+}
+
+/// A via whose unconnected lands are removed, decided when the whole board is read.
+struct UnusedLayers {
+    /// Index into `Board.vias`.
+    via: usize,
+    mode: Unconnected,
+    /// `zone_layer_connections`: layers flashed for zones whatever else connects; `None` when
+    /// the file does not record them (KiCad works them out when filling zones).
+    flashed: Option<Vec<Layer>>,
+}
+
 struct BoardReader<'d> {
     board: Board,
+    /// Vias with unconnected-layer removal.
+    unused_layers: Vec<UnusedLayers>,
     layers: LayerMap,
     net_numbers: HashMap<i64, NetId>,
     nets: NetInterner,
@@ -159,6 +220,7 @@ impl<'d> BoardReader<'d> {
         }
         let mut reader = Self {
             board,
+            unused_layers: Vec::new(),
             layers,
             net_numbers: HashMap::new(),
             nets: NetInterner::default(),
@@ -410,6 +472,7 @@ impl<'d> BoardReader<'d> {
                 component: None,
                 net: None,
                 clear: false,
+                keepout: None,
             });
         }
         self.board.tracks.push(Track {
@@ -433,21 +496,7 @@ impl<'d> BoardReader<'d> {
         {
             span = LayerSpan { from: a, to: b };
         }
-        // The model has one via diameter; per-layer via sizes are not carried.
-        if n.child("padstack")
-            .is_some_and(|p| p.child("layer").is_some())
-        {
-            self.note(
-                UNSUPPORTED,
-                "via padstack with per-layer sizes (outer size used)",
-            );
-        }
-        let [front, back] = tenting(n);
-        let tented = [
-            front.unwrap_or(self.default_tented[0]),
-            back.unwrap_or(self.default_tented[1]),
-        ];
-        let net = self.net(n);
+        let diameter = common::length(n, "size").unwrap_or(0);
         let drill = common::length(n, "drill").unwrap_or_else(|| {
             self.note(
                 UNSUPPORTED,
@@ -455,14 +504,87 @@ impl<'d> BoardReader<'d> {
             );
             0
         });
-        self.board.vias.push(Via {
+        // A via padstack gives other copper layers their own land size; `"Inner"` stands for
+        // every inner layer.
+        let mut layer_diameters: Vec<(Layer, Coord)> = Vec::new();
+        if let Some(stack) = n.child("padstack") {
+            for l in stack.children("layer") {
+                let Some(size) = common::length(l, "size") else {
+                    continue;
+                };
+                let targets: Vec<Layer> = match l.arg_str(0) {
+                    Some("Inner") => (1..self.layers.copper_count.saturating_sub(1))
+                        .map(Layer::Copper)
+                        .collect(),
+                    Some(name) => self.layers.layer(name).into_iter().collect(),
+                    None => Vec::new(),
+                };
+                for layer in targets {
+                    if !matches!(layer, Layer::Copper(_)) {
+                        continue;
+                    }
+                    layer_diameters.retain(|(l, _)| *l != layer);
+                    if size != diameter {
+                        layer_diameters.push((layer, size));
+                    }
+                }
+            }
+        }
+        let net = self.net(n);
+        let mut via = Via {
             position,
-            diameter: common::length(n, "size").unwrap_or(0),
+            diameter,
             drill,
             span,
             net,
-            tented,
-        });
+            mask: [ViaMask::Covered; 2],
+            layer_diameters,
+        };
+        // A via opens the mask on a side it reaches unless tented there: its land grown by
+        // the board's mask expansion, which never shrinks it below nothing.
+        let [front, back] = tenting(n);
+        let tented = [
+            front.unwrap_or(self.default_tented[0]),
+            back.unwrap_or(self.default_tented[1]),
+        ];
+        for side in [Side::Top, Side::Bottom] {
+            let outer = match side {
+                Side::Top => Layer::TOP_COPPER,
+                Side::Bottom => Layer::BOTTOM_COPPER,
+            };
+            if tented[side as usize] || !(span.from == outer || span.to == outer) {
+                continue;
+            }
+            let land = via.diameter_on(outer).unwrap_or(diameter);
+            let margin = self.board_mask_margin.unwrap_or(0).max(-land / 2);
+            via.mask[side as usize] = ViaMask::open_with_margin(land, margin);
+        }
+        // Unconnected-layer removal is decided once every track is known.
+        // The tokens apply in file order, as KiCad's parser sets one mode after the other.
+        let mut mode = None;
+        for c in n.lists() {
+            let on = c.arg_str(0).is_none_or(|v| !matches!(v, "no" | "false"));
+            match c.head() {
+                Some("remove_unused_layers") if on => mode = Some(Unconnected::RemoveAll),
+                Some("keep_end_layers") if on => mode = Some(Unconnected::KeepEnds),
+                Some("start_end_only") if on => mode = Some(Unconnected::StartEndOnly),
+                _ => {}
+            }
+        }
+        if let Some(mode) = mode {
+            let flashed = n.child("zone_layer_connections").map(|z| {
+                (0..)
+                    .map_while(|i| z.arg_str(i))
+                    .filter_map(|name| self.layers.layer(name))
+                    .collect()
+            });
+            self.unused_layers.push(UnusedLayers {
+                via: self.board.vias.len(),
+                mode,
+                flashed,
+            });
+        }
+        self.board.vias.push(via);
     }
 
     /// Reads a zone. `place` moves footprint zones of files that store them in the footprint's
@@ -483,31 +605,25 @@ impl<'d> BoardReader<'d> {
                 layers.extend(self.layers.expand(name));
             }
         }
+        // The first `polygon` is the outline, later ones are holes in it.
         let mut polygons = n.children("polygon");
         let outline_pts = polygons.next().map(common::pts).unwrap_or_default();
         let mut outline = Contour::from_points(&placed(outline_pts));
-        // Later `polygon` nodes are holes in the outline, which the model cannot hold.
-        let holes = polygons.count();
-        if holes > 0 {
-            self.note_n(UNSUPPORTED, "zone outline hole (ignored)", holes);
-        }
-        // `placement` makes a rule area just as `keepout` does.
-        let keepout = n.child("keepout").is_some() || n.child("placement").is_some();
+        let mut holes: Vec<Contour> = polygons
+            .map(|p| placed(common::pts(p)))
+            .filter(|pts| pts.len() >= 3)
+            .map(|pts| Contour::from_points(&pts))
+            .collect();
+        let keepout = zone_keepout(n);
         // Before 20250210 a fill without `(filled_areas_thickness no)` was stroked: the stored
         // polygons are the centre line of a `min_thickness` wide outline.
-        let stroked = !keepout
+        let stroked = keepout.is_none()
             && self.version < 20_250_210
             && !n
                 .child("filled_areas_thickness")
                 .is_some_and(|t| matches!(t.arg_str(0), Some("no" | "false")));
-        let half_stroke = if stroked {
-            common::length(n, "min_thickness").unwrap_or(0) / 2
-        } else {
-            0
-        };
-        if n.child("fill_segments").is_some() {
-            self.note(UNSUPPORTED, "zone fill_segments (ignored)");
-        }
+        let min_thickness = common::length(n, "min_thickness").unwrap_or(0);
+        let half_stroke = if stroked { min_thickness / 2 } else { 0 };
         let priority = n.number("priority").unwrap_or(0.0) as i32;
         let mut name = n.value("name").map(str::to_owned);
         let mut fills: HashMap<Layer, Vec<Polygon>> = HashMap::new();
@@ -530,6 +646,29 @@ impl<'d> BoardReader<'d> {
                 fill.push(Polygon::simple(Contour::from_points(&pts)));
             }
         }
+        // KiCad 4 segment fills, used only when the zone has no fill polygons: each segment
+        // is a `min_thickness` wide stroke on the zone's first layer.
+        if fills.is_empty()
+            && let Some(&layer) = layers.first()
+        {
+            let half = min_thickness / 2;
+            let strokes: Vec<Polygon> = n
+                .children("fill_segments")
+                .flat_map(|f| f.children("pts"))
+                .filter_map(|p| {
+                    let a = p.lists().next().map(|xy| common::xy_at(xy, 0))?;
+                    let b = p.lists().nth(1).map(|xy| common::xy_at(xy, 0))?;
+                    Some(Polygon::simple(stadium(
+                        place.apply(a),
+                        place.apply(b),
+                        half,
+                    )))
+                })
+                .collect();
+            if half > 0 && !strokes.is_empty() {
+                fills.insert(layer, strokes);
+            }
+        }
         // Every layer gets its own copy; the last one takes the original.
         let mut layers = layers.into_iter().peekable();
         while let Some(layer) = layers.next() {
@@ -541,6 +680,11 @@ impl<'d> BoardReader<'d> {
                     std::mem::take(&mut outline)
                 } else {
                     outline.clone()
+                },
+                holes: if last {
+                    std::mem::take(&mut holes)
+                } else {
+                    holes.clone()
                 },
                 fill: fills.remove(&layer).unwrap_or_default(),
                 priority,
@@ -574,6 +718,9 @@ impl<'d> BoardReader<'d> {
         };
         let shape = place.shape(&local);
         let mut stroke = common::stroke(n);
+        if place.is_scaled() && stroke.width > 0 {
+            stroke.width = common::scale_length(stroke.width, place.linear());
+        }
         let filled = shape_filled(n, &local, layer == Layer::BoardOutline, stroke.width);
         // Only filled shapes may have no stroke; KiCad gives the others its default width.
         if stroke.width <= 0 && !filled {
@@ -586,6 +733,7 @@ impl<'d> BoardReader<'d> {
         let mask = self.item_mask(n, layer, stroke.width);
         let graphic = Graphic {
             clear: false,
+            keepout: None,
             layer,
             shape,
             stroke,
@@ -628,15 +776,7 @@ impl<'d> BoardReader<'d> {
         let knockout = layer_node.has_atom("knockout");
         let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
         let mut text = common::text(n, raw);
-        // Before KiCad 5 a size of 60 mil was left out of the file.
-        if n.child("effects")
-            .and_then(|e| e.child("font"))
-            .and_then(|f| f.child("size"))
-            .is_none()
-        {
-            text.style.height = LEGACY_TEXT_SIZE;
-            text.style.width = LEGACY_TEXT_SIZE;
-        }
+        legacy_text_size(n, &mut text);
         if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
             // KiCad 5 spellings of the text variables.
             text.text = text
@@ -645,6 +785,7 @@ impl<'d> BoardReader<'d> {
                 .replace("%R", "${REFERENCE}");
         }
         text.position = place.apply(text.position);
+        scale_text(&mut text, place);
         if let Some(c) = component {
             text.text = substitute(&text.text, &self.board.components[c]);
             // Footprint text keeps upright unless `unlocked`: KiCad draws it at its angle
@@ -678,6 +819,8 @@ impl<'d> BoardReader<'d> {
         };
         let raw = n.arg_str(0).unwrap_or("");
         let mut text = common::text(n, raw);
+        legacy_text_size(n, &mut text);
+        scale_text(&mut text, place);
         text.rotation = normalize_degrees(n.number("angle").unwrap_or(0.0));
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
             (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
@@ -734,6 +877,7 @@ impl<'d> BoardReader<'d> {
                     component,
                     net: None,
                     clear: false,
+                    keepout: None,
                 });
             }
         }
@@ -752,15 +896,6 @@ impl<'d> BoardReader<'d> {
 
     fn read_footprint(&mut self, n: &Node) {
         let place = footprint_placement(n);
-        if let Some(scale) = n.child("transform").and_then(|t| t.child("scale"))
-            && [0, 1].iter().any(|&i| {
-                scale
-                    .arg_f64(i)
-                    .is_some_and(|v| v.is_finite() && v > 0.0 && (v - 1.0).abs() > 1e-9)
-            })
-        {
-            self.note(UNSUPPORTED, "footprint scale other than 1 (drawn unscaled)");
-        }
         let margins = self.pad_margins.overridden(n, self.version);
         let lib_id = n.arg_str(0).unwrap_or("");
         let (library, footprint) = match lib_id.split_once(':') {
@@ -892,14 +1027,24 @@ impl<'d> BoardReader<'d> {
         };
         let (local, rotation) = common::at(n);
         let rotation = normalize_degrees(rotation);
+        // A footprint scale acts on the pad's sizes in the pad's own frame.
+        let (lsx, lsy) = place.local_scale(rotation - place.rotation);
+        let mean = place.linear();
+        let scale_point = |p: Point| {
+            Point::new(
+                common::scale_length(p.x, lsx),
+                common::scale_length(p.y, lsy),
+            )
+        };
         // KiCad's `at` is the hole; `(drill … (offset x y))` moves the copper away from it, in
         // the pad's rotated frame, also on pads without a hole. The model's position is the
         // copper centre and the drill offset leads back to the hole.
-        let shape_offset = n
-            .child("drill")
-            .and_then(|d| d.child("offset"))
-            .map(|o| common::xy_at(o, 0))
-            .unwrap_or_default();
+        let shape_offset = scale_point(
+            n.child("drill")
+                .and_then(|d| d.child("offset"))
+                .map(|o| common::xy_at(o, 0))
+                .unwrap_or_default(),
+        );
         let position = place.apply(local) + shape_offset.rotated(Point::ZERO, rotation);
         let size = n
             .child("size")
@@ -910,7 +1055,9 @@ impl<'d> BoardReader<'d> {
                 )
             })
             .unwrap_or_default();
+        let lib_size = size;
         let shape = self.pad_shape(n, n.arg_str(2).unwrap_or("circle"), size);
+        let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
 
         let mut copper_layers = Vec::new();
         let mut mask = [false; 2];
@@ -929,21 +1076,22 @@ impl<'d> BoardReader<'d> {
         }
         let copper = if copper_layers.is_empty() && n.child("layers").is_some() {
             // Stencil and mask apertures carry an explicit non-copper layer list.
-            LayerSpan::NONE
+            None
         } else if kind == PadKind::ThroughHole
             || kind == PadKind::NonPlated
             || copper_layers.len() > 1
         {
-            LayerSpan::THROUGH
+            Some(LayerSpan::THROUGH)
         } else {
             let l = copper_layers.first().copied().unwrap_or(Layer::TOP_COPPER);
-            LayerSpan { from: l, to: l }
+            Some(LayerSpan { from: l, to: l })
         };
         let drill = n.child("drill").map(|d| {
             let offset = -shape_offset;
             if d.has_atom("oval") {
                 let w = common::board_mm(d.arg_f64(1).unwrap_or(0.0));
                 let h = common::board_mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
+                let (w, h) = (common::scale_length(w, lsx), common::scale_length(h, lsy));
                 Drill {
                     diameter: w.min(h),
                     slot_length: (w != h).then_some(w.max(h)),
@@ -953,7 +1101,10 @@ impl<'d> BoardReader<'d> {
                 }
             } else {
                 Drill {
-                    diameter: common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
+                    diameter: common::scale_length(
+                        common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
+                        mean,
+                    ),
                     slot_length: None,
                     slot_rotation: 0.0,
                     offset,
@@ -976,7 +1127,7 @@ impl<'d> BoardReader<'d> {
                 if targets.is_empty() {
                     continue;
                 }
-                let size = l.child("size").map_or(size, |s| {
+                let size = l.child("size").map_or(lib_size, |s| {
                     Size::new(
                         common::board_mm(s.arg_f64(0).unwrap_or(0.0)),
                         common::board_mm(s.arg_f64(1).unwrap_or(0.0)),
@@ -984,8 +1135,10 @@ impl<'d> BoardReader<'d> {
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
                 let shape = self.pad_shape(l, shape_name, size);
+                let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
                 // Layer offsets are measured from the hole like the primary one.
-                let offset = common::point(l, "offset").unwrap_or_default() - shape_offset;
+                let offset =
+                    scale_point(common::point(l, "offset").unwrap_or_default()) - shape_offset;
                 let copper = PadCopper {
                     shape,
                     size,
@@ -994,27 +1147,29 @@ impl<'d> BoardReader<'d> {
                 layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
             }
         }
-        let (mask_margin, paste_margin) = if copper == LayerSpan::NONE {
+        let (mask_margin, paste_margin, paste_margin_ratio) = if copper.is_none() {
             // Mask and stencil apertures without copper are exactly their own size.
-            (Some(0), Some(0))
+            (Some(0), Some(0), None)
         } else {
-            // KiCad never lets an expansion shrink the aperture below nothing. The model has
-            // one isotropic paste margin: the ratio is taken of the smaller side, which is
-            // exact for round and square pads and for the usual -50 % / -100 % removals.
-            let min_side = size.width.min(size.height);
-            let floor = -min_side / 2;
-            let paste = if margins.paste.is_some() || margins.paste_ratio.is_some() {
-                let ratio = margins.paste_ratio.unwrap_or(0.0);
-                let margin =
-                    margins.paste.unwrap_or(0) + (min_side as f64 * ratio).round() as Coord;
-                if margin <= floor && !matches!(shape, PadShape::Custom { .. }) {
-                    paste = [false; 2];
-                }
-                Some(margin.max(floor))
-            } else {
-                None
+            // KiCad never lets an expansion shrink the aperture below nothing. The paste
+            // aperture grows per axis by the margin plus the ratio of that axis' size; when
+            // either axis closes up there is no paste (custom pads are not limited).
+            let floor = -size.width.min(size.height) / 2;
+            let ratio = margins.paste_ratio.unwrap_or(0.0);
+            let closes = |side: Coord| {
+                margins.paste.unwrap_or(0) + (side as f64 * ratio).round() as Coord <= -side / 2
             };
-            (margins.mask.map(|m| m.max(floor)), paste)
+            if (margins.paste.is_some() || margins.paste_ratio.is_some())
+                && (closes(size.width) || closes(size.height))
+                && !matches!(shape, PadShape::Custom { .. })
+            {
+                paste = [false; 2];
+            }
+            (
+                margins.mask.map(|m| m.max(floor)),
+                margins.paste,
+                margins.paste_ratio,
+            )
         };
         let net = self.net(n);
         // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
@@ -1033,6 +1188,7 @@ impl<'d> BoardReader<'d> {
             paste,
             mask_margin,
             paste_margin,
+            paste_margin_ratio,
             drill,
             net,
         });
@@ -1105,7 +1261,51 @@ impl<'d> BoardReader<'d> {
         }
     }
 
+    /// Removes the lands of vias on copper layers where nothing connects, as KiCad does for
+    /// `remove_unused_layers`: a track or arc ending on the land, or a pad on that layer
+    /// covering the via centre, keeps it, and so does a zone connection the file names (or,
+    /// when the file names none, a zone of the via's net on that layer around its centre). A
+    /// removed land is stored as the drill diameter (no annular ring).
+    fn remove_unused_via_layers(&mut self) {
+        if self.unused_layers.is_empty() {
+            return;
+        }
+        let copper = self.board.copper_layers();
+        let index = Connections::new(&self.board);
+        for entry in std::mem::take(&mut self.unused_layers) {
+            let via = &self.board.vias[entry.via];
+            let ends = [via.span.from, via.span.to];
+            let mut removed = Vec::new();
+            for &layer in &copper {
+                let Some(land) = via.diameter_on(layer) else {
+                    continue;
+                };
+                let end = ends.contains(&layer);
+                let keep = match entry.mode {
+                    Unconnected::StartEndOnly => end,
+                    Unconnected::KeepEnds if end => true,
+                    _ => {
+                        let zone = match &entry.flashed {
+                            Some(layers) => layers.contains(&layer),
+                            None => index.in_own_zone(via.position, via.net, layer),
+                        };
+                        zone || index.connects(via.position, land, layer)
+                    }
+                };
+                if !keep {
+                    removed.push(layer);
+                }
+            }
+            let via = &mut self.board.vias[entry.via];
+            for layer in removed {
+                via.layer_diameters.retain(|(l, _)| *l != layer);
+                via.layer_diameters.push((layer, via.drill));
+            }
+        }
+    }
+
     fn finish(mut self) -> Board {
+        self.remove_unused_via_layers();
         let o = ecad_model::outline::assemble(
             &self.edge_shapes,
             ecad_model::outline::DEFAULT_TOLERANCE,
@@ -1155,6 +1355,276 @@ impl<'d> BoardReader<'d> {
     }
 }
 
+/// The rule-area restrictions of a zone: `(keepout …)` says per item kind whether it is
+/// `not_allowed`; kinds it leaves out keep KiCad's defaults (tracks and vias restricted, pads,
+/// pours and footprints allowed). A `(placement …)` area without `keepout` restricts nothing.
+/// `None` for a copper zone.
+fn zone_keepout(n: &Node) -> Option<KeepOut> {
+    let Some(k) = n.child("keepout") else {
+        return n.child("placement").map(|_| KeepOut::NONE);
+    };
+    let rule = |name: &str, default: bool| {
+        k.child(name)
+            .and_then(|c| c.arg_str(0))
+            .map_or(default, |v| v == "not_allowed")
+    };
+    Some(KeepOut {
+        tracks: rule("tracks", true),
+        vias: rule("vias", true),
+        pads: rule("pads", false),
+        pours: rule("copperpour", false),
+        footprints: rule("footprints", false),
+    })
+}
+
+/// KiCad's text size defaults: `(effects …)` without a font size means the legacy 60 mil
+/// (files before KiCad 5 left that size out); no `effects` at all keeps the 50 mil default.
+fn legacy_text_size(n: &Node, text: &mut ecad_model::geometry::Text) {
+    if let Some(effects) = n.child("effects")
+        && effects
+            .child("font")
+            .and_then(|f| f.child("size"))
+            .is_none()
+    {
+        text.style.height = LEGACY_TEXT_SIZE;
+        text.style.width = LEGACY_TEXT_SIZE;
+    }
+}
+
+/// Scales the size of footprint text with its footprint: width by the footprint's X scale,
+/// height by its Y scale, thickness by their mean (KiCad's footprint transform).
+fn scale_text(text: &mut ecad_model::geometry::Text, place: Placement) {
+    if place.is_scaled() {
+        let [sx, sy] = place.scale;
+        text.style.width = common::scale_length(text.style.width, sx);
+        text.style.height = common::scale_length(text.style.height, sy);
+        text.style.thickness = common::scale_length(text.style.thickness, place.linear());
+    }
+}
+
+/// Scales a pad shape of `size` in the pad's own frame by `(sx, sy)` (a round pad by the
+/// mean, so that it stays round), as KiCad rescales pads with their footprint.
+fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (PadShape, Size) {
+    if (sx - 1.0).abs() <= 1e-12 && (sy - 1.0).abs() <= 1e-12 {
+        return (shape, size);
+    }
+    let (sx, sy) = if shape == PadShape::Circle {
+        (mean, mean)
+    } else {
+        (sx, sy)
+    };
+    let new = Size::new(
+        common::scale_length(size.width, sx),
+        common::scale_length(size.height, sy),
+    );
+    // Radii and chamfers are a ratio of the smaller side.
+    let min_factor = |v: Coord| {
+        let old = size.width.min(size.height);
+        if old > 0 {
+            common::scale_length(v, new.width.min(new.height) as f64 / old as f64)
+        } else {
+            v
+        }
+    };
+    let shape = match shape {
+        PadShape::RoundRect { corner_radius } => PadShape::RoundRect {
+            corner_radius: min_factor(corner_radius),
+        },
+        PadShape::Chamfered { chamfer, corners } => PadShape::Chamfered {
+            chamfer: min_factor(chamfer),
+            corners,
+        },
+        PadShape::Trapezoid { delta } => PadShape::Trapezoid {
+            delta: Size::new(
+                common::scale_length(delta.width, sx),
+                common::scale_length(delta.height, sy),
+            ),
+        },
+        PadShape::Custom { polygons } => {
+            let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+            PadShape::Custom {
+                polygons: polygons
+                    .into_iter()
+                    .map(|p| Polygon {
+                        outline: p.outline.scaled(sx, sy, tolerance),
+                        holes: p
+                            .holes
+                            .iter()
+                            .map(|h| h.scaled(sx, sy, tolerance))
+                            .collect(),
+                    })
+                    .collect(),
+            }
+        }
+        other => other,
+    };
+    (shape, new)
+}
+
+/// Grid cell size for [`Connections`], 2 mm.
+const CELL: Coord = 2_000_000;
+
+fn cell(p: Point) -> (i64, i64) {
+    (p.x.div_euclid(CELL), p.y.div_euclid(CELL))
+}
+
+/// A vertex ring with its bounding box, for repeated point tests.
+struct Ring {
+    bbox: ecad_model::geometry::BBox,
+    points: Vec<Point>,
+}
+
+impl Ring {
+    fn new(contour: &Contour) -> Self {
+        let points = contour.flatten(1000.0);
+        let mut bbox = ecad_model::geometry::BBox::default();
+        for &p in &points {
+            bbox.include(p);
+        }
+        Self { bbox, points }
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        p.x >= self.bbox.min.x
+            && p.x <= self.bbox.max.x
+            && p.y >= self.bbox.min.y
+            && p.y <= self.bbox.max.y
+            && point_in_ring(&self.points, p)
+    }
+}
+
+/// A zone outline and its holes.
+type ZoneRings = (Ring, Vec<Ring>);
+
+/// What can connect to a via land, indexed by layer and grid cell: track and arc ends, pad
+/// copper, and copper zones by net.
+struct Connections {
+    ends: HashMap<(Layer, (i64, i64)), Vec<Point>>,
+    pads: HashMap<(Layer, (i64, i64)), Vec<usize>>,
+    pad_rings: Vec<Ring>,
+    zones: HashMap<(Layer, NetId), Vec<ZoneRings>>,
+}
+
+impl Connections {
+    fn new(board: &Board) -> Self {
+        let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
+        for t in &board.tracks {
+            let points = match t.shape {
+                Shape::Line { start, end } => [start, end],
+                Shape::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                } => {
+                    let at = |a: f64| {
+                        let (s, c) = a.to_radians().sin_cos();
+                        center + Point::from_f64(radius as f64 * c, radius as f64 * s)
+                    };
+                    [at(start_angle), at(start_angle + sweep)]
+                }
+                _ => continue,
+            };
+            for p in points {
+                ends.entry((t.layer, cell(p))).or_default().push(p);
+            }
+        }
+        let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut pad_rings = Vec::new();
+        for pad in &board.pads {
+            let Some(span) = pad.copper else {
+                continue;
+            };
+            for layer in board.copper_layers() {
+                if !span.contains(layer) {
+                    continue;
+                }
+                let Some(copper) = pad.copper_on(layer) else {
+                    continue;
+                };
+                for poly in pad.placed_polygons(&copper, 0) {
+                    let ring = Ring::new(&poly.outline);
+                    let (lo, hi) = (cell(ring.bbox.min), cell(ring.bbox.max));
+                    for x in lo.0..=hi.0 {
+                        for y in lo.1..=hi.1 {
+                            pads.entry((layer, (x, y)))
+                                .or_default()
+                                .push(pad_rings.len());
+                        }
+                    }
+                    pad_rings.push(ring);
+                }
+            }
+        }
+        let mut zones: HashMap<_, Vec<ZoneRings>> = HashMap::new();
+        for z in board.zones.iter().filter(|z| z.keepout.is_none()) {
+            if let Some(net) = z.net {
+                zones.entry((z.layer, net)).or_default().push((
+                    Ring::new(&z.outline),
+                    z.holes.iter().map(Ring::new).collect(),
+                ));
+            }
+        }
+        Self {
+            ends,
+            pads,
+            pad_rings,
+            zones,
+        }
+    }
+
+    /// Whether a track or arc on `layer` ends on a land of diameter `land` at `center`, or pad
+    /// copper on that layer covers the centre.
+    fn connects(&self, center: Point, land: Coord, layer: Layer) -> bool {
+        let reach = land as f64 / 2.0;
+        let r = land / 2;
+        let (lo, hi) = (
+            cell(center - Point::new(r, r)),
+            cell(center + Point::new(r, r)),
+        );
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                if self
+                    .ends
+                    .get(&(layer, (x, y)))
+                    .is_some_and(|ps| ps.iter().any(|p| p.distance(center) <= reach))
+                {
+                    return true;
+                }
+            }
+        }
+        self.pads
+            .get(&(layer, cell(center)))
+            .is_some_and(|ids| ids.iter().any(|&i| self.pad_rings[i].contains(center)))
+    }
+
+    /// Whether a copper zone of `net` on `layer` covers `center`, as KiCad's zone filler
+    /// connects a via whose layers the file leaves undecided.
+    fn in_own_zone(&self, center: Point, net: Option<NetId>, layer: Layer) -> bool {
+        net.and_then(|n| self.zones.get(&(layer, n)))
+            .is_some_and(|zs| {
+                zs.iter().any(|(outline, holes)| {
+                    outline.contains(center) && !holes.iter().any(|h| h.contains(center))
+                })
+            })
+    }
+}
+
+/// Even-odd point-in-polygon test on a vertex ring.
+fn point_in_ring(ring: &[Point], p: Point) -> bool {
+    let mut inside = false;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x as f64 + (p.y - a.y) as f64 * (b.x - a.x) as f64 / (b.y - a.y) as f64;
+            if (p.x as f64) < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
 /// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
 /// Children use this same origin and rotation, while 3D offsets remain local to the component.
 fn footprint_placement(node: &Node) -> Placement {
@@ -1166,10 +1636,21 @@ fn footprint_placement(node: &Node) -> Placement {
             .number("rotate")
             .filter(|a| a.is_finite())
             .unwrap_or(0.0);
-        return Placement { origin, rotation };
+        let mut place = Placement::new(origin, rotation);
+        // KiCad turns a zero, negative or non-finite scale into 1.
+        if let Some(scale) = transform.child("scale") {
+            let factor = |i| {
+                scale
+                    .arg_f64(i)
+                    .filter(|v: &f64| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+            };
+            place.scale = [factor(0), factor(1)];
+        }
+        return place;
     }
     let (origin, rotation) = common::at(node);
-    Placement { origin, rotation }
+    Placement::new(origin, rotation)
 }
 
 /// Reads the `(layers …)` table: the layer map, with the names the file uses for its copper
@@ -1566,16 +2047,16 @@ mod tests {
         assert_eq!(b.pads[0].position, Point::from_mm(10.0, -10.8));
         assert_eq!(
             b.pads[0].copper,
-            LayerSpan {
+            Some(LayerSpan {
                 from: Layer::TOP_COPPER,
                 to: Layer::TOP_COPPER
-            }
+            })
         );
         assert!(
             matches!(b.pads[0].shape, PadShape::RoundRect { corner_radius } if corner_radius == mm(0.2))
         );
         assert_eq!(b.pads[0].net, b.net_by_name("GND"));
-        assert_eq!(b.pads[1].copper, LayerSpan::THROUGH);
+        assert_eq!(b.pads[1].copper, Some(LayerSpan::THROUGH));
         assert_eq!(b.pads[1].drill.unwrap().diameter, mm(0.8));
         assert_eq!(b.outlines.len(), 1);
         assert_eq!(b.cutouts.len(), 1);

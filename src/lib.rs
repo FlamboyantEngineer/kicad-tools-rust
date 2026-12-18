@@ -1,7 +1,8 @@
 //! Reads KiCad files into the format-neutral [`ecad_model`].
 //!
 //! - [`read_board`]: `.kicad_pcb` boards;
-//! - [`read_footprint`]: `.kicad_mod` footprints;
+//! - [`read_footprint`]: `.kicad_mod` footprints, [`read_footprints`] for library files with
+//!   several;
 //! - [`read_schematic`]: `.kicad_sch` schematics, following hierarchical sheets;
 //! - [`read_symbol_library`]: `.kicad_sym` symbol libraries.
 //!
@@ -17,7 +18,7 @@ pub mod sexpr;
 
 use std::fmt;
 
-pub use pcb::{read_board, read_footprint};
+pub use pcb::{read_board, read_footprint, read_footprints};
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Why a file could not be read.
@@ -80,7 +81,9 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
         .unwrap_or("");
     match head {
         "kicad_pcb" => read_board(file_name, text),
-        "footprint" | "module" | "kicad_footprint_lib" => read_footprint(file_name, text),
+        "footprint" | "module" => read_footprint(file_name, text),
+        // A footprint library file may hold several footprints.
+        "kicad_footprint_lib" => read_footprints(file_name, text),
         "kicad_sch" => {
             let root = sch::RootSheet {
                 file: file_name.to_owned(),
@@ -199,11 +202,28 @@ fn read_project_dyn(
             .iter()
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
             .collect(),
+        // KiCad 10 project variants: `schematic.variants` = [{"name", "description"}].
+        variants: project
+            .as_ref()
+            .and_then(|p| p.path(&["schematic", "variants"]))
+            .map(json::Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| {
+                let name = v.get("name")?.as_str()?.to_owned();
+                let description = v
+                    .get("description")
+                    .and_then(json::Json::as_str)
+                    .map(str::to_owned);
+                Some((name, description))
+            })
+            .collect(),
     };
     let mut found = false;
     match sch::read_hierarchy(name, &roots, &text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
+            design.variants = sch.variants;
             if let (Some(schematic), Some(ratio)) = (
                 design.schematic.as_mut(),
                 project

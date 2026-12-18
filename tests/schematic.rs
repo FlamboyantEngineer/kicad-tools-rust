@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ecad_model::Design;
-use ecad_model::schematic::{FieldRole, SchSymbol};
+use ecad_model::schematic::{FieldRole, PartStates, SchSymbol};
 
 /// A schematic file with the given root uuid and body items.
 fn sheet(uuid: &str, body: &str) -> String {
@@ -359,7 +359,10 @@ fn fields_keep_hidden_ones_roles_canonical_keys_and_show_name() {
     assert_eq!(fp.role, FieldRole::Footprint);
     assert_eq!(field("Value").role, FieldRole::Value);
     assert!(!field("Value").text.style.mirrored);
-    assert_eq!(field("MPN").text.text, "MPN: ABC");
+    // KS17: the value stays the text; the field says it shows its name (drawn `MPN: ABC`).
+    assert_eq!(field("MPN").text.text, "ABC");
+    assert!(field("MPN").show_name);
+    assert!(!field("Value").show_name);
     assert_eq!(sym.properties["MPN"], "ABC");
     assert!(!field("Secret").text.visible);
     assert_eq!(sym.properties["Secret"], "Internal");
@@ -526,14 +529,30 @@ fn legacy_library_arcs_dashed_kicad_6_lines_and_open_filled_shapes() {
 fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() {
     // KS7, KS11.
     use ecad_model::Point;
-    use ecad_model::geometry::{Fill, HAlign, Shape, VAlign};
+    use ecad_model::geometry::{Fill, HAlign, VAlign, mm};
+    use ecad_model::schematic::BoxMargins;
     let body = r#"(text_box "Supply" (at 175.26 193.04 0) (size -39.37 16.51) (margins 0.9525 0.9525 0.9525 0.9525)
         (stroke (width 0) (type solid)) (fill (type none)) (effects (font (size 1.27 1.27)) (justify left top)))
       (text_box "RB" (at 10 10 0) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify right bottom)))
       (text_box "Up" (at 10 10 90) (size 20 10) (margins 1 1 1 1) (effects (font (size 1.27 1.27)) (justify left top)))
       (text_box "" (at 50 50 0) (size 10 10) (stroke (width -0.0001)) (fill (type color) (color 255 0 0 1)))"#;
     let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
-    let t = &sheet.texts[0];
+    // R7: each box is one `SchTextBox`, with its size and margins; nothing else is emitted.
+    assert!(sheet.texts.is_empty(), "{:?}", sheet.texts);
+    assert!(sheet.graphics.is_empty(), "{:?}", sheet.graphics);
+    let boxes = &sheet.text_boxes;
+    assert_eq!(boxes.len(), 4);
+    // A negative size spans to the left of `at`.
+    assert_eq!(
+        (boxes[0].min, boxes[0].max),
+        (
+            Point::from_mm(135.89, -(193.04 + 16.51)),
+            Point::from_mm(175.26, -193.04)
+        )
+    );
+    assert_eq!(boxes[0].margins, BoxMargins::uniform(mm(0.9525)));
+    assert_eq!(boxes[0].wrap_width(), mm(39.37 - 2.0 * 0.9525));
+    let t = &boxes[0].text;
     assert_eq!(
         t.position,
         Point::from_mm(135.89 + 0.9525, -(193.04 + 0.9525))
@@ -542,19 +561,71 @@ fn text_boxes_anchor_their_text_inside_the_box_and_keep_fills_without_outline() 
         (t.style.h_align, t.style.v_align),
         (HAlign::Left, VAlign::Top)
     );
-    assert_eq!(sheet.texts[1].position, Point::from_mm(29.0, -19.0));
+    assert_eq!(boxes[1].text.position, Point::from_mm(29.0, -19.0));
     // Vertical text: left-justified text starts at the bottom, top-justified at the left.
-    assert_eq!(sheet.texts[2].position, Point::from_mm(11.0, -19.0));
+    assert_eq!(boxes[2].text.position, Point::from_mm(11.0, -19.0));
     assert!(
-        (sheet.texts[2].rotation - 90.0).abs() < 1e-9,
+        (boxes[2].text.rotation - 90.0).abs() < 1e-9,
         "{}",
-        sheet.texts[2].rotation
+        boxes[2].text.rotation
     );
-    assert_eq!(sheet.graphics.len(), 4);
-    let last = &sheet.graphics[3];
-    assert!(matches!(last.shape, Shape::Rect { .. }));
+    assert_eq!(boxes[2].wrap_width(), mm(10.0 - 2.0));
+    // Without a border the fill stays.
+    let last = &boxes[3];
     assert!(matches!(last.fill, Fill::Color(_)));
     assert!(last.stroke.is_none());
+    // Without `margins`: half the border plus 3/4 of the text height.
+    assert_eq!(last.margins, BoxMargins::uniform(mm(1.27 * 0.75) - 50));
+}
+
+#[test]
+fn library_text_boxes_turn_with_their_symbol() {
+    // R7: a text box inside a library symbol, placed turned by 90°.
+    use ecad_model::Point;
+    use ecad_model::geometry::{HAlign, mm};
+    use ecad_model::schematic::BoxMargins;
+    let lib = r#"(symbol "L:Box" (symbol "Box_0_1"
+          (text_box "Note" (at 0 2 0) (size 10 2) (margins 1 0.5 2 0.25)
+            (stroke (width 0) (type default)) (fill (type none))
+            (effects (font (size 1 1)) (justify left top)))
+          (text_box private "hidden" (at 0 0 0) (size 1 1))))"#;
+    let body = r#"(symbol (lib_id "L:Box") (at 50 50 0) (unit 1))
+      (symbol (lib_id "L:Box") (at 50 50 90) (unit 1))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, lib, body));
+    let flat = &sheet.symbols[0].text_boxes;
+    assert_eq!(flat.len(), 1, "private boxes are not drawn");
+    // Library Y is up and KiCad negates the size with it: the box runs from y = 2 up to
+    // y = 4 above the symbol at (50, -50).
+    assert_eq!(
+        (flat[0].min, flat[0].max),
+        (Point::from_mm(50.0, -48.0), Point::from_mm(60.0, -46.0))
+    );
+    assert_eq!(flat[0].text.position, Point::from_mm(51.0, -46.5));
+    let turned = &sheet.symbols[1].text_boxes[0];
+    assert_eq!(
+        (turned.min, turned.max),
+        (Point::from_mm(46.0, -50.0), Point::from_mm(48.0, -40.0))
+    );
+    // The library's left margin now sits at the bottom, its top margin on the left.
+    assert_eq!(
+        turned.margins,
+        BoxMargins {
+            left: mm(0.5),
+            top: mm(2.0),
+            right: mm(0.25),
+            bottom: mm(1.0),
+        }
+    );
+    assert!((turned.text.rotation - 90.0).abs() < 1e-9);
+    assert_eq!(turned.text.style.h_align, HAlign::Left);
+    assert_eq!(turned.text.position, Point::from_mm(46.5, -49.0));
+    assert!(
+        sheet.symbols[0]
+            .fields
+            .iter()
+            .all(|f| f.text.text != "Note"),
+        "not also a field"
+    );
 }
 
 #[test]
@@ -580,10 +651,23 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
         cell(30.0, 15.0, "D")
     );
     let (sheet, diagnostics) = read_one(&sheet_v(20_250_114, "", &body));
-    let texts: Vec<_> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
+    let texts: Vec<_> = sheet
+        .text_boxes
+        .iter()
+        .map(|t| t.text.text.as_str())
+        .collect();
     assert_eq!(texts, ["A", "B", "C", "D"]);
-    // One row separator, one column separator per row, the border, and the rule area.
-    assert_eq!(sheet.graphics.len(), 2 + 2 + 1 + 1);
+    // Cells have no outline of their own: the table draws the lines.
+    assert!(sheet.text_boxes.iter().all(|b| b.stroke.is_none()));
+    // One row separator, one column separator per row and the border.
+    assert_eq!(sheet.graphics.len(), 2 + 2 + 1);
+    // The rule area is an area, drawn as its outline.
+    assert_eq!(sheet.areas.len(), 1);
+    assert_eq!(
+        sheet.areas[0].kind,
+        ecad_model::schematic::SchAreaKind::RuleArea
+    );
+    assert_eq!(sheet.areas[0].region.outline.bbox().width(), 10_000_000);
     assert_eq!(sheet.bus_aliases["USB"], ["D_P", "D_N"]);
     let skipped: Vec<_> = diagnostics
         .iter()
@@ -650,6 +734,24 @@ fn embedded_images_take_their_size_from_the_files_density() {
         (w - 50.8).abs() < 0.001 && (h - 25.4).abs() < 0.001,
         "{w} {h}"
     );
+}
+
+#[test]
+fn texts_with_a_link_are_hyperlinks_and_directive_fields_are_parameters() {
+    let body = r#"(text "KiCad" (at 10 10 0) (effects (font (size 1.27 1.27)) (href "https://kicad.org")))
+      (text "plain" (at 10 20 0))
+      (directive_label "D" (at 0 0 0) (shape dot) (fields_autoplaced yes)
+        (property "Netclass" "Power" (at 2 0 0) (effects (font (size 1 1))))
+        (property "Component Class" "" (at 2 0 0) (effects (font (size 1 1)) (hide yes))))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", body));
+    assert_eq!(sheet.hyperlinks.len(), 1);
+    assert_eq!(sheet.hyperlinks[0].url, "https://kicad.org");
+    assert_eq!(sheet.hyperlinks[0].text.text, "KiCad");
+    let texts: Vec<_> = sheet.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["plain", "Power"]);
+    let params = &sheet.labels[0].parameters;
+    assert_eq!(params["Netclass"], "Power");
+    assert_eq!(params["Component Class"], "");
 }
 
 #[test]
@@ -789,6 +891,7 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
     let body = r#"(title_block (title "${PROJECTNAME} board") (rev "C"))
       (text "${TITLE} rev ${REVISION}, ${NEST} ${UNKNOWN} \${VAR} p${#}/${##}" (at 10 10 0))
       (label "${VAR}" (at 0 0 0))
+      (text_box "${VAR} box" (at 0 0 0) (size 10 5))
       (symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "S1")
         (property "Reference" "R1" (at 102 49 0))
         (property "Value" "${MPN}" (at 102 51 0))
@@ -808,6 +911,7 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
         r"demo board rev C, v1! ${UNKNOWN} \${VAR} p3/1"
     );
     assert_eq!(sheet.labels[0].text.text, "${VAR}");
+    assert_eq!(sheet.text_boxes[0].text.text, "v1 box");
     let sym = &sheet.symbols[0];
     let value = sym
         .fields
@@ -816,4 +920,297 @@ fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
         .unwrap();
     assert_eq!(value.text.text, "ABC");
     assert_eq!(sym.properties["Value"], "${MPN}");
+}
+
+#[test]
+fn clock_low_and_falling_edge_clock_are_two_decorations() {
+    // KS24: KiCad's `clock_low` and `edge_clock_high` are different shapes.
+    use ecad_model::schematic::PinDecoration;
+    let lib = r#"(symbol "L:FF" (symbol "FF_1_1"
+          (pin input clock_low (at 0 0 0) (length 2.54) (name "A") (number "1"))
+          (pin input edge_clock_high (at 0 2.54 0) (length 2.54) (name "B") (number "2"))))"#;
+    let body = r#"(symbol (lib_id "L:FF") (at 10 10 0) (unit 1))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_114, lib, body));
+    let decorations: Vec<_> = sheet.symbols[0].pins.iter().map(|p| p.decoration).collect();
+    assert_eq!(
+        decorations,
+        [PinDecoration::ClockLow, PinDecoration::FallingEdgeClock]
+    );
+}
+
+/// A resistor `R` library symbol for [`sheet_v`].
+const LIB_R: &str = r#"(symbol "Device:R" (symbol "R_1_1"
+      (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))))"#;
+
+/// A placed resistor with uuid `uid` and one instance path `path` carrying `extra`.
+fn placed_r(uid: &str, reference: &str, flags: &str, path: &str, extra: &str) -> String {
+    format!(
+        r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1) {flags} (uuid "{uid}")
+      (property "Reference" "{reference}" (at 102 49 0))
+      (property "Value" "10k" (at 102 51 0))
+      (instances (project "demo" (path "{path}" (reference "{reference}") (unit 1) {extra}))))"#
+    )
+}
+
+#[test]
+fn project_variants_name_their_parts_states_and_fields() {
+    // KS16 (R1): project variant names and descriptions, per-instance variant data.
+    let pro = r#"{"schematic": {"variants": [
+        {"name": "Lite", "description": "fewer parts"}, {"name": "Full"}]}}"#;
+    let body = [
+        placed_r(
+            "S1",
+            "R1",
+            "",
+            "/ROOT",
+            r#"(variant (name "Lite") (dnp yes) (in_bom no) (field (name "Value") (value "22k")))
+               (variant (name "Full") (on_board no))"#,
+        ),
+        placed_r(
+            "S2",
+            "R2",
+            "(dnp yes)",
+            "/ROOT",
+            r#"(variant (name "Full") (dnp no))"#,
+        ),
+        placed_r(
+            "S3",
+            "R3",
+            "",
+            "/ROOT",
+            r#"(variant (name "Extra") (symbol_override "Lib:R_Alt"))"#,
+        ),
+    ]
+    .join("\n");
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_pro", pro.to_owned()),
+        ("demo.kicad_sch", sheet_v(20_260_306, LIB_R, &body)),
+    ]
+    .into();
+    let design =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).cloned()).unwrap();
+    let names: Vec<_> = design.variants.iter().map(|v| v.name.as_str()).collect();
+    // The project's variants in its order, then names only the instances use.
+    assert_eq!(names, ["Lite", "Full", "Extra"]);
+    let [lite, full, extra] = &design.variants[..] else {
+        panic!("three variants")
+    };
+    assert_eq!(lite.description.as_deref(), Some("fewer parts"));
+    assert_eq!(full.description, None);
+    let r1 = lite.part("R1").unwrap();
+    assert_eq!(r1.dnp, Some(true));
+    // From format 20260306 `in_bom no` means "not in the BOM".
+    assert_eq!(r1.exclude_from_bom, Some(true));
+    assert_eq!(r1.exclude_from_board, Some(false));
+    assert_eq!(r1.fields["Value"], "22k");
+    assert!(lite.part("R2").is_none(), "R2 is unchanged in Lite");
+    assert_eq!(full.part("R1").unwrap().exclude_from_board, Some(true));
+    // R2 is DNP as drawn and fitted in Full.
+    assert_eq!(full.part("R2").unwrap().dnp, Some(false));
+    let alt = extra.part("R3").unwrap().alternate.as_ref().unwrap();
+    assert_eq!(alt.lib_id, "Lib:R_Alt");
+    assert_eq!(alt.library.as_deref(), Some("Lib"));
+    assert_eq!(lite.not_fitted().collect::<Vec<_>>(), ["R1"]);
+}
+
+#[test]
+fn variant_bom_flags_before_20260306_store_the_exclusion() {
+    // KS16: KiCad wrote the exclusion itself under `in_bom` until format 20260306.
+    let body = placed_r(
+        "S1",
+        "R1",
+        "",
+        "/ROOT",
+        r#"(variant (name "A") (in_bom yes)) (variant (name "B") (in_bom no))"#,
+    );
+    let read = |version: u32| {
+        kicad_tools::read_any("one.kicad_sch", &sheet_v(version, LIB_R, &body))
+            .unwrap()
+            .variants
+            .iter()
+            .map(|v| v.part("R1").unwrap().exclude_from_bom)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read(20_251_028), [Some(true), Some(false)]);
+    assert_eq!(read(20_260_306), [Some(false), Some(true)]);
+}
+
+#[test]
+fn sheet_states_and_sheet_variants_reach_the_parts_below() {
+    // KS16: a sheet symbol's `(dnp yes)` / `(in_bom no)` apply to everything below it, and
+    // its variant data per instance does the same in that variant.
+    let sub = |name: &str, flags: &str, variant: &str| {
+        format!(
+            r#"(sheet (at 150 30) (size 20 10) (uuid "{name}") {flags}
+              (property "Sheetname" "{name}" (at 150 29 0))
+              (property "Sheetfile" "{name}.kicad_sch" (at 150 41 0))
+              (instances (project "demo" (path "/ROOT" (page "2") {variant}))))"#
+        )
+    };
+    let root = sheet_v(
+        20_260_306,
+        "",
+        &[
+            sub("a", "(dnp yes) (in_bom no)", ""),
+            sub("b", "", r#"(variant (name "V") (dnp yes))"#),
+        ]
+        .join("\n"),
+    );
+    let child = |uid: &str, sheet: &str, reference: &str| {
+        sheet_v(
+            20_260_306,
+            LIB_R,
+            &placed_r(uid, reference, "", &format!("/ROOT/{sheet}"), ""),
+        )
+    };
+    let files: HashMap<&str, String> = [
+        ("demo.kicad_sch", root),
+        ("a.kicad_sch", child("SA", "a", "R10")),
+        ("b.kicad_sch", child("SB", "b", "R20")),
+    ]
+    .into();
+    let design = read_files("demo.kicad_sch", &files);
+    let schematic = design.schematic.as_ref().unwrap();
+    let sym = |file: &str| {
+        let sheet = schematic
+            .sheets
+            .iter()
+            .find(|s| s.file_name == file)
+            .unwrap();
+        &sheet.symbols[0]
+    };
+    let r10 = sym("a.kicad_sch");
+    assert!(r10.do_not_populate && r10.exclude_from_bom && !r10.exclude_from_board);
+    let r20 = sym("b.kicad_sch");
+    assert!(!r20.do_not_populate);
+    assert_eq!(design.variants.len(), 1);
+    let v = &design.variants[0];
+    assert_eq!(v.part("R20").unwrap().dnp, Some(true));
+    assert!(v.part("R10").is_none(), "{:?}", v.parts);
+}
+
+#[test]
+fn a_sheet_used_below_a_dnp_sheet_and_elsewhere_is_fitted_per_instance() {
+    // KS16: one child sheet placed twice, once by a `(dnp yes)` sheet symbol. As drawn, only
+    // the parts of that instance are not fitted (`SCH_SHEET_PATH::GetDNP`).
+    let placed = |uid: &str, flags: &str| {
+        format!(
+            r#"(sheet (at 150 30) (size 20 10) (uuid "{uid}") {flags}
+              (property "Sheetname" "{uid}" (at 150 29 0))
+              (property "Sheetfile" "child.kicad_sch" (at 150 41 0)))"#
+        )
+    };
+    let root = sheet_v(
+        20_260_306,
+        "",
+        &[placed("u1", "(dnp yes) (on_board no)"), placed("u2", "")].join("\n"),
+    );
+    let child = sheet_v(
+        20_260_306,
+        LIB_R,
+        r#"(symbol (lib_id "Device:R") (at 100 50 0) (unit 1) (uuid "R")
+          (property "Reference" "R5" (at 102 49 0))
+          (property "Value" "10k" (at 102 51 0))
+          (instances (project "demo"
+            (path "/ROOT/u1" (reference "R5") (unit 1))
+            (path "/ROOT/u2" (reference "R6") (unit 1)))))"#,
+    );
+    let files: HashMap<&str, String> =
+        [("demo.kicad_sch", root), ("child.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    assert!(
+        !design
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("only some")),
+        "{:?}",
+        design.diagnostics
+    );
+    let schematic = design.schematic.unwrap();
+    let sym = &schematic.sheets[1].symbols[0];
+    assert!(!sym.do_not_populate && !sym.exclude_from_board);
+    let under = sym.states_in("/u1");
+    assert!(under.dnp && under.exclude_from_board && !under.exclude_from_bom);
+    assert_eq!(sym.states_in("/u2"), PartStates::default());
+    assert!(!sym.instance_states.contains_key("/u2"));
+}
+
+#[test]
+fn each_sheet_instance_shows_its_own_unit() {
+    // KS20 (R8): a two-unit part whose sheet is placed twice, one unit per instance.
+    let lib = r#"(symbol "L:Dual"
+        (symbol "Dual_1_1" (rectangle (start -1 -1) (end 1 1))
+          (pin input line (at -3 0 0) (length 2) (name "A") (number "1")))
+        (symbol "Dual_2_1" (circle (center 0 0) (radius 1))
+          (pin input line (at -3 0 0) (length 2) (name "B") (number "2"))
+          (pin output line (at 3 0 180) (length 2) (name "Y") (number "3"))))"#;
+    let child = sheet_v(
+        20_250_114,
+        lib,
+        r#"(symbol (lib_id "L:Dual") (at 10 10 0) (unit 1) (uuid "U")
+          (property "Reference" "U1" (at 0 0 0))
+          (instances (project "demo"
+            (path "/ROOT/s1" (reference "U1") (unit 1))
+            (path "/ROOT/s2" (reference "U1") (unit 2)))))"#,
+    );
+    let root = sheet_v(
+        20_250_114,
+        "",
+        &[
+            sheet_symbol("s1", "one", "dual.kicad_sch"),
+            sheet_symbol("s2", "two", "dual.kicad_sch"),
+        ]
+        .join("\n"),
+    );
+    let files: HashMap<&str, String> = [("demo.kicad_sch", root), ("dual.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    let schematic = design.schematic.unwrap();
+    let sym = &schematic.sheets[1].symbols[0];
+    assert_eq!(sym.unit, 1);
+    assert_eq!(sym.instance_units.get("/s2"), Some(&2));
+    assert!(!sym.instance_units.contains_key("/s1"));
+    assert_eq!(sym.other_units.len(), 1);
+    assert_eq!(sym.other_units[0].unit, 2);
+    let pins = |path: &str| -> Vec<&str> {
+        sym.pins_in(path)
+            .iter()
+            .map(|p| p.number.as_str())
+            .collect()
+    };
+    assert_eq!(pins("/s1"), ["1"]);
+    assert_eq!(pins("/s2"), ["2", "3"]);
+    assert!(matches!(
+        sym.graphics_in("/s2")[0].shape,
+        ecad_model::geometry::Shape::Circle { .. }
+    ));
+}
+
+#[test]
+fn kicad_6_root_instance_lists_give_symbols_their_unit_per_instance() {
+    // KS20: KiCad 6 keeps the unit per instance in the root's `symbol_instances`.
+    let lib = r#"(symbol "L:Dual"
+        (symbol "Dual_1_1" (pin input line (at -3 0 0) (length 2) (name "A") (number "1")))
+        (symbol "Dual_2_1" (pin input line (at -3 0 0) (length 2) (name "B") (number "2"))))"#;
+    let child = sheet_v(
+        20_211_123,
+        lib,
+        r#"(symbol (lib_id "L:Dual") (at 10 10 0) (unit 1) (uuid "U")
+          (property "Reference" "U" (id 0) (at 0 0 0)))"#,
+    );
+    let root = sheet_v(
+        20_211_123,
+        "",
+        &format!(
+            "{}\n{}\n(symbol_instances (path \"/s1/U\" (reference \"U1\") (unit 1)) (path \"/s2/U\" (reference \"U1\") (unit 2)))",
+            sheet_symbol("s1", "one", "dual.kicad_sch"),
+            sheet_symbol("s2", "two", "dual.kicad_sch"),
+        ),
+    );
+    let files: HashMap<&str, String> = [("demo.kicad_sch", root), ("dual.kicad_sch", child)].into();
+    let design = read_files("demo.kicad_sch", &files);
+    let sym = &design.schematic.unwrap().sheets[1].symbols[0];
+    assert_eq!(sym.designator, "U1");
+    assert_eq!(sym.unit_in("/s2"), 2);
+    assert_eq!(sym.pins_in("/s2")[0].number, "2");
+    assert_eq!(sym.pins_in("/s1")[0].number, "1");
 }
