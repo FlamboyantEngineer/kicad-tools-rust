@@ -61,6 +61,9 @@ struct Links {
     sheet_pages: Vec<(String, String)>,
     /// Power symbols and the label each emitted: `(symbol index, label index)`.
     power_labels: Vec<(usize, usize)>,
+    /// Legacy power symbols whose value KiCad replaces by their hidden pin's name; instance
+    /// data does not change their value.
+    fixed_power: HashSet<usize>,
 }
 
 /// One entry of a KiCad 6 root `symbol_instances` list.
@@ -1196,6 +1199,22 @@ impl<'s> SheetReader<'_, 's> {
             .filter_map(|p| Some((p.arg_str(0)?, p.value("alternate")?)))
             .collect();
         self.instantiate(&lib_name, &mut sym, xf, unit, style, &alternates);
+        if n.child("pin_map_override").is_some() {
+            self.note(
+                UNSUPPORTED,
+                "symbol pin_map_override (alternate pin-to-pad maps; pins keep their numbers)",
+            );
+        }
+        // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
+        // still renames the value of such an old symbol to that pin's name when loading it.
+        let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
+            sym.pins
+                .first()
+                .filter(|p| p.electrical == PinElectrical::PowerIn && p.hidden)
+                .map(|p| p.name.clone())
+        } else {
+            None
+        };
 
         for p in n.children("property") {
             let Some((private, k, v)) = self.property(p) else {
@@ -1214,6 +1233,18 @@ impl<'s> SheetReader<'_, 's> {
                 role: FieldRole::from_name(k),
                 show_name: p.flag("show_name"),
             });
+        }
+        if let Some(name) = legacy_power_name {
+            if name != sym.value {
+                self.note(
+                    UNSUPPORTED,
+                    "legacy power symbol value replaced by its pin name",
+                );
+            }
+            set_field(&mut sym, FieldRole::Value, &name);
+            sym.properties.insert("Value".to_owned(), name.clone());
+            sym.value = name;
+            self.links.fixed_power.insert(self.sheet.symbols.len());
         }
         let paths: Vec<RawInstance> = n
             .child("instances")
@@ -1376,7 +1407,7 @@ impl<'s> SheetReader<'_, 's> {
                             alternates,
                         );
                         if let Some(pin) = pin {
-                            sym.pins.push(pin);
+                            self.push_pin(sym, pin);
                         }
                     }
                     // Private items are shown in the symbol editor only.
@@ -1430,6 +1461,10 @@ impl<'s> SheetReader<'_, 's> {
                             sym.text_boxes.push(b);
                         }
                     }
+                    "pin_maps" => self.note(
+                        UNSUPPORTED,
+                        "symbol pin_maps (alternate pin-to-pad maps; pins keep their numbers)",
+                    ),
                     other => self.note(SKIPPED, &format!("symbol {other}")),
                 }
             }
@@ -1438,6 +1473,33 @@ impl<'s> SheetReader<'_, 's> {
 }
 
 impl SheetReader<'_, '_> {
+    /// Adds a pin to `sym`. From format 20250901 a stacked number such as `[1,2,5-6]` is one
+    /// drawn pin standing for several pads: it becomes one pin per number at the same place,
+    /// the first showing the name and number, the others drawing no text.
+    fn push_pin(&mut self, sym: &mut SchSymbol, pin: Pin) {
+        if self.version < STACKED_PINS || !pin.number.starts_with('[') {
+            sym.pins.push(pin);
+            return;
+        }
+        let Some(numbers) = expand_stacked_pin_number(&pin.number) else {
+            self.note(
+                UNSUPPORTED,
+                "malformed stacked pin number (kept as written)",
+            );
+            sym.pins.push(pin);
+            return;
+        };
+        for (i, number) in numbers.into_iter().enumerate() {
+            let mut p = pin.clone();
+            p.number = number;
+            if i > 0 {
+                p.show_name = false;
+                p.show_number = false;
+            }
+            sym.pins.push(p);
+        }
+    }
+
     /// A library text box placed with its symbol: the box's corners move with the symbol, each
     /// margin stays with the edge it belongs to, and the text turns and flips its
     /// justification as symbol fields do, so that it reads horizontally or upwards.
@@ -1594,7 +1656,14 @@ fn read_pin(
         number,
         name,
         position,
-        direction: body.angle_from(position),
+        // A zero-length pin has no body end to point at: its direction is the written angle
+        // through the symbol's transform.
+        direction: if body == position {
+            let (x, y) = xf.vector(c, s);
+            Point::from_f64(x * 1e6, y * 1e6).angle_from(Point::ZERO)
+        } else {
+            body.angle_from(position)
+        },
         length,
         electrical,
         decoration,
@@ -1607,6 +1676,56 @@ fn read_pin(
         color: None,
         decoration_width: None,
     })
+}
+
+/// Expands a stacked pin number such as `[1,2,5-6]` or `[A1-A3,B\,2]` as KiCad's
+/// `ExpandStackedPinNotation` does: comma-separated items, `A1-A4` ranges sharing a prefix, and
+/// a backslash escaping `[`, `]`, `,`, `-` or a backslash. `None` when the notation is malformed or
+/// expands to more than [`MAX_STACKED_PINS`] numbers.
+fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
+    let inner = number.strip_prefix('[')?.strip_suffix(']')?;
+    let special = |c: char| matches!(c, '[' | ']' | ',' | '-' | '\\');
+    // Split on unescaped commas, keeping escapes; each item is (text, unescaped dash index).
+    let mut items: Vec<Vec<(char, bool)>> = vec![Vec::new()];
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().is_some_and(|&n| special(n)) {
+            let escaped = chars.next()?;
+            items.last_mut()?.push((escaped, true));
+        } else if c == ',' {
+            items.push(Vec::new());
+        } else {
+            items.last_mut()?.push((c, false));
+        }
+    }
+    let text = |chars: &[(char, bool)]| chars.iter().map(|&(c, _)| c).collect::<String>();
+    let mut out = Vec::new();
+    for item in items {
+        let literal = text(&item);
+        if literal.trim().is_empty() {
+            continue;
+        }
+        let Some(dash) = item.iter().position(|&(c, escaped)| c == '-' && !escaped) else {
+            out.push(literal.trim().to_owned());
+            continue;
+        };
+        let split = |s: &str| -> Option<(String, u64)> {
+            let s = s.trim();
+            let digits = s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let (prefix, value) = s.split_at(s.len() - digits);
+            Some((prefix.to_owned(), value.parse().ok()?))
+        };
+        let (prefix, start) = split(&text(&item[..dash]))?;
+        let (end_prefix, end) = split(&text(&item[dash + 1..]))?;
+        if prefix != end_prefix || start > end || end - start >= MAX_STACKED_PINS as u64 {
+            return None;
+        }
+        out.extend((start..=end).map(|v| format!("{prefix}{v}")));
+        if out.len() > MAX_STACKED_PINS {
+            return None;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Applies a KiCad 6 root `symbol_instances` list (`/<sheet uuid>…/<symbol uuid>` →
@@ -1654,7 +1773,10 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
             .insert(path, entry.reference.clone());
         if done.insert((sheet, index)) {
             set_designator(sym, &entry.reference);
-            if !entry.value.is_empty() {
+            let fixed = links
+                .get(sheet)
+                .is_some_and(|l| l.fixed_power.contains(&index));
+            if !entry.value.is_empty() && !fixed {
                 set_field(sym, FieldRole::Value, &entry.value);
                 sym.value.clone_from(&entry.value);
                 sym.properties
@@ -2193,6 +2315,13 @@ const LATEST: u32 = u32::MAX;
 const VARIANT_IN_BOM_FIXED: u32 = 20_260_306;
 /// From this format on, `~` is a literal name or value, not "empty".
 const LITERAL_TILDE: u32 = 20_250_318;
+/// From this format on, a pin number may be a stacked list such as `[1,2,5-6]`.
+const STACKED_PINS: u32 = 20_250_901;
+/// Before this format, KiCad renames a legacy power symbol's value to its hidden power pin's
+/// name when loading (`FixLegacyPowerSymbolMismatches`).
+const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
+/// Most pins one stacked pin number may expand to; longer lists stay as written.
+const MAX_STACKED_PINS: usize = 4096;
 /// Up to this format, sheet graphic lines of the default style were dashed.
 const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
 /// Up to this format, embedded images were sized at 300 pixels per inch.
@@ -2584,5 +2713,20 @@ mod tests {
         assert_eq!(unit_of("Device:R_1_1"), (1, 1));
         assert_eq!(unit_of("My_Part_2_0"), (2, 0));
         assert_eq!(unit_of("R"), (0, 0));
+    }
+
+    #[test]
+    fn stacked_pin_numbers_expand_like_kicad() {
+        let expand = |s: &str| expand_stacked_pin_number(s);
+        assert_eq!(expand("[1,2,5-6]").unwrap(), ["1", "2", "5", "6"]);
+        assert_eq!(expand("[A1-A3, B7]").unwrap(), ["A1", "A2", "A3", "B7"]);
+        // Escaped structural characters are literal; other backslashes stay as written.
+        assert_eq!(expand(r"[X\-1,Y\,2,Z\B]").unwrap(), ["X-1", "Y,2", r"Z\B"]);
+        // Malformed ranges and empty or oversized lists are kept as written.
+        assert_eq!(expand("[A1-B3]"), None);
+        assert_eq!(expand("[3-1]"), None);
+        assert_eq!(expand("[,]"), None);
+        assert_eq!(expand("[1-1000000000]"), None);
+        assert_eq!(expand("1"), None);
     }
 }
