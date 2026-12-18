@@ -1,78 +1,129 @@
 //! Net classes from the `.kicad_pro` project and length rules from the `.kicad_dru` file.
 
-use ecad_model::Board;
+use std::collections::HashMap;
+
 use ecad_model::board::{LengthRule, LengthRuleKind, NetId};
 use ecad_model::geometry::Coord;
+use ecad_model::{Board, Diagnostic};
 
 use crate::json::Json;
 use crate::sexpr;
 
-/// Fills `Net.class` from the project's `net_settings`: `netclass_assignments` (KiCad 7+, net →
-/// class or classes; the first wins), then `netclass_patterns` (wildcards), then KiCad 6
-/// `classes[].nets`. A class already read from the board is kept.
-pub(crate) fn apply_net_classes(board: &mut Board, project: &Json) {
-    let Some(settings) = project.get("net_settings") else {
-        return;
-    };
-    let assign = |board: &mut Board, net: NetId, class: &str| {
-        let n = &mut board.nets[net];
-        if n.class.is_none() && !class.is_empty() && class != "Default" {
-            n.class = Some(class.to_owned());
-        }
-    };
-    if let Some(map) = settings.get("netclass_assignments") {
-        for (name, value) in map.members() {
-            let class = value
+/// Apply the project's classes before inferring pairs, resolving rules or measuring lengths.
+/// The model has one display class per net. Keep extra memberships until rules are resolved.
+pub(crate) fn finish_board(
+    board: &mut Board,
+    project: Option<&Json>,
+    dru: Option<&str>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut extra = HashMap::new();
+    if let Some(settings) = project.and_then(|p| p.get("net_settings")) {
+        apply_net_classes(board, settings, dru.map(|_| &mut extra), diagnostics);
+    }
+    board.diff_pairs = ecad_model::length::infer_diff_pairs(board);
+    if let Some(dru) = dru {
+        board.length_rules = read_dru(dru, board, &extra);
+    }
+    board.update_lengths();
+}
+
+type ExtraClasses<'a> = HashMap<NetId, Vec<&'a str>>;
+
+/// Preserve a board's class. Otherwise use the first explicit assignment, then the first
+/// matching wildcard, then a KiCad 6 member list. Default is a fallback for unassigned nets.
+fn apply_net_classes<'a>(
+    board: &mut Board,
+    settings: &'a Json,
+    mut extra: Option<&mut ExtraClasses<'a>>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut assignments: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (net, value) in settings
+        .get("netclass_assignments")
+        .map_or(&[][..], Json::members)
+    {
+        assignments.entry(net).or_default().extend(
+            value
                 .as_str()
-                .or_else(|| value.as_array().first().and_then(Json::as_str));
-            if let (Some(net), Some(class)) = (board.net_by_name(name), class) {
-                assign(board, net, class);
-            }
-        }
+                .into_iter()
+                .chain(value.as_array().iter().filter_map(Json::as_str)),
+        );
     }
-    for p in settings
-        .get("netclass_patterns")
-        .map(Json::as_array)
-        .unwrap_or_default()
-    {
-        let (Some(pattern), Some(class)) = (
-            p.get("pattern").and_then(Json::as_str),
-            p.get("netclass").and_then(Json::as_str),
-        ) else {
+    let mut legacy = HashMap::new();
+    for class in settings.get("classes").map_or(&[][..], Json::as_array) {
+        let Some(name) = class.get("name").and_then(Json::as_str) else {
             continue;
         };
-        for net in 0..board.nets.len() {
-            if wildcard(pattern, &board.nets[net].name) {
-                assign(board, net, class);
-            }
-        }
-    }
-    for c in settings
-        .get("classes")
-        .map(Json::as_array)
-        .unwrap_or_default()
-    {
-        let Some(class) = c.get("name").and_then(Json::as_str) else {
-            continue;
-        };
-        for name in c
+        for net in class
             .get("nets")
-            .map(Json::as_array)
-            .unwrap_or_default()
+            .map_or(&[][..], Json::as_array)
             .iter()
             .filter_map(Json::as_str)
         {
-            if let Some(net) = board.net_by_name(name) {
-                assign(board, net, class);
+            legacy.entry(net).or_insert(name);
+        }
+    }
+    let mut patterns: Vec<_> = settings
+        .get("netclass_patterns")
+        .map_or(&[][..], Json::as_array)
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p.get("pattern")?.as_str()?,
+                p.get("netclass")?.as_str()?,
+                false,
+            ))
+        })
+        .collect();
+    for (id, net) in board.nets.iter_mut().enumerate() {
+        let name = net.name.as_str();
+        let direct = assignments.get(name).into_iter().flatten().copied();
+        let matched = patterns.iter_mut().filter_map(|(pattern, class, hit)| {
+            if wildcard(pattern, name) {
+                *hit = true;
+                Some(*class)
+            } else {
+                None
+            }
+        });
+        let mut fallback = false;
+        for class in direct.chain(matched).chain(legacy.get(name).copied()) {
+            if class.is_empty() {
+                continue;
+            }
+            if class == "Default" {
+                fallback = true;
+            } else if net.class.is_none() {
+                net.class = Some(class.to_owned());
+            } else if let Some(extra) = extra.as_deref_mut()
+                && net.class.as_deref() != Some(class)
+            {
+                extra.entry(id).or_default().push(class);
             }
         }
+        if fallback && net.class.is_none() {
+            net.class = Some("Default".to_owned());
+        }
+    }
+    let regex_like = patterns
+        .iter()
+        .filter(|(pattern, _, hit)| {
+            !hit && pattern.contains(['.', '[', '(', '|', '^', '$', '\\', '{'])
+        })
+        .count();
+    if regex_like > 0 {
+        diagnostics.push(Diagnostic::warning(
+            "kicad.project.unsupported",
+            format!("{regex_like} net class pattern(s) look like regular expressions; only wildcard patterns are applied"),
+        ));
     }
 }
 
 /// Reads the `length` and `skew` constraints of a `.kicad_dru` file. Lengths are millimetres
 /// unless they carry `mm`, `mil`, `in` or `um`; a value in `ps` makes the rule a delay rule.
-pub(crate) fn read_dru(text: &str, board: &Board) -> Vec<LengthRule> {
-    let wrapped = format!("(dru {text}\n)");
+fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Vec<LengthRule> {
+    let wrapped = format!("(dru\n{text}\n)");
     let Ok(root) = sexpr::parse(&wrapped) else {
         return Vec::new();
     };
@@ -101,8 +152,8 @@ pub(crate) fn read_dru(text: &str, board: &Board) -> Vec<LengthRule> {
             let mut r = LengthRule {
                 name: name.clone(),
                 scope: condition.clone(),
-                nets: resolve(&condition, board),
-                enabled: true,
+                nets: resolve(&condition, board, extra),
+                enabled: rule.value("severity") != Some("ignore"),
                 ..LengthRule::default()
             };
             match (kind, is_time) {
@@ -159,7 +210,7 @@ fn value(n: &sexpr::Node) -> Option<Value> {
 /// The nets a simple condition selects: `A.NetClass == 'X'`, `A.hasNetclass('X')`,
 /// `A.NetName == 'X'` (wildcards allowed) or `A.inDiffPair('X')`. Anything more complex
 /// (`&&`, `||`, other properties) resolves to nothing; the expression stays in `scope`.
-fn resolve(condition: &str, board: &Board) -> Vec<NetId> {
+fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
     let c = condition.trim();
     if c.contains("&&") || c.contains("||") || c.contains('!') {
         return Vec::new();
@@ -176,9 +227,14 @@ fn resolve(condition: &str, board: &Board) -> Vec<NetId> {
     };
     let nets = board.nets.iter().enumerate();
     if compact.starts_with("A.NetClass==") || compact.starts_with("A.hasNetclass(") {
-        nets.filter(|(_, n)| n.class.as_deref().is_some_and(|k| wildcard(&arg, k)))
-            .map(|(i, _)| i)
-            .collect()
+        nets.filter(|(id, n)| {
+            wildcard(&arg, n.class.as_deref().unwrap_or("Default"))
+                || extra
+                    .get(id)
+                    .is_some_and(|classes| classes.iter().any(|k| wildcard(&arg, k)))
+        })
+        .map(|(i, _)| i)
+        .collect()
     } else if compact.starts_with("A.NetName==") {
         nets.filter(|(_, n)| wildcard(&arg, &n.name))
             .map(|(i, _)| i)
@@ -190,8 +246,10 @@ fn resolve(condition: &str, board: &Board) -> Vec<NetId> {
             .filter(|p| {
                 [p.positive, p.negative].iter().any(|&n| {
                     let name = &board.nets[n].name;
-                    let stem = &name[..name.len().saturating_sub(1)];
-                    wildcard(&arg, stem) || wildcard(&arg, &p.name)
+                    let stem = name.strip_suffix(['+', '-', 'P', 'N']).unwrap_or(name);
+                    wildcard(&arg, stem)
+                        || wildcard(&arg, stem.trim_end_matches(['_', '-', '.']))
+                        || wildcard(&arg, &p.name)
                 })
             })
             .flat_map(|p| [p.positive, p.negative])
@@ -204,27 +262,36 @@ fn resolve(condition: &str, board: &Board) -> Vec<NetId> {
     }
 }
 
-/// `*` and `?` wildcard match, case-sensitive like KiCad.
-pub(crate) fn wildcard(pattern: &str, text: &str) -> bool {
-    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+/// Whole-name match. Slice backtracking needs no per-net allocations, and a question mark
+/// advances one Unicode character. A star in the net name is treated as data.
+fn wildcard(mut pattern: &str, mut text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern == text;
+    }
+    let mut star = None;
+    while let Some(first) = text.chars().next() {
+        match pattern.chars().next() {
+            Some('*') => {
+                pattern = &pattern[1..];
+                star = Some((pattern, text));
+            }
+            Some(c) if c == '?' || c == first => {
+                pattern = &pattern[c.len_utf8()..];
+                text = &text[first.len_utf8()..];
+            }
+            _ => {
+                let Some((suffix, mark)) = star else {
+                    return false;
+                };
+                pattern = suffix;
+                let mut rest = mark.chars();
+                rest.next();
+                text = rest.as_str();
+                star = Some((suffix, text));
+            }
         }
     }
-    p[pi..].iter().all(|&c| c == '*')
+    pattern.bytes().all(|c| c == b'*')
 }
 
 #[cfg(test)]
@@ -245,6 +312,7 @@ mod tests {
         let rules = read_dru(
             "(version 1)\n(rule HS (condition \"A.NetClass == 'HS'\")\n  (constraint length (min 10mm) (max 400mil)))\n(rule DP (condition \"A.inDiffPair('/D')\") (constraint skew (max 0.1)))\n(rule T (condition \"A.hasNetclass('HS')\") (constraint length (min 29.83ps) (max 29.85ps)))",
             &board,
+            &HashMap::new(),
         );
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[0].nets, vec![0]);
@@ -261,6 +329,15 @@ mod tests {
 
     #[test]
     fn wildcards() {
+        assert!(wildcard("GND", "GND"));
+        assert!(!wildcard("GND", "AGND"));
+        assert!(!wildcard("gnd", "GND"));
+        assert!(wildcard("*GND", "AGND"));
+        assert!(wildcard("a*b*c", "aXbYbZc"));
+        assert!(wildcard("*", ""));
+        assert!(!wildcard("?", ""));
+        assert!(wildcard("*", "*123"));
+        assert!(wildcard("Ω*?", "Ωµλ"));
         assert!(wildcard("/USB*", "/USB_D+"));
         assert!(wildcard("D?", "D1"));
         assert!(!wildcard("D?", "D12"));
