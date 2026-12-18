@@ -1050,6 +1050,93 @@ fn via_mask_openings_grow_the_land_by_the_board_margin_on_sides_they_reach() {
 }
 
 #[test]
+fn only_same_net_copper_connects_unused_lands_and_custom_voids_stay_empty() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (footprint "P"
+            (pad "1" smd custom (at 0 0) (size 1 1) (layers "F.Cu") (net 1)
+                (primitives (gr_circle (center 5 0) (end 7 0) (width 0.5) (fill no))))
+            (pad "2" thru_hole rect (at 10 0) (size 2 2) (drill 1)
+                (layers "*.Cu") (remove_unused_layers yes) (net 1))
+            (pad "3" smd rect (at 15 0) (size 2 2) (layers "B.Cu") (net 2)))
+        (via (at 5 0) (size 0.6) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 7 0) (size 0.6) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 15 0) (size 0.6) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (segment (start 5 0) (end 5 1) (width 0.2) (layer "B.Cu") (net 2))
+        (segment (start 10 0) (end 10 2) (width 0.2) (layer "F.Cu") (net 1))
+        (segment (start 10 0) (end 10 2) (width 0.2) (layer "B.Cu") (net 2))
+        (net 1 "A") (net 2 "B") (net "Named"))"#;
+    let board = read_board("layers.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    assert_eq!(board.tracks[0].net, Some(1));
+    assert_eq!(board.vias[0].net, Some(0));
+    assert_eq!(board.net_by_name("Named"), Some(2));
+    let top = Layer::TOP_COPPER;
+    let bottom = Layer::BOTTOM_COPPER;
+    assert_eq!(board.vias[0].diameter_on(top), Some(mm(0.3)));
+    assert_eq!(board.vias[0].diameter_on(bottom), Some(mm(0.3)));
+    assert_eq!(board.vias[1].diameter_on(top), Some(mm(0.6)));
+    assert_eq!(board.vias[2].diameter_on(bottom), Some(mm(0.3)));
+    assert_eq!(board.pads[1].copper_on(top).unwrap().size.width, mm(2.0));
+    assert_eq!(board.pads[1].copper_on(bottom).unwrap().size.width, mm(1.0));
+}
+
+#[test]
+fn malformed_or_duplicate_layer_lists_do_not_add_copper() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+        (via (at 0 0) (size 1) (drill 0.5) (layers "B.Cu" "In2.Cu"))
+        (via (at 2 0) (size 1) (drill 0.5) (layers "F.Cu" "Missing"))
+        (footprint "J"
+            (pad "1" connect rect (size 2 2) (layers "F&B.Cu"))
+            (pad "2" smd circle (size 1 1) (layers "F.Cu" "F.Cu")))
+        (zone (layers "F.Cu" "F.Cu" "Lost")
+            (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5)))
+            (filled_polygon (layer "Unknown") (pts (xy 1 1) (xy 4 1) (xy 4 4)))
+            (filled_polygon (pts (xy 2 2) (xy 3 2) (xy 3 3)))))"#;
+    let design = read_board("layers.kicad_pcb", source).unwrap();
+    let board = design.board.unwrap();
+    assert_eq!(board.vias.len(), 1);
+    assert_eq!(board.vias[0].span.from, Layer::Copper(2));
+    assert_eq!(board.vias[0].span.to, Layer::BOTTOM_COPPER);
+    let inner = board.pads[0].copper_on(Layer::Copper(1)).unwrap();
+    assert_eq!(
+        inner.polygons(),
+        Vec::<ecad_model::geometry::Polygon>::new()
+    );
+    assert!(board.pads[1].copper_on(Layer::BOTTOM_COPPER).is_none());
+    assert_eq!(board.zones.len(), 1);
+    assert_eq!(board.zones[0].fill.len(), 1);
+    for name in ["Missing", "Lost", "Unknown"] {
+        assert!(
+            design
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "kicad.pcb.unknown-layer" && d.message.contains(name))
+        );
+    }
+}
+
+#[test]
+fn a_missing_sublayer_property_does_not_shift_the_remaining_weights() {
+    let source = r#"(kicad_pcb (setup (stackup
+        (layer "dielectric 1" (type "core") (thickness 0.5) (loss_tangent 0.01)
+            addsublayer (thickness 0.25) (epsilon_r 3)
+            addsublayer (thickness 0.75) (epsilon_r 5) (loss_tangent 0.02)))))"#;
+    let board = read_board("stack.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let layer = &board.stackup[0];
+    assert_eq!(layer.thickness, mm(1.5));
+    assert_eq!(layer.dielectric_constant, Some(4.5));
+    assert!((layer.loss_tangent.unwrap() - 0.016).abs() < 1e-12);
+}
+
+#[test]
 fn unused_via_layers_lose_their_land_where_nothing_connects() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb (version 20241229)
