@@ -1385,3 +1385,32 @@ fn pin_maps_are_reported() {
         "{diagnostics:?}"
     );
 }
+
+#[test]
+fn nested_sheet_reuse_reports_hierarchy_limits() {
+    let parent = |id: &str, child: &str| {
+        let body: String = (0..256)
+            .map(|i| {
+                let key = format!("sheet-{i}");
+                sheet_symbol(&key, &key, child)
+            })
+            .collect();
+        sheet(id, &body)
+    };
+    let d = read_files(
+        "root.kicad_sch",
+        &HashMap::from([
+            ("root.kicad_sch", parent("R", "middle.kicad_sch")),
+            ("middle.kicad_sch", parent("M", "child.kicad_sch")),
+            ("child.kicad_sch", sheet("C", "")),
+        ]),
+    );
+    assert!(
+        d.diagnostics
+            .iter()
+            .any(|d| d.code == "kicad.sch.instance-limit")
+    );
+    let sch = d.schematic.unwrap();
+    assert_eq!(sch.instances.len(), 3);
+    assert!(sch.instances.iter().all(|i| i.parent.is_none()));
+}

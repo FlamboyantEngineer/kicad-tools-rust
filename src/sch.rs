@@ -393,7 +393,11 @@ pub(crate) fn read_hierarchy(
         sheets,
         instances: Vec::new(),
     };
-    schematic.build_instances();
+    if let Err(message) = schematic.try_build_instances() {
+        design
+            .diagnostics
+            .push(Diagnostic::error("kicad.sch.instance-limit", message));
+    }
     apply_legacy_instances(&mut schematic, &links);
     number_pages(&mut schematic, &links, &roots, &root_reads);
     design.variants = read_variants(&schematic, &links, &roots, &project.variants);
