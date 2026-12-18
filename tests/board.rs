@@ -1277,6 +1277,33 @@ fn rule_areas_keep_their_restrictions_and_segment_fills_become_strokes() {
 }
 
 #[test]
+fn scaled_footprint_matches_kicad_10_99_copper_and_silkscreen_plots() {
+    // Reduced from our own 10.99.0 board. Compare with the output of
+    // kicad-cli pcb export gerbers --layers F.Cu,F.Silkscreen scaled.kicad_pcb.
+    let source = include_str!("fixtures/scaled.kicad_pcb");
+    let board = read_board("scaled.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let tilted = &board.pads[3];
+    assert_eq!(tilted.position, Point::from_mm(14.0, -16.0));
+    assert_eq!((tilted.size.width, tilted.size.height), (mm(1.5), mm(3.0)));
+    assert!((tilted.rotation - 135.0).abs() < 1e-9);
+    // D10 and D11 are the reference and plain text strokes. D13 and D14 are the
+    // text-box letters and border. Only the rectangle's coordinates scale.
+    assert_eq!(board.texts[0].text.style.thickness, 150_002);
+    assert_eq!(board.texts[1].text.style.thickness, 210_000);
+    let boxed = &board.texts[2].text;
+    assert_eq!(boxed.style.thickness, 100_001);
+    assert_eq!((boxed.style.width, boxed.style.height), (mm(1.0), mm(1.0)));
+    let frame = &board.graphics[1];
+    assert_eq!(frame.stroke.width, 240_000);
+    let bounds = frame.shape.bbox();
+    assert_eq!(bounds.min, Point::from_mm(11.0, -18.0));
+    assert_eq!(bounds.max, Point::from_mm(14.0, -8.0));
+}
+
+#[test]
 fn footprint_scale_stretches_children_in_the_footprints_own_axes() {
     use ecad_model::board::PadShape;
     let source = r#"(kicad_pcb (version 20261031)
