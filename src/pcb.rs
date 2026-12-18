@@ -386,8 +386,8 @@ impl<'d> BoardReader<'d> {
                     .sum(),
                 name,
                 color,
-                dielectric_constant: weighted(&l, "epsilon_r"),
-                loss_tangent: weighted(&l, "loss_tangent"),
+                dielectric_constant: weighted(l, "epsilon_r"),
+                loss_tangent: weighted(l, "loss_tangent"),
             });
         }
     }
