@@ -134,7 +134,10 @@ impl PadMargins {
         let ratio = node
             .number("solder_paste_margin_ratio")
             .or_else(|| node.number("solder_paste_ratio"))
-            .filter(|&r| !(legacy && r == 0.0));
+            .filter(|&r| !(legacy && r == 0.0))
+            // A ratio beyond ±100 % has no meaning; clamping keeps the sizes in range.
+            .filter(|r| r.is_finite())
+            .map(|r| r.clamp(-1.0, 1.0));
         Self {
             mask: set(common::length(node, "solder_mask_margin")).or(self.mask),
             paste: set(common::length(node, "solder_paste_margin")).or(self.paste),
@@ -1154,10 +1157,14 @@ impl<'d> BoardReader<'d> {
             // KiCad never lets an expansion shrink the aperture below nothing. The paste
             // aperture grows per axis by the margin plus the ratio of that axis' size; when
             // either axis closes up there is no paste (custom pads are not limited).
-            let floor = -size.width.min(size.height) / 2;
+            let floor = size.width.min(size.height).saturating_neg() / 2;
             let ratio = margins.paste_ratio.unwrap_or(0.0);
             let closes = |side: Coord| {
-                margins.paste.unwrap_or(0) + (side as f64 * ratio).round() as Coord <= -side / 2
+                margins
+                    .paste
+                    .unwrap_or(0)
+                    .saturating_add((side as f64 * ratio).round() as Coord)
+                    <= side.saturating_neg() / 2
             };
             if (margins.paste.is_some() || margins.paste_ratio.is_some())
                 && (closes(size.width) || closes(size.height))
@@ -1643,7 +1650,9 @@ fn footprint_placement(node: &Node) -> Placement {
                 scale
                     .arg_f64(i)
                     .filter(|v: &f64| v.is_finite() && *v > 0.0)
-                    .unwrap_or(1.0)
+                    .map_or(1.0, |v| {
+                        v.clamp(common::SCALE_RANGE.0, common::SCALE_RANGE.1)
+                    })
             };
             place.scale = [factor(0), factor(1)];
         }
