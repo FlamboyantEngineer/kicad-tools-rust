@@ -40,6 +40,18 @@ pub fn board_mm(value: f64) -> Coord {
     mm(value.clamp(-LIMIT_MM, LIMIT_MM))
 }
 
+/// The ±2.147 m board limit of [`board_mm`], in nanometres.
+const BOARD_LIMIT: Coord = 2_147_483_637_000;
+
+/// A coordinate clamped to the board limit of [`board_mm`].
+pub fn board_coord(value: Coord) -> Coord {
+    value.clamp(-BOARD_LIMIT, BOARD_LIMIT)
+}
+
+/// Smallest and largest footprint scale factor accepted; a scaled board-limited length then
+/// stays far inside the coordinate range.
+pub const SCALE_RANGE: (f64, f64) = (1e-3, 1e3);
+
 /// Reads every `(xy x y)` in a `(pts …)` child, also following `(arc (start)(mid)(end))` items,
 /// which are flattened.
 pub fn pts(node: &Node) -> Vec<Point> {
@@ -264,7 +276,7 @@ impl LayerMap {
             _ => {
                 if let Some(n) = name.strip_prefix("In").and_then(|r| r.strip_suffix(".Cu")) {
                     let n: u8 = n.parse().ok()?;
-                    if n == 0 || n + 1 >= self.copper_count.max(2) {
+                    if n == 0 || u16::from(n) + 1 >= u16::from(self.copper_count.max(2)) {
                         return None;
                     }
                     Layer::Copper(n)
@@ -356,7 +368,8 @@ impl Placement {
         } else {
             p
         };
-        p.rotated(Point::ZERO, self.rotation) + self.origin
+        let p = p.rotated(Point::ZERO, self.rotation) + self.origin;
+        Point::new(board_coord(p.x), board_coord(p.y))
     }
 
     /// Moves a footprint-local shape onto the board. A non-uniform scale turns circles into
@@ -389,9 +402,9 @@ impl Placement {
     }
 }
 
-/// A length times a factor, rounded.
+/// A length times a factor, rounded and clamped to the board limit.
 pub fn scale_length(length: Coord, factor: f64) -> Coord {
-    (length as f64 * factor).round() as Coord
+    board_coord((length as f64 * factor).round() as Coord)
 }
 
 /// Reads the shape of a `gr_*`, `fp_*` or schematic drawing node, in its own frame.
