@@ -217,6 +217,46 @@ fn schematic_and_board_footprints_use_the_documented_forms() {
 }
 
 #[test]
+fn project_rules_use_the_final_net_classes_and_pair_names() {
+    let pcb = r#"(kicad_pcb
+        (net 1 "/CLK_P") (net 2 "/CLK_N") (net 3 "IO")
+        (net 4 "FEED_P") (net 5 "FEED_N") (net 6 "Free"))"#;
+    let pro = r#"{"net_settings": {
+        "netclass_assignments": {"/CLK_P": ["Clock", "Fast"], "IO": "Default"},
+        "netclass_patterns": [
+            {"pattern": "/CLK_?", "netclass": "Bus"},
+            {"pattern": "FEED_*", "netclass": "Power"}]}}"#;
+    let dru = r#"# comment with (unmatched parentheses
+        (version 1)
+        (rule extra (condition "A.hasNetclass('Fast')") (constraint length (max 5mm)))
+        (rule bus (condition "A.NetClass == 'Bus'") (constraint length (max 5mm)))
+        (rule pair (condition "A.inDiffPair('/CLK')") (constraint skew (max 1mm)))
+        (rule fallback (condition "A.NetClass == 'Default'") (constraint length (min 2mm))
+            (severity ignore))"#;
+    let files: HashMap<_, _> = [
+        ("demo.kicad_pcb", pcb),
+        ("demo.kicad_pro", pro),
+        ("demo.kicad_dru", dru),
+    ]
+    .into();
+    let board =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).map(|s| (*s).to_owned()))
+            .unwrap()
+            .board
+            .unwrap();
+    assert_eq!(board.nets[0].class.as_deref(), Some("Clock"));
+    assert_eq!(board.nets[2].class.as_deref(), Some("Default"));
+    assert_eq!(board.diff_pairs.len(), 1);
+    assert_eq!(board.diff_pairs[0].name, "CLK");
+    assert_eq!(board.length_rules.len(), 4);
+    assert_eq!(board.length_rules[0].nets, [0]);
+    assert_eq!(board.length_rules[1].nets, [0, 1]);
+    assert_eq!(board.length_rules[2].nets, [0, 1]);
+    assert_eq!(board.length_rules[3].nets, [2, 5]);
+    assert!(!board.length_rules[3].enabled);
+}
+
+#[test]
 fn project_net_classes_reach_the_board_nets() {
     // RC K4-13: KiCad 6+ keeps net classes in the project: assignments first, then patterns.
     let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")

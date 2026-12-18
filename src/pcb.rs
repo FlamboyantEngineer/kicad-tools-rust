@@ -25,7 +25,7 @@ use crate::sexpr::{self, Node};
 ///
 /// Fails when the text is not an S-expression or not a KiCad board.
 pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
-    read_board_with(file_name, text, &ProjectText::default())
+    read_board_with(file_name, text, &ProjectText::default(), None, None)
 }
 
 /// [`read_board`] with the project's name and text variables, which board texts may use.
@@ -33,6 +33,8 @@ pub(crate) fn read_board_with(
     file_name: &str,
     text: &str,
     project: &ProjectText,
+    settings: Option<&crate::json::Json>,
+    dru: Option<&str>,
 ) -> Result<Design, Error> {
     let root = sexpr::parse(text)?;
     if !root.is("kicad_pcb") {
@@ -62,8 +64,7 @@ pub(crate) fn read_board_with(
     reader.read_root(&root);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board);
-    board.diff_pairs = ecad_model::length::infer_diff_pairs(&board);
-    board.update_lengths();
+    crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
     design.board = Some(board);
     Ok(design)
 }
@@ -411,22 +412,35 @@ impl<'d> BoardReader<'d> {
     /// Expands the board's text variables in a text on `layer`, as KiCad shows it: the title
     /// block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT<N>}`),
     /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables. Unknown names
-    /// stay as written. Footprint fields are substituted before.
-    fn expand_vars(&mut self, text: &mut String, layer: Layer) {
-        let Some(vars) = &self.vars else {
+    /// stay as written. Footprint fields take priority, including in standalone libraries.
+    fn expand_vars(&mut self, text: &mut String, layer: Layer, component: Option<ComponentId>) {
+        if !text.contains("${") {
             return;
-        };
+        }
+        let footprint = component.map(|id| &self.board.components[id]);
         let layers = &self.board.layers;
-        let lookup = |name: &str| -> Option<String> {
+        let lookup = |name: &str| -> Option<&str> {
+            if let Some(c) = footprint {
+                match name {
+                    "REFERENCE" => return Some(&c.designator),
+                    "VALUE" => return Some(&c.value),
+                    _ => {
+                        if let Some(v) = c.properties.get(name) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            let vars = self.vars.as_ref()?;
             match name {
-                "FILENAME" => Some(vars.file_name.clone()),
-                "PROJECTNAME" => Some(vars.project_name.clone()),
+                "FILENAME" => Some(&vars.file_name),
+                "PROJECTNAME" => Some(&vars.project_name),
                 "LAYER" => layers
                     .iter()
                     .find(|l| l.layer == layer)
-                    .map(|l| l.name.clone()),
+                    .map(|l| l.name.as_str()),
                 _ => common::title_block_var(&vars.title_block, name)
-                    .or_else(|| vars.variables.get(name).cloned()),
+                    .or_else(|| vars.variables.get(name).map(String::as_str)),
             }
         };
         let mut too_large = 0;
@@ -879,8 +893,7 @@ impl<'d> BoardReader<'d> {
         }
         text.position = place.apply(text.position);
         scale_text(&mut text, place);
-        if let Some(c) = component {
-            text.text = substitute(&text.text, &self.board.components[c]);
+        if component.is_some() {
             // Footprint text keeps upright unless `unlocked`: KiCad draws it at its angle
             // folded into (-90°, 90°], with the justification as stored.
             let unlocked =
@@ -892,7 +905,7 @@ impl<'d> BoardReader<'d> {
             // KiCad shows every board-level text; `hide` is not supported there.
             text.visible = true;
         }
-        self.expand_vars(&mut text.text, layer);
+        self.expand_vars(&mut text.text, layer, component);
         text.rotation = normalize_degrees(text.rotation);
         self.board.texts.push(BoardText {
             layer,
@@ -993,10 +1006,7 @@ impl<'d> BoardReader<'d> {
                 });
             }
         }
-        if let Some(c) = component {
-            text.text = substitute(&text.text, &self.board.components[c]);
-        }
-        self.expand_vars(&mut text.text, layer);
+        self.expand_vars(&mut text.text, layer, component);
         self.board.texts.push(BoardText {
             layer,
             text,
@@ -2331,19 +2341,6 @@ fn read_model(m: &Node) -> Option<Model3d> {
     model.opacity = m.number("opacity").unwrap_or(1.0);
     model.visible = !m.flag("hide");
     Some(model)
-}
-
-fn substitute(text: &str, c: &Component) -> String {
-    if !text.contains("${") {
-        return text.to_owned();
-    }
-    let mut out = text
-        .replace("${REFERENCE}", &c.designator)
-        .replace("${VALUE}", &c.value);
-    for (k, v) in &c.properties {
-        out = out.replace(&format!("${{{k}}}"), v);
-    }
-    out
 }
 
 fn named_color(name: &str) -> Option<Color> {
