@@ -14,9 +14,9 @@ use ecad_model::geometry::{
     VAlign, mm, normalize_degrees,
 };
 use ecad_model::schematic::{
-    BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, Pin, PinDecoration,
-    PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage, SchSymbol, SchTextBox,
-    Sheet, SheetSymbol, UnitBody, Wire,
+    BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PartStates, Pin,
+    PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
+    SchSymbol, SchTextBox, Sheet, SheetSymbol, UnitBody, Wire,
 };
 use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
@@ -394,18 +394,7 @@ pub(crate) fn read_hierarchy(
     apply_legacy_instances(&mut schematic, &links);
     number_pages(&mut schematic, &links, &roots, &root_reads);
     design.variants = read_variants(&schematic, &links, &roots, &project.variants);
-    let mixed = propagate_sheet_states(&mut schematic, &links, &roots);
-    if mixed > 0 {
-        notes.insert(
-            (
-                UNSUPPORTED,
-                "symbol below a DNP or excluded sheet in only some of its sheet's instances \
-                 (kept as drawn)"
-                    .to_owned(),
-            ),
-            mixed,
-        );
-    }
+    propagate_sheet_states(&mut schematic, &links, &roots);
     let project_name = project.name.clone().unwrap_or_else(|| {
         let base = design_name
             .rsplit(['/', '\\'])
@@ -535,7 +524,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                 if !seen.insert(key.to_owned()) {
                     continue;
                 }
-                let mut t = field_text(p, key, &value);
+                let mut t = field_text(p, &value);
                 t.position = xf.apply(t.position);
                 t.visible &= !private;
                 xf.place_field(&mut t);
@@ -544,6 +533,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                     name: key.to_owned(),
                     text: t,
                     role: FieldRole::from_name(key),
+                    show_name: p.flag("show_name"),
                 });
             }
         }
@@ -1224,7 +1214,7 @@ impl<'s> SheetReader<'_, 's> {
             let Some((private, k, v)) = self.property(p) else {
                 continue;
             };
-            let mut t = field_text(p, k, &v);
+            let mut t = field_text(p, &v);
             if p.child("at").is_none() {
                 t.position = origin;
             }
@@ -1235,6 +1225,7 @@ impl<'s> SheetReader<'_, 's> {
                 name: k.to_owned(),
                 text: t,
                 role: FieldRole::from_name(k),
+                show_name: p.flag("show_name"),
             });
         }
         let paths: Vec<RawInstance> = n
@@ -1415,6 +1406,7 @@ impl<'s> SheetReader<'_, 's> {
                                 name: String::new(),
                                 text: t,
                                 role: FieldRole::Other,
+                                show_name: false,
                             });
                         }
                     }
@@ -1626,6 +1618,7 @@ fn read_pin(
         name_size: size_of(name_node),
         number_size: size_of(number_node),
         color: None,
+        decoration_width: None,
     })
 }
 
@@ -1844,28 +1837,29 @@ fn read_variants(
 }
 
 /// Applies the fitting states of sheets (`dnp`, `in_bom no`, `on_board no`) to the symbols
-/// below them. The model keeps these states per symbol, not per instance: a symbol takes a
-/// state when every instance of its sheet lies below a sheet with that state. Returns how many
-/// symbols had a state in only some of their sheet's instances, which stay as drawn.
+/// below them, as `SCH_SHEET_PATH::GetDNP` does per instance. A symbol takes a state itself
+/// when every instance of its sheet lies below a sheet with that state; when only some do, the
+/// instances that differ get their own entry in `SchSymbol::instance_states` (KS16).
 fn propagate_sheet_states(
     schematic: &mut Schematic,
     links: &[Links],
     roots: &HashMap<String, String>,
-) -> usize {
+) {
     if links.iter().all(|l| l.sheet_states.is_empty()) {
-        return 0;
+        return;
     }
+    let states: Vec<[bool; 3]> = (0..schematic.instances.len())
+        .map(|ii| sheet_states(schematic, links, roots, ii, None).0)
+        .collect();
     let mut per_sheet: Vec<Option<[(usize, usize); 3]>> = vec![None; schematic.sheets.len()];
-    for ii in 0..schematic.instances.len() {
-        let (states, _) = sheet_states(schematic, links, roots, ii, None);
-        let counts = per_sheet[schematic.instances[ii].sheet].get_or_insert([(0, 0); 3]);
-        for (c, s) in counts.iter_mut().zip(states) {
+    for (inst, s) in schematic.instances.iter().zip(&states) {
+        let counts = per_sheet[inst.sheet].get_or_insert([(0, 0); 3]);
+        for (c, &s) in counts.iter_mut().zip(s) {
             c.0 += usize::from(s);
             c.1 += 1;
         }
     }
-    let mut mixed = 0;
-    for (sheet, counts) in schematic.sheets.iter_mut().zip(per_sheet) {
+    for (sheet, counts) in schematic.sheets.iter_mut().zip(&per_sheet) {
         let Some(counts) = counts else {
             continue;
         };
@@ -1875,18 +1869,31 @@ fn propagate_sheet_states(
                 &mut sym.exclude_from_bom,
                 &mut sym.exclude_from_board,
             ];
-            let mut partial = false;
             for (flag, (with, all)) in flags.into_iter().zip(counts) {
-                if with == all {
-                    *flag = true;
-                } else if with > 0 && !*flag {
-                    partial = true;
-                }
+                *flag |= with == all;
             }
-            mixed += usize::from(partial);
         }
     }
-    mixed
+    for (inst, s) in schematic.instances.iter().zip(&states) {
+        for sym in &mut schematic.sheets[inst.sheet].symbols {
+            let own = [
+                sym.do_not_populate,
+                sym.exclude_from_bom,
+                sym.exclude_from_board,
+            ];
+            if own.iter().zip(s).all(|(o, s)| *o || !*s) {
+                continue;
+            }
+            sym.instance_states.insert(
+                inst.path.clone(),
+                PartStates {
+                    dnp: own[0] | s[0],
+                    exclude_from_bom: own[1] | s[1],
+                    exclude_from_board: own[2] | s[2],
+                },
+            );
+        }
+    }
 }
 
 /// Fills the `sheet_count` title block key of every sheet, and `sheet_number` for sheets used
@@ -2293,17 +2300,13 @@ fn sch_text(n: &Node, content: &str) -> Text {
     t
 }
 
-/// The text of a symbol field, `name: value` when the field shows its name. `value` is
-/// already unescaped.
-fn field_text(p: &Node, key: &str, value: &str) -> Text {
+/// The text of a symbol field: the value alone, already unescaped. A field that shows its
+/// name (`show_name`) says so in `Field::show_name`; the drawing adds the name (KS17).
+fn field_text(p: &Node, value: &str) -> Text {
     let (position, rotation) = common::at(p);
     let (mut style, visible) = common::effects(p);
     style.mirrored = false;
-    let text = if p.flag("show_name") {
-        format!("{key}: {value}")
-    } else {
-        value.to_owned()
-    };
+    let text = value.to_owned();
     Text {
         text,
         position,
