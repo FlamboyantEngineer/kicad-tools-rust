@@ -13,6 +13,7 @@ pub mod common;
 mod embedded;
 mod json;
 pub mod pcb;
+mod rules;
 pub mod sch;
 pub mod sexpr;
 
@@ -252,6 +253,18 @@ fn read_project_dyn(
     if let Some(text) = load(&pcb_name) {
         let pcb = pcb::read_board_with(&pcb_name, &text, &project_text)?;
         design.board = pcb.board;
+        if let Some(board) = design.board.as_mut() {
+            // Net classes and length rules live beside the board; power-net detection and
+            // rule scopes need them, so the lengths are measured again.
+            if let Some(project) = project.as_ref() {
+                rules::apply_net_classes(board, project);
+                board.diff_pairs = ecad_model::length::infer_diff_pairs(board);
+            }
+            if let Some(dru) = load(&format!("{stem}.kicad_dru")) {
+                board.length_rules = rules::read_dru(&dru, board);
+            }
+            board.update_lengths();
+        }
         design.diagnostics.extend(pcb.diagnostics);
         if let (Some(board), Some(project)) = (design.board.as_mut(), project.as_ref()) {
             apply_net_classes(board, project, &mut design.diagnostics);
