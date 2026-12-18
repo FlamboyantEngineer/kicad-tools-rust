@@ -974,7 +974,8 @@ impl<'d> BoardReader<'d> {
         let raw = n.arg_str(0).unwrap_or("");
         let mut text = common::text(n, raw);
         legacy_text_size(n, &mut text);
-        scale_text(&mut text, place);
+        // KiCad 10.99 scales the corners of a footprint text box, keeping the font,
+        // margins and border stroke at their original dimensions.
         // Unlike footprint texts, a footprint text box stores its angle relative to the
         // footprint (KiCad rotates it by the footprint orientation after reading). KiCad draws
         // text boxes at their angle, without the keep-upright fold of plain texts.
