@@ -1245,3 +1245,41 @@ fn footprint_libraries_read_every_footprint_in_order() {
     assert_eq!(read_footprints(file, a).unwrap().footprints.len(), 1);
     assert!(read_footprints(file, "(kicad_footprint_lib (version 1))").is_err());
 }
+
+#[test]
+fn routed_lengths_die_lengths_and_stackup_permittivity() {
+    let text = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (setup (stackup
+    (layer "F.Cu" (type "copper") (thickness 0.035))
+    (layer "dielectric 1" (type "core") (thickness 1.51) (material "FR4") (epsilon_r 4.2) (loss_tangent 0.02))
+    (layer "B.Cu" (type "copper") (thickness 0.035))))
+  (net 0 "")
+  (net 1 "CLK_P")
+  (net 2 "CLK_N")
+  (footprint "R" (layer "F.Cu") (at 0 0)
+    (property "Reference" "U1" (at 0 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "CLK_P") (die_length 1.5) (die_delay 9))
+    (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 2 "CLK_N")))
+  (footprint "R" (layer "F.Cu") (at 10 0)
+    (property "Reference" "J1" (at 0 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "CLK_P"))
+    (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 2 "CLK_N")))
+  (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
+  (segment (start 0 2) (end 10 2) (width 0.25) (layer "F.Cu") (net 2))
+)"#;
+    let board = read_board("len.kicad_pcb", text).unwrap().board.unwrap();
+    assert_eq!(board.stackup[1].dielectric_constant, Some(4.2));
+    assert_eq!(board.stackup[1].loss_tangent, Some(0.02));
+    let die = board.pads[0].die.as_ref().expect("die length");
+    assert_eq!((die.length, die.delay_ps), (mm(1.5), Some(9.0)));
+    let net = &board.lengths.nets[0];
+    assert_eq!(net.name, "CLK_P");
+    assert_eq!(net.pairs[0].length, mm(11.5));
+    assert_eq!(net.pairs[0].track_length, mm(10.0));
+    assert_eq!(board.diff_pairs.len(), 1);
+    assert_eq!(board.diff_pairs[0].name, "CLK");
+    let seg = &board.lengths.diff_pairs[0].segments[0];
+    assert_eq!(seg.skew, mm(1.5));
+}
