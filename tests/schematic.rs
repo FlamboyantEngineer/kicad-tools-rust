@@ -1107,6 +1107,55 @@ fn project_variants_name_their_parts_states_and_fields() {
 }
 
 #[test]
+fn variant_discovery_and_fitting_follow_only_live_placements() {
+    let root = sheet(
+        "ROOT",
+        r#"(sheet (uuid "a") (dnp yes)
+              (property "Sheetname" "A") (property "Sheetfile" "middle.kicad_sch")
+              (instances
+                (project "old" (path "/OLD" (variant (name "Foreign"))))
+                (project "demo" (path "/ROOT" (variant (name "Lite") (dnp no))))))
+           (sheet (uuid "b")
+              (property "Sheetname" "B") (property "Sheetfile" "middle.kicad_sch"))"#,
+    );
+    let middle = sheet("MIDDLE", &sheet_symbol("c", "C", "leaf.kicad_sch"));
+    let leaf = sheet(
+        "LEAF",
+        &resistor(
+            "S1",
+            "R?",
+            r#"(project "old" (path "/OLD/a/c" (reference "R99") (variant (name "Stale"))))
+             (project "demo"
+                (path "/ROOT/deleted/c" (reference "R3") (variant (name "Deleted")))
+                (path "/ROOT/a/c" (reference "R1"))
+                (path "/ROOT/b/c" (reference "R2") (variant (name "Lite") (on_board no))))"#,
+        )
+        .replace("(unit 1)", "(unit 1) (in_bom false)"),
+    );
+    let design = read_files(
+        "demo.kicad_sch",
+        &HashMap::from([
+            ("demo.kicad_sch", root),
+            ("middle.kicad_sch", middle),
+            ("leaf.kicad_sch", leaf),
+        ]),
+    );
+    let sch = design.schematic.unwrap();
+    let r = &sch.sheets[2].symbols[0];
+    assert_eq!(r.designator, "R1");
+    assert_eq!(r.instance_designators.len(), 2);
+    assert!(r.states_in("/a/c").dnp);
+    assert!(!r.states_in("/b/c").dnp);
+    assert!(r.exclude_from_bom);
+    assert_eq!(design.variants.len(), 1);
+    let lite = &design.variants[0];
+    assert_eq!(lite.name, "Lite");
+    assert_eq!(lite.part("R1").unwrap().dnp, Some(false));
+    assert_eq!(lite.part("R2").unwrap().exclude_from_board, Some(true));
+    assert_eq!(lite.part("R2").unwrap().exclude_from_bom, Some(true));
+}
+
+#[test]
 fn variant_bom_flags_before_20260306_store_the_exclusion() {
     // KS16: KiCad wrote the exclusion itself under `in_bom` until format 20260306.
     let body = placed_r(

@@ -1,6 +1,6 @@
 //! Reads `.kicad_pcb` boards and `.kicad_mod` footprints.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
@@ -400,11 +400,10 @@ impl<'d> BoardReader<'d> {
 
     fn read_setup(&mut self, setup: &Node) {
         // A side the board setting leaves out is not tented.
+        // Files older than the `tenting` token keep the choice in the plot settings.
         if setup.child("tenting").is_some() {
             self.default_tented = tenting(setup).map(|t| t.unwrap_or(false));
-        }
-        // Files older than the `tenting` token keep the choice in the plot settings.
-        if let Some(on_mask) = setup
+        } else if let Some(on_mask) = setup
             .child("pcbplotparams")
             .and_then(|p| p.value("viasonmask"))
         {
@@ -712,6 +711,23 @@ impl<'d> BoardReader<'d> {
         });
     }
 
+    /// Expand front/inner/back and explicit padstack entries only within the item's span.
+    fn stack_layers(&self, entry: &Node, span: LayerSpan) -> Vec<Layer> {
+        match entry.arg_str(0) {
+            Some("Inner") => (1..self.layers.copper_count.saturating_sub(1))
+                .map(Layer::Copper)
+                .filter(|&layer| span.contains(layer))
+                .collect(),
+            Some(name) => self
+                .layers
+                .layer(name)
+                .filter(|&layer| span.contains(layer))
+                .into_iter()
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
         let span = if let Some(ls) = n.child("layers") {
@@ -750,17 +766,7 @@ impl<'d> BoardReader<'d> {
                 let Some(size) = common::length(l, "size") else {
                     continue;
                 };
-                let targets: Vec<Layer> = match l.arg_str(0) {
-                    Some("Inner") => (1..self.layers.copper_count.saturating_sub(1))
-                        .map(Layer::Copper)
-                        .collect(),
-                    Some(name) => self.layers.layer(name).into_iter().collect(),
-                    None => Vec::new(),
-                };
-                for layer in targets {
-                    if !matches!(layer, Layer::Copper(_)) {
-                        continue;
-                    }
+                for layer in self.stack_layers(l, span) {
                     layer_diameters.retain(|(l, _)| *l != layer);
                     if size != diameter {
                         layer_diameters.push((layer, size));
@@ -1462,16 +1468,9 @@ impl<'d> BoardReader<'d> {
         });
         let drill = drill.filter(|d| d.diameter > 0);
         let mut layer_overrides = Vec::new();
-        if let Some(stack) = n.child("padstack") {
+        if let (Some(stack), Some(span)) = (n.child("padstack"), copper) {
             for l in stack.children("layer") {
-                // In front/inner/back mode one `"Inner"` entry stands for every inner layer.
-                let targets: Vec<Layer> = match l.arg_str(0) {
-                    Some("Inner") => (1..self.layers.copper_count.saturating_sub(1))
-                        .map(Layer::Copper)
-                        .collect(),
-                    Some(name) => self.layers.layer(name).into_iter().collect(),
-                    None => Vec::new(),
-                };
+                let targets = self.stack_layers(l, span);
                 if targets.is_empty() {
                     continue;
                 }
@@ -1492,6 +1491,9 @@ impl<'d> BoardReader<'d> {
                     size,
                     offset,
                 };
+                // As for vias, a later entry replaces an earlier one on the same layer.
+                // The model reads the first entry and expects one override per layer.
+                layer_overrides.retain(|(layer, _)| !targets.contains(layer));
                 layer_overrides.extend(targets.into_iter().map(|layer| (layer, copper.clone())));
             }
         }
@@ -1687,14 +1689,21 @@ impl<'d> BoardReader<'d> {
             return;
         }
         let copper = self.board.copper_layers();
-        let index = if self
+        // Index only nets that will be queried. Flattening unrelated custom pads and
+        // plane outlines can dominate the cost of a single unused-land request.
+        let nets: HashSet<_> = self
             .unused_layers
             .iter()
-            .any(|e| e.mode != Unconnected::StartEndOnly)
-        {
-            Connections::new(&self.board)
-        } else {
+            .filter(|e| e.mode != Unconnected::StartEndOnly)
+            .map(|e| match e.item {
+                LandOf::Via(i) => self.board.vias[i].net,
+                LandOf::Pad(i) => self.board.pads[i].net,
+            })
+            .collect();
+        let index = if nets.is_empty() {
             Connections::default()
+        } else {
+            Connections::new(&self.board, &nets)
         };
         for entry in std::mem::take(&mut self.unused_layers) {
             let (span, hole, net) = match entry.item {
@@ -2005,10 +2014,10 @@ struct Connections {
 }
 
 impl Connections {
-    fn new(board: &Board) -> Self {
+    fn new(board: &Board, nets: &HashSet<Option<NetId>>) -> Self {
         let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
         let mut all_ends: HashMap<_, Vec<Point>> = HashMap::new();
-        for t in &board.tracks {
+        for t in board.tracks.iter().filter(|t| nets.contains(&t.net)) {
             let points = match t.shape {
                 Shape::Line { start, end } => [start, end],
                 Shape::Arc {
@@ -2034,7 +2043,12 @@ impl Connections {
         let mut large_pads: HashMap<_, Vec<usize>> = HashMap::new();
         let mut pad_rings = Vec::new();
         let copper_layers = board.copper_layers();
-        for (pad_index, pad) in board.pads.iter().enumerate() {
+        for (pad_index, pad) in board
+            .pads
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| nets.contains(&p.net))
+        {
             let Some(span) = pad.copper else {
                 continue;
             };
@@ -2062,7 +2076,11 @@ impl Connections {
             }
         }
         let mut zones: HashMap<_, Vec<Region>> = HashMap::new();
-        for z in board.zones.iter().filter(|z| z.keepout.is_none()) {
+        for z in board
+            .zones
+            .iter()
+            .filter(|z| z.keepout.is_none() && nets.contains(&z.net))
+        {
             if let Some(net) = z.net {
                 zones
                     .entry((z.layer, net))
@@ -2590,7 +2608,7 @@ fn read_model(m: &Node) -> Option<Model3d> {
         // KiCad rotates models clockwise for positive angles.
         model.rotation = [-x, -y, -z];
     }
-    model.opacity = m.number("opacity").unwrap_or(1.0);
+    model.opacity = m.number("opacity").unwrap_or(1.0).clamp(0.0, 1.0);
     model.visible = !m.flag("hide");
     Some(model)
 }

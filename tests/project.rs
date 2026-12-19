@@ -18,6 +18,26 @@ const PCB: &str = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
 )"#;
 
 #[test]
+fn automatic_reader_and_document_lexer_agree_on_the_first_keyword() {
+    for keyword in [
+        "kicad_pcb",
+        "kicad_sch",
+        "footprint",
+        "module",
+        "kicad_symbol_lib",
+    ] {
+        let source = format!("\u{feff} # generated\r(\r\n  # metadata\r\n {keyword} \"X\")");
+        let plain = format!("({keyword} \"X\")");
+        assert_eq!(
+            kicad_tools::read_any("demo", &source).unwrap(),
+            kicad_tools::read_any("demo", &plain).unwrap()
+        );
+    }
+    let error = kicad_tools::sexpr::parse("\u{feff} (a \"").unwrap_err();
+    assert_eq!(error.offset, 7);
+}
+
+#[test]
 fn reads_a_project_from_memory() {
     let files: HashMap<&str, &str> = [("demo.kicad_sch", SCH), ("demo.kicad_pcb", PCB)].into();
     let mut asked = Vec::new();
