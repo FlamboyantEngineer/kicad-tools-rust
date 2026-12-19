@@ -77,6 +77,65 @@ fn footprint_model(bytes: &[u8]) -> ModelSource {
 }
 
 #[test]
+fn model_opacity_stays_within_the_board_contract() {
+    let doc = read_footprint(
+        "opacity.kicad_mod",
+        r#"(footprint "A"
+        (model "front.step" (opacity 1.5))
+        (model "back.step" (opacity -0.4))
+        (model "cap.step" (opacity 0.6)))"#,
+    )
+    .unwrap();
+    let opacity: Vec<_> = doc.footprints[0].components[0]
+        .models
+        .iter()
+        .map(|m| m.opacity)
+        .collect();
+    assert_eq!(opacity, [1.0, 0.0, 0.6]);
+}
+
+#[test]
+fn embedded_models_respect_their_footprint_scope_and_share_library_defaults() {
+    let record = |data: &[u8]| {
+        let encoded = STANDARD.encode(frame(data));
+        format!(r#"(embedded_files (file (name "part.step") (type model) (data "{encoded}")))"#)
+    };
+    let footprints = format!(
+        r#"
+        (footprint "A" (model "kicad-embed://part.step") {})
+        (footprint "B" (model "kicad-embed://part.step") {})
+        (footprint "C" (model "kicad-embed://part.step"))
+        (footprint "D" (model "kicad-embed://part.step"))"#,
+        record(b"one"),
+        record(b"two")
+    );
+    let board = read_board("scope.kicad_pcb", &format!("(kicad_pcb {footprints})"))
+        .unwrap()
+        .board
+        .unwrap();
+    let library = kicad_tools::read_footprints(
+        "scope.kicad_mod",
+        &format!("(kicad_footprint_lib {footprints} {})", record(b"shared")),
+    )
+    .unwrap();
+    let payload = |source: &ModelSource| match source {
+        ModelSource::Embedded { data, .. } => std::sync::Arc::clone(data),
+        _ => panic!("embedded payload missing"),
+    };
+    let library_data = |i: usize| payload(&library.footprints[i].components[0].models[0].source);
+    for (i, expected) in [b"one", b"two"].iter().enumerate() {
+        assert_eq!(&*payload(&board.components[i].models[0].source), *expected);
+        assert_eq!(&*library_data(i), *expected);
+    }
+    assert!(matches!(
+        board.components[2].models[0].source,
+        ModelSource::Path { .. }
+    ));
+    assert_eq!(&*library_data(2), b"shared");
+    assert!(std::sync::Arc::ptr_eq(&library_data(2), &library_data(3)));
+}
+
+#[test]
 fn reads_footprint_store_and_keeps_damaged_records_unresolved() {
     let good = frame(b"abc");
     assert_eq!(

@@ -67,20 +67,7 @@ impl From<sexpr::ParseError> for Error {
 ///
 /// Fails when the text is not a KiCad board, footprint, schematic or symbol library.
 pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error> {
-    // Leading `#` comment lines are not part of the document.
-    let mut body = text.trim_start();
-    while body.starts_with('#') {
-        body = body
-            .split_once('\n')
-            .map_or("", |(_, rest)| rest)
-            .trim_start();
-    }
-    let head = body
-        .trim_start_matches('(')
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-        .next()
-        .unwrap_or("");
-    match head {
+    match sexpr::root_keyword(text) {
         "kicad_pcb" => read_board(file_name, text),
         "footprint" | "module" => read_footprint(file_name, text),
         // A footprint library file may hold several footprints.

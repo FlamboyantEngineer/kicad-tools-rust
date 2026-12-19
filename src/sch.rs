@@ -16,7 +16,7 @@ use ecad_model::geometry::{
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PartStates, Pin,
     PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
-    SchSymbol, SchTextBox, Sheet, SheetSymbol, UnitBody, Wire,
+    SchSymbol, SchTextBox, Sheet, SheetInstance, SheetSymbol, UnitBody, Wire,
 };
 use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
@@ -139,7 +139,7 @@ pub fn read_schematic_sheet(
 ) -> Result<SheetRead, Error> {
     let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new())?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
-    resolve_instances(&mut read.sheet, &read.links, &roots);
+    resolve_instances(&mut read.sheet, &read.links, &roots, |_| true);
     flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
     Ok(read)
 }
@@ -168,8 +168,12 @@ fn read_sheet_raw(
         }
     }
     let legacy = legacy_instances(&root);
-    let mut units = legacy_units.clone();
-    add_legacy_units(&mut units, &legacy);
+    // Most child sheets have no instance list of their own. Reuse the root's index
+    // instead of cloning every symbol UUID and unit set for every child file.
+    let mut units = std::borrow::Cow::Borrowed(legacy_units);
+    if !legacy.is_empty() {
+        add_legacy_units(units.to_mut(), &legacy);
+    }
     let mut reader = SheetReader {
         lib,
         diagnostics,
@@ -392,7 +396,6 @@ pub(crate) fn read_hierarchy(
     let mut sheets = Vec::with_capacity(reads.len());
     let mut notes = BTreeMap::new();
     for mut read in reads {
-        resolve_instances(&mut read.sheet, &read.links, &roots);
         for (key, count) in std::mem::take(&mut read.links.notes) {
             *notes.entry(key).or_default() += count;
         }
@@ -403,15 +406,32 @@ pub(crate) fn read_hierarchy(
         sheets,
         ..Schematic::default()
     };
-    if let Err(message) = schematic.try_build_instances() {
-        design
-            .diagnostics
-            .push(Diagnostic::error("kicad.sch.instance-limit", message));
+    let complete = match schematic.try_build_instances() {
+        Ok(()) => follow,
+        Err(message) => {
+            design
+                .diagnostics
+                .push(Diagnostic::error("kicad.sch.instance-limit", message));
+            false
+        }
+    };
+    // A sheet file may retain references for placements since removed from this project.
+    // Only a fully expanded hierarchy can distinguish those from unseen placements.
+    let placements: HashMap<_, _> = schematic
+        .instances
+        .iter()
+        .enumerate()
+        .map(|(i, inst)| ((inst.sheet, inst.path.as_str()), i))
+        .collect();
+    for (i, (sheet, link)) in schematic.sheets.iter_mut().zip(&links).enumerate() {
+        resolve_instances(sheet, link, &roots, |path| {
+            !complete || placements.contains_key(&(i, path))
+        });
     }
-    apply_legacy_instances(&mut schematic, &links);
+    apply_legacy_instances(&mut schematic.sheets, &schematic.instances, &links);
+    design.variants = read_variants(&schematic, &links, &roots, &placements, &project.variants);
     number_pages(&mut schematic, &links, &roots, &root_reads);
-    design.variants = read_variants(&schematic, &links, &roots, &project.variants);
-    propagate_sheet_states(&mut schematic, &links, &roots);
+    propagate_sheet_states(&mut schematic, &links);
     let project_name = project.name.clone().unwrap_or_else(|| {
         let base = design_name
             .rsplit(['/', '\\'])
@@ -524,7 +544,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         children: Vec::new(),
         links: Links::default(),
         version: file_version(&root),
-        legacy_units: HashMap::new(),
+        legacy_units: std::borrow::Cow::Owned(HashMap::new()),
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -669,7 +689,7 @@ struct SheetReader<'d, 's> {
     /// The file-format version; [`LATEST`] when the file names none.
     version: u32,
     /// Units that KiCad 6 root instance lists give symbols, by symbol uuid.
-    legacy_units: HashMap<String, BTreeSet<u32>>,
+    legacy_units: std::borrow::Cow<'d, HashMap<String, BTreeSet<u32>>>,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -1036,9 +1056,7 @@ impl<'s> SheetReader<'_, 's> {
         }
         // A sheet's fitting states apply to every part below it.
         let state = SheetState {
-            dnp: n
-                .child("dnp")
-                .is_some_and(|c| c.arg_str(0) == Some("yes") || c.arg_str(0) == Some("true")),
+            dnp: n.flag("dnp"),
             exclude_from_bom: n
                 .child("in_bom")
                 .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
@@ -1210,10 +1228,10 @@ impl<'s> SheetReader<'_, 's> {
             unit,
             exclude_from_bom: n
                 .child("in_bom")
-                .is_some_and(|b| b.arg_str(0) == Some("no")),
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
             exclude_from_board: n
                 .child("on_board")
-                .is_some_and(|b| b.arg_str(0) == Some("no")),
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
@@ -1311,16 +1329,16 @@ impl<'s> SheetReader<'_, 's> {
         // power-output pin and name nothing.
         // Every power-input pin of a power symbol takes the value net (`IsGlobalPower`,
         // `GetDefaultNetName`); pins stacked at one place give one label.
-        let mut power_pins: Vec<Point> = Vec::new();
+        let Some(local) = power else {
+            self.sheet.symbols.push(sym);
+            return;
+        };
+        let mut power_pins = HashSet::new();
         for p in &sym.pins {
-            if p.electrical == PinElectrical::PowerIn && !power_pins.contains(&p.position) {
-                power_pins.push(p.position);
+            let at = p.position;
+            if p.electrical != PinElectrical::PowerIn || !power_pins.insert(at) {
+                continue;
             }
-        }
-        for at in power_pins {
-            let Some(local) = power else {
-                break;
-            };
             let mut text = Text {
                 text: sym.value.clone(),
                 position: at,
@@ -1784,8 +1802,14 @@ fn read_pin(
         electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
         decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
     }
-    let size_of =
-        |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x, u64::MAX).0.height);
+    let pin_text = |node: Option<&Node>| {
+        node.map_or((mm(1.27), true), |x| {
+            let (style, visible) = common::effects(x, u64::MAX);
+            (style.height, visible)
+        })
+    };
+    let (name_size, name_visible) = pin_text(name_node);
+    let (number_size, number_visible) = pin_text(number_node);
     Some(Pin {
         number,
         pad_numbers: Vec::new(),
@@ -1804,12 +1828,11 @@ fn read_pin(
         decoration,
         hidden: n.flag("hide"),
         hidden_net: None,
-        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x, u64::MAX).1),
-        show_number: options.show_numbers
-            && number_node.is_none_or(|x| common::effects(x, u64::MAX).1),
+        show_name: options.show_names && name_visible,
+        show_number: options.show_numbers && number_visible,
         name_offset: options.name_offset,
-        name_size: size_of(name_node),
-        number_size: size_of(number_node),
+        name_size,
+        number_size,
         color: None,
         decoration_width: None,
     })
@@ -1872,12 +1895,11 @@ fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
 /// reference, unit, value, footprint). In those files the symbols' own properties may hold
 /// library defaults: the first instance of a symbol sets its designator, and non-empty values
 /// and footprints replace the properties (and the power net a power symbol names).
-fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
+fn apply_legacy_instances(sheets: &mut [Sheet], instances: &[SheetInstance], links: &[Links]) {
     let Some(root) = links.first().filter(|l| !l.legacy.is_empty()) else {
         return;
     };
-    let by_path: HashMap<&str, usize> = schematic
-        .instances
+    let by_path: HashMap<&str, usize> = instances
         .iter()
         .map(|i| (i.path.as_str(), i.sheet))
         .collect();
@@ -1892,7 +1914,7 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
             continue;
         };
         let index = by_uid.entry(sheet).or_insert_with(|| {
-            schematic.sheets[sheet]
+            sheets[sheet]
                 .symbols
                 .iter()
                 .enumerate()
@@ -1905,7 +1927,7 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
     }
     let mut done = HashSet::new();
     for (sheet, index, path, entry) in updates {
-        let sym = &mut schematic.sheets[sheet].symbols[index];
+        let sym = &mut sheets[sheet].symbols[index];
         if let Some(unit) = entry.unit.filter(|&u| u != sym.unit) {
             sym.instance_units.insert(path.clone(), unit);
         }
@@ -1931,7 +1953,7 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
         }
     }
     // Power symbols name their net by the value just set.
-    for (sheet, l) in schematic.sheets.iter_mut().zip(links) {
+    for (sheet, l) in sheets.iter_mut().zip(links) {
         for &(sym, label) in &l.power_labels {
             if let (Some(s), Some(l)) = (sheet.symbols.get(sym), sheet.labels.get_mut(label)) {
                 l.text.text.clone_from(&s.value);
@@ -1940,40 +1962,31 @@ fn apply_legacy_instances(schematic: &mut Schematic, links: &[Links]) {
     }
 }
 
-/// The fitting states `[dnp, excluded from BOM, excluded from board]` that the sheets above
-/// model instance `instance` impose, as drawn (`variant` `None`) or in a variant, and whether
-/// any of those sheets has data for that variant.
+/// Overrides by parent instance index, variant name, then symbol index in the sheet.
+type Overrides<'a> = HashMap<(usize, &'a str), BTreeMap<usize, &'a RawVariant>>;
+
+/// The fitting states `[dnp, excluded from BOM, excluded from board]` imposed by ancestor
+/// sheets, and whether any ancestor has data for the variant. Instances are parent-first,
+/// so each placement only needs to combine its own settings with one inherited result.
 fn sheet_states(
     schematic: &Schematic,
     links: &[Links],
-    roots: &HashMap<String, String>,
-    instance: usize,
-    variant: Option<&str>,
-) -> ([bool; 3], bool) {
-    let mut out = [false; 3];
-    let mut touched = false;
-    let mut at = instance;
-    while let (Some(parent), Some(symbol)) = (
-        schematic.instances[at].parent,
-        schematic.instances[at].symbol,
-    ) {
-        let parent_inst = &schematic.instances[parent];
-        if let Some((_, state)) = links[parent_inst.sheet]
-            .sheet_states
-            .iter()
-            .find(|(i, _)| *i == symbol)
-        {
+    variant: Option<(&str, &Overrides)>,
+) -> Vec<([bool; 3], bool)> {
+    let mut states = Vec::with_capacity(schematic.instances.len());
+    for inst in &schematic.instances {
+        let (Some(parent), Some(symbol)) = (inst.parent, inst.symbol) else {
+            states.push(([false; 3], false));
+            continue;
+        };
+        let (mut out, mut touched) = states[parent];
+        // Links are recorded in sheet-symbol order, including only non-default settings.
+        let settings = &links[schematic.instances[parent].sheet].sheet_states;
+        if let Ok(i) = settings.binary_search_by_key(&symbol, |(i, _)| *i) {
+            let state = &settings[i].1;
             let base = [state.dnp, state.exclude_from_bom, state.exclude_from_board];
-            let raw = variant.and_then(|name| {
-                state
-                    .variants
-                    .iter()
-                    .filter(|(path, _)| {
-                        model_path(path, roots).as_deref() == Some(parent_inst.path.as_str())
-                    })
-                    .flat_map(|(_, vs)| vs)
-                    .find(|v| v.name == name)
-            });
+            let raw =
+                variant.and_then(|(name, by_sheet)| by_sheet.get(&(parent, name))?.get(&symbol));
             touched |= raw.is_some();
             let own = raw.map_or(base, |v| {
                 [
@@ -1986,9 +1999,9 @@ fn sheet_states(
                 *o |= x;
             }
         }
-        at = parent;
+        states.push((out, touched));
     }
-    (out, touched)
+    states
 }
 
 /// Builds the design's variants: the project's (name and description, in its order), then
@@ -2000,47 +2013,77 @@ fn read_variants(
     schematic: &Schematic,
     links: &[Links],
     roots: &HashMap<String, String>,
+    placements: &HashMap<(usize, &str), usize>,
     project: &[(String, Option<String>)],
 ) -> Vec<Variant> {
-    let mut names: Vec<(String, Option<String>)> = project.to_vec();
-    let used = links.iter().flat_map(|l| {
-        l.instances
+    // The same file may contain paths for unrelated projects or deleted placements.
+    // Resolve each path with overrides once, before discovering any variant names.
+    let mut variants: Vec<_> = project
+        .iter()
+        .map(|(name, description)| {
+            let mut variant = Variant::new(name);
+            variant.description = description.clone().filter(|d| !d.is_empty());
+            variant
+        })
+        .collect();
+    let mut known: HashSet<_> = project.iter().map(|(n, _)| n.as_str()).collect();
+    let mut parts = Overrides::new();
+    let mut sheets = Overrides::new();
+    for (sheet, link) in links.iter().enumerate() {
+        let symbols = link
+            .instances
             .iter()
-            .flat_map(|(_, raws)| raws.iter().flat_map(|r| &r.variants))
-            .chain(
-                l.sheet_states
-                    .iter()
-                    .flat_map(|(_, s)| s.variants.iter().flat_map(|(_, vs)| vs)),
-            )
-            .map(|v| &v.name)
-    });
-    for name in used {
-        if !name.is_empty() && !names.iter().any(|(n, _)| n == name) {
-            names.push((name.clone(), None));
+            .flat_map(|(i, raws)| raws.iter().map(move |r| (false, *i, &r.path, &r.variants)));
+        let children = link.sheet_states.iter().flat_map(|(i, state)| {
+            state
+                .variants
+                .iter()
+                .map(move |(path, vs)| (true, *i, path, vs))
+        });
+        for (child, symbol, path, changes) in symbols.chain(children) {
+            if changes.is_empty() {
+                continue;
+            }
+            let Some(path) = model_path(path, roots) else {
+                continue;
+            };
+            let Some(&instance) = placements.get(&(sheet, path.as_str())) else {
+                continue;
+            };
+            let overrides = if child { &mut sheets } else { &mut parts };
+            for raw in changes.iter().filter(|v| !v.name.is_empty()) {
+                let name = raw.name.as_str();
+                if known.insert(name) {
+                    variants.push(Variant::new(name));
+                }
+                overrides
+                    .entry((instance, name))
+                    .or_default()
+                    .entry(symbol)
+                    .or_insert(raw);
+            }
         }
     }
-    let mut variants = Vec::with_capacity(names.len());
-    for (name, description) in names {
-        let mut variant = Variant::new(name.clone());
-        variant.description = description.filter(|d| !d.is_empty());
+    if parts.is_empty() && sheets.is_empty() {
+        return variants;
+    }
+    for variant in &mut variants {
+        let name = variant.name.clone();
+        let states = sheet_states(schematic, links, Some((&name, &sheets)));
         for (ii, inst) in schematic.instances.iter().enumerate() {
             let sheet = &schematic.sheets[inst.sheet];
-            let raws = &links[inst.sheet].instances;
-            let (above, touched) = sheet_states(schematic, links, roots, ii, Some(&name));
+            let raws = parts.get(&(ii, name.as_str()));
+            let (above, touched) = states[ii];
+            if raws.is_none() && !touched {
+                continue;
+            }
             for (si, sym) in sheet.symbols.iter().enumerate() {
-                let des = sym.designator_in(&inst.path);
-                if des.is_empty() || des.starts_with('#') || sym.power {
+                let raw = raws.and_then(|r| r.get(&si).copied());
+                if raw.is_none() && !touched {
                     continue;
                 }
-                let raw = raws
-                    .iter()
-                    .find(|(i, _)| *i == si)
-                    .into_iter()
-                    .flat_map(|(_, rs)| rs)
-                    .filter(|r| model_path(&r.path, roots).as_deref() == Some(inst.path.as_str()))
-                    .flat_map(|r| &r.variants)
-                    .find(|v| v.name == name);
-                if raw.is_none() && !touched {
+                let des = sym.designator_in(&inst.path);
+                if des.is_empty() || des.starts_with('#') || sym.power {
                     continue;
                 }
                 let own = [
@@ -2080,7 +2123,6 @@ fn read_variants(
                 }
             }
         }
-        variants.push(variant);
     }
     variants
 }
@@ -2089,19 +2131,13 @@ fn read_variants(
 /// below them, as `SCH_SHEET_PATH::GetDNP` does per instance. A symbol takes a state itself
 /// when every instance of its sheet lies below a sheet with that state; when only some do, the
 /// instances that differ get their own entry in `SchSymbol::instance_states` (KS16).
-fn propagate_sheet_states(
-    schematic: &mut Schematic,
-    links: &[Links],
-    roots: &HashMap<String, String>,
-) {
+fn propagate_sheet_states(schematic: &mut Schematic, links: &[Links]) {
     if links.iter().all(|l| l.sheet_states.is_empty()) {
         return;
     }
-    let states: Vec<[bool; 3]> = (0..schematic.instances.len())
-        .map(|ii| sheet_states(schematic, links, roots, ii, None).0)
-        .collect();
+    let states = sheet_states(schematic, links, None);
     let mut per_sheet: Vec<Option<[(usize, usize); 3]>> = vec![None; schematic.sheets.len()];
-    for (inst, s) in schematic.instances.iter().zip(&states) {
+    for (inst, (s, _)) in schematic.instances.iter().zip(&states) {
         let counts = per_sheet[inst.sheet].get_or_insert([(0, 0); 3]);
         for (c, &s) in counts.iter_mut().zip(s) {
             c.0 += usize::from(s);
@@ -2123,7 +2159,7 @@ fn propagate_sheet_states(
             }
         }
     }
-    for (inst, s) in schematic.instances.iter().zip(&states) {
+    for (inst, (s, _)) in schematic.instances.iter().zip(&states) {
         for sym in &mut schematic.sheets[inst.sheet].symbols {
             let own = [
                 sym.do_not_populate,
@@ -2332,14 +2368,19 @@ fn join_path(prefix: &str, rest: &str) -> String {
 /// Sets each symbol's per-instance designators from the instance paths of this project, and
 /// its default designator (also the drawn Reference text) from the first of them. A symbol
 /// with no instance of this project keeps its `Reference` property.
-fn resolve_instances(sheet: &mut Sheet, links: &Links, roots: &HashMap<String, String>) {
+fn resolve_instances(
+    sheet: &mut Sheet,
+    links: &Links,
+    roots: &HashMap<String, String>,
+    active: impl Fn(&str) -> bool,
+) {
     for (index, paths) in &links.instances {
         let Some(sym) = sheet.symbols.get_mut(*index) else {
             continue;
         };
         let mut first = None;
         for raw in paths {
-            let Some(path) = model_path(&raw.path, roots) else {
+            let Some(path) = model_path(&raw.path, roots).filter(|path| active(path)) else {
                 continue;
             };
             first.get_or_insert(&raw.reference);

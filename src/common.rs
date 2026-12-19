@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 /// Y-up frame.
 pub fn xy_at(node: &Node, first: usize) -> Point {
     let x = node.arg_f64(first).unwrap_or(0.0);
-    let y = node.arg_f64(first + 1).unwrap_or(0.0);
+    let y = node.arg_f64(first.saturating_add(1)).unwrap_or(0.0);
     Point::new(board_mm(x), -board_mm(y))
 }
 

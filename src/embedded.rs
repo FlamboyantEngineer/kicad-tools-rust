@@ -5,28 +5,26 @@ use std::io::Read;
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ecad_model::board::{Board, ModelFormat, ModelSource};
+use ecad_model::board::{Board, Component, ModelFormat, ModelSource};
 use ruzstd::decoding::StreamingDecoder;
 
 use crate::sexpr::Node;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-/// Model records by file name, from the `embedded_files` tables of `parents`; the first
+/// Model records by file name, from the `embedded_files` tables of `parent`; the first
 /// record of a name wins.
-fn records<'n, 'a>(parents: impl Iterator<Item = &'n Node<'a>>) -> HashMap<&'n str, &'n Node<'a>> {
+fn records<'n, 'a>(parent: &'n Node<'a>) -> HashMap<&'n str, &'n Node<'a>> {
     let mut records = HashMap::new();
-    for parent in parents {
-        for file in parent
-            .children("embedded_files")
-            .flat_map(|table| table.children("file"))
+    for file in parent
+        .children("embedded_files")
+        .flat_map(|table| table.children("file"))
+    {
+        if file.value("type") == Some("model")
+            && let (Some(name), Some(data)) = (file.value("name"), file.child("data"))
+            && data.arg_str(0).is_some()
         {
-            if file.value("type") == Some("model")
-                && let (Some(name), Some(data)) = (file.value("name"), file.child("data"))
-                && data.arg_str(0).is_some()
-            {
-                records.entry(name).or_insert(data);
-            }
+            records.entry(name).or_insert(data);
         }
     }
     records
@@ -47,9 +45,9 @@ impl<'n> Payloads<'n> {
         }
     }
 
-    /// Points the board's embedded models at their payloads in `records`.
-    fn apply(&mut self, records: &HashMap<&str, &'n Node<'n>>, board: &mut Board) {
-        for model in board.components.iter_mut().flat_map(|c| &mut c.models) {
+    /// Resolve each model in the scope of the footprint that requested it.
+    fn apply(&mut self, component: &mut Component, find: impl Fn(&str) -> Option<&'n Node<'n>>) {
+        for model in &mut component.models {
             let ModelSource::Path { path } = &model.source else {
                 continue;
             };
@@ -59,7 +57,7 @@ impl<'n> Payloads<'n> {
             if model.format == ModelFormat::Unknown || !model.visible {
                 continue;
             }
-            let Some(&record) = records.get(name) else {
+            let Some(record) = find(name) else {
                 continue;
             };
             let budget = &mut self.budget;
@@ -83,10 +81,39 @@ impl<'n> Payloads<'n> {
 }
 
 pub(crate) fn resolve(root: &Node, board: &mut Board) {
-    // Footprints can have a metadata-only record while the board contains the payload.
-    let records = records(std::iter::once(root).chain(root.children("footprint")));
-    if !records.is_empty() {
-        Payloads::new().apply(&records, board);
+    let header = records(root);
+    // Components follow file order. The board store wins; two footprints may have
+    // distinct local payloads with the same name. Share another footprint's payload
+    // only when the name is unambiguous.
+    let mut local = HashMap::new();
+    let mut shared = HashMap::new();
+    for (i, fp) in root
+        .lists()
+        .filter(|n| n.is("footprint") || n.is("module"))
+        .enumerate()
+    {
+        for (name, data) in records(fp) {
+            if !header.contains_key(name) {
+                let candidate = shared.entry(name).or_insert(Some(data));
+                if candidate.is_some_and(|first| first != data) {
+                    *candidate = None;
+                }
+                local.insert((i, name), candidate.unwrap_or(data));
+            }
+        }
+    }
+    if header.is_empty() && local.is_empty() {
+        return;
+    }
+    let mut payloads = Payloads::new();
+    for (i, component) in board.components.iter_mut().enumerate() {
+        payloads.apply(component, |name| {
+            header
+                .get(name)
+                .or_else(|| local.get(&(i, name)))
+                .copied()
+                .or_else(|| shared.get(name).copied().flatten())
+        });
     }
 }
 
@@ -98,10 +125,18 @@ pub(crate) fn resolve_footprints<'n>(
     boards: &mut [Board],
 ) {
     let mut payloads = Payloads::new();
+    // Index the library header once, independent of how many definitions use it.
+    let header = records(root);
     for (footprint, board) in footprints.iter().zip(boards) {
-        let records = records([*footprint, root].into_iter());
-        if !records.is_empty() {
-            payloads.apply(&records, board);
+        let local = if std::ptr::eq(*footprint, root) {
+            HashMap::new()
+        } else {
+            records(footprint)
+        };
+        for component in &mut board.components {
+            payloads.apply(component, |name| {
+                local.get(name).or_else(|| header.get(name)).copied()
+            });
         }
     }
 }

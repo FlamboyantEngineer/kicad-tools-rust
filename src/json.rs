@@ -18,7 +18,7 @@ impl Json {
     /// Parses a whole document. `None` when the text is not valid JSON.
     pub(crate) fn parse(text: &str) -> Option<Json> {
         let mut p = Parser {
-            bytes: text.as_bytes(),
+            bytes: text.strip_prefix('\u{feff}').unwrap_or(text).as_bytes(),
             pos: 0,
         };
         let value = p.value(0)?;
@@ -75,11 +75,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn ws(&mut self) {
-        while self
-            .bytes
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
@@ -148,22 +144,43 @@ impl Parser<'_> {
             b't' => self.literal(b"true", Json::Bool(true)),
             b'f' => self.literal(b"false", Json::Bool(false)),
             b'n' => self.literal(b"null", Json::Null),
-            _ => {
-                let start = self.pos;
-                while self
-                    .bytes
-                    .get(self.pos)
-                    .is_some_and(|c| c.is_ascii_digit() || b"+-.eE".contains(c))
-                {
-                    self.pos += 1;
-                }
-                let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-                text.parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .map(Json::Number)
-            }
+            _ => self.number().map(Json::Number),
         }
+    }
+
+    /// JSON requires a whole part, no leading plus or redundant zero, and at
+    /// least one digit after either a decimal point or an exponent marker.
+    fn number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        if self.bytes.get(self.pos) == Some(&b'0') {
+            self.pos += 1;
+        } else {
+            self.digits()?;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            self.digits()?;
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'-' | b'+')) {
+                self.pos += 1;
+            }
+            self.digits()?;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        text.parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+
+    fn digits(&mut self) -> Option<()> {
+        let start = self.pos;
+        while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(())
     }
 
     fn string(&mut self) -> Option<String> {
@@ -204,11 +221,13 @@ impl Parser<'_> {
                             }
                             char::from_u32(code).unwrap_or('\u{fffd}')
                         }
-                        other => char::from(other),
+                        b'"' | b'\\' | b'/' => char::from(e),
+                        _ => return None,
                     };
                     let mut buf = [0; 4];
                     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
+                0..=0x1f => return None,
                 _ => out.push(c),
             }
         }
@@ -216,6 +235,9 @@ impl Parser<'_> {
 
     fn hex4(&mut self) -> Option<u32> {
         let digits = self.bytes.get(self.pos..self.pos + 4)?;
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
         self.pos += 4;
         u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
     }
@@ -233,6 +255,26 @@ mod tests {
         assert_eq!(j.get("a").and_then(Json::as_str), Some("\u{fffd}A"));
         assert_eq!(j.get("b").and_then(Json::as_str), Some("\u{fffd}\u{ffff}"));
         assert_eq!(j.get("c").and_then(Json::as_str), Some("\u{fffd}x"));
+    }
+
+    #[test]
+    fn project_json_rejects_non_json_tokens_and_unescaped_controls() {
+        for text in [
+            "+1",
+            "01",
+            "-01",
+            ".5",
+            "1.",
+            "1.e1",
+            "1e+",
+            r#""\q""#,
+            r#""\u+123""#,
+            "\"raw\nline\"",
+            "[0,\u{000c}1]",
+        ] {
+            assert!(Json::parse(text).is_none(), "{text:?}");
+        }
+        assert!(Json::parse("\u{feff}[-0, 0.1e-2, -2E+3, \"a\\/b\"]").is_some());
     }
 
     #[test]

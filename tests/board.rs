@@ -411,6 +411,36 @@ fn trapezoid_pads_keep_kicads_long_side() {
 }
 
 #[test]
+fn later_padstack_entries_replace_only_copper_within_the_span() {
+    use ecad_model::board::PadShape;
+    use ecad_model::layer::Layer;
+    let pcb = r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+        (setup (tenting front) (pcbplotparams (viasonmask true)))
+        (footprint "P"
+          (pad "1" thru_hole circle (size 2 2) (drill 0.8) (layers "*.Cu")
+            (padstack (layer "Inner" (shape oval) (size 1.2 1.2))
+                      (layer "In2.Cu" (shape rect) (size 1.6 1.6))
+                      (layer "F.Mask" (shape oval) (size 4 4)))))
+        (via (at 5 5) (size 2) (drill 0.8) (layers "F.Cu" "In1.Cu")
+             (padstack (layer "Inner" (size 1.2)) (layer "In1.Cu" (size 1.6)))))"#;
+    let board = read_board("stack.kicad_pcb", pcb).unwrap().board.unwrap();
+    let pad = &board.pads[0];
+    assert_eq!(pad.layer_overrides.len(), 2);
+    assert_eq!(
+        pad.copper_on(Layer::Copper(1)).unwrap().shape,
+        PadShape::Oval
+    );
+    assert_eq!(
+        pad.copper_on(Layer::Copper(2)).unwrap().shape,
+        PadShape::Rect
+    );
+    let via = &board.vias[0];
+    assert_eq!(via.layer_diameters, [(Layer::Copper(1), mm(1.6))]);
+    assert_eq!(tented_sides(via), [true, true]);
+}
+
+#[test]
 fn inner_padstack_entry_applies_to_every_inner_layer() {
     use ecad_model::board::PadShape;
     use ecad_model::layer::Layer;

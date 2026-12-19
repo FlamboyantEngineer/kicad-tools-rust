@@ -47,8 +47,7 @@ impl std::error::Error for ParseError {}
 /// Returns an error for unbalanced parentheses, an unterminated string or an empty input.
 pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
     let bytes = input.as_bytes();
-    let mut pos = 0;
-    skip_ws(bytes, &mut pos);
+    let mut pos = first_token(input);
     if pos >= bytes.len() {
         return Err(ParseError {
             offset: pos,
@@ -56,6 +55,40 @@ pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
         });
     }
     parse_node(input, bytes, &mut pos)
+}
+
+/// Keep byte offsets relative to the original file, including an optional UTF-8 BOM.
+fn first_token(input: &str) -> usize {
+    let mut pos = if input.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    skip_ws(input.as_bytes(), &mut pos);
+    pos
+}
+
+/// Look ahead for the root keyword using the same lexer as the selected reader.
+pub(crate) fn root_keyword(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    let mut pos = first_token(input);
+    if bytes.get(pos) != Some(&b'(') {
+        return "";
+    }
+    pos += 1;
+    skip_ws(bytes, &mut pos);
+    atom(input, &mut pos)
+}
+
+fn atom<'a>(input: &'a str, pos: &mut usize) -> &'a str {
+    let start = *pos;
+    while let Some(&c) = input.as_bytes().get(*pos) {
+        if c.is_ascii_whitespace() || matches!(c, b'(' | b')' | b'"') {
+            break;
+        }
+        *pos += 1;
+    }
+    &input[start..*pos]
 }
 
 /// Skips whitespace and `#` comment lines (a `#` that is the first non-blank character of a
@@ -66,7 +99,7 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
             *pos += 1;
         }
         if *pos < bytes.len() && bytes[*pos] == b'#' && starts_line(bytes, *pos) {
-            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+            while *pos < bytes.len() && !matches!(bytes[*pos], b'\r' | b'\n') {
                 *pos += 1;
             }
         } else {
@@ -77,7 +110,10 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
 
 /// Whether only blanks precede `pos` on its line.
 fn starts_line(bytes: &[u8], pos: usize) -> bool {
-    bytes[..pos]
+    let prefix = &bytes[..pos];
+    prefix
+        .strip_prefix("\u{feff}".as_bytes())
+        .unwrap_or(prefix)
         .iter()
         .rev()
         .find(|&&b| b != b' ' && b != b'\t')
@@ -122,17 +158,7 @@ fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<
                 Node::List(items)
             }
             b'"' => Node::Str(parse_string(input, bytes, pos)?),
-            _ => {
-                let start = *pos;
-                while *pos < bytes.len() {
-                    let c = bytes[*pos];
-                    if c.is_ascii_whitespace() || c == b'(' || c == b')' || c == b'"' {
-                        break;
-                    }
-                    *pos += 1;
-                }
-                Node::Atom(&input[start..*pos])
-            }
+            _ => Node::Atom(atom(input, pos)),
         };
         match stack.last_mut() {
             Some(parent) => parent.push(node),
@@ -234,7 +260,7 @@ impl<'a> Node<'a> {
 
     /// The `i`-th item after the head.
     pub fn arg(&self, i: usize) -> Option<&Node<'a>> {
-        self.items().get(i + 1)
+        self.items().get(i.checked_add(1)?)
     }
 
     /// The `i`-th item after the head as text.

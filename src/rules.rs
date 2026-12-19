@@ -127,10 +127,12 @@ fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Vec<LengthRule> 
     let Ok(root) = sexpr::parse(&wrapped) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<LengthRule> = Vec::new();
     for rule in root.children("rule") {
-        let name = rule.arg_str(0).unwrap_or("").to_owned();
-        let condition = rule.value("condition").unwrap_or("").to_owned();
+        let name = rule.arg_str(0).unwrap_or("");
+        let condition = rule.value("condition").unwrap_or("");
+        // All constraints of this rule have the same net selection.
+        let first = out.len();
         for c in rule.children("constraint") {
             let Some(kind) = c.arg_str(0) else { continue };
             if kind != "length" && kind != "skew" {
@@ -150,9 +152,11 @@ fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Vec<LengthRule> 
                 _ => None,
             };
             let mut r = LengthRule {
-                name: name.clone(),
-                scope: condition.clone(),
-                nets: resolve(&condition, board, extra),
+                name: name.to_owned(),
+                scope: condition.to_owned(),
+                nets: out
+                    .get(first)
+                    .map_or_else(|| resolve(condition, board, extra), |r| r.nets.clone()),
                 enabled: rule.value("severity") != Some("ignore"),
                 ..LengthRule::default()
             };
@@ -202,7 +206,7 @@ fn value(n: &sexpr::Node) -> Option<Value> {
         "in" | "\"" => nm(25_400_000.0),
         "ps" => Some(Value::Time(v)),
         "fs" => Some(Value::Time(v / 1e3)),
-        "ns" => Some(Value::Time(v * 1e3)),
+        "ns" if (v * 1e3).is_finite() => Some(Value::Time(v * 1e3)),
         _ => None,
     }
 }
@@ -211,35 +215,47 @@ fn value(n: &sexpr::Node) -> Option<Value> {
 /// `A.NetName == 'X'` (wildcards allowed) or `A.inDiffPair('X')`. Anything more complex
 /// (`&&`, `||`, other properties) resolves to nothing; the expression stays in `scope`.
 fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
-    let c = condition.trim();
-    if c.contains("&&") || c.contains("||") || c.contains('!') {
-        return Vec::new();
-    }
-    let quoted = |s: &str| -> Option<String> {
-        let start = s.find(['\'', '"'])?;
-        let q = s[start..].chars().next()?;
-        let rest = &s[start + 1..];
-        Some(rest[..rest.find(q)?].to_owned())
-    };
-    let compact: String = c.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let Some(arg) = quoted(c) else {
+    // Require exactly one complete comparison or call. Operators in a quoted net
+    // name are ordinary characters, while trailing expressions must remain unresolved.
+    let Some(c) = condition
+        .trim()
+        .strip_prefix('A')
+        .and_then(|s| s.trim_start().strip_prefix('.'))
+        .map(str::trim_start)
+    else {
         return Vec::new();
     };
+    let Some(start) = c.find(['\'', '"']) else {
+        return Vec::new();
+    };
+    let quote = char::from(c.as_bytes()[start]);
+    let Some((arg, rest)) = c[start + 1..].split_once(quote) else {
+        return Vec::new();
+    };
+    let prefix = c[..start].trim_end();
+    let property = prefix
+        .strip_suffix("==")
+        .filter(|_| rest.is_empty())
+        .map(str::trim_end);
+    let call = prefix
+        .strip_suffix('(')
+        .filter(|_| rest.trim_start() == ")")
+        .map(str::trim_end);
     let nets = board.nets.iter().enumerate();
-    if compact.starts_with("A.NetClass==") || compact.starts_with("A.hasNetclass(") {
+    if property == Some("NetClass") || call == Some("hasNetclass") {
         nets.filter(|(id, n)| {
-            wildcard(&arg, n.class.as_deref().unwrap_or("Default"))
+            wildcard(arg, n.class.as_deref().unwrap_or("Default"))
                 || extra
                     .get(id)
-                    .is_some_and(|classes| classes.iter().any(|k| wildcard(&arg, k)))
+                    .is_some_and(|classes| classes.iter().any(|k| wildcard(arg, k)))
         })
         .map(|(i, _)| i)
         .collect()
-    } else if compact.starts_with("A.NetName==") {
-        nets.filter(|(_, n)| wildcard(&arg, &n.name))
+    } else if property == Some("NetName") {
+        nets.filter(|(_, n)| wildcard(arg, &n.name))
             .map(|(i, _)| i)
             .collect()
-    } else if compact.starts_with("A.inDiffPair(") {
+    } else if call == Some("inDiffPair") {
         let mut out: Vec<NetId> = board
             .diff_pairs
             .iter()
@@ -247,9 +263,9 @@ fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
                 [p.positive, p.negative].iter().any(|&n| {
                     let name = &board.nets[n].name;
                     let stem = name.strip_suffix(['+', '-', 'P', 'N']).unwrap_or(name);
-                    wildcard(&arg, stem)
-                        || wildcard(&arg, stem.trim_end_matches(['_', '-', '.']))
-                        || wildcard(&arg, &p.name)
+                    wildcard(arg, stem)
+                        || wildcard(arg, stem.trim_end_matches(['_', '-', '.']))
+                        || wildcard(arg, &p.name)
                 })
             })
             .flat_map(|p| [p.positive, p.negative])
@@ -325,6 +341,33 @@ mod tests {
         assert_eq!(rules[1].tolerance, Some(100_000));
         assert_eq!(rules[2].kind, LengthRuleKind::Delay);
         assert_eq!(rules[2].max_delay_ps, Some(29.85));
+    }
+
+    #[test]
+    fn dru_conditions_match_complete_predicates_and_allow_punctuation_in_net_names() {
+        let mut board = Board::default();
+        board.nets.push(Net {
+            name: "/BUS!A".into(),
+            class: Some("High speed".into()),
+        });
+        let rules = read_dru(
+            r#"
+            (rule literal (condition " A.NetName == '/BUS!A' ")
+                (constraint length (max 1mm)) (constraint skew (max 1ns)))
+            (rule spaced (condition "A.hasNetclass ( 'High speed' )") (constraint length (min 1mm)))
+            (rule extra (condition "A.NetName == '*' + 'other'") (constraint length (max 2mm)))
+            (rule compound (condition "A.hasNetclass('High speed') && A.NetName == '*'") (constraint length (min 1mm)))
+            (rule invalid (condition "A.hasNetclass('High speed'") (constraint length (max 1mm)))"#,
+            &board,
+            &HashMap::new(),
+        );
+        assert_eq!(rules.len(), 6);
+        assert!(rules[..3].iter().all(|r| r.nets == [0]));
+        assert!(
+            rules[3..]
+                .iter()
+                .all(|r| r.nets.is_empty() && !r.scope.is_empty())
+        );
     }
 
     #[test]
