@@ -19,6 +19,9 @@ use crate::common::{self, LayerMap, Placement};
 use crate::sch::ProjectText;
 use crate::sexpr::{self, Node};
 
+mod dimension;
+mod hatch;
+
 /// Reads a `.kicad_pcb` file.
 ///
 /// # Errors
@@ -228,6 +231,9 @@ const UNKNOWN_LAYER: &str = "kicad.pcb.unknown-layer";
 const UNKNOWN_PAD_SHAPE: &str = "kicad.pcb.unknown-pad-shape";
 /// Diagnostic code for details of read items that the model cannot carry.
 const UNSUPPORTED: &str = "kicad.pcb.unsupported";
+
+/// The first file version that writes overbars as `~{text}` instead of `~text~`.
+const FIRST_NEW_OVERBARS: u64 = 20_210_606;
 
 /// The first file version that stores footprint zones in the footprint's own frame.
 const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
@@ -494,8 +500,13 @@ impl<'d> BoardReader<'d> {
                     self.read_graphic(n, None, Placement::default());
                 }
                 "gr_text" => self.read_text(n, None, Placement::default(), TextRole::Plain, None),
-                "gr_text_box" => self.read_text_box(n, None, Placement::default()),
-                "dimension" | "table" | "image" | "target" | "point" | "barcode" => {
+                "gr_text_box" => {
+                    self.read_text_box(n, None, Placement::default(), None);
+                }
+                "dimension" => self.read_dimension(n, None),
+                "table" => self.read_table(n, None, Placement::default()),
+                "target" => self.read_target(n),
+                "image" | "point" | "barcode" => {
                     self.note(SKIPPED, n.head().unwrap_or(""));
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
@@ -540,11 +551,24 @@ impl<'d> BoardReader<'d> {
         if let Some(&id) = self.raw_nets.get(raw) {
             return id;
         }
-        let id = self
-            .nets
-            .intern(&mut self.board, &common::unescape_text(raw));
+        let name = if self.version < FIRST_NEW_OVERBARS {
+            common::unescape_text(&common::convert_overbars(raw))
+        } else {
+            common::unescape_text(raw)
+        };
+        let id = self.nets.intern(&mut self.board, &name);
         self.raw_nets.insert(raw.to_owned(), id);
         id
+    }
+
+    /// A text as KiCad reads it: files before [`FIRST_NEW_OVERBARS`] write overbars as
+    /// `~text~`, converted to today's `~{text}`.
+    fn overbars<'a>(&self, raw: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.version < FIRST_NEW_OVERBARS {
+            std::borrow::Cow::Owned(common::convert_overbars(raw))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        }
     }
 
     /// The item's layer: `(layer …)`, or for KiCad 9+ copper items with solder mask
@@ -724,8 +748,9 @@ impl<'d> BoardReader<'d> {
         self.board.vias.push(via);
     }
 
-    /// Reads a zone. `place` moves footprint zones of files that store them in the footprint's
-    /// own frame (version 20260616 and later); older files store them in board coordinates.
+    /// Reads a zone. `place` moves the outline of footprint zones of files that store it in
+    /// the footprint's own frame (version 20260616 and later); older files store it in board
+    /// coordinates. Fills are in board coordinates in every version.
     fn read_zone(&mut self, n: &Node, component: Option<ComponentId>, place: Option<Placement>) {
         let place = place
             .filter(|_| self.version >= FIRST_FP_AFFINE_TRANSFORM)
@@ -788,7 +813,8 @@ impl<'d> BoardReader<'d> {
             } else {
                 layers[0]
             };
-            let pts = placed(common::pts(f));
+            // Fills are always in board coordinates: KiCad fills from the placed outline.
+            let pts = common::pts(f);
             if pts.len() >= 3 {
                 let fill = fills.entry(layer).or_default();
                 if half_stroke > 0 {
@@ -812,11 +838,7 @@ impl<'d> BoardReader<'d> {
                 .filter_map(|p| {
                     let a = p.lists().next().map(|xy| common::xy_at(xy, 0))?;
                     let b = p.lists().nth(1).map(|xy| common::xy_at(xy, 0))?;
-                    Some(Polygon::simple(stadium(
-                        place.apply(a),
-                        place.apply(b),
-                        half,
-                    )))
+                    Some(Polygon::simple(stadium(a, b, half)))
                 })
                 .collect();
             if half > 0 && !strokes.is_empty() {
@@ -872,6 +894,20 @@ impl<'d> BoardReader<'d> {
         };
         let shape = place.shape(&local);
         let mut stroke = common::stroke(n);
+        if common::is_open(&shape) {
+            common::line_endings(n, &mut stroke, false);
+            if place.is_scaled() {
+                for e in [&mut stroke.start_ending, &mut stroke.end_ending]
+                    .into_iter()
+                    .flatten()
+                {
+                    let k = place.linear();
+                    e.length = common::scale_length(e.length, k);
+                    e.width = common::scale_length(e.width, k);
+                    e.stroke_width = common::scale_length(e.stroke_width, k);
+                }
+            }
+        }
         if place.is_scaled() && stroke.width > 0 {
             stroke.width = common::scale_length(stroke.width, place.linear());
         }
@@ -885,6 +921,27 @@ impl<'d> BoardReader<'d> {
         }
         let net = self.net(n);
         let mask = self.item_mask(n, layer, stroke.width);
+        // Hatched fills: lines as wide as the stroke inside the shape, on the same layer.
+        if let Some(slopes) = common::pcb_fill_token(n).and_then(hatch::slopes)
+            && stroke.width > 0
+        {
+            for (start, end) in hatch::lines(&shape, slopes, stroke.width) {
+                self.board.graphics.push(Graphic {
+                    layer,
+                    shape: Shape::Line { start, end },
+                    stroke: Stroke {
+                        width: stroke.width,
+                        color: stroke.color,
+                        ..Stroke::default()
+                    },
+                    filled: false,
+                    component,
+                    net,
+                    clear: false,
+                    keepout: None,
+                });
+            }
+        }
         let graphic = Graphic {
             clear: false,
             keepout: None,
@@ -928,8 +985,8 @@ impl<'d> BoardReader<'d> {
             return;
         };
         let knockout = layer_node.has_atom("knockout");
-        let raw = content.or_else(|| n.arg_str(0)).unwrap_or("");
-        let mut text = common::text(n, raw);
+        let raw = self.overbars(content.or_else(|| n.arg_str(0)).unwrap_or(""));
+        let mut text = common::text(n, &raw, self.version);
         legacy_text_size(n, &mut text);
         if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
             // KiCad 5 spellings of the text variables.
@@ -965,14 +1022,23 @@ impl<'d> BoardReader<'d> {
     }
 
     /// A text box: the text is anchored inside the box by its justification, inset by the
-    /// margins, and the border is drawn when enabled.
-    fn read_text_box(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
+    /// margins, and the border is drawn when enabled. A table cell (`cell` is the table's
+    /// layer) takes the table's layer when it names none and never draws its own border.
+    /// Returns the drawn corners of the box.
+    fn read_text_box(
+        &mut self,
+        n: &Node,
+        component: Option<ComponentId>,
+        place: Placement,
+        cell: Option<Layer>,
+    ) -> Option<Vec<Point>> {
         use ecad_model::geometry::{HAlign, VAlign};
-        let Some(layer) = self.layer_or_note(n) else {
-            return;
+        let layer = match cell {
+            Some(table) => self.layer_of(n).unwrap_or(table),
+            None => self.layer_or_note(n)?,
         };
-        let raw = n.arg_str(0).unwrap_or("");
-        let mut text = common::text(n, raw);
+        let raw = self.overbars(n.arg_str(0).unwrap_or(""));
+        let mut text = common::text(n, &raw, self.version);
         legacy_text_size(n, &mut text);
         // KiCad 10.99 scales the corners of a footprint text box, keeping the font,
         // margins and border stroke at their original dimensions.
@@ -987,10 +1053,25 @@ impl<'d> BoardReader<'d> {
         };
         text.rotation = normalize_degrees(own + parent);
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
-            (Some(a), Some(b)) => vec![a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)],
-            _ => common::pts(n),
+            // KiCad 11 keeps the rectangle unrotated (in the footprint's own axes) and turns
+            // it about its centre by the text angle (`PCB_TEXTBOX::GetCorners`); only the
+            // centre goes through the footprint placement, the half sizes are scaled.
+            (Some(a), Some(b)) if self.version >= FIRST_FP_AFFINE_TRANSFORM => {
+                let [sx, sy] = place.scale;
+                let centre = place.apply(Point::new(a.x + (b.x - a.x) / 2, a.y + (b.y - a.y) / 2));
+                let hw = ((b.x - a.x).abs() as f64 / 2.0) * sx;
+                let hh = ((b.y - a.y).abs() as f64 / 2.0) * sy;
+                [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+                    .into_iter()
+                    .map(|(x, y)| (centre + Point::from_f64(x, y)).rotated(centre, text.rotation))
+                    .collect()
+            }
+            (Some(a), Some(b)) => [a, Point::new(b.x, a.y), b, Point::new(a.x, b.y)]
+                .into_iter()
+                .map(|p| place.apply(p))
+                .collect(),
+            _ => common::pts(n).into_iter().map(|p| place.apply(p)).collect(),
         };
-        let corners: Vec<Point> = corners.into_iter().map(|p| place.apply(p)).collect();
         let stroke = common::stroke(n);
         if !corners.is_empty() {
             // Work in the text's own frame: x along the reading direction, y up.
@@ -1041,7 +1122,7 @@ impl<'d> BoardReader<'d> {
             } else {
                 n.flag("border")
             };
-            if border && stroke.width > 0 {
+            if border && stroke.width > 0 && cell.is_none() {
                 self.board.graphics.push(Graphic {
                     layer,
                     shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
@@ -1063,6 +1144,7 @@ impl<'d> BoardReader<'d> {
             knockout: n.flag("knockout"),
             frame: None,
         });
+        Some(corners)
     }
 
     fn read_footprint(&mut self, n: &Node) {
@@ -1156,10 +1238,16 @@ impl<'d> BoardReader<'d> {
                 _ => {}
             }
         }
+        // KiCad 11 `(height h)`: the component's height, ahead of an extruded body's.
+        if let Some(h) = common::length(n, "height").filter(|&h| h > 0) {
+            component.height = Some(h);
+        }
         component.exclude_from_bom |= n.flag("exclude_from_bom");
         component.do_not_populate |= n.flag("dnp");
         self.board.components.push(component);
         let id = self.board.components.len() - 1;
+        // A footprint with its own `(stackup …)` keeps its pads' layers as listed.
+        let custom_stackup = n.child("stackup").is_some();
 
         for c in n.lists() {
             match c.head().unwrap_or("") {
@@ -1181,14 +1269,24 @@ impl<'d> BoardReader<'d> {
                     };
                     self.read_text(c, Some(id), place, role, c.arg_str(1));
                 }
-                "fp_text_box" => self.read_text_box(c, Some(id), place),
+                "fp_text_box" => {
+                    self.read_text_box(c, Some(id), place, None);
+                }
                 "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly" | "fp_curve"
                 | "fp_ellipse" | "fp_ellipse_arc" => {
                     self.read_graphic(c, Some(id), place);
                 }
-                "pad" => self.read_pad(c, id, place, margins.overridden(c, self.version)),
+                "pad" => self.read_pad(
+                    c,
+                    id,
+                    place,
+                    margins.overridden(c, self.version),
+                    custom_stackup,
+                ),
                 "zone" => self.read_zone(c, Some(id), Some(place)),
-                "dimension" | "table" | "barcode" | "image" | "point" => {
+                "dimension" => self.read_dimension(c, Some(id)),
+                "table" => self.read_table(c, Some(id), place),
+                "barcode" | "image" | "point" => {
                     self.note(SKIPPED, c.head().unwrap_or(""));
                 }
                 _ => {}
@@ -1202,6 +1300,7 @@ impl<'d> BoardReader<'d> {
         component: ComponentId,
         place: Placement,
         margins: PadMargins,
+        custom_stackup: bool,
     ) {
         let number = n.arg_str(0).unwrap_or("").to_owned();
         let kind = match n.arg_str(1) {
@@ -1256,6 +1355,16 @@ impl<'d> BoardReader<'d> {
                         Layer::SolderPaste(s) => paste[s as usize] = true,
                         _ => {}
                     }
+                }
+            }
+        }
+        // Since KiCad 9, a plated through-hole pad placed on a board has a land on every
+        // copper layer, whatever it lists (`FOOTPRINT::FixUpPadsForBoard`), unless its
+        // footprint has a custom stack-up. Footprint libraries keep the listed layers.
+        if kind == PadKind::ThroughHole && self.vars.is_some() && !custom_stackup {
+            for l in self.board.copper_layers() {
+                if !copper_layers.contains(&l) {
+                    copper_layers.push(l);
                 }
             }
         }
@@ -1423,20 +1532,18 @@ impl<'d> BoardReader<'d> {
         match name {
             "circle" => PadShape::Circle,
             "rect" => {
-                if n.number("chamfer_ratio").is_some_and(|r| r > 0.0) {
-                    chamfered(n, size)
+                if is_chamfered(n) {
+                    chamfered(n, size, rratio(n, 0.0))
                 } else {
                     PadShape::Rect
                 }
             }
             "oval" => PadShape::Oval,
             "roundrect" => {
-                if n.number("chamfer_ratio").is_some_and(|r| r > 0.0)
-                    && n.child("chamfer").is_some()
-                {
-                    return chamfered(n, size);
+                let ratio = rratio(n, 0.25);
+                if is_chamfered(n) {
+                    return chamfered(n, size, ratio);
                 }
-                let ratio = n.number("roundrect_rratio").unwrap_or(0.25);
                 PadShape::RoundRect {
                     corner_radius: (ratio * size.width.min(size.height) as f64).round() as Coord,
                 }
@@ -1728,9 +1835,14 @@ fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (P
         PadShape::RoundRect { corner_radius } => PadShape::RoundRect {
             corner_radius: min_factor(corner_radius),
         },
-        PadShape::Chamfered { chamfer, corners } => PadShape::Chamfered {
+        PadShape::Chamfered {
+            chamfer,
+            corners,
+            corner_radius,
+        } => PadShape::Chamfered {
             chamfer: min_factor(chamfer),
             corners,
+            corner_radius: min_factor(corner_radius),
         },
         PadShape::Trapezoid { delta } => PadShape::Trapezoid {
             delta: Size::new(
@@ -2163,8 +2275,36 @@ fn tenting(node: &Node) -> [Option<bool>; 2] {
     [side("front"), side("back")]
 }
 
-fn chamfered(n: &Node, size: Size) -> PadShape {
-    let ratio = n.number("chamfer_ratio").unwrap_or(0.0);
+/// Whether a rectangular pad is chamfered: a positive `chamfer_ratio`, or `(chamfer …)` naming
+/// a corner (KiCad's parser makes either a `CHAMFERED_RECT`).
+fn is_chamfered(n: &Node) -> bool {
+    n.number("chamfer_ratio").is_some_and(|r| r > 0.0)
+        || n.child("chamfer").is_some_and(|c| {
+            ["top_left", "top_right", "bottom_left", "bottom_right"]
+                .iter()
+                .any(|k| c.has_atom(k))
+        })
+}
+
+/// A pad's `roundrect_rratio`, `default` when absent, clamped to [0, 0.5] as
+/// `PAD::SetRoundRectRadiusRatio` does.
+fn rratio(n: &Node, default: f64) -> f64 {
+    n.number("roundrect_rratio")
+        .filter(|r| r.is_finite())
+        .unwrap_or(default)
+        .clamp(0.0, 0.5)
+}
+
+/// A chamfered pad: the corners named by `(chamfer …)` are cut by `chamfer_ratio` (KiCad's
+/// default 0.2 when only the corners are given, clamped to [0, 0.5]) of the smaller side; the
+/// others are rounded by `radius_ratio` of it (`TransformRoundChamferedRectToPolygon`).
+fn chamfered(n: &Node, size: Size, radius_ratio: f64) -> PadShape {
+    let ratio = n
+        .number("chamfer_ratio")
+        .filter(|r| r.is_finite())
+        .unwrap_or(0.2)
+        .clamp(0.0, 0.5);
+    let min_side = size.width.min(size.height) as f64;
     let corners = n.child("chamfer").map_or([false; 4], |c| {
         [
             c.has_atom("top_left"),
@@ -2174,8 +2314,9 @@ fn chamfered(n: &Node, size: Size) -> PadShape {
         ]
     });
     PadShape::Chamfered {
-        chamfer: (ratio * size.width.min(size.height) as f64).round() as Coord,
+        chamfer: (ratio * min_side).round() as Coord,
         corners,
+        corner_radius: (radius_ratio * min_side).round() as Coord,
     }
 }
 
@@ -2323,31 +2464,16 @@ fn ellipse(n: &Node) -> Option<Shape> {
             rotation: normalize_degrees(-rotation),
         });
     }
-    let start = finite("start_angle").unwrap_or(0.0);
-    let mut end = finite("end_angle").unwrap_or(360.0);
-    while end <= start {
-        end += 360.0;
-    }
-    let sweep = (end - start).min(360.0);
-    let (sin_r, cos_r) = rotation.to_radians().sin_cos();
-    let (a, b) = (major as f64, minor as f64);
-    // Chords within the outline tolerance of the larger radius (error ≈ r·dθ²/8), at least
-    // one point per 5° and at most one per 0.1°.
-    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
-    let step = (8.0 * tolerance / a.max(b).max(1.0))
-        .sqrt()
-        .to_degrees()
-        .clamp(0.1, 5.0);
-    let steps = ((sweep / step).ceil() as usize).max(2);
-    let points = (0..=steps)
-        .map(|i| {
-            let t = (start + sweep * i as f64 / steps as f64).to_radians();
-            let (st, ct) = t.sin_cos();
-            let (x, y) = (a * ct, b * st);
-            let (dx, dy) = (x * cos_r - y * sin_r, x * sin_r + y * cos_r);
-            center + Point::from_f64(dx, -dy)
-        })
-        .collect();
+    let points = common::ellipse_arc_points(
+        center,
+        (major, minor),
+        rotation,
+        (
+            finite("start_angle").unwrap_or(0.0),
+            finite("end_angle").unwrap_or(360.0),
+        ),
+        -1.0,
+    );
     Some(Shape::Polyline { points })
 }
 

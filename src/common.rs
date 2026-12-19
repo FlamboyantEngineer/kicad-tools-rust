@@ -1,7 +1,8 @@
 //! Pieces shared by the board and schematic readers: units, layers, strokes, fills and text.
 
 use ecad_model::geometry::{
-    Color, Coord, Dash, Fill, HAlign, Point, Shape, Stroke, Text, TextStyle, VAlign, mm,
+    Color, Coord, Dash, Fill, HAlign, LineEnding, LineEndingStyle, Point, Shape, Stroke, Text,
+    TextStyle, VAlign, mm,
 };
 use ecad_model::layer::{Layer, Side};
 
@@ -128,7 +129,147 @@ pub fn stroke(node: &Node) -> Stroke {
         width: length(s, "width").unwrap_or(0),
         color: color(s),
         dash,
+        ..Stroke::default()
     }
+}
+
+/// Reads one KiCad 11 line ending, `(start_shape arrow (length l) (width w) (stroke (width s)
+/// …))` (also accepting `(type arrow)` for the style). `None` for `none`, an unknown style, or
+/// no such child.
+pub fn line_ending(node: &Node, name: &str) -> Option<LineEnding> {
+    let e = node.child(name)?;
+    let style = match e.arg_str(0).or_else(|| e.value("type"))? {
+        "arrow" => LineEndingStyle::Arrow,
+        "arrow_open" | "open_arrow" => LineEndingStyle::OpenArrow,
+        "circle" => LineEndingStyle::Circle,
+        "square" => LineEndingStyle::Square,
+        _ => return None,
+    };
+    Some(LineEnding {
+        style,
+        length: length(e, "length").unwrap_or(0).max(0),
+        width: length(e, "width").unwrap_or(0).max(0),
+        stroke_width: e
+            .child("stroke")
+            .and_then(|s| length(s, "width"))
+            .unwrap_or(0)
+            .max(0),
+    })
+}
+
+/// Sets the line endings (`start_shape`, `end_shape`) of an open shape on its stroke. With
+/// `reversed`, the shape runs the other way in the model than in the file, so the endings
+/// swap ends.
+pub fn line_endings(node: &Node, stroke: &mut Stroke, reversed: bool) {
+    let (mut start, mut end) = (
+        line_ending(node, "start_shape"),
+        line_ending(node, "end_shape"),
+    );
+    if reversed {
+        std::mem::swap(&mut start, &mut end);
+    }
+    stroke.start_ending = start;
+    stroke.end_ending = end;
+}
+
+/// Whether a shape is open, so that line endings apply to it.
+pub fn is_open(shape: &Shape) -> bool {
+    matches!(
+        shape,
+        Shape::Line { .. } | Shape::Arc { .. } | Shape::Polyline { .. } | Shape::Bezier { .. }
+    )
+}
+
+/// Points along KiCad's `SHAPE_ELLIPSE` arc: the point at parameter `t` is
+/// `centre + R(rotation)·(major·cos t, minor·sin t)` in the file's Y-down frame, from
+/// `start` to `end` degrees (an end before the start wraps once; a difference of a whole turn or
+/// more is one whole turn). `centre` is the model point of the centre and `y_sign` maps a file-frame offset onto
+/// it: `-1.0` where the model frame is the file's flipped (boards, sheets), `1.0` in a parsed
+/// library-symbol frame (which [`xy_at`] already flipped, and the symbol transform flips back).
+pub fn ellipse_arc_points(
+    centre: Point,
+    (major, minor): (Coord, Coord),
+    rotation: f64,
+    (start, end): (f64, f64),
+    y_sign: f64,
+) -> Vec<Point> {
+    // As `SHAPE_ELLIPSE::sweepRange`: a whole turn or more is a whole turn, an end before the
+    // start wraps once. No loop: a hostile angle such as 1e20 must not hang the reader.
+    let d = end - start;
+    let sweep = if !d.is_finite() || d.abs() >= 360.0 {
+        360.0
+    } else if d < 0.0 {
+        d + 360.0
+    } else {
+        d
+    };
+    let start = start.rem_euclid(360.0);
+    let (sin_r, cos_r) = rotation.to_radians().sin_cos();
+    let (a, b) = (major as f64, minor as f64);
+    // Chords within the outline tolerance of the larger radius (error ≈ r·dθ²/8), at least
+    // one point per 5° and at most one per 0.1°.
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE as f64;
+    let step = (8.0 * tolerance / a.max(b).max(1.0))
+        .sqrt()
+        .to_degrees()
+        .clamp(0.1, 5.0);
+    let steps = ((sweep / step).ceil() as usize).max(2);
+    (0..=steps)
+        .map(|i| {
+            let t = (start + sweep * i as f64 / steps as f64).to_radians();
+            let (st, ct) = t.sin_cos();
+            let (x, y) = (a * ct, b * st);
+            let (dx, dy) = (x * cos_r - y * sin_r, x * sin_r + y * cos_r);
+            centre + Point::from_f64(dx, y_sign * dy)
+        })
+        .collect()
+}
+
+/// KiCad's `ConvertToNewOverbarNotation`, for files before format 20210606: a `~` toggles an
+/// overbar (`~{…}`), which a space, `}` or `)` also closes; `~~` is a literal tilde; a `~{`
+/// means the text is already converted and stays as written, as does the lone `"~"`.
+pub fn convert_overbars(old: &str) -> String {
+    if old == "~" || !old.contains('~') {
+        return old.to_owned();
+    }
+    let mut out = String::with_capacity(old.len() + 4);
+    let mut in_bar = false;
+    let chars: Vec<char> = old.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '~' {
+            match chars.get(i + 1) {
+                Some('~') => {
+                    if chars.get(i + 2) == Some(&'{') {
+                        // The following brace must not start an overbar.
+                        out.push_str("~~{}");
+                        i += 1;
+                        continue;
+                    }
+                    out.push('~');
+                    i += 2;
+                    continue;
+                }
+                Some('{') => return old.to_owned(),
+                _ => {
+                    out.push_str(if in_bar { "}" } else { "~{" });
+                    in_bar = !in_bar;
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if matches!(c, ' ' | '}' | ')') && in_bar {
+            out.push('}');
+            in_bar = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    if in_bar {
+        out.push('}');
+    }
+    out
 }
 
 /// Reads a schematic `(fill (type …) (color …))`.
@@ -144,17 +285,38 @@ pub fn sch_fill(node: &Node) -> Fill {
     }
 }
 
-/// Reads a board `(fill …)` token: `yes`, `solid` and the hatch fills are filled, `no` and
-/// `none` are not. `None` when the node has no `fill`.
+/// Reads a board `(fill …)` token: `yes` and `solid` are filled; `no`, `none` and the hatch
+/// fills (`hatch`, `reverse_hatch`, `cross_hatch`, drawn as lines, see [`pcb_fill_token`]) are
+/// not. `None` when the node has no `fill`.
 pub fn pcb_fill(node: &Node) -> Option<bool> {
-    let f = node.child("fill")?;
-    let value = f.arg_str(0).or_else(|| f.value("type"))?;
-    Some(!matches!(value, "no" | "none"))
+    let value = pcb_fill_token(node)?;
+    Some(!matches!(
+        value,
+        "no" | "none" | "hatch" | "reverse_hatch" | "cross_hatch"
+    ))
 }
 
-/// Reads `(effects (font (face) (size h w) (thickness) (bold) (italic) (color)) (justify …)
-/// (hide))` into a text style and visibility.
-pub fn effects(node: &Node) -> (TextStyle, bool) {
+/// The board `(fill …)` token as written: `(fill yes)` or `(fill (type …))`.
+pub fn pcb_fill_token<'a>(node: &'a Node) -> Option<&'a str> {
+    let f = node.child("fill")?;
+    f.arg_str(0).or_else(|| f.value("type"))
+}
+
+/// From this file version on (boards and schematics alike), the `thickness` of bold stroke-font
+/// text is the base width, which KiCad draws [`BOLD_STROKE_MULTIPLIER`] times wider.
+pub const BOLD_BASE_WIDTH_FROM: u64 = 20_260_826;
+
+/// KiCad's pen multiplier for bold stroke-font text (`gr_text.h`).
+pub const BOLD_STROKE_MULTIPLIER: f64 = 1.6;
+
+/// Reads `(effects (font (face) (size h w) (thickness) (line_spacing) (bold) (italic) (color))
+/// (justify …) (hide))` into a text style and visibility, for a file of format `version`.
+///
+/// `thickness` becomes the pen KiCad draws (`EDA_TEXT::GetEffectiveTextPenWidth`): from
+/// [`BOLD_BASE_WIDTH_FROM`] on, a bold stroke-font text stores its base width, drawn
+/// [`BOLD_STROKE_MULTIPLIER`] times wider; older files store the drawn width. An explicit pen
+/// is then clamped to a quarter of the smaller text size.
+pub fn effects(node: &Node, version: u64) -> (TextStyle, bool) {
     let mut style = TextStyle {
         height: mm(1.27),
         width: mm(1.27),
@@ -178,6 +340,13 @@ pub fn effects(node: &Node) -> (TextStyle, bool) {
         style.italic = font.flag("italic");
         style.font = font.value("face").map(str::to_owned);
         style.color = color(font);
+        if let Some(spacing) = font
+            .number("line_spacing")
+            .filter(|s| s.is_finite() && *s > 0.0)
+        {
+            style.line_spacing = spacing;
+        }
+        text_pen(&mut style, version);
     }
     if let Some(j) = e.child("justify") {
         if j.has_atom("left") {
@@ -198,10 +367,27 @@ pub fn effects(node: &Node) -> (TextStyle, bool) {
     (style, visible)
 }
 
-/// Builds a [`Text`] from a node with `(at)` and `(effects)`.
-pub fn text(node: &Node, content: &str) -> Text {
+/// Turns a written text `thickness` into the pen KiCad draws; see [`effects`]. A thickness of
+/// 1 nm or less is "automatic" and stays as it is.
+fn text_pen(style: &mut TextStyle, version: u64) {
+    if style.thickness <= 1 {
+        return;
+    }
+    let stroke_font = style.font.as_deref().is_none_or(|f| f == "KiCad Font");
+    if version >= BOLD_BASE_WIDTH_FROM && style.bold && stroke_font {
+        style.thickness = (style.thickness as f64 * BOLD_STROKE_MULTIPLIER).round() as Coord;
+    }
+    let size = style.height.min(style.width);
+    style.thickness = style
+        .thickness
+        .min((size as f64 * 0.25).round() as Coord)
+        .max(0);
+}
+
+/// Builds a [`Text`] from a node with `(at)` and `(effects)`, for a file of format `version`.
+pub fn text(node: &Node, content: &str, version: u64) -> Text {
     let (position, rotation) = at(node);
-    let (style, visible) = effects(node);
+    let (style, visible) = effects(node, version);
     Text {
         text: unescape_text(content),
         position,
@@ -616,10 +802,75 @@ mod tests {
     #[test]
     fn font_sizes_are_clamped() {
         let n = parse("(t (effects (font (size 1e300 -2) (thickness -1))))").unwrap();
-        let (style, _) = effects(&n);
+        let (style, _) = effects(&n, u64::MAX);
         assert_eq!(style.height, BOARD_LIMIT);
         assert_eq!(style.width, mm(2.0));
         assert_eq!(style.thickness, 0);
+    }
+
+    /// K5-4 / S5-2 / D5-4: from 20260826 a bold stroke text stores its base width, drawn
+    /// 1.6 times wider; every explicit pen is clamped to a quarter of the smaller size.
+    #[test]
+    fn bold_pen_is_multiplied_from_20260826_and_clamped() {
+        let n = parse("(t (effects (font (size 2 2) (thickness 0.3) bold)))").unwrap();
+        assert_eq!(effects(&n, 20_260_825).0.thickness, mm(0.3));
+        assert_eq!(effects(&n, 20_260_826).0.thickness, mm(0.48));
+        let small = parse("(t (effects (font (size 1 1) (thickness 0.3) bold)))").unwrap();
+        assert_eq!(effects(&small, 20_261_130).0.thickness, mm(0.25));
+        let face =
+            parse("(t (effects (font (face \"Arial\") (size 2 2) (thickness 0.3) bold)))").unwrap();
+        assert_eq!(effects(&face, 20_261_130).0.thickness, mm(0.3));
+    }
+
+    /// D5-7: `(line_spacing x)` is kept.
+    #[test]
+    fn line_spacing_is_read() {
+        let n = parse("(t (effects (font (size 2 2) (line_spacing 2.5))))").unwrap();
+        assert!((effects(&n, u64::MAX).0.line_spacing - 2.5).abs() < 1e-12);
+        let n = parse("(t (effects (font (size 2 2))))").unwrap();
+        assert!((effects(&n, u64::MAX).0.line_spacing - 1.0).abs() < 1e-12);
+    }
+
+    /// K5-5: KiCad's `ConvertToNewOverbarNotation`.
+    #[test]
+    fn legacy_overbars_convert_like_kicad() {
+        assert_eq!(convert_overbars("~CS~ x"), "~{CS} x");
+        assert_eq!(convert_overbars("/~RESET~"), "/~{RESET}");
+        assert_eq!(convert_overbars("~RESET"), "~{RESET}");
+        assert_eq!(convert_overbars("~A B"), "~{A} B");
+        assert_eq!(convert_overbars("a~~b"), "a~b");
+        assert_eq!(convert_overbars("~"), "~");
+        assert_eq!(convert_overbars("~{done}"), "~{done}");
+    }
+
+    /// K5-7: a huge start angle neither hangs nor loses the arc.
+    #[test]
+    fn ellipse_arcs_with_huge_angles_finish() {
+        let pts = ellipse_arc_points(Point::ZERO, (mm(1.0), mm(1.0)), 0.0, (1e20, 0.0), -1.0);
+        assert!(pts.len() > 2 && pts.len() < 10_000, "{}", pts.len());
+        let quarter = ellipse_arc_points(Point::ZERO, (mm(2.0), mm(1.0)), 0.0, (0.0, 90.0), -1.0);
+        assert_eq!(quarter.first(), Some(&Point::from_mm(2.0, 0.0)));
+        assert_eq!(quarter.last(), Some(&Point::from_mm(0.0, -1.0)));
+    }
+
+    #[test]
+    fn line_endings_are_read() {
+        let n = parse(
+            "(gr_line (start_shape arrow (length 1) (width 0.5) (stroke (width 0.1))) \
+             (end_shape none))",
+        )
+        .unwrap();
+        let mut s = Stroke::default();
+        line_endings(&n, &mut s, false);
+        let e = s.start_ending.unwrap();
+        assert_eq!(e.style, LineEndingStyle::Arrow);
+        assert_eq!(
+            (e.length, e.width, e.stroke_width),
+            (mm(1.0), mm(0.5), mm(0.1))
+        );
+        assert_eq!(s.end_ending, None);
+        line_endings(&n, &mut s, true);
+        assert!(s.start_ending.is_none() && s.end_ending.is_some());
     }
 
     #[test]

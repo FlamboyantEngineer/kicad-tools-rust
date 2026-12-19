@@ -91,12 +91,12 @@ const GOLDEN_SCH: &str = r#"(kicad_sch (version 20231120) (generator "eeschema")
 #[test]
 fn board_model_is_unchanged() {
     let text = include_str!("samples/connector-demo.kicad_pcb");
-    assert_model("connector-demo.kicad_pcb", text, 0xe695_d7dd_8983_285b);
+    assert_model("connector-demo.kicad_pcb", text, 0x65ea_3ac9_d1f2_dda1);
 }
 
 #[test]
 fn schematic_model_is_unchanged() {
-    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x7b30_188d_04d8_50ba);
+    assert_model("golden.kicad_sch", GOLDEN_SCH, 0xfde7_87d5_88da_6ef8);
 }
 
 #[test]
@@ -109,13 +109,13 @@ fn footprint_and_symbol_library_models_are_unchanged() {
       (pad "1" smd roundrect (at -0.8 0) (size 0.8 0.95) (layers "F.Cu" "F.Paste" "F.Mask") (roundrect_rratio 0.25))
       (pad "2" thru_hole circle (at 0.8 0 45) (size 1.2 1.2) (drill 0.6) (layers "*.Cu" "*.Mask"))
       (model "${KICAD8_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603.wrl" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90))))"#;
-    assert_model("R_0603.kicad_mod", fp, 0xe933_1531_e5c0_e0c0);
+    assert_model("R_0603.kicad_mod", fp, 0xa304_24c1_5573_b4f8);
     let lib = r#"(kicad_symbol_lib (version 20231120) (generator "kicad_symbol_editor")
       (symbol "LED" (in_bom yes) (on_board yes)
         (property "Reference" "D" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
         (symbol "LED_0_1" (polyline (pts (xy -1.27 -1.27) (xy -1.27 1.27) (xy 1.27 0) (xy -1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline))))
         (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
-    assert_model("leds.kicad_sym", lib, 0x6505_1c7f_4cdd_88f7);
+    assert_model("leds.kicad_sym", lib, 0x8049_5822_4d78_4363);
 }
 
 /// KC1 (round 3): board texts expand the title block, the file and project names, their own

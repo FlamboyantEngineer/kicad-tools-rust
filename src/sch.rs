@@ -216,11 +216,21 @@ fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
                 path: p.arg_str(0)?.to_owned(),
                 reference: p.value("reference")?.to_owned(),
                 unit: p.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
-                value: p.value("value").unwrap_or("").to_owned(),
-                footprint: p.value("footprint").unwrap_or("").to_owned(),
+                // These lists predate format 20250318: `~` means "empty" (KiCad applies only
+                // non-empty instance values).
+                value: legacy_empty(p.value("value")),
+                footprint: legacy_empty(p.value("footprint")),
             })
         })
         .collect()
+}
+
+/// A KiCad 6 instance value: `~` and a missing value are empty.
+fn legacy_empty(value: Option<&str>) -> String {
+    match value {
+        None | Some("~") => String::new(),
+        Some(v) => v.to_owned(),
+    }
 }
 
 /// Adds the units of `legacy` to `units`, by symbol uuid (the path's last segment).
@@ -391,7 +401,7 @@ pub(crate) fn read_hierarchy(
     }
     let mut schematic = Schematic {
         sheets,
-        instances: Vec::new(),
+        ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
         design
@@ -536,7 +546,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                 if !seen.insert(key.to_owned()) {
                     continue;
                 }
-                let mut t = field_text(p, &value);
+                let mut t = field_text(p, &value, reader.version);
                 t.position = xf.apply(t.position);
                 t.visible &= !private;
                 xf.place_field(&mut t);
@@ -726,7 +736,7 @@ impl<'s> SheetReader<'_, 's> {
                 "hierarchical_label" => self.label(n, LabelKind::Hierarchical),
                 "directive_label" | "netclass_flag" => self.label(n, LabelKind::Directive),
                 "text" => {
-                    let mut t = sheet_text(n);
+                    let mut t = sheet_text(n, self.version);
                     // KiCad keeps free text upright: 180° reads as 0°, 270° as 90°.
                     t.rotation = if (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0 {
                         90.0
@@ -770,9 +780,13 @@ impl<'s> SheetReader<'_, 's> {
                         }
                     }
                 }
-                "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse" => {
-                    if let Some(shape) = sch_shape(n, false) {
+                "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
+                | "ellipse_arc" => {
+                    if let Some(shape) = sch_shape(n, false, self.version) {
                         let mut stroke = common::stroke(n);
+                        if common::is_open(&shape) {
+                            common::line_endings(n, &mut stroke, false);
+                        }
                         // KiCad 6 drew sheet graphic lines dashed by default.
                         if n.is("polyline")
                             && self.version <= DASHED_DEFAULT_UNTIL
@@ -825,13 +839,20 @@ impl<'s> SheetReader<'_, 's> {
     }
 
     fn label(&mut self, n: &Node, kind: LabelKind) {
-        let text = sheet_text(n);
-        let shape = match n.value("shape") {
-            Some(s @ ("round" | "diamond" | "rectangle")) => {
-                self.note(UNSUPPORTED, &format!("directive label shape `{s}`"));
-                LabelShape::None
-            }
-            s => label_shape(s).unwrap_or(LabelShape::None),
+        let text = sheet_text(n, self.version);
+        let mut graphics = Vec::new();
+        let shape = if kind == LabelKind::Directive {
+            // A directive label (net-class flag) is a stem and a flag, already in sheet
+            // coordinates; nothing else is drawn for it.
+            graphics = directive_flag(
+                text.position,
+                text.rotation,
+                n.value("shape").unwrap_or("round"),
+                common::length(n, "length").unwrap_or(DIRECTIVE_PIN_LENGTH),
+            );
+            LabelShape::None
+        } else {
+            label_shape(n.value("shape")).unwrap_or(LabelShape::None)
         };
         // A directive label's fields (net class, component class, …) are what it shows, and
         // its parameters.
@@ -846,7 +867,7 @@ impl<'s> SheetReader<'_, 's> {
             if k == "Intersheetrefs" || v.is_empty() {
                 continue;
             }
-            let t = sch_text(p, v);
+            let t = sch_text(p, v, self.version);
             if t.visible {
                 self.sheet.texts.push(t);
             }
@@ -855,7 +876,7 @@ impl<'s> SheetReader<'_, 's> {
             kind,
             shape,
             text,
-            graphics: Vec::new(),
+            graphics,
             length: common::length(n, "length"),
             parameters,
         });
@@ -866,13 +887,13 @@ impl<'s> SheetReader<'_, 's> {
     /// so a cell has no outline. Returns the box as `(min, max)`.
     fn text_box(&mut self, n: &Node, cell: bool) -> Option<(Point, Point)> {
         let (start, end) = text_box_corners(n)?;
-        let t = sheet_text(n);
+        let t = sheet_text(n, self.version);
         let mut stroke = common::stroke(n);
         if cell {
             stroke.width = -1;
         }
         let fill = self.fill(n);
-        let margins = text_box_margins(n, t.style.height);
+        let margins = text_box_margins(n, t.style.height, false);
         let b = anchored_text_box(start, end, margins, t, stroke, fill);
         let rect = (b.min, b.max);
         self.sheet.text_boxes.push(b);
@@ -962,7 +983,7 @@ impl<'s> SheetReader<'_, 's> {
         let mut fields = Vec::new();
         for p in n.children("property") {
             let v = p.arg_str(1).unwrap_or("");
-            let t = sch_text(p, v);
+            let t = sch_text(p, v, self.version);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
                     name = v.to_owned();
@@ -986,7 +1007,7 @@ impl<'s> SheetReader<'_, 's> {
                     .filter(|s| *s != LabelShape::PowerCircle)
                     .unwrap_or(LabelShape::Passive);
                 // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
-                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""));
+                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""), self.version);
                 text.rotation = normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
@@ -1071,11 +1092,16 @@ impl<'s> SheetReader<'_, 's> {
         let (center, _) = common::at(n);
         // KiCad replaces a zero or non-normal scale by 1.
         let scale = n.number("scale").filter(|s| s.is_normal()).unwrap_or(1.0);
-        if n.number("rotate")
-            .is_some_and(|r| r.rem_euclid(360.0) != 0.0)
-        {
-            self.note(UNSUPPORTED, "image rotation");
-        }
+        // KiCad 11 `(rotate a)` turns the image clockwise on its Y-down sheet; the model
+        // turns it counter-clockwise about its centre and keeps the unturned box.
+        let rotation = n
+            .number("rotate")
+            .filter(|r| r.is_finite())
+            .map_or(0.0, |r| normalize_degrees(-r));
+        let opacity = n
+            .number("opacity")
+            .filter(|o| o.is_finite())
+            .map_or(1.0, |o| o.clamp(0.0, 1.0));
         let Some(data_node) = n.child("data") else {
             return;
         };
@@ -1107,6 +1133,8 @@ impl<'s> SheetReader<'_, 's> {
             max: Point::new(center.x + w / 2, center.y + h / 2),
             mime: info.mime.to_owned(),
             data,
+            rotation,
+            opacity,
         });
     }
 
@@ -1214,7 +1242,7 @@ impl<'s> SheetReader<'_, 's> {
             let Some((private, k, v)) = self.property(p) else {
                 continue;
             };
-            let mut t = field_text(p, &v);
+            let mut t = field_text(p, &v, self.version);
             if p.child("at").is_none() {
                 t.position = origin;
             }
@@ -1281,12 +1309,18 @@ impl<'s> SheetReader<'_, 's> {
         // A power symbol names a net through its power-input pin: a global one everywhere, a
         // local one (`(power local)`) on its sheet only. Flags such as PWR_FLAG have a
         // power-output pin and name nothing.
-        let power_pin = sym
-            .pins
-            .iter()
-            .find(|p| p.electrical == PinElectrical::PowerIn)
-            .map(|p| p.position);
-        if let (Some(local), Some(at)) = (power, power_pin) {
+        // Every power-input pin of a power symbol takes the value net (`IsGlobalPower`,
+        // `GetDefaultNetName`); pins stacked at one place give one label.
+        let mut power_pins: Vec<Point> = Vec::new();
+        for p in &sym.pins {
+            if p.electrical == PinElectrical::PowerIn && !power_pins.contains(&p.position) {
+                power_pins.push(p.position);
+            }
+        }
+        for at in power_pins {
+            let Some(local) = power else {
+                break;
+            };
             let mut text = Text {
                 text: sym.value.clone(),
                 position: at,
@@ -1483,7 +1517,7 @@ impl<'s> SheetReader<'_, 's> {
                     // Private items are shown in the symbol editor only.
                     _ if private => {}
                     "text" => {
-                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""));
+                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""), self.version);
                         // Library text angles are tenths of a degree.
                         t.rotation /= 10.0;
                         t.position = xf.apply(t.position);
@@ -1518,12 +1552,17 @@ impl<'s> SheetReader<'_, 's> {
                     | "unit_name"
                     | "keywords"
                     | "fp_filters" => {}
-                    "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse" => {
-                        if let Some(shape) = sch_shape(item, true) {
+                    "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
+                    | "ellipse_arc" => {
+                        if let Some(shape) = sch_shape(item, true, self.version) {
                             let fill = self.fill(item);
+                            let mut stroke = common::stroke(item);
+                            if common::is_open(&shape) {
+                                common::line_endings(item, &mut stroke, false);
+                            }
                             sym.graphics.push(SchGraphic {
                                 shape: xf.shape(&shape),
-                                stroke: common::stroke(item),
+                                stroke,
                                 fill,
                             });
                         }
@@ -1592,9 +1631,9 @@ impl SheetReader<'_, '_> {
     /// justification as symbol fields do, so that it reads horizontally or upwards.
     fn symbol_text_box(&mut self, n: &Node, xf: SymbolXform) -> Option<SchTextBox> {
         let (a, b) = text_box_corners(n)?;
-        let mut t = sheet_text(n);
+        let mut t = sheet_text(n, self.version);
         xf.place_field(&mut t);
-        let lib = text_box_margins(n, t.style.height);
+        let lib = text_box_margins(n, t.style.height, true);
         let mut margins = BoxMargins::default();
         for (value, (dx, dy)) in [
             (lib.left, (-1.0, 0.0)),
@@ -1745,7 +1784,8 @@ fn read_pin(
         electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
         decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
     }
-    let size_of = |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x).0.height);
+    let size_of =
+        |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x, u64::MAX).0.height);
     Some(Pin {
         number,
         pad_numbers: Vec::new(),
@@ -1764,8 +1804,9 @@ fn read_pin(
         decoration,
         hidden: n.flag("hide"),
         hidden_net: None,
-        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x).1),
-        show_number: options.show_numbers && number_node.is_none_or(|x| common::effects(x).1),
+        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x, u64::MAX).1),
+        show_number: options.show_numbers
+            && number_node.is_none_or(|x| common::effects(x, u64::MAX).1),
         name_offset: options.name_offset,
         name_size: size_of(name_node),
         number_size: size_of(number_node),
@@ -2323,8 +2364,9 @@ fn text_box_corners(n: &Node) -> Option<(Point, Point)> {
 }
 
 /// A text box's `(margins l t r b)`, or KiCad's margin for files written before margins were
-/// saved: half the border width plus three quarters of the text height.
-fn text_box_margins(n: &Node, text_height: Coord) -> BoxMargins {
+/// saved (`GetLegacyTextMargin`): for a symbol (`lib`) text box 0.8 times the text height, for a
+/// sheet text box half the border width plus three quarters of the text height.
+fn text_box_margins(n: &Node, text_height: Coord, lib: bool) -> BoxMargins {
     if let Some(m) = n.child("margins") {
         let v = |i| common::board_mm(m.arg_f64(i).unwrap_or(0.0));
         return BoxMargins {
@@ -2333,6 +2375,9 @@ fn text_box_margins(n: &Node, text_height: Coord) -> BoxMargins {
             right: v(2),
             bottom: v(3),
         };
+    }
+    if lib {
+        return BoxMargins::uniform((text_height as f64 * 0.8).round() as Coord);
     }
     let width = n
         .child("stroke")
@@ -2421,6 +2466,8 @@ const LITERAL_TILDE: u32 = 20_250_318;
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
 /// Most pins one stacked pin number may expand to; longer lists stay as written.
 const MAX_STACKED_PINS: usize = 4096;
+/// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
+const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
 /// Up to this format, sheet graphic lines of the default style were dashed.
 const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
 /// Up to this format, embedded images were sized at 300 pixels per inch.
@@ -2457,24 +2504,24 @@ fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Dia
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
 /// `mirror` justification are ignored).
-fn sheet_text(n: &Node) -> Text {
-    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""));
+fn sheet_text(n: &Node, version: u32) -> Text {
+    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
     t.visible = true;
     t
 }
 
 /// [`common::text`] without the `mirror` justification, which schematics ignore.
-fn sch_text(n: &Node, content: &str) -> Text {
-    let mut t = common::text(n, content);
+fn sch_text(n: &Node, content: &str, version: u32) -> Text {
+    let mut t = common::text(n, content, u64::from(version));
     t.style.mirrored = false;
     t
 }
 
 /// The text of a symbol field: the value alone, already unescaped. A field that shows its
 /// name (`show_name`) says so in `Field::show_name`; the drawing adds the name (KS17).
-fn field_text(p: &Node, value: &str) -> Text {
+fn field_text(p: &Node, value: &str, version: u32) -> Text {
     let (position, rotation) = common::at(p);
-    let (mut style, visible) = common::effects(p);
+    let (mut style, visible) = common::effects(p, u64::from(version));
     style.mirrored = false;
     let text = value.to_owned();
     Text {
@@ -2511,6 +2558,83 @@ fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
     sym.properties.insert(key.to_owned(), value.to_owned());
 }
 
+/// KiCad's default stem length of a directive label, 100 mil.
+const DIRECTIVE_PIN_LENGTH: Coord = 2_540_000;
+/// KiCad's directive flag size (`m_symbolSize`), 20 mil.
+const DIRECTIVE_SYMBOL_SIZE: Coord = 508_000;
+
+/// The stem and flag of a directive label at `anchor`, as
+/// `SCH_DIRECTIVE_LABEL::CreateGraphicShape` and the painter draw them: a stem of `length`,
+/// then a filled dot (`dot`), an open circle (`round`), a diamond or a rectangle. The flag
+/// points up for the file angle 0, left for 90, down for 180 and right for 270.
+fn directive_flag(anchor: Point, angle: f64, shape: &str, length: Coord) -> Vec<SchGraphic> {
+    let size = DIRECTIVE_SYMBOL_SIZE as f64;
+    let len = length as f64;
+    // KiCad's points are in a Y-down frame pointing down (spin LEFT, file angle 180); the
+    // model flips Y and turns by `angle - 180`.
+    let turn = (angle / 90.0).round() * 90.0 - 180.0;
+    let at = |x: f64, y: f64| (anchor + Point::from_f64(x, -y)).rotated(anchor, turn);
+    let stroke = Stroke {
+        width: DEFAULT_LINE_WIDTH,
+        ..Stroke::default()
+    };
+    let graphic = |shape: Shape, fill: Fill| SchGraphic {
+        shape,
+        stroke,
+        fill,
+    };
+    let polyline = |pts: &[(f64, f64)]| {
+        graphic(
+            Shape::Polyline {
+                points: pts.iter().map(|&(x, y)| at(x, y)).collect(),
+            },
+            Fill::None,
+        )
+    };
+    match shape {
+        "dot" | "round" => {
+            let (r, fill) = if shape == "dot" {
+                ((size * 0.7).round(), Fill::Outline)
+            } else {
+                (size, Fill::None)
+            };
+            vec![
+                polyline(&[(0.0, 0.0), (0.0, len - r)]),
+                graphic(
+                    Shape::Circle {
+                        center: at(0.0, len),
+                        radius: r as Coord,
+                    },
+                    fill,
+                ),
+            ]
+        }
+        "diamond" => vec![polyline(&[
+            (0.0, 0.0),
+            (0.0, len - size),
+            (-2.0 * size, len),
+            (0.0, len + size),
+            (2.0 * size, len),
+            (0.0, len - size),
+            (0.0, 0.0),
+        ])],
+        "rectangle" => {
+            let r = (size * 0.8).round();
+            vec![polyline(&[
+                (0.0, 0.0),
+                (0.0, len - r),
+                (-2.0 * r, len - r),
+                (-2.0 * r, len + r),
+                (2.0 * r, len + r),
+                (2.0 * r, len - r),
+                (0.0, len - r),
+                (0.0, 0.0),
+            ])]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The outline of a label, global label or sheet pin.
 fn label_shape(token: Option<&str>) -> Option<LabelShape> {
     Some(match token? {
@@ -2526,9 +2650,29 @@ fn label_shape(token: Option<&str>) -> Option<LabelShape> {
 
 /// The shape of a schematic drawing in the parsed (Y-flipped) frame. Adds what only
 /// schematics have to [`common::shape`]: pre-6.0 library arcs given by centre and end points,
-/// and ellipses. `lib` says whether the file frame is a library symbol's (Y-up).
-fn sch_shape(n: &Node, lib: bool) -> Option<Shape> {
+/// ellipses and elliptical arcs, and KiCad 7's fix of KiCad 6 library arcs. `lib` says whether
+/// the file frame is a library symbol's (Y-up); `version` is the file's format.
+fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
     match n.head()? {
+        // KiCad 6 libraries (up to 20230121) may carry the midpoint of an arc on the wrong
+        // side: KiCad 7+ draws such an arc of more than 180° the short way between the same
+        // ends (`parseSymbolArc`).
+        "arc" if lib && version <= LEGACY_ARC_FIX_UNTIL && n.child("mid").is_some() => {
+            match common::shape(n)? {
+                Shape::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep,
+                } if sweep.abs() > 180.0 => Some(Shape::Arc {
+                    center,
+                    radius,
+                    start_angle,
+                    sweep: sweep - sweep.signum() * 360.0,
+                }),
+                other => Some(other),
+            }
+        }
         "arc" if n.child("mid").is_none() => {
             let Some(center) = n.child("radius").and_then(|r| common::point(r, "at")) else {
                 return common::shape(n);
@@ -2540,14 +2684,38 @@ fn sch_shape(n: &Node, lib: bool) -> Option<Shape> {
             let turn = (end.angle_from(center) - start.angle_from(center)).rem_euclid(360.0);
             Some(Shape::arc_from_points(center, start, end, turn <= 180.0))
         }
-        "ellipse" => {
-            let rotation = n.number("rotation_angle").unwrap_or(0.0);
-            Some(Shape::Ellipse {
-                center: common::point(n, "center")?,
-                radius_x: common::length(n, "major_radius")?,
-                radius_y: common::length(n, "minor_radius")?,
-                // The parsed frame of a library item is mirrored against the drawing.
-                rotation: if lib { -rotation } else { rotation },
+        "ellipse" | "ellipse_arc" => {
+            // KiCad keeps the angles in its Y-down frame, for sheet and library items alike
+            // (`parseEllipseBody`): +X turns towards +Y, clockwise on screen. The parsed frame
+            // of a library item is that Y-down frame (the symbol transform flips it back); a
+            // sheet item's parsed frame is the model's Y-up one, where the angle changes sign.
+            let rotation = n
+                .number("rotation_angle")
+                .filter(|a| a.is_finite())
+                .unwrap_or(0.0);
+            let center = common::point(n, "center")?;
+            let major = common::length(n, "major_radius")?.max(0);
+            let minor = common::length(n, "minor_radius")?.max(0);
+            if n.is("ellipse") {
+                return Some(Shape::Ellipse {
+                    center,
+                    radius_x: major,
+                    radius_y: minor,
+                    rotation: normalize_degrees(if lib { rotation } else { -rotation }),
+                });
+            }
+            let angle = |name| n.number(name).filter(|a: &f64| a.is_finite());
+            Some(Shape::Polyline {
+                points: common::ellipse_arc_points(
+                    center,
+                    (major, minor),
+                    rotation,
+                    (
+                        angle("start_angle").unwrap_or(0.0),
+                        angle("end_angle").unwrap_or(360.0),
+                    ),
+                    if lib { 1.0 } else { -1.0 },
+                ),
             })
         }
         _ => common::shape(n),
@@ -2709,7 +2877,11 @@ mod tests {
     use super::*;
 
     fn field(rotation: f64, h: HAlign, v: VAlign) -> Text {
-        let mut t = common::text(&sexpr::parse("(property \"Value\" \"1k\")").unwrap(), "1k");
+        let mut t = common::text(
+            &sexpr::parse("(property \"Value\" \"1k\")").unwrap(),
+            "1k",
+            u64::MAX,
+        );
         t.rotation = rotation;
         t.style.h_align = h;
         t.style.v_align = v;
