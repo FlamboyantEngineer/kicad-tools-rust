@@ -535,7 +535,14 @@ fn legacy_graphics_get_kicads_fill_and_width_defaults() {
     .board
     .unwrap();
     let filled: Vec<_> = board.graphics.iter().map(|g| g.filled).collect();
-    assert_eq!(filled, [true, false, true, false, true]);
+    // K5-9: a hatched rectangle is its outline plus hatch lines (pushed before it).
+    assert_eq!(filled[..4], [true, false, true, false]);
+    assert!(!filled[4..].iter().any(|f| *f), "{filled:?}");
+    assert!(filled.len() > 5, "{}", filled.len());
+    assert!(matches!(
+        board.graphics.last().unwrap().shape,
+        Shape::Rect { .. }
+    ));
     assert_eq!(board.graphics[2].stroke.width, 0);
     assert_eq!(board.graphics[3].stroke.width, mm(0.1));
 }
@@ -924,8 +931,10 @@ fn footprint_metadata_links_flags_and_canonical_properties() {
         .filter(|d| d.code == "kicad.pcb.skipped")
         .map(|d| d.message.as_str())
         .collect();
-    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    // K5-6: tables are read (this one has no cells); a dimension without points is skipped.
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
     assert!(skipped.iter().any(|m| m.contains("extruded")));
+    assert!(skipped.iter().any(|m| m.contains("dimension")));
 }
 
 #[test]
@@ -1447,7 +1456,7 @@ fn kicad7_text_boxes_keep_their_border() {
 
 /// RC K4-1: a through-hole pad has a land only on the copper layers it lists.
 #[test]
-fn through_hole_pads_have_lands_only_on_listed_copper_layers() {
+fn plated_through_hole_pads_on_a_board_have_lands_on_every_copper_layer() {
     use ecad_model::layer::Layer;
     let board = read_board(
         "tht.kicad_pcb",
@@ -1467,17 +1476,12 @@ fn through_hole_pads_have_lands_only_on_listed_copper_layers() {
             .map(|c| c.size.width)
             .unwrap()
     };
-    let inner = [Layer::Copper(1), Layer::Copper(2)];
-    // "B.Cu" only: the hole on every other layer.
-    assert_eq!(land(0, Layer::BOTTOM_COPPER), mm(2.0));
-    for l in inner.iter().copied().chain([Layer::TOP_COPPER]) {
-        assert_eq!(land(0, l), mm(1.0), "{l:?}");
-    }
-    // "F&B.Cu": outer lands, inner holes.
-    assert_eq!(land(1, Layer::TOP_COPPER), mm(2.0));
-    assert_eq!(land(1, Layer::BOTTOM_COPPER), mm(2.0));
-    for l in inner {
-        assert_eq!(land(1, l), mm(1.0), "{l:?}");
+    // K5-1: since KiCad 9 a plated through-hole pad on a board has a land on every copper
+    // layer, whatever it lists ("B.Cu" only, "F&B.Cu").
+    for pad in 0..2 {
+        for l in board.copper_layers() {
+            assert_eq!(land(pad, l), mm(2.0), "pad {pad} {l:?}");
+        }
     }
     // "*.Cu": lands everywhere, no overrides.
     assert!(

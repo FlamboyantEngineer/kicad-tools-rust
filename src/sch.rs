@@ -536,7 +536,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                 if !seen.insert(key.to_owned()) {
                     continue;
                 }
-                let mut t = field_text(p, &value);
+                let mut t = field_text(p, &value, reader.version);
                 t.position = xf.apply(t.position);
                 t.visible &= !private;
                 xf.place_field(&mut t);
@@ -726,7 +726,7 @@ impl<'s> SheetReader<'_, 's> {
                 "hierarchical_label" => self.label(n, LabelKind::Hierarchical),
                 "directive_label" | "netclass_flag" => self.label(n, LabelKind::Directive),
                 "text" => {
-                    let mut t = sheet_text(n);
+                    let mut t = sheet_text(n, self.version);
                     // KiCad keeps free text upright: 180° reads as 0°, 270° as 90°.
                     t.rotation = if (t.rotation.rem_euclid(180.0) - 90.0).abs() < 1.0 {
                         90.0
@@ -825,7 +825,7 @@ impl<'s> SheetReader<'_, 's> {
     }
 
     fn label(&mut self, n: &Node, kind: LabelKind) {
-        let text = sheet_text(n);
+        let text = sheet_text(n, self.version);
         let shape = match n.value("shape") {
             Some(s @ ("round" | "diamond" | "rectangle")) => {
                 self.note(UNSUPPORTED, &format!("directive label shape `{s}`"));
@@ -846,7 +846,7 @@ impl<'s> SheetReader<'_, 's> {
             if k == "Intersheetrefs" || v.is_empty() {
                 continue;
             }
-            let t = sch_text(p, v);
+            let t = sch_text(p, v, self.version);
             if t.visible {
                 self.sheet.texts.push(t);
             }
@@ -866,7 +866,7 @@ impl<'s> SheetReader<'_, 's> {
     /// so a cell has no outline. Returns the box as `(min, max)`.
     fn text_box(&mut self, n: &Node, cell: bool) -> Option<(Point, Point)> {
         let (start, end) = text_box_corners(n)?;
-        let t = sheet_text(n);
+        let t = sheet_text(n, self.version);
         let mut stroke = common::stroke(n);
         if cell {
             stroke.width = -1;
@@ -962,7 +962,7 @@ impl<'s> SheetReader<'_, 's> {
         let mut fields = Vec::new();
         for p in n.children("property") {
             let v = p.arg_str(1).unwrap_or("");
-            let t = sch_text(p, v);
+            let t = sch_text(p, v, self.version);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
                     name = v.to_owned();
@@ -986,7 +986,7 @@ impl<'s> SheetReader<'_, 's> {
                     .filter(|s| *s != LabelShape::PowerCircle)
                     .unwrap_or(LabelShape::Passive);
                 // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
-                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""));
+                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""), self.version);
                 text.rotation = normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
@@ -1215,7 +1215,7 @@ impl<'s> SheetReader<'_, 's> {
             let Some((private, k, v)) = self.property(p) else {
                 continue;
             };
-            let mut t = field_text(p, &v);
+            let mut t = field_text(p, &v, self.version);
             if p.child("at").is_none() {
                 t.position = origin;
             }
@@ -1484,7 +1484,7 @@ impl<'s> SheetReader<'_, 's> {
                     // Private items are shown in the symbol editor only.
                     _ if private => {}
                     "text" => {
-                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""));
+                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""), self.version);
                         // Library text angles are tenths of a degree.
                         t.rotation /= 10.0;
                         t.position = xf.apply(t.position);
@@ -1593,7 +1593,7 @@ impl SheetReader<'_, '_> {
     /// justification as symbol fields do, so that it reads horizontally or upwards.
     fn symbol_text_box(&mut self, n: &Node, xf: SymbolXform) -> Option<SchTextBox> {
         let (a, b) = text_box_corners(n)?;
-        let mut t = sheet_text(n);
+        let mut t = sheet_text(n, self.version);
         xf.place_field(&mut t);
         let lib = text_box_margins(n, t.style.height);
         let mut margins = BoxMargins::default();
@@ -1746,7 +1746,8 @@ fn read_pin(
         electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
         decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
     }
-    let size_of = |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x).0.height);
+    let size_of =
+        |node: Option<&Node>| node.map_or(mm(1.27), |x| common::effects(x, u64::MAX).0.height);
     Some(Pin {
         number,
         pad_numbers: Vec::new(),
@@ -1765,8 +1766,9 @@ fn read_pin(
         decoration,
         hidden: n.flag("hide"),
         hidden_net: None,
-        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x).1),
-        show_number: options.show_numbers && number_node.is_none_or(|x| common::effects(x).1),
+        show_name: options.show_names && name_node.is_none_or(|x| common::effects(x, u64::MAX).1),
+        show_number: options.show_numbers
+            && number_node.is_none_or(|x| common::effects(x, u64::MAX).1),
         name_offset: options.name_offset,
         name_size: size_of(name_node),
         number_size: size_of(number_node),
@@ -2458,24 +2460,24 @@ fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Dia
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
 /// `mirror` justification are ignored).
-fn sheet_text(n: &Node) -> Text {
-    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""));
+fn sheet_text(n: &Node, version: u32) -> Text {
+    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
     t.visible = true;
     t
 }
 
 /// [`common::text`] without the `mirror` justification, which schematics ignore.
-fn sch_text(n: &Node, content: &str) -> Text {
-    let mut t = common::text(n, content);
+fn sch_text(n: &Node, content: &str, version: u32) -> Text {
+    let mut t = common::text(n, content, u64::from(version));
     t.style.mirrored = false;
     t
 }
 
 /// The text of a symbol field: the value alone, already unescaped. A field that shows its
 /// name (`show_name`) says so in `Field::show_name`; the drawing adds the name (KS17).
-fn field_text(p: &Node, value: &str) -> Text {
+fn field_text(p: &Node, value: &str, version: u32) -> Text {
     let (position, rotation) = common::at(p);
-    let (mut style, visible) = common::effects(p);
+    let (mut style, visible) = common::effects(p, u64::from(version));
     style.mirrored = false;
     let text = value.to_owned();
     Text {
@@ -2710,7 +2712,11 @@ mod tests {
     use super::*;
 
     fn field(rotation: f64, h: HAlign, v: VAlign) -> Text {
-        let mut t = common::text(&sexpr::parse("(property \"Value\" \"1k\")").unwrap(), "1k");
+        let mut t = common::text(
+            &sexpr::parse("(property \"Value\" \"1k\")").unwrap(),
+            "1k",
+            u64::MAX,
+        );
         t.rotation = rotation;
         t.style.h_align = h;
         t.style.v_align = v;
