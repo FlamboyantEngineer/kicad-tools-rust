@@ -128,6 +128,7 @@ pub fn stroke(node: &Node) -> Stroke {
         width: length(s, "width").unwrap_or(0),
         color: color(s),
         dash,
+        ..Stroke::default()
     }
 }
 

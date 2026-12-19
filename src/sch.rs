@@ -391,7 +391,7 @@ pub(crate) fn read_hierarchy(
     }
     let mut schematic = Schematic {
         sheets,
-        instances: Vec::new(),
+        ..Schematic::default()
     };
     if let Err(message) = schematic.try_build_instances() {
         design
@@ -1107,6 +1107,7 @@ impl<'s> SheetReader<'_, 's> {
             max: Point::new(center.x + w / 2, center.y + h / 2),
             mime: info.mime.to_owned(),
             data,
+            ..SchImage::default()
         });
     }
 

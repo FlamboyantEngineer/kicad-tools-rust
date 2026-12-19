@@ -1728,9 +1728,14 @@ fn scale_pad(shape: PadShape, size: Size, (sx, sy): (f64, f64), mean: f64) -> (P
         PadShape::RoundRect { corner_radius } => PadShape::RoundRect {
             corner_radius: min_factor(corner_radius),
         },
-        PadShape::Chamfered { chamfer, corners } => PadShape::Chamfered {
+        PadShape::Chamfered {
+            chamfer,
+            corners,
+            corner_radius,
+        } => PadShape::Chamfered {
             chamfer: min_factor(chamfer),
             corners,
+            corner_radius: min_factor(corner_radius),
         },
         PadShape::Trapezoid { delta } => PadShape::Trapezoid {
             delta: Size::new(
@@ -2176,6 +2181,7 @@ fn chamfered(n: &Node, size: Size) -> PadShape {
     PadShape::Chamfered {
         chamfer: (ratio * size.width.min(size.height) as f64).round() as Coord,
         corners,
+        corner_radius: 0,
     }
 }
 
