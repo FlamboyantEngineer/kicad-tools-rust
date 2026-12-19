@@ -22,6 +22,60 @@ use crate::sexpr::{self, Node};
 mod dimension;
 mod hatch;
 
+/// Copper layers hidden in KiCad's local project settings (`.kicad_prl`).
+/// Only the modern 128-bit mask uses these even layer IDs. Missing, malformed
+/// and legacy settings should leave the caller's layer defaults in place.
+/// This is a local view preference, independent of the saved board geometry.
+pub fn hidden_copper_layers(board: &Board, settings: &str) -> Vec<Layer> {
+    let mask = crate::json::Json::parse(settings).and_then(|json| {
+        let value = json.path(&["board", "visible_layers"])?.as_str()?;
+        let digits = value.replace('_', "");
+        if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u128::from_str_radix(&digits, 16).ok()
+    });
+    let Some(bits) = mask else {
+        return vec![];
+    };
+    board
+        .copper_layers()
+        .into_iter()
+        .filter(|layer| {
+            let bit = match *layer {
+                Layer::TOP_COPPER => 0,
+                Layer::BOTTOM_COPPER => 2,
+                Layer::Copper(i) => 2 * (u32::from(i) + 1),
+                _ => return false,
+            };
+            bit < 128 && bits & (1_u128 << bit) == 0
+        })
+        .collect()
+}
+
+#[test]
+fn local_copper_visibility_uses_kicad_layer_ids() {
+    let board = Board {
+        copper_layer_count: 4,
+        ..Default::default()
+    };
+    for (mask, hidden) in [
+        (
+            "ffffffff_ffffffff_fffffff5_ffffffaf",
+            vec![Layer::Copper(1), Layer::Copper(2)],
+        ),
+        (
+            "ffffffff_ffffffff_ffffffff_fffffffa",
+            vec![Layer::TOP_COPPER, Layer::BOTTOM_COPPER],
+        ),
+        ("ffffffff_ffffffaf", vec![]),
+        ("invalid", vec![]),
+    ] {
+        let settings = format!(r#"{{"board":{{"visible_layers":"{mask}"}}}}"#);
+        assert_eq!(hidden_copper_layers(&board, &settings), hidden);
+    }
+}
+
 /// Reads a `.kicad_pcb` file.
 ///
 /// # Errors

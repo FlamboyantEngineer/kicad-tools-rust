@@ -906,6 +906,42 @@ fn page_numbers_reach_the_title_blocks() {
 }
 
 #[test]
+fn repeated_sheets_keep_page_numbers_and_names_at_each_depth() {
+    let root = sheet(
+        "ROOT",
+        r#"
+       (sheet (at 10 20) (size 20 10) (uuid "A")
+         (property "Sheetname" "First") (property "Sheetfile" "port.kicad_sch")
+         (instances (project "p" (path "/ROOT" (page "2")))))
+       (sheet (at 50 20) (size 20 10) (uuid "B")
+         (property "Sheetname" "Second") (property "Sheetfile" "port.kicad_sch")
+         (instances (project "p" (path "/ROOT" (page "6")))))
+       (sheet_instances (path "/" (page "1")))"#,
+    );
+    let port = sheet(
+        "PORT",
+        r#"
+       (sheet (at 10 20) (size 20 10) (uuid "C")
+         (property "Sheetname" "PHY") (property "Sheetfile" "phy.kicad_sch")
+         (instances (project "p" (path "/ROOT/B" (page "9")) (path "/ROOT/A" (page "3")))))"#,
+    );
+    let files = [
+        ("root.kicad_sch", root),
+        ("port.kicad_sch", port),
+        ("phy.kicad_sch", sheet("PHY", "")),
+    ]
+    .into();
+    let sch = read_files("root.kicad_sch", &files).schematic.unwrap();
+    let child = &sch.sheets[2];
+    assert!(!child.title_block.contains_key("sheet_number"));
+    assert_eq!(child.page_number_in("/A/C"), Some("3"));
+    assert_eq!(child.page_number_in("/B/C"), Some("9"));
+    assert_eq!(child.display_path_in("/A/C"), "/First/PHY/");
+    assert_eq!(child.display_path_in("/B/C"), "/Second/PHY/");
+    assert_eq!(child.page_number_in("/C"), None);
+}
+
+#[test]
 fn text_variables_of_the_project_title_block_and_symbol_fields_expand() {
     // KS14.
     let pro = r#"{"text_variables": {"VAR": "v1", "NEST": "${VAR}!"}}"#;

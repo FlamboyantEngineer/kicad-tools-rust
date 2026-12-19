@@ -2147,6 +2147,7 @@ fn propagate_sheet_states(
 
 /// Fills the `sheet_count` title block key of every sheet, and `sheet_number` for sheets used
 /// once, from the page numbers KiCad stores with the sheet symbols and the root.
+/// Reused pages are retained per placement rather than as a sheet-wide number.
 fn number_pages(
     schematic: &mut Schematic,
     links: &[Links],
@@ -2186,19 +2187,43 @@ fn number_pages(
     for inst in &schematic.instances {
         uses.entry(inst.sheet).or_default().push(&inst.path);
     }
-    let numbers: Vec<Option<String>> = (0..schematic.sheets.len())
-        .map(|i| match uses.get(&i).map(Vec::as_slice) {
-            Some([path]) => pages.get(*path).cloned(),
-            _ => None,
-        })
-        .collect();
-    for (sheet, number) in schematic.sheets.iter_mut().zip(numbers) {
+    for (i, sheet) in schematic.sheets.iter_mut().enumerate() {
         sheet
             .title_block
             .insert("sheet_count".to_owned(), total.to_string());
-        if let Some(number) = number {
-            sheet.title_block.insert("sheet_number".to_owned(), number);
+        if let Some([path]) = uses.get(&i).map(Vec::as_slice)
+            && let Some(number) = pages.get(*path)
+        {
+            sheet
+                .title_block
+                .insert("sheet_number".to_owned(), number.clone());
         }
+    }
+    // Instances are built parent first. Keep the UUID path for lookups and
+    // the human-readable hierarchy for the drawing sheet. A parent name may
+    // occur in many paths, so bound the total amount of expanded display text.
+    let mut remaining = 16 * 1024 * 1024usize;
+    for inst in &schematic.instances {
+        let Some(parent) = inst.parent else {
+            continue;
+        };
+        let parent = &schematic.instances[parent];
+        let prefix = if parent.parent.is_none() {
+            "/"
+        } else {
+            schematic.sheets[parent.sheet].display_path_in(&parent.path)
+        };
+        let length = prefix.len() + inst.name.len() + 1;
+        let display = if length <= remaining && prefix.starts_with('/') {
+            remaining -= length;
+            format!("{prefix}{}/", inst.name)
+        } else {
+            String::new()
+        };
+        let page = (uses[&inst.sheet].len() > 1)
+            .then(|| pages.remove(&inst.path))
+            .flatten();
+        schematic.sheets[inst.sheet].set_instance_page(&inst.path, display, page);
     }
 }
 
