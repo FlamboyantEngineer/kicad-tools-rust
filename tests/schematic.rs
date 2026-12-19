@@ -678,8 +678,14 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
     assert_eq!(texts, ["A", "B", "C", "D"]);
     // Cells have no outline of their own: the table draws the lines.
     assert!(sheet.text_boxes.iter().all(|b| b.stroke.is_none()));
-    // One row separator, one column separator per row and the border.
-    assert_eq!(sheet.graphics.len(), 2 + 2 + 1);
+    // One row separator, one column separator per row and the border, then (S5-1) the two
+    // elliptical arcs, drawn as polylines.
+    assert_eq!(sheet.graphics.len(), 2 + 2 + 1 + 2);
+    assert!(
+        sheet.graphics[5..]
+            .iter()
+            .all(|g| matches!(g.shape, ecad_model::geometry::Shape::Polyline { .. }))
+    );
     // The rule area is an area, drawn as its outline.
     assert_eq!(sheet.areas.len(), 1);
     assert_eq!(
@@ -693,12 +699,7 @@ fn tables_rule_areas_and_unknown_items_are_drawn_or_reported() {
         .filter(|d| d.code == "kicad.sch.skipped")
         .map(|d| d.message.as_str())
         .collect();
-    assert_eq!(skipped.len(), 2, "{skipped:?}");
-    assert!(
-        skipped
-            .iter()
-            .any(|m| m.contains("2 unsupported `ellipse_arc`"))
-    );
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert!(skipped.iter().any(|m| m.contains("`net_chain`")));
 }
 
@@ -797,7 +798,8 @@ fn diagnostic_codes_follow_the_format_document_kebab_name_grammar() {
       (image (at 0 0) (data "!!!")) (image (at 0 0) (rotate 90) (data "AAAA")) (table (cells)) (foo)
       (directive_label "D" (shape diamond) (at 0 0 0))"#;
     let (_, diagnostics) = read_one(&sheet_v(20_250_114, lib, body));
-    assert!(diagnostics.len() >= 6, "{diagnostics:?}");
+    // Image rotation and directive label shapes are read since round 5, so they add none.
+    assert!(diagnostics.len() >= 5, "{diagnostics:?}");
     let files: HashMap<&str, String> = [(
         "root.kicad_sch",
         sheet("R", &sheet_symbol("S", "S", "gone.kicad_sch")),
