@@ -1223,6 +1223,98 @@ fn only_same_net_copper_connects_unused_lands_and_custom_voids_stay_empty() {
 }
 
 #[test]
+fn unused_lands_follow_the_full_width_and_path_of_routed_copper() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (net 1 "A") (net 2 "B")
+        (via (at 0 -0.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 10 2.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 10 0) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (footprint "P"
+            (pad "1" thru_hole rect (at 20 0) (size 2 2) (drill 0.5)
+                (layers "*.Cu") (remove_unused_layers yes) (net 1))
+            (pad "2" thru_hole rect (at 30 0) (size 2 2) (drill 0.5)
+                (layers "*.Cu") (remove_unused_layers yes) (net 1)))
+        (segment (start -2100 0.02) (end 3 0.02) (width 0.2) (layer "F.Cu") (net 1))
+        (segment (start -3 0.06) (end 3 0.06) (width 0.2) (layer "B.Cu") (net 1))
+        (segment (start -3 -0.55) (end 3 -0.55) (width 0.2) (layer "B.Cu") (net 2))
+        (arc (start 8 0) (mid 10 2) (end 12 0) (width 0.2) (layer "F.Cu") (net 1))
+        (arc (start 8 0) (mid 10 -2) (end 12 0) (width 0.2) (layer "B.Cu") (net 1))
+        (segment (start 17 0) (end 23 0) (width 0.2) (layer "F.Cu") (net 1))
+        (segment (start 27 1.09) (end 33 1.09) (width 0.2) (layer "F.Cu") (net 1))
+        (segment (start 17 1.11) (end 33 1.11) (width 0.2) (layer "B.Cu") (net 1)))"#;
+    let board = read_board("traces.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let top = Layer::TOP_COPPER;
+    let bottom = Layer::BOTTOM_COPPER;
+    // Both a very long straight track and a curved one graze a land midway.
+    for via in &board.vias[..2] {
+        assert_eq!(via.diameter_on(top), Some(mm(1.0)));
+        assert_eq!(via.diameter_on(bottom), Some(mm(0.3)));
+    }
+    // Neither arc connects at the midpoint of its chord.
+    for layer in [top, bottom] {
+        assert_eq!(board.vias[2].diameter_on(layer), Some(mm(0.3)));
+    }
+    for pad in &board.pads {
+        assert_eq!(pad.copper_on(top).unwrap().size.width, mm(2.0));
+        assert_eq!(pad.copper_on(bottom).unwrap().size.width, mm(0.5));
+    }
+}
+
+#[test]
+fn via_land_contacts_use_the_circular_path_between_arc_chords() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (net 1 "A")
+        (arc (start -2.1 0) (mid 0 2.1) (end 2.1 0) (width 0.2) (layer "F.Cu") (net 1))
+        (arc (start 2.1 0) (mid 0 2.1) (end -2.1 0) (width 0.2) (layer "B.Cu") (net 1))
+        (via (at 0 1.4995) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 0 2.6995) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 2.1 -0.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 2.1 -0.61) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 2.1 -0.6) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1)))"#;
+    let board = read_board("arc-vias.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        // A 51-chord approximation moves the apex inward by almost 1 µm,
+        // reversing both the 0.5 µm gap inside and the 0.5 µm overlap outside.
+        assert_eq!(board.vias[0].diameter_on(layer), Some(mm(0.3)));
+        assert_eq!(board.vias[1].diameter_on(layer), Some(mm(1.0)));
+        // Just past the end of the arc, only the round cap can connect.
+        assert_eq!(board.vias[2].diameter_on(layer), Some(mm(1.0)));
+        assert_eq!(board.vias[3].diameter_on(layer), Some(mm(0.3)));
+        assert_eq!(board.vias[4].diameter_on(layer), Some(mm(1.0)));
+    }
+}
+
+#[test]
+fn traces_in_a_custom_pad_void_only_connect_if_they_reach_its_wall() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (footprint "P"
+            (pad "1" thru_hole custom (size 1 1) (drill 0.3)
+                (layers "*.Cu") (remove_unused_layers yes)
+                (primitives (gr_circle (center 5 0) (end 7 0) (width 0.5) (fill no)))))
+        (segment (start 5 0) (end 6.7 0) (width 0.2) (layer "F.Cu"))
+        (segment (start 5 0) (end 6.6 0) (width 0.2) (layer "B.Cu")))"#;
+    let board = read_board("void.kicad_pcb", source).unwrap().board.unwrap();
+    let pad = &board.pads[0];
+    assert_eq!(
+        pad.copper_on(Layer::TOP_COPPER).unwrap().size.width,
+        mm(1.0)
+    );
+    assert_eq!(
+        pad.copper_on(Layer::BOTTOM_COPPER).unwrap().size.width,
+        mm(0.3)
+    );
+}
+
+#[test]
 fn unused_land_detection_includes_track_ends_on_both_edges_of_a_pad() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb
@@ -1247,6 +1339,7 @@ fn malformed_or_duplicate_layer_lists_do_not_add_copper() {
         (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
         (via (at 0 0) (size 1) (drill 0.5) (layers "B.Cu" "In2.Cu"))
         (via (at 2 0) (size 1) (drill 0.5) (layers "F.Cu" "Missing"))
+        (via (at 4 0) (size 1) (drill 0.5) (layers "F.Cu" "F.Cu"))
         (footprint "J"
             (pad "1" connect rect (size 2 2) (layers "F&B.Cu"))
             (pad "2" smd circle (size 1 1) (layers "F.Cu" "F.Cu")))
@@ -1267,7 +1360,7 @@ fn malformed_or_duplicate_layer_lists_do_not_add_copper() {
     assert!(board.pads[1].copper_on(Layer::BOTTOM_COPPER).is_none());
     assert_eq!(board.zones.len(), 1);
     assert_eq!(board.zones[0].fill.len(), 1);
-    for name in ["Missing", "Lost", "Unknown"] {
+    for name in ["Missing", "Lost", "Unknown", "F.Cu"] {
         assert!(
             design
                 .diagnostics
@@ -1291,6 +1384,29 @@ fn a_missing_sublayer_property_does_not_shift_the_remaining_weights() {
     assert_eq!(layer.thickness, mm(1.5));
     assert_eq!(layer.dielectric_constant, Some(4.5));
     assert!((layer.loss_tangent.unwrap() - 0.016).abs() < 1e-12);
+}
+
+#[test]
+fn recorded_zone_connections_expand_copper_layer_groups() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+        (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+        (via (at 0 0) (size 1) (drill 0.3) (remove_unused_layers yes)
+            (zone_layer_connections "*In.Cu"))
+        (via (at 5 0) (size 1) (drill 0.3) (remove_unused_layers yes)
+            (zone_layer_connections "F&B.Cu")))"#;
+    let board = read_board("groups.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    for layer in [Layer::Copper(1), Layer::Copper(2)] {
+        assert_eq!(board.vias[0].diameter_on(layer), Some(mm(1.0)));
+        assert_eq!(board.vias[1].diameter_on(layer), Some(mm(0.3)));
+    }
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        assert_eq!(board.vias[0].diameter_on(layer), Some(mm(0.3)));
+        assert_eq!(board.vias[1].diameter_on(layer), Some(mm(1.0)));
+    }
 }
 
 #[test]

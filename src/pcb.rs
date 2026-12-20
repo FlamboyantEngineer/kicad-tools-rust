@@ -1,6 +1,7 @@
 //! Reads `.kicad_pcb` boards and `.kicad_mod` footprints.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
@@ -734,7 +735,7 @@ impl<'d> BoardReader<'d> {
             let first = ls.arg_str(0).unwrap_or("");
             let last = ls.arg_str(1).unwrap_or("");
             match (self.layers.layer(first), self.layers.layer(last)) {
-                (Some(Layer::Copper(a)), Some(Layer::Copper(b))) => LayerSpan {
+                (Some(Layer::Copper(a)), Some(Layer::Copper(b))) if a != b => LayerSpan {
                     from: Layer::Copper(a.min(b)),
                     to: Layer::Copper(a.max(b)),
                 },
@@ -1678,7 +1679,7 @@ impl<'d> BoardReader<'d> {
             let flashed = n.child("zone_layer_connections").map(|z| {
                 (0..)
                     .map_while(|i| z.arg_str(i))
-                    .filter_map(|name| self.layers.layer(name))
+                    .flat_map(|name| self.layers.expand(name))
                     .collect()
             });
             self.unused_layers.push(UnusedLayers {
@@ -1690,7 +1691,7 @@ impl<'d> BoardReader<'d> {
     }
 
     /// Removes the lands of vias and through-hole pads on copper layers where nothing
-    /// connects, as KiCad does for `remove_unused_layers`: a track or arc ending on the land,
+    /// connects, as KiCad does for `remove_unused_layers`: a track or arc touching the land,
     /// or a pad covering the hole centre on the same layer and net, keeps it. So does a zone
     /// connection the file names (or, when the file names none, a zone of the item's net on
     /// that layer around its hole). `keep_end_layers` keeps the end layers (the outer layers
@@ -1953,15 +1954,17 @@ fn cell(p: Point) -> (i64, i64) {
     (p.x.div_euclid(CELL), p.y.div_euclid(CELL))
 }
 
-/// Most grid cells one item or query may cover; larger ones are scanned linearly instead, so
+/// Most grid cells one pad or query may cover; larger ones are scanned linearly instead, so
 /// that the work stays bounded whatever sizes the file gives.
 const MAX_CELLS: i64 = 64 * 64;
 
-/// The cells from `lo` to `hi` inclusive, or `None` when they are more than [`MAX_CELLS`].
-fn cells(lo: (i64, i64), hi: (i64, i64)) -> Option<impl Iterator<Item = (i64, i64)>> {
+/// Diagonal traces can span many mostly empty cells. Limit their index footprint.
+const MAX_TRACE_CELLS: i64 = 256;
+
+/// The cells from `lo` to `hi` inclusive, or `None` when they exceed the limit.
+fn cells(lo: (i64, i64), hi: (i64, i64), limit: i64) -> Option<impl Iterator<Item = (i64, i64)>> {
     let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
-    (count <= MAX_CELLS)
-        .then(|| (lo.0..=hi.0).flat_map(move |x| (lo.1..=hi.1).map(move |y| (x, y))))
+    (count <= limit).then(|| (lo.0..=hi.0).flat_map(move |x| (lo.1..=hi.1).map(move |y| (x, y))))
 }
 
 /// A vertex ring with its bounding box, for repeated point tests.
@@ -2010,13 +2013,194 @@ impl Region {
 
 type SignalLayer = (Layer, Option<NetId>);
 
-/// What can connect to a via land, indexed by layer and grid cell: track and arc ends, pad
+/// Exact centreline shared by an arc's indexed chords.
+struct TraceArc {
+    center: Point,
+    radius: Coord,
+    start_angle: f64,
+    sweep: f64,
+    padding: f64,
+}
+
+impl TraceArc {
+    fn near(&self, p: Point, reach: f64) -> bool {
+        let radius = self.radius as f64;
+        if (p.distance(self.center) - radius).abs() > reach {
+            return false;
+        }
+        let delta = (p.angle_from(self.center) - self.start_angle) * self.sweep.signum();
+        if normalize_degrees(delta) <= self.sweep.abs() {
+            return true;
+        }
+        // Beyond the angular span the nearest point is one of the round caps.
+        // Allow for trigonometric roundoff at tangency (e.g. sin(360°)).
+        let tolerance = 16.0 * f64::EPSILON * radius.max(reach);
+        let d = p - self.center;
+        [self.start_angle, self.start_angle + self.sweep]
+            .into_iter()
+            .any(|angle| {
+                let (sin, cos) = angle.to_radians().sin_cos();
+                (d.x as f64 - radius * cos).hypot(d.y as f64 - radius * sin) <= reach + tolerance
+            })
+    }
+}
+
+/// One indexed segment of a routed track, including its round end caps.
+struct Trace {
+    start: Point,
+    end: Point,
+    radius: f64,
+    arc: Option<Rc<TraceArc>>,
+}
+
+/// Test distance to the finite segment, including a zero-length segment.
+fn near_segment(p: Point, a: Point, b: Point, reach: f64) -> bool {
+    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+    let (x, y) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        ((x * dx + y * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (x - t * dx).powi(2) + (y - t * dy).powi(2) <= reach * reach
+}
+
+// Widen before the cross product. Even normal board coordinates can
+// differ by more than 2^31 nanometres.
+fn cross(a: Point, b: Point, p: Point) -> i128 {
+    i128::from(b.x - a.x) * i128::from(p.y - a.y) - i128::from(b.y - a.y) * i128::from(p.x - a.x)
+}
+
+impl Trace {
+    fn bounds(&self) -> (Point, Point) {
+        let (a, b) = (self.start, self.end);
+        let r = (self.radius + self.arc.as_ref().map_or(0.0, |arc| arc.padding)).ceil() as Coord;
+        (
+            Point::new(a.x.min(b.x) - r, a.y.min(b.y) - r),
+            Point::new(a.x.max(b.x) + r, a.y.max(b.y) + r),
+        )
+    }
+
+    fn touches(&self, region: &Region) -> bool {
+        let (a, b, r) = (self.start, self.end, self.radius);
+        if region.contains(a) || region.contains(b) {
+            return true;
+        }
+        // A trace may enter the copper through either the outline or a void.
+        // For non-crossing segments the closest pair includes an endpoint.
+        std::iter::once(&region.outline)
+            .chain(&region.holes)
+            .any(|ring| {
+                let pts = &ring.points;
+                pts.iter().enumerate().any(|(i, &c)| {
+                    let d = pts[(i + 1) % pts.len()];
+                    let opposite = |u: i128, v: i128| (u < 0 && v > 0) || (u > 0 && v < 0);
+                    (opposite(cross(a, b, c), cross(a, b, d))
+                        && opposite(cross(c, d, a), cross(c, d, b)))
+                        || near_segment(a, c, d, r)
+                        || near_segment(b, c, d, r)
+                        || near_segment(c, a, b, r)
+                        || near_segment(d, a, b, r)
+                })
+            })
+    }
+}
+
+/// Track copper on one layer of one net. Index the whole stroke so that
+/// contacts between endpoints and across cell boundaries are discoverable.
+#[derive(Default)]
+struct Traces {
+    pieces: Vec<Trace>,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+    large: Vec<usize>,
+}
+
+impl Traces {
+    fn insert(&mut self, start: Point, end: Point, width: Coord) {
+        self.insert_piece(Trace {
+            start,
+            end,
+            radius: width.max(0) as f64 / 2.0,
+            arc: None,
+        });
+    }
+
+    fn insert_arc(
+        &mut self,
+        center: Point,
+        radius: Coord,
+        start_angle: f64,
+        sweep: f64,
+        width: Coord,
+    ) {
+        // Keep the pad outlines' tolerance for polygon comparisons. Via
+        // queries use the same grid but test against the actual circular path.
+        let points = ecad_model::outline::arc_points(center, radius, start_angle, sweep, 1000.0);
+        if points.len() < 2 {
+            return;
+        }
+        // Cover the bow between chord and arc, including when the model caps
+        // the step count. Allow two nanometres for rounding the start and vertices.
+        let half_step = (0.5 * sweep.abs() / (points.len() - 1) as f64).min(180.0);
+        let padding = radius as f64 * (1.0 - half_step.to_radians().cos()) + 2.0;
+        let arc = Rc::new(TraceArc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+            padding,
+        });
+        for pair in points.windows(2) {
+            self.insert_piece(Trace {
+                start: pair[0],
+                end: pair[1],
+                radius: width.max(0) as f64 / 2.0,
+                arc: Some(Rc::clone(&arc)),
+            });
+        }
+    }
+
+    fn insert_piece(&mut self, trace: Trace) {
+        let (lo, hi) = trace.bounds();
+        let index = self.pieces.len();
+        self.pieces.push(trace);
+        if let Some(covered) = cells(cell(lo), cell(hi), MAX_TRACE_CELLS) {
+            for c in covered {
+                self.grid.entry(c).or_default().push(index);
+            }
+        } else {
+            self.large.push(index);
+        }
+    }
+
+    fn any(&self, lo: Point, hi: Point, hit: impl Fn(&Trace) -> bool) -> bool {
+        // Only run the geometry test once, in the first cell shared by the
+        // two boxes. This also rejects near misses before scanning pad edges.
+        let test = |t: &Trace, at: Option<(i64, i64)>| {
+            let (a, b) = t.bounds();
+            let first = Point::new(a.x.max(lo.x), a.y.max(lo.y));
+            first.x <= b.x.min(hi.x)
+                && first.y <= b.y.min(hi.y)
+                && at.is_none_or(|c| c == cell(first))
+                && hit(t)
+        };
+        let Some(mut covered) = cells(cell(lo), cell(hi), MAX_CELLS) else {
+            return self.pieces.iter().any(|t| test(t, None));
+        };
+        covered.any(|c| {
+            self.grid
+                .get(&c)
+                .is_some_and(|entries| entries.iter().any(|&i| test(&self.pieces[i], Some(c))))
+        }) || self.large.iter().any(|&i| test(&self.pieces[i], None))
+    }
+}
+
+/// What can connect to a via land, indexed by layer and grid cell: tracks and arcs, pad
 /// copper, and copper zones by net.
 #[derive(Default)]
 struct Connections {
-    ends: HashMap<(SignalLayer, (i64, i64)), Vec<Point>>,
-    /// Every track and arc end by layer, for queries too large for the grid.
-    all_ends: HashMap<SignalLayer, Vec<Point>>,
+    traces: HashMap<SignalLayer, Traces>,
     pads: HashMap<(SignalLayer, (i64, i64)), Vec<usize>>,
     /// Pad rings too large for the grid, by layer; every query scans them.
     large_pads: HashMap<SignalLayer, Vec<usize>>,
@@ -2029,28 +2213,18 @@ struct Connections {
 
 impl Connections {
     fn new(board: &Board, nets: &HashSet<Option<NetId>>) -> Self {
-        let mut ends: HashMap<_, Vec<Point>> = HashMap::new();
-        let mut all_ends: HashMap<_, Vec<Point>> = HashMap::new();
+        let mut traces: HashMap<_, Traces> = HashMap::new();
         for t in board.tracks.iter().filter(|t| nets.contains(&t.net)) {
-            let points = match t.shape {
-                Shape::Line { start, end } => [start, end],
+            let paths = traces.entry((t.layer, t.net)).or_default();
+            match t.shape {
+                Shape::Line { start, end } => paths.insert(start, end, t.width),
                 Shape::Arc {
                     center,
                     radius,
                     start_angle,
                     sweep,
-                } => {
-                    let at = |a: f64| {
-                        let (s, c) = a.to_radians().sin_cos();
-                        center + Point::from_f64(radius as f64 * c, radius as f64 * s)
-                    };
-                    [at(start_angle), at(start_angle + sweep)]
-                }
-                _ => continue,
-            };
-            for p in points {
-                ends.entry(((t.layer, t.net), cell(p))).or_default().push(p);
-                all_ends.entry((t.layer, t.net)).or_default().push(p);
+                } => paths.insert_arc(center, radius, start_angle, sweep, t.width),
+                _ => {}
             }
         }
         let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
@@ -2093,7 +2267,7 @@ impl Connections {
                 for ring in range {
                     let bbox = &regions[ring].outline.bbox;
                     let signal = (layer, pad.net);
-                    match cells(cell(bbox.min), cell(bbox.max)) {
+                    match cells(cell(bbox.min), cell(bbox.max), MAX_CELLS) {
                         Some(covered) => {
                             for c in covered {
                                 pads.entry((signal, c)).or_default().push(pad_rings.len());
@@ -2119,36 +2293,12 @@ impl Connections {
             }
         }
         Self {
-            ends,
-            all_ends,
+            traces,
             pads,
             large_pads,
             regions,
             pad_rings,
             zones,
-        }
-    }
-
-    /// Whether any track or arc end on `layer` between the corners `lo` and `hi` passes `hit`:
-    /// through the grid cells, or through every end of the layer when the box covers too many
-    /// cells.
-    fn any_end(
-        &self,
-        layer: SignalLayer,
-        lo: Point,
-        hi: Point,
-        hit: impl Fn(Point) -> bool,
-    ) -> bool {
-        match cells(cell(lo), cell(hi)) {
-            Some(mut covered) => covered.any(|c| {
-                self.ends
-                    .get(&(layer, c))
-                    .is_some_and(|ps| ps.iter().any(|&p| hit(p)))
-            }),
-            None => self
-                .all_ends
-                .get(&layer)
-                .is_some_and(|ps| ps.iter().any(|&p| hit(p))),
         }
     }
 
@@ -2159,20 +2309,28 @@ impl Connections {
         grid.chain(large).copied()
     }
 
-    /// Whether a track or arc on `layer` ends on a land of diameter `land` at `center`, or pad
+    /// Whether a track or arc on `layer` touches a land of diameter `land` at `center`, or pad
     /// copper on that layer covers the centre.
     fn connects(&self, center: Point, land: Coord, layer: SignalLayer) -> bool {
         let reach = land as f64 / 2.0;
-        let r = land / 2;
+        let r = reach.ceil() as Coord;
         let (lo, hi) = (center - Point::new(r, r), center + Point::new(r, r));
-        if self.any_end(layer, lo, hi, |p| p.distance(center) <= reach) {
+        if self.traces.get(&layer).is_some_and(|paths| {
+            paths.any(lo, hi, |t| {
+                let reach = reach + t.radius;
+                match &t.arc {
+                    Some(arc) => arc.near(center, reach),
+                    None => near_segment(center, t.start, t.end, reach),
+                }
+            })
+        }) {
             return true;
         }
         self.pads_at(layer, center)
             .any(|i| self.regions[self.pad_rings[i].0].contains(center))
     }
 
-    /// Whether a track or arc on `layer` ends on the copper of pad `pad` there, or another
+    /// Whether a track or arc on `layer` touches the copper of pad `pad` there, or another
     /// pad's copper on that layer covers its hole centre `hole`.
     fn pad_connects(&self, pad: usize, hole: Point, layer: SignalLayer) -> bool {
         let key = (pad, layer.0);
@@ -2183,7 +2341,11 @@ impl Connections {
             }
             let ring = &self.regions[*ring];
             let bbox = &ring.outline.bbox;
-            if self.any_end(layer, bbox.min, bbox.max, |p| ring.contains(p)) {
+            if self
+                .traces
+                .get(&layer)
+                .is_some_and(|paths| paths.any(bbox.min, bbox.max, |t| t.touches(ring)))
+            {
                 return true;
             }
         }
@@ -2213,10 +2375,7 @@ fn point_in_ring(ring: &[Point], p: Point) -> bool {
         if p.y < a.y.min(b.y) || p.y > a.y.max(b.y) {
             continue;
         }
-        // Widen before the cross product: even normal board coordinates can
-        // differ by more than 2^31 nanometres.
-        let cross = i128::from(b.x - a.x) * i128::from(p.y - a.y)
-            - i128::from(b.y - a.y) * i128::from(p.x - a.x);
+        let cross = cross(a, b, p);
         if cross == 0 && (a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x) {
             return true;
         }
@@ -2776,6 +2935,26 @@ mod tests {
         assert_eq!(b.zones[0].fill.len(), 1);
         let hidden_value = b.texts.iter().find(|t| t.role == TextRole::Value).unwrap();
         assert!(!hidden_value.text.visible);
+    }
+
+    #[test]
+    fn a_trace_shared_by_many_grid_cells_is_tested_only_once() {
+        let mut paths = Traces::default();
+        paths.insert(
+            Point::from_mm(-5.0, -5.0),
+            Point::from_mm(10.0, 10.0),
+            mm(0.2),
+        );
+        paths.insert(Point::from_mm(8.5, 8.5), Point::from_mm(9.0, 9.0), mm(0.2));
+        // The second track shares the last grid cell, but misses the box.
+        let checks = std::cell::Cell::new(0);
+        assert!(
+            !paths.any(Point::from_mm(-2.0, -2.0), Point::from_mm(8.2, 8.2), |_| {
+                checks.set(checks.get() + 1);
+                false
+            })
+        );
+        assert_eq!(checks.get(), 1);
     }
 
     #[test]
