@@ -18,6 +18,14 @@ ruzstd = "0.8"
 
 [dev-dependencies]
 
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.test]
+debug = 0
+incremental = false
+
 [lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
