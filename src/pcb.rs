@@ -564,8 +564,8 @@ impl<'d> BoardReader<'d> {
                     self.note(SKIPPED, n.head().unwrap_or(""));
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
-                | "generator" | "generator_version" | "page" | "property" | "embedded_fonts"
-                | "embedded_files" | "generated" | "net" => {}
+                | "generator" | "generator_version" | "host" | "page" | "property"
+                | "embedded_fonts" | "embedded_files" | "generated" | "net" => {}
                 // KiCad 5 net classes; later versions keep them in the project file.
                 "net_class" => {
                     if let Some(class) = n.arg_str(0) {

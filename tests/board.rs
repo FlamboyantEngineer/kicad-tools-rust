@@ -1877,14 +1877,15 @@ fn plated_through_hole_pads_on_a_board_have_lands_on_every_copper_layer() {
 fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
     let board = read_board(
         "k5.kicad_pcb",
-        "(kicad_pcb (version 20171130)
+        "(kicad_pcb (version 20171130) (host pcbnew \"5.1.9\")
         (layers (0 Top signal) (31 Bottom signal) (44 Edge.Cuts user))
         (module R (layer Bottom) (at 0 0)
           (pad 1 smd rect (at 0 0) (size 1 1) (layers Bottom))))",
     )
-    .unwrap()
-    .board
     .unwrap();
+    // KP6-6: `host` is the legacy `generator` and holds no board content.
+    assert!(board.diagnostics.is_empty(), "{:?}", board.diagnostics);
+    let board = board.board.unwrap();
     assert_eq!(board.components[0].side, Side::Bottom);
 }
 
