@@ -81,7 +81,7 @@ struct LegacyInstance {
 struct RawInstance {
     /// KiCad path: root UUID, then sheet UUIDs.
     path: String,
-    reference: String,
+    reference: Option<String>,
     unit: Option<u32>,
     variants: Vec<RawVariant>,
 }
@@ -159,14 +159,7 @@ fn read_sheet_raw(
             found: root.head().unwrap_or("").to_owned(),
         });
     }
-    let mut lib = HashMap::new();
-    if let Some(ls) = root.child("lib_symbols") {
-        for s in ls.children("symbol") {
-            if let Some(name) = s.arg_str(0) {
-                lib.insert(name, s);
-            }
-        }
-    }
+    let lib = SymbolLibrary::index(root.child("lib_symbols"), diagnostics);
     let legacy = legacy_instances(&root);
     // Most child sheets have no instance list of their own. Reuse the root's index
     // instead of cloning every symbol UUID and unit set for every child file.
@@ -218,7 +211,7 @@ fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
         .filter_map(|p| {
             Some(LegacyInstance {
                 path: p.arg_str(0)?.to_owned(),
-                reference: p.value("reference")?.to_owned(),
+                reference: common::unescape_text(p.value("reference")?),
                 unit: p.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
                 // These lists predate format 20250318: `~` means "empty" (KiCad applies only
                 // non-empty instance values).
@@ -233,7 +226,7 @@ fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
 fn legacy_empty(value: Option<&str>) -> String {
     match value {
         None | Some("~") => String::new(),
-        Some(v) => v.to_owned(),
+        Some(v) => common::unescape_text(v),
     }
 }
 
@@ -531,14 +524,8 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
-    let mut lib = HashMap::new();
-    let mut names = Vec::new();
-    for s in root.children("symbol") {
-        if let Some(name) = s.arg_str(0) {
-            lib.insert(name, s);
-            names.push(name);
-        }
-    }
+    let mut lib = SymbolLibrary::index(Some(&root), &mut design.diagnostics);
+    let names = std::mem::take(&mut lib.names);
     let mut reader = SheetReader {
         lib,
         diagnostics: &mut design.diagnostics,
@@ -550,36 +537,35 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     };
     let mut symbols = Vec::new();
     for name in names {
+        let Some(def) = reader.lib.resolve(name, reader.diagnostics) else {
+            continue;
+        };
         let mut sym = SchSymbol {
             lib_id: name.to_owned(),
             unit: 1,
+            power: def.power.is_some(),
+            exclude_from_bom: def.exclude_from_bom,
+            exclude_from_board: def.exclude_from_board,
             ..SchSymbol::default()
         };
         let xf = SymbolXform::default();
-        sym.power = reader.power_kind(name).is_some();
-        reader.instantiate(name, &mut sym, xf, 1, 1, &PinSelection::default());
+        reader.instantiate(&def, &mut sym, xf, 1, 1, &PinSelection::default());
         // Properties of the symbol, then those it inherits from its parents.
-        let mut seen = HashSet::new();
-        for def in reader.chain(name) {
-            for p in def.children("property") {
-                let Some((private, key, value)) = reader.property(p) else {
-                    continue;
-                };
-                if !seen.insert(key.to_owned()) {
-                    continue;
-                }
-                let mut t = field_text(p, &value, reader.version);
-                t.position = xf.apply(t.position);
-                t.visible &= !private;
-                xf.place_field(&mut t);
-                apply_property(&mut sym, key, &value);
-                sym.fields.push(Field {
-                    name: key.to_owned(),
-                    text: t,
-                    role: FieldRole::from_name(key),
-                    show_name: p.flag("show_name"),
-                });
-            }
+        for &p in def.properties.iter() {
+            let Some((private, key, value)) = reader.property(p) else {
+                continue;
+            };
+            let mut t = field_text(p, &value, reader.version);
+            t.position = xf.apply(t.position);
+            t.visible &= !private;
+            xf.place_field(&mut t);
+            apply_property(&mut sym, key, &value);
+            sym.fields.push(Field {
+                name: key.to_owned(),
+                text: t,
+                role: FieldRole::from_name(key),
+                show_name: p.flag("show_name"),
+            });
         }
         symbols.push(sym);
     }
@@ -681,9 +667,12 @@ impl SymbolXform {
     }
 }
 
+mod library;
+use library::{SymbolDefinition, SymbolLibrary, property_parts};
+
 /// Reads one sheet. Library symbols are looked up in the parsed file, not copied.
 struct SheetReader<'d, 's> {
-    lib: HashMap<&'s str, &'s Node<'s>>,
+    lib: SymbolLibrary<'s>,
     diagnostics: &'d mut Vec<Diagnostic>,
     sheet: Sheet,
     children: Vec<String>,
@@ -1158,37 +1147,10 @@ impl<'s> SheetReader<'_, 's> {
         });
     }
 
-    /// The symbols `name` is derived from, itself first: `extends` may chain.
-    fn chain(&self, name: &str) -> Vec<&'s Node<'s>> {
-        let mut chain: Vec<&'s Node<'s>> = Vec::new();
-        let mut next = self.lib.get(name).copied();
-        while let Some(def) = next {
-            if chain.len() >= 16 || chain.iter().any(|d| std::ptr::eq(*d, def)) {
-                break;
-            }
-            chain.push(def);
-            next = def.value("extends").and_then(|p| self.lib.get(p).copied());
-        }
-        chain
-    }
-
-    /// `Some(local)` when library symbol `name` (or the symbol it derives from) is a power
-    /// symbol: `(power)`, `(power global)` or `(power local)`.
-    fn power_kind(&self, name: &str) -> Option<bool> {
-        self.chain(name).into_iter().find_map(|d| {
-            d.child("power")
-                .map(|p| p.arg_str(0) == Some("local"))
-                .or_else(|| d.has_atom("power").then_some(false))
-        })
-    }
-
     /// Splits `(property [private] "name" "value" …)`. Before format 20250318 a value of `~`
     /// meant "empty".
     fn property<'n>(&self, p: &'n Node) -> Option<(bool, &'n str, String)> {
-        let private = p.arg(0).is_some_and(|a| matches!(a, Node::Atom("private")));
-        let first = usize::from(private);
-        let key = p.arg_str(first)?;
-        let value = p.arg_str(first + 1)?;
+        let (private, key, value) = property_parts(p)?;
         Some((private, key, self.tilde(value)))
     }
 
@@ -1219,7 +1181,17 @@ impl<'s> SheetReader<'_, 's> {
             .number("body_style")
             .or_else(|| n.number("convert"))
             .unwrap_or(1.0) as u32;
-        let power = self.power_kind(&lib_name);
+        let def = self
+            .lib
+            .resolve(&lib_name, self.diagnostics)
+            .unwrap_or_else(|| {
+                self.diagnostics.push(Diagnostic::warning(
+                    "kicad.sch.missing-lib-symbol",
+                    format!("symbol {lib_name} is not embedded in the schematic"),
+                ));
+                std::rc::Rc::default()
+            });
+        let power = def.power;
         let mut sym = SchSymbol {
             lib_id: lib_id.clone(),
             position: origin,
@@ -1228,25 +1200,19 @@ impl<'s> SheetReader<'_, 's> {
             mirror_x: xf.mirror_x,
             mirror_y: xf.mirror_y,
             unit,
-            exclude_from_bom: n
-                .child("in_bom")
-                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
-            exclude_from_board: n
-                .child("on_board")
-                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            exclude_from_bom: n.child("in_bom").map_or(def.exclude_from_bom, |b| {
+                matches!(b.arg_str(0), Some("no" | "false"))
+            }),
+            exclude_from_board: n.child("on_board").map_or(def.exclude_from_board, |b| {
+                matches!(b.arg_str(0), Some("no" | "false"))
+            }),
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
             ..SchSymbol::default()
         };
-        if !self.lib.contains_key(lib_name.as_str()) {
-            self.diagnostics.push(Diagnostic::warning(
-                "kicad.sch.missing-lib-symbol",
-                format!("symbol {lib_name} is not embedded in the schematic"),
-            ));
-        }
-        let selection = self.pin_selection(&lib_name, n);
-        self.instantiate(&lib_name, &mut sym, xf, unit, style, &selection);
+        let selection = self.pin_selection(&def, n);
+        self.instantiate(&def, &mut sym, xf, unit, style, &selection);
         // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
         // still renames the value of such an old symbol to that pin's name when loading it.
         let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
@@ -1283,7 +1249,7 @@ impl<'s> SheetReader<'_, 's> {
                     "legacy power symbol value replaced by its pin name",
                 );
             }
-            set_field(&mut sym, FieldRole::Value, &name);
+            set_field(&mut sym, "Value", &name);
             sym.properties.insert("Value".to_owned(), name.clone());
             sym.value = name;
             self.links.fixed_power.insert(self.sheet.symbols.len());
@@ -1296,7 +1262,8 @@ impl<'s> SheetReader<'_, 's> {
             .filter_map(|path| {
                 Some(RawInstance {
                     path: path.arg_str(0)?.to_owned(),
-                    reference: path.value("reference")?.to_owned(),
+                    // A unit or variant override can be useful by itself.
+                    reference: path.value("reference").map(common::unescape_text),
                     unit: path.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
                     variants: path
                         .children("variant")
@@ -1316,7 +1283,7 @@ impl<'s> SheetReader<'_, 's> {
                 continue;
             }
             let mut body = SchSymbol::default();
-            self.instantiate(&lib_name, &mut body, xf, other, style, &selection);
+            self.instantiate(&def, &mut body, xf, other, style, &selection);
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -1402,7 +1369,7 @@ impl<'s> SheetReader<'_, 's> {
     /// Resolve the logical pin functions and physical pad assignments for this placement.
     /// A library association requires an exact footprint ID. A missing named map falls
     /// back to that association. Identity mode ignores both associations and edits.
-    fn pin_selection<'a>(&mut self, name: &str, n: &'a Node) -> PinSelection<'a>
+    fn pin_selection<'a>(&mut self, def: &SymbolDefinition<'s>, n: &'a Node) -> PinSelection<'a>
     where
         's: 'a,
     {
@@ -1428,14 +1395,7 @@ impl<'s> SheetReader<'_, 's> {
                 return selection;
             }
         }
-        let chain = self.chain(name);
-        let lookup = |id: &str| {
-            chain
-                .iter()
-                .filter_map(|def| def.child("pin_maps"))
-                .flat_map(|maps| maps.children("pin_map"))
-                .find(|map| map.arg_str(0) == Some(id))
-        };
+        let lookup = |id: &str| def.pin_maps.get(id).copied();
         let mut active = None;
         if mode == "named_map" {
             active = requested.and_then(|r| r.value("map")).and_then(lookup);
@@ -1444,13 +1404,11 @@ impl<'s> SheetReader<'_, 's> {
             }
         }
         if active.is_none()
-            && let Some(associations) = chain
-                .iter()
-                .find_map(|def| def.child("associated_footprints"))
+            && let Some(associations) = def.associations
             && let Some(id) = n
                 .children("property")
-                .find(|p| p.arg_str(0) == Some("Footprint"))
-                .and_then(|p| p.arg_str(1))
+                .filter_map(property_parts)
+                .find_map(|(_, key, v)| (key == "Footprint").then_some(v))
         {
             active = associations
                 .children("footprint")
@@ -1475,41 +1433,24 @@ impl<'s> SheetReader<'_, 's> {
         selection
     }
 
-    /// Adds the body graphics and pins of library symbol `name` to `sym`.
+    /// Adds the body graphics and pins of a resolved library symbol to `sym`.
     fn instantiate(
         &mut self,
-        name: &str,
+        def: &SymbolDefinition<'s>,
         sym: &mut SchSymbol,
         xf: SymbolXform,
         unit: u32,
         style: u32,
         selection: &PinSelection,
     ) {
-        let chain = self.chain(name);
-        let Some(&body) = chain.last() else {
-            return;
-        };
-        let pin_names = chain.iter().find_map(|d| d.child("pin_names"));
+        let pin_names = def.pin_names;
         let show_names = !pin_names.is_some_and(|p| p.flag("hide"));
         let name_offset = pin_names
             .and_then(|p| p.number("offset"))
             .map_or(mm(0.508), common::board_mm);
-        let show_numbers = !chain
-            .iter()
-            .find_map(|d| d.child("pin_numbers"))
-            .is_some_and(|p| p.flag("hide"));
-        // Sub-symbols are named `<item name>_<unit>_<body style>`; the body itself holds
-        // items common to every unit and style.
-        let body_name = body.arg_str(0).unwrap_or("");
-        let item_name = body_name.rsplit_once(':').map_or(body_name, |(_, s)| s);
-        let units: Vec<(&Node, (u32, u32))> = std::iter::once((body, (0, 0)))
-            .chain(body.children("symbol").map(|u| {
-                let n = common::unescape_text(u.arg_str(0).unwrap_or(""));
-                (u, sub_symbol_unit(&n, item_name))
-            }))
-            .collect();
-        sym.unit_count = units.iter().map(|(_, (u, _))| *u).max().unwrap_or(0).max(1);
-        for (u, (u_unit, u_style)) in units {
+        let show_numbers = !def.pin_numbers.is_some_and(|p| p.flag("hide"));
+        sym.unit_count = def.unit_count;
+        for &(u, (u_unit, u_style)) in def.units.iter() {
             if u_unit != 0 && u_unit != unit || u_style != 0 && u_style != style {
                 continue;
             }
@@ -1948,13 +1889,13 @@ fn apply_legacy_instances(sheets: &mut [Sheet], instances: &[SheetInstance], lin
                 .get(sheet)
                 .is_some_and(|l| l.fixed_power.contains(&index));
             if !entry.value.is_empty() && !fixed {
-                set_field(sym, FieldRole::Value, &entry.value);
+                set_field(sym, "Value", &entry.value);
                 sym.value.clone_from(&entry.value);
                 sym.properties
                     .insert("Value".to_owned(), entry.value.clone());
             }
             if !entry.footprint.is_empty() {
-                set_field(sym, FieldRole::Footprint, &entry.footprint);
+                set_field(sym, "Footprint", &entry.footprint);
                 sym.footprint = Some(entry.footprint.clone());
                 sym.properties
                     .insert("Footprint".to_owned(), entry.footprint.clone());
@@ -2385,11 +2326,15 @@ fn resolve_instances(
             let Some(path) = model_path(&raw.path, roots).filter(|path| active(path)) else {
                 continue;
             };
-            first.get_or_insert(&raw.reference);
             if let Some(unit) = raw.unit.filter(|&u| u != sym.unit) {
                 sym.instance_units.insert(path.clone(), unit);
             }
-            sym.instance_designators.insert(path, raw.reference.clone());
+            if let Some(reference) = &raw.reference {
+                first.get_or_insert(reference);
+                sym.instance_designators
+                    .entry(path)
+                    .or_insert_with(|| reference.clone());
+            }
         }
         if let Some(reference) = first {
             set_designator(sym, reference);
@@ -2401,17 +2346,16 @@ fn set_designator(sym: &mut SchSymbol, reference: &str) {
     sym.designator = reference.to_owned();
     sym.properties
         .insert("Reference".to_owned(), reference.to_owned());
-    set_field(sym, FieldRole::Reference, reference);
+    set_field(sym, "Reference", reference);
 }
 
-/// Sets the text of the fields of `role`, keeping a shown name (`Value: 10k`).
-fn set_field(sym: &mut SchSymbol, role: FieldRole, value: &str) {
+/// KiCad updates its own named field only. A user field called `Comment`
+/// or `Designator` can share a model role but is independent of the override.
+/// The drawing code adds the label when `Field::show_name` is set.
+fn set_field(sym: &mut SchSymbol, name: &str, value: &str) {
     for f in &mut sym.fields {
-        if f.role == role {
-            f.text.text = match f.text.text.split_once(": ") {
-                Some((name, _)) if name == f.name => format!("{name}: {value}"),
-                _ => value.to_owned(),
-            };
+        if f.name == name {
+            value.clone_into(&mut f.text.text);
         }
     }
 }
