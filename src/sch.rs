@@ -930,7 +930,8 @@ impl<'s> SheetReader<'_, 's> {
     }
 
     fn label(&mut self, n: &Node, kind: LabelKind) {
-        let text = sheet_text(n, self.version);
+        let mut text = sheet_text(n, self.version);
+        text.rotation = label_direction(n, text.rotation);
         let mut graphics = Vec::new();
         let shape = if kind == LabelKind::Directive {
             // A directive label (net-class flag) is a stem and a flag, already in sheet
@@ -2650,6 +2651,24 @@ fn sheet_text(n: &Node, version: u32) -> Text {
     let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
     t.visible = true;
     t
+}
+
+/// The direction a label points, as KiCad's parser sets its spin style: the angle kept
+/// upright (180° reads as 0°, 270° as 90°), turned half round when the text is justified
+/// right. A label drawn pointing left is written either way, `180` or `0` with `justify
+/// right`. Angles off the right angles are kept.
+fn label_direction(n: &Node, angle: f64) -> f64 {
+    let a = normalize_degrees(angle);
+    let quarter = (a / 90.0).round();
+    if (a - quarter * 90.0).abs() > 1e-6 {
+        return angle;
+    }
+    let upright = if quarter as i64 % 2 == 0 { 0.0 } else { 90.0 };
+    let right = n
+        .child("effects")
+        .and_then(|e| e.child("justify"))
+        .is_some_and(|j| j.has_atom("right"));
+    if right { upright + 180.0 } else { upright }
 }
 
 /// [`common::text`] without the `mirror` justification, which schematics ignore.

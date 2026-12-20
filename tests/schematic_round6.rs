@@ -292,3 +292,35 @@ fn delegated_pin_map_override_follows_unit_one() {
     assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["7"]);
     assert_eq!(sheet.symbols[2].pins[0].pad_numbers(), ["2"]);
 }
+
+/// KS6-7: KiCad sets a label's spin from its angle kept upright and from `justify right`, so
+/// `180` alone points right, and `0` with `justify right` points left like KiCad's own
+/// `180` with `justify right`.
+#[test]
+fn label_spin_follows_angle_and_justification() {
+    use std::fmt::Write;
+    let cases = [
+        ("0", "", 0.0),
+        ("180", "", 0.0),
+        ("0", "(justify right)", 180.0),
+        ("180", "(justify right)", 180.0),
+        ("90", "(justify left)", 90.0),
+        ("270", "", 90.0),
+        ("90", "(justify right)", 270.0),
+        ("270", "(justify right bottom)", 270.0),
+    ];
+    let mut body = String::new();
+    for (angle, justify, _) in &cases {
+        write!(
+            body,
+            r#"(global_label "N" (shape input) (at 10 10 {angle})
+              (effects (font (size 1.27 1.27)) {justify}))
+            "#
+        )
+        .unwrap();
+    }
+    let (sheet, _) = read_one(&sheet_v(20_250_114, "", &body));
+    let directions: Vec<f64> = sheet.labels.iter().map(|l| l.text.rotation).collect();
+    let expected: Vec<f64> = cases.iter().map(|c| c.2).collect();
+    assert_eq!(directions, expected);
+}
