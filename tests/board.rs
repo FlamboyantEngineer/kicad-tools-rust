@@ -1618,6 +1618,44 @@ fn unused_pad_layers_lose_their_land_where_nothing_connects() {
     );
 }
 
+/// KP6-2: KiCad opens the mask of a plated through-hole pad at its full shape whether its
+/// outer land is flashed or not (`PAD::FlashLayer`). A pad that loses both outer lands keeps
+/// a bare hole as copper there and the whole pad as its mask opening.
+#[test]
+fn removed_outer_pad_land_keeps_the_full_mask_opening() {
+    use ecad_model::board::{PadCopper, PadShape};
+    use ecad_model::geometry::Size;
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (footprint "L:J" (layer "F.Cu") (at 0 0)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")
+          (remove_unused_layers yes) (keep_end_layers no))
+        (pad "2" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")
+          (remove_unused_layers yes) (keep_end_layers yes)))
+      (segment (start 0.4 0) (end 5 0) (width 0.2) (layer "In1.Cu"))
+      (segment (start 10.4 0) (end 15 0) (width 0.2) (layer "In1.Cu")))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    let circle = |d: f64| PadCopper {
+        shape: PadShape::Circle,
+        size: Size::new(mm(d), mm(d)),
+        offset: Point::ZERO,
+    };
+    let removed = &board.pads[0];
+    // The track reaches the hole on In1.Cu, so only that inner land stays.
+    assert_eq!(removed.copper_on(Layer::Copper(1)), Some(circle(2.0)));
+    for side in [Side::Top, Side::Bottom] {
+        assert!(removed.mask_open(side), "{side:?}");
+        assert_eq!(removed.surface_geometry(side), circle(1.0), "{side:?}");
+        assert_eq!(removed.mask_geometry(side), circle(2.0), "{side:?}");
+    }
+    let kept = &board.pads[1];
+    for side in [Side::Top, Side::Bottom] {
+        assert_eq!(kept.surface_geometry(side), circle(2.0), "{side:?}");
+        assert_eq!(kept.mask_geometry(side), circle(2.0), "{side:?}");
+    }
+}
+
 #[test]
 fn rule_areas_keep_their_restrictions_and_segment_fills_become_strokes() {
     let board = read_board(
