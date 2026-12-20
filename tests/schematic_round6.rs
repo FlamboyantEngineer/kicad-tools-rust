@@ -84,3 +84,73 @@ fn project_bus_aliases_reach_every_sheet() {
         schematic.sheets[1].bus_aliases
     );
 }
+
+const RESISTOR_LIB: &str = r#"(symbol "Device:R"
+      (property "Reference" "R" (at 2 0 90))
+      (symbol "R_0_1" (rectangle (start -1 -2.5) (end 1 2.5)))
+      (symbol "R_1_1" (pin passive line (at 0 3.81 270) (length 1.27) (number "1"))))"#;
+
+fn placed(uid: &str, reference: &str, x: f64, y: f64) -> String {
+    format!(
+        r#"(symbol (lib_id "Device:R") (at {x} {y} 0) (unit 1) (uuid "{uid}")
+        (property "Reference" "{reference}" (at {x} {y} 0)))
+      "#
+    )
+}
+
+/// KS6-2: a rule area's `dnp`, `in_bom no` and `on_board no` reach the symbols and sheets
+/// that meet it, and through a sheet every symbol below; items outside keep their own flags.
+#[test]
+fn rule_area_flags_reach_the_symbols_inside() {
+    use std::collections::HashMap;
+    let body = format!(
+        r#"(rule_area (dnp yes) (in_bom no) (exclude_from_sim yes)
+        (polyline (pts (xy 0 0) (xy 50 0) (xy 50 50) (xy 0 50))
+          (stroke (width 0) (type dash)) (fill (type none))))
+      (rule_area (on_board no)
+        (polyline (pts (xy 100 100) (xy 120 100) (xy 120 120))
+          (stroke (width 0) (type dash)) (fill (type none))))
+      {inside}{outside}{edge}
+      (sheet (at 20 20) (size 10 10) (uuid "CHILD")
+        (property "Sheetname" "child" (at 20 19 0))
+        (property "Sheetfile" "child.kicad_sch" (at 20 31 0)))
+      (sheet (at 60 60) (size 10 10) (uuid "OTHER")
+        (property "Sheetname" "other" (at 60 59 0))
+        (property "Sheetfile" "other.kicad_sch" (at 60 71 0)))"#,
+        inside = placed("S1", "R1", 10.0, 10.0),
+        outside = placed("S2", "R2", 200.0, 200.0),
+        // The body reaches 0.5 mm into the area: it counts.
+        edge = placed("S3", "R3", 50.5, 25.0),
+    );
+    let root = sheet_v(20_250_610, RESISTOR_LIB, &body);
+    let child = sheet_v(20_250_610, RESISTOR_LIB, &placed("C1", "R10", 10.0, 10.0));
+    let other = sheet_v(20_250_610, RESISTOR_LIB, &placed("O1", "R20", 10.0, 10.0));
+    let files = HashMap::from([
+        ("root.kicad_sch", root),
+        ("child.kicad_sch", child),
+        ("other.kicad_sch", other),
+    ]);
+    let design =
+        kicad_tools::read_schematic_with("root.kicad_sch", &files["root.kicad_sch"], |p| {
+            files.get(p).cloned()
+        })
+        .expect("readable");
+    let schematic = design.schematic.expect("schematic");
+    let find = |reference: &str| {
+        schematic
+            .sheets
+            .iter()
+            .flat_map(|s| &s.symbols)
+            .find(|s| s.designator == reference)
+            .unwrap_or_else(|| panic!("{reference}"))
+    };
+    let flags = |reference: &str| {
+        let s = find(reference);
+        [s.do_not_populate, s.exclude_from_bom, s.exclude_from_board]
+    };
+    assert_eq!(flags("R1"), [true, true, false]);
+    assert_eq!(flags("R3"), [true, true, false]);
+    assert_eq!(flags("R10"), [true, true, false]);
+    assert_eq!(flags("R2"), [false; 3]);
+    assert_eq!(flags("R20"), [false; 3]);
+}

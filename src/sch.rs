@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use ecad_model::geometry::{
-    Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
+    BBox, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
     VAlign, mm, normalize_degrees,
 };
 use ecad_model::schematic::{
@@ -717,6 +717,8 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(tb) = root.child("title_block") {
             self.sheet.title_block.extend(common::title_block(tb));
         }
+        // Rule areas with fitting flags, applied once every symbol and sheet is read.
+        let mut rule_areas: Vec<(Vec<Point>, [bool; 3])> = Vec::new();
         for n in root.lists() {
             match n.head().unwrap_or("") {
                 "symbol" => self.read_symbol(n),
@@ -774,6 +776,16 @@ impl<'s> SheetReader<'_, 's> {
                 "rule_area" => {
                     if let Some(poly) = n.child("polyline") {
                         let pts = common::pts(poly);
+                        let excluded = |name: &str| {
+                            n.child(name)
+                                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false")))
+                        };
+                        // `dnp`, `in_bom no` and `on_board no` (from 20250610) apply to
+                        // everything inside; the model has no simulation flag.
+                        let flags = [n.flag("dnp"), excluded("in_bom"), excluded("on_board")];
+                        if pts.len() >= 3 && flags.contains(&true) {
+                            rule_areas.push((pts.clone(), flags));
+                        }
                         if pts.len() >= 3 {
                             let fill = self.fill(poly);
                             let region = Polygon::simple(Contour::from_points(&pts));
@@ -836,6 +848,64 @@ impl<'s> SheetReader<'_, 's> {
                 head if SHEET_METADATA.contains(&head) => {}
                 other => self.note(SKIPPED, other),
             }
+        }
+        for (outline, flags) in &rule_areas {
+            self.apply_rule_area(outline, *flags);
+        }
+    }
+
+    /// Gives the symbols and sheet symbols inside a rule area its fitting flags `[dnp,
+    /// excluded from BOM, excluded from board]`, as KiCad's `ResolveDNP` and its kin combine
+    /// an item's own flag with those of the rule areas containing it. An item is inside when
+    /// its bounding box (a symbol's body and pins, a sheet's box) meets the area, as
+    /// `SCH_RULE_AREA::RefreshContainedItemsAndDirectives` finds them. A sheet passes the
+    /// flags to everything below it.
+    fn apply_rule_area(&mut self, outline: &[Point], flags: [bool; 3]) {
+        for sym in &mut self.sheet.symbols {
+            let mut bbox = BBox::EMPTY;
+            for g in &sym.graphics {
+                bbox.union(&g.shape.bbox());
+            }
+            for pin in &sym.pins {
+                bbox.include(pin.position);
+                bbox.include(pin.body_end());
+            }
+            if bbox.is_empty() {
+                bbox.include(sym.position);
+            }
+            if polygon_meets_box(outline, &bbox) {
+                let own = [
+                    &mut sym.do_not_populate,
+                    &mut sym.exclude_from_bom,
+                    &mut sym.exclude_from_board,
+                ];
+                for (flag, area) in own.into_iter().zip(flags) {
+                    *flag |= area;
+                }
+            }
+        }
+        for (index, sheet) in self.sheet.sheet_symbols.iter().enumerate() {
+            let mut bbox = BBox::EMPTY;
+            bbox.include(sheet.position);
+            bbox.include(Point::new(
+                sheet.position.x.saturating_add(sheet.size.width),
+                sheet.position.y.saturating_sub(sheet.size.height),
+            ));
+            if !polygon_meets_box(outline, &bbox) {
+                continue;
+            }
+            let states = &mut self.links.sheet_states;
+            let at = match states.binary_search_by_key(&index, |(i, _)| *i) {
+                Ok(at) => at,
+                Err(at) => {
+                    states.insert(at, (index, SheetState::default()));
+                    at
+                }
+            };
+            let state = &mut states[at].1;
+            state.dnp |= flags[0];
+            state.exclude_from_bom |= flags[1];
+            state.exclude_from_board |= flags[2];
         }
     }
 
@@ -2895,6 +2965,59 @@ pub fn image_info(data: &[u8]) -> ImageInfo {
         ));
     }
     info
+}
+
+/// Whether the polygon `outline` and the box meet: one contains a point of the other, or
+/// their edges cross.
+fn polygon_meets_box(outline: &[Point], bbox: &BBox) -> bool {
+    if outline.len() < 3 || bbox.is_empty() {
+        return false;
+    }
+    let inside_box = |p: &Point| {
+        p.x >= bbox.min.x && p.x <= bbox.max.x && p.y >= bbox.min.y && p.y <= bbox.max.y
+    };
+    if outline.iter().any(inside_box) {
+        return true;
+    }
+    let corners = [
+        bbox.min,
+        Point::new(bbox.max.x, bbox.min.y),
+        bbox.max,
+        Point::new(bbox.min.x, bbox.max.y),
+    ];
+    // Even-odd test of one corner; with no vertex inside the box, the box is either wholly
+    // inside the polygon, or outside it unless an edge crosses it.
+    let p = corners[0];
+    let mut inside = false;
+    for (i, &a) in outline.iter().enumerate() {
+        let b = outline[(i + 1) % outline.len()];
+        if (a.y > p.y) != (b.y > p.y) {
+            let t = (p.y - a.y) as f64 / (b.y - a.y) as f64;
+            if p.x as f64 <= a.x as f64 + t * (b.x - a.x) as f64 {
+                inside = !inside;
+            }
+        }
+    }
+    if inside {
+        return true;
+    }
+    let cross = |a: Point, b: Point, p: Point| {
+        i128::from(b.x - a.x) * i128::from(p.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(p.x - a.x)
+    };
+    let crosses = |a: Point, b: Point, c: Point, d: Point| {
+        let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+        let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+        let overlap = a.x.min(b.x) <= c.x.max(d.x)
+            && c.x.min(d.x) <= a.x.max(b.x)
+            && a.y.min(b.y) <= c.y.max(d.y)
+            && c.y.min(d.y) <= a.y.max(b.y);
+        overlap && d1.signum() * d2.signum() <= 0 && d3.signum() * d4.signum() <= 0
+    };
+    outline.iter().enumerate().any(|(i, &a)| {
+        let b = outline[(i + 1) % outline.len()];
+        (0..4).any(|k| crosses(a, b, corners[k], corners[(k + 1) % 4]))
+    })
 }
 
 #[cfg(test)]
