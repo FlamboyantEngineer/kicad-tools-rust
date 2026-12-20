@@ -177,6 +177,36 @@ fn child_sheets_resolve_against_their_parents_folder() {
 }
 
 #[test]
+fn missing_sheet_never_borrows_a_different_file_with_the_same_name() {
+    let files: HashMap<&str, String> = [
+        (
+            "root.kicad_sch",
+            sheet(
+                "ROOT",
+                &(sheet_symbol("A", "Connected", "x/channel.kicad_sch")
+                    + &sheet_symbol("B", "Missing", "y/channel.kicad_sch")
+                    + &sheet_symbol("C", "Missing too", "channel.kicad_sch")),
+            ),
+        ),
+        ("x/channel.kicad_sch", sheet("X", &resistor("S1", "R1", ""))),
+    ]
+    .into();
+    let design = read_files("root.kicad_sch", &files);
+    let sch = design.schematic.unwrap();
+    assert_eq!(sch.sheets[0].sheet_symbols.len(), 3);
+    assert_eq!(sch.instances.len(), 2);
+    assert_eq!(sch.instances[1].path, "/A");
+    assert_eq!(
+        design
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "kicad.sch.missing-sheet")
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn projects_with_several_top_level_sheets_read_each_of_them() {
     // KS3: KiCad 10 lists its top-level sheets in the project file; the project's UUID is the
     // root of the instance paths, even when the file carries another one.

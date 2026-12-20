@@ -939,6 +939,10 @@ impl<'d> BoardReader<'d> {
         let Some(layer) = self.layer_or_note(n) else {
             return;
         };
+        // Default fill depends on the file primitive. Converting a rounded rectangle
+        // to a polygon first would turn a stroked outline into a solid copper pour.
+        let mut stroke = common::stroke(n);
+        let filled = shape_filled(n, &local, layer == Layer::BoardOutline, stroke.width);
         // Keep all four corner arcs through arbitrary footprint rotations and outline assembly.
         let local = match local {
             Shape::Rect {
@@ -953,7 +957,6 @@ impl<'d> BoardReader<'d> {
             other => other,
         };
         let shape = place.shape(&local);
-        let mut stroke = common::stroke(n);
         if common::is_open(&shape) {
             common::line_endings(n, &mut stroke, false);
             if place.is_scaled() {
@@ -971,7 +974,6 @@ impl<'d> BoardReader<'d> {
         if place.is_scaled() && stroke.width > 0 {
             stroke.width = common::scale_length(stroke.width, place.linear());
         }
-        let filled = shape_filled(n, &local, layer == Layer::BoardOutline, stroke.width);
         // Only filled shapes may have no stroke; KiCad gives the others its default width.
         if stroke.width <= 0 && !filled {
             stroke.width = DEFAULT_LINE_WIDTH;
@@ -1266,14 +1268,16 @@ impl<'d> BoardReader<'d> {
                     }
                     component.properties.insert(k.to_owned(), v);
                 }
-                "fp_text" => match c.arg_str(0) {
-                    Some("reference") => c
-                        .arg_str(1)
-                        .unwrap_or("")
-                        .clone_into(&mut component.designator),
-                    Some("value") => c.arg_str(1).unwrap_or("").clone_into(&mut component.value),
-                    _ => {}
-                },
+                "fp_text" => {
+                    let field = match c.arg_str(0) {
+                        Some("reference") => &mut component.designator,
+                        Some("value") => &mut component.value,
+                        _ => continue,
+                    };
+                    // The stored field and substitutions must agree with the
+                    // directly drawn text, including KiCad 5 overbars.
+                    *field = common::unescape_text(&self.overbars(c.arg_str(1).unwrap_or("")));
+                }
                 "attr" => {
                     component.board_only |= c.has_atom("board_only");
                     // KiCad 5's `virtual` excluded the part from the BOM and position files.
@@ -1523,24 +1527,15 @@ impl<'d> BoardReader<'d> {
             // Mask and stencil apertures without copper are exactly their own size.
             (Some(0), Some(0), None)
         } else {
-            // KiCad never lets an expansion shrink the aperture below nothing. The paste
-            // aperture grows per axis by the margin plus the ratio of that axis' size; when
-            // either axis closes up there is no paste (custom pads are not limited).
-            let floor = size.width.min(size.height).saturating_neg() / 2;
-            let ratio = margins.paste_ratio.unwrap_or(0.0);
-            let closes = |side: Coord| {
-                margins
-                    .paste
-                    .unwrap_or(0)
-                    .saturating_add((side as f64 * ratio).round() as Coord)
-                    <= side.saturating_neg() / 2
-            };
-            if (margins.paste.is_some() || margins.paste_ratio.is_some())
-                && (closes(size.width) || closes(size.height))
-                && !matches!(shape, PadShape::Custom { .. })
-            {
-                paste = [false; 2];
-            }
+            // The stored mask expansion is shared by both faces. A small land on
+            // one side must not limit how far the larger opening can shrink.
+            let narrowest = |s: Size| s.width.min(s.height);
+            let limiting = layer_overrides
+                .iter()
+                .filter(|(layer, _)| layer.side().is_some_and(|side| mask[side as usize]))
+                .map(|(_, land)| narrowest(land.size))
+                .fold(narrowest(size), Coord::max);
+            let floor = limiting.saturating_neg() / 2;
             (
                 margins.mask.map(|m| m.max(floor)),
                 margins.paste,
@@ -1563,7 +1558,7 @@ impl<'d> BoardReader<'d> {
         }
         // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
         // `tenting` in the padstack but uses it for vias only.
-        self.board.pads.push(Pad {
+        let mut pad = Pad {
             component: Some(component),
             number,
             kind,
@@ -1581,7 +1576,24 @@ impl<'d> BoardReader<'d> {
             drill,
             net,
             die,
-        });
+        };
+        // Paste closes independently on each face. Use the same land geometry
+        // and per-axis rounding as the drawing and 3D consumers.
+        if copper.is_some() && (paste_margin.is_some() || paste_margin_ratio.is_some()) {
+            for side in [Side::Top, Side::Bottom] {
+                if !pad.has_paste(side) {
+                    continue;
+                }
+                let land = pad.surface_geometry(side);
+                let (x, y) = pad.paste_margins(&land);
+                if !matches!(land.shape, PadShape::Custom { .. })
+                    && (land.size.width + 2 * x <= 0 || land.size.height + 2 * y <= 0)
+                {
+                    pad.paste[side as usize] = false;
+                }
+            }
+        }
+        self.board.pads.push(pad);
     }
 
     fn pad_shape(&mut self, n: &Node, name: &str, size: Size) -> PadShape {
@@ -2008,8 +2020,10 @@ struct Connections {
     pads: HashMap<(SignalLayer, (i64, i64)), Vec<usize>>,
     /// Pad rings too large for the grid, by layer; every query scans them.
     large_pads: HashMap<SignalLayer, Vec<usize>>,
-    /// Placed copper polygons in pad index and layer order, shared by both queries.
-    pad_rings: Vec<(Region, usize, Layer)>,
+    /// Flattened copper geometry, shared across layers with the same land.
+    regions: Vec<Region>,
+    /// Region index, pad index and layer, sorted by pad then layer.
+    pad_rings: Vec<(usize, usize, Layer)>,
     zones: HashMap<(Layer, NetId), Vec<Region>>,
 }
 
@@ -2042,6 +2056,7 @@ impl Connections {
         let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
         let mut large_pads: HashMap<_, Vec<usize>> = HashMap::new();
         let mut pad_rings = Vec::new();
+        let mut regions = Vec::new();
         let copper_layers = board.copper_layers();
         for (pad_index, pad) in board
             .pads
@@ -2052,16 +2067,31 @@ impl Connections {
             let Some(span) = pad.copper else {
                 continue;
             };
+            let mut common_rings: Option<std::ops::Range<usize>> = None;
             for &layer in &copper_layers {
                 if !span.contains(layer) {
                     continue;
                 }
-                let Some(copper) = pad.copper_on(layer) else {
-                    continue;
+                // A through-hole pad commonly uses identical copper on all
+                // layers. Place and flatten that geometry only once per pad.
+                let common = !pad.layer_overrides.iter().any(|(l, _)| *l == layer);
+                let range = if common && let Some(range) = &common_rings {
+                    range.clone()
+                } else {
+                    let first = regions.len();
+                    if let Some(copper) = pad.copper_on(layer) {
+                        for poly in pad.placed_polygons(&copper, 0) {
+                            regions.push(Region::new(&poly.outline, &poly.holes));
+                        }
+                    }
+                    let range = first..regions.len();
+                    if common {
+                        common_rings = Some(range.clone());
+                    }
+                    range
                 };
-                for poly in pad.placed_polygons(&copper, 0) {
-                    let ring = Region::new(&poly.outline, &poly.holes);
-                    let bbox = &ring.outline.bbox;
+                for ring in range {
+                    let bbox = &regions[ring].outline.bbox;
                     let signal = (layer, pad.net);
                     match cells(cell(bbox.min), cell(bbox.max)) {
                         Some(covered) => {
@@ -2093,6 +2123,7 @@ impl Connections {
             all_ends,
             pads,
             large_pads,
+            regions,
             pad_rings,
             zones,
         }
@@ -2138,7 +2169,7 @@ impl Connections {
             return true;
         }
         self.pads_at(layer, center)
-            .any(|i| self.pad_rings[i].0.contains(center))
+            .any(|i| self.regions[self.pad_rings[i].0].contains(center))
     }
 
     /// Whether a track or arc on `layer` ends on the copper of pad `pad` there, or another
@@ -2150,6 +2181,7 @@ impl Connections {
             if (*i, *l) != key {
                 break;
             }
+            let ring = &self.regions[*ring];
             let bbox = &ring.outline.bbox;
             if self.any_end(layer, bbox.min, bbox.max, |p| ring.contains(p)) {
                 return true;
@@ -2157,7 +2189,7 @@ impl Connections {
         }
         self.pads_at(layer, hole).any(|i| {
             let (ring, owner, _) = &self.pad_rings[i];
-            *owner != pad && ring.contains(hole)
+            *owner != pad && self.regions[*ring].contains(hole)
         })
     }
 
@@ -2169,16 +2201,27 @@ impl Connections {
     }
 }
 
-/// Even-odd point-in-polygon test on a vertex ring.
+/// Even-odd point-in-polygon test including the boundary. A segment ending on
+/// the pad edge must connect regardless of which edge it approaches.
 fn point_in_ring(ring: &[Point], p: Point) -> bool {
+    if ring.len() < 3 {
+        return false;
+    }
     let mut inside = false;
     for (i, &a) in ring.iter().enumerate() {
         let b = ring[(i + 1) % ring.len()];
-        if (a.y > p.y) != (b.y > p.y) {
-            let x = a.x as f64 + (p.y - a.y) as f64 * (b.x - a.x) as f64 / (b.y - a.y) as f64;
-            if (p.x as f64) < x {
-                inside = !inside;
-            }
+        if p.y < a.y.min(b.y) || p.y > a.y.max(b.y) {
+            continue;
+        }
+        // Widen before the cross product: even normal board coordinates can
+        // differ by more than 2^31 nanometres.
+        let cross = i128::from(b.x - a.x) * i128::from(p.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(p.x - a.x);
+        if cross == 0 && (a.x.min(b.x)..=a.x.max(b.x)).contains(&p.x) {
+            return true;
+        }
+        if (a.y > p.y) != (b.y > p.y) && (cross > 0) == (b.y > a.y) {
+            inside = !inside;
         }
     }
     inside
@@ -2293,22 +2336,25 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
     (map, infos)
 }
 
-/// The highest `In{n}.Cu` named anywhere under `node`, for footprint files that have no layer
-/// table.
+/// Footprint files have no layer table. Infer their copper count only from
+/// layer references, never from a value, net name or free text like "In30.Cu".
 fn max_inner_layer(node: &Node) -> u8 {
-    match node {
-        Node::List(items) => items.iter().map(max_inner_layer).max().unwrap_or(0),
-        Node::Atom(s) => inner_number(s),
-        Node::Str(s) => inner_number(s),
+    let mut max = 0;
+    let mut pending = vec![node];
+    while let Some(n) = pending.pop() {
+        if matches!(
+            n.head(),
+            Some("layer" | "layers" | "zone_layer_connections")
+        ) {
+            for name in (0..).map_while(|i| n.arg_str(i)) {
+                if let Some(layer) = common::inner_number(name).filter(|&n| n <= 30) {
+                    max = max.max(layer);
+                }
+            }
+        }
+        pending.extend(n.lists());
     }
-}
-
-fn inner_number(name: &str) -> u8 {
-    name.strip_prefix("In")
-        .and_then(|r| r.strip_suffix(".Cu"))
-        .and_then(|n| n.parse::<u8>().ok())
-        .filter(|&n| n <= 30)
-        .unwrap_or(0)
+    max
 }
 
 /// An angle folded into (-90°, 90°], as KiCad draws keep-upright footprint text.
@@ -2416,7 +2462,7 @@ fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
             radius,
             start_angle,
             sweep,
-        } => out.push(arc_band(center, radius, start_angle, sweep, hw)),
+        } => arc_band(&mut out, center, radius, start_angle, sweep, hw),
         Shape::Circle { center, radius } => {
             if filled {
                 out.push(Polygon::simple(Contour::circle(center, radius + hw)));
@@ -2463,33 +2509,66 @@ fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
 /// The outline of a thick arc with round caps: the arc of `radius` around `center` from
 /// `start_angle` over `sweep` degrees, grown by `half_width` on both sides.
 fn arc_band(
+    out: &mut Vec<Polygon>,
     center: Point,
     radius: Coord,
     start_angle: f64,
     sweep: f64,
     half_width: Coord,
-) -> Polygon {
+) {
     use ecad_model::geometry::PathSegment;
+    if half_width <= 0 {
+        return;
+    }
     let at = |r: Coord, a: f64| {
         let (s, c) = a.to_radians().sin_cos();
         center + Point::from_f64(r as f64 * c, r as f64 * s)
     };
     let end_angle = start_angle + sweep;
-    let outer = radius + half_width;
+    let outer = radius.saturating_add(half_width);
     let inner = (radius - half_width).max(0);
+    if sweep.abs() >= 360.0 {
+        let mut ring = Polygon::simple(Contour::circle(center, outer));
+        if inner > 0 {
+            ring.holes.push(Contour::circle(center, inner));
+        }
+        out.push(ring);
+        return;
+    }
+    let start = at(radius, start_angle);
+    let end = at(radius, end_angle);
+    // When the band extends through the centre, a half-round cap cannot
+    // terminate at the inner radius. Caps can also overlap across the gap of
+    // an almost complete turn. Union the sector with disks in these cases
+    // instead of creating self-intersections and false voids.
+    let separate =
+        inner == 0 || (sweep.abs() > 180.0 && start.distance(end) <= 2.0 * half_width as f64);
+    if separate {
+        out.push(Polygon::simple(Contour::circle(start, half_width)));
+        if end != start {
+            out.push(Polygon::simple(Contour::circle(end, half_width)));
+        }
+    }
     // The caps bulge along the direction of travel, so they turn the same way as the arc.
     let cap = if sweep >= 0.0 { 180.0 } else { -180.0 };
+    let cap_segment = |center, to| {
+        if separate {
+            PathSegment::Line { to }
+        } else {
+            PathSegment::Arc {
+                center,
+                to,
+                sweep: cap,
+            }
+        }
+    };
     let mut segments = vec![
         PathSegment::Arc {
             center,
             to: at(outer, end_angle),
             sweep,
         },
-        PathSegment::Arc {
-            center: at(radius, end_angle),
-            to: at(inner, end_angle),
-            sweep: cap,
-        },
+        cap_segment(end, at(inner, end_angle)),
     ];
     if inner > 0 {
         segments.push(PathSegment::Arc {
@@ -2498,19 +2577,13 @@ fn arc_band(
             sweep: -sweep,
         });
     }
-    segments.push(PathSegment::Arc {
-        center: at(radius, start_angle),
-        to: at(outer, start_angle),
-        sweep: cap,
-    });
-    Polygon::simple(Contour {
+    segments.push(cap_segment(start, at(outer, start_angle)));
+    out.push(Polygon::simple(Contour {
         start: at(outer, start_angle),
         segments,
-    })
+    }));
 }
 
-/// Whether a board shape is filled: its `fill` token, or KiCad's legacy defaults when there
-/// is none (polygons off the board edge, and zero-width rectangles and circles, are filled).
 /// Reads a `gr_ellipse`/`fp_ellipse` (a [`Shape::Ellipse`]) or `gr_ellipse_arc`/
 /// `fp_ellipse_arc` (a [`Shape::Polyline`]), as KiCad's `SHAPE_ELLIPSE` evaluates them: the
 /// point at parameter `t` is `center + R(rotation)·(major·cos t, minor·sin t)` in the file's
@@ -2549,6 +2622,8 @@ fn ellipse(n: &Node) -> Option<Shape> {
     Some(Shape::Polyline { points })
 }
 
+/// Whether a board shape is filled: its `fill` token, or KiCad's legacy defaults when there
+/// is none (polygons off the board edge, and zero-width rectangles and circles, are filled).
 fn shape_filled(n: &Node, shape: &Shape, on_edge: bool, width: Coord) -> bool {
     common::pcb_fill(n).unwrap_or(match shape {
         Shape::Polygon(_) => !on_edge,
@@ -2701,6 +2776,26 @@ mod tests {
         assert_eq!(b.zones[0].fill.len(), 1);
         let hidden_value = b.texts.iter().find(|t| t.role == TextRole::Value).unwrap();
         assert!(!hidden_value.text.visible);
+    }
+
+    #[test]
+    fn connectivity_shares_default_pad_regions_but_respects_layer_overrides() {
+        let source = r#"(kicad_pcb
+          (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+          (footprint "P"
+            (pad "1" thru_hole circle (size 2 2) (drill 0.25) (layers "*.Cu")
+              (padstack (layer "In1.Cu" (shape rect) (size 1 1))))))"#;
+        let board = read_board("c", source).unwrap().board.unwrap();
+        let index = Connections::new(&board, &HashSet::from([None]));
+        assert_eq!(index.regions.len(), 2);
+        assert_eq!(index.pad_rings.len(), 4);
+        let at = Point::from_mm(0.8, 0.0);
+        for layer in board.copper_layers() {
+            assert_eq!(
+                index.connects(at, mm(0.4), (layer, None)),
+                layer != Layer::Copper(1)
+            );
+        }
     }
 
     #[test]

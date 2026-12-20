@@ -54,6 +54,41 @@ fn reads_a_project_from_memory() {
 }
 
 #[test]
+fn named_root_sheets_and_the_board_use_the_same_project_directory() {
+    let config = r#"{"schematic":{"top_level_sheets":[{"filename":"docs/main.kicad_sch"}]}}"#;
+    let files = HashMap::from([
+        ("archive/demo.kicad_pro", config),
+        ("archive/docs/main.kicad_sch", SCH),
+        ("archive/demo.kicad_pcb", PCB),
+    ]);
+    let design = kicad_tools::read_project_with("archive/demo.kicad_pro", |p| {
+        files.get(p).map(|s| (*s).to_owned())
+    })
+    .unwrap();
+    assert!(design.board.is_some());
+    assert_eq!(
+        design.schematic.unwrap().sheets[0].file_name,
+        "archive/docs/main.kicad_sch"
+    );
+}
+
+#[test]
+fn board_only_projects_keep_their_declared_assembly_variants() {
+    let config = r#"{"schematic":{"variants":[
+        {"name":"Basic","description":"Retail"},{"name":"Basic"},{"name":""},{"name":"Plus"}
+    ]}}"#;
+    let files = HashMap::from([("demo.kicad_pro", config), ("demo.kicad_pcb", PCB)]);
+    let design =
+        kicad_tools::read_project_with("demo.kicad_pro", |p| files.get(p).map(|s| (*s).to_owned()))
+            .unwrap();
+    assert!(design.schematic.is_none());
+    assert_eq!(design.variants.len(), 2);
+    assert_eq!(design.variants[0].name, "Basic");
+    assert_eq!(design.variants[0].description.as_deref(), Some("Retail"));
+    assert_eq!(design.variants[1].name, "Plus");
+}
+
+#[test]
 fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
