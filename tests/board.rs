@@ -422,7 +422,7 @@ fn later_padstack_entries_replace_only_copper_within_the_span() {
             (padstack (layer "Inner" (shape oval) (size 1.2 1.2))
                       (layer "In2.Cu" (shape rect) (size 1.6 1.6))
                       (layer "F.Mask" (shape oval) (size 4 4)))))
-        (via (at 5 5) (size 2) (drill 0.8) (layers "F.Cu" "In1.Cu")
+        (via blind (at 5 5) (size 2) (drill 0.8) (layers "F.Cu" "In1.Cu")
              (padstack (layer "Inner" (size 1.2)) (layer "In1.Cu" (size 1.6)))))"#;
     let board = read_board("stack.kicad_pcb", pcb).unwrap().board.unwrap();
     let pad = &board.pads[0];
@@ -1463,9 +1463,12 @@ fn malformed_or_duplicate_layer_lists_do_not_add_copper() {
             (filled_polygon (pts (xy 2 2) (xy 3 2) (xy 3 3)))))"#;
     let design = read_board("layers.kicad_pcb", source).unwrap();
     let board = design.board.unwrap();
-    assert_eq!(board.vias.len(), 1);
-    assert_eq!(board.vias[0].span.from, Layer::Copper(2));
-    assert_eq!(board.vias[0].span.to, Layer::BOTTOM_COPPER);
+    // KP6-4: a via without a type token is through whatever copper pair it names, a repeated
+    // one included; only a name that resolves to no copper drops it.
+    assert_eq!(board.vias.len(), 2);
+    for via in &board.vias {
+        assert_eq!(via.span, ecad_model::layer::LayerSpan::THROUGH);
+    }
     let inner = board.pads[0].copper_on(Layer::Copper(1)).unwrap();
     assert_eq!(
         inner.polygons(),
@@ -1883,6 +1886,38 @@ fn kicad5_renamed_bottom_layer_puts_footprints_on_the_bottom() {
     .board
     .unwrap();
     assert_eq!(board.components[0].side, Side::Bottom);
+}
+
+/// KP6-4: KiCad reads a via's span from `(layers …)` only when the via is `blind`, `buried`
+/// or `micro`; a via without a type is through whatever pair it names.
+#[test]
+fn a_via_without_a_type_token_is_through_whatever_its_layers_say() {
+    use ecad_model::layer::{Layer, LayerSpan};
+    let source = r#"(kicad_pcb (version 20241229)
+        (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+        (via (at 10 10) (size 0.8) (drill 0.4) (layers "F.Cu" "In1.Cu"))
+        (via (at 12 10) (size 0.8) (drill 0.4) (layers "In2.Cu" "In2.Cu"))
+        (via blind (at 14 10) (size 0.8) (drill 0.4) (layers "F.Cu" "In1.Cu"))
+        (via micro (at 16 10) (size 0.3) (drill 0.1) (layers "In2.Cu" "B.Cu")))"#;
+    let design = read_board("vias.kicad_pcb", source).unwrap();
+    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
+    let board = design.board.unwrap();
+    let spans: Vec<LayerSpan> = board.vias.iter().map(|v| v.span).collect();
+    assert_eq!(
+        spans,
+        [
+            LayerSpan::THROUGH,
+            LayerSpan::THROUGH,
+            LayerSpan {
+                from: Layer::TOP_COPPER,
+                to: Layer::Copper(1)
+            },
+            LayerSpan {
+                from: Layer::Copper(2),
+                to: Layer::BOTTOM_COPPER
+            },
+        ]
+    );
 }
 
 /// RC K4-6: huge pads with `remove_unused_layers` stay cheap: the connection grid no longer

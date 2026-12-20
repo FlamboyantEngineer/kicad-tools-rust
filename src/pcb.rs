@@ -731,10 +731,14 @@ impl<'d> BoardReader<'d> {
 
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
+        // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
+        // is through, whatever pair it names (`PCB_VIA::SanitizeLayers`).
+        let typed = ["blind", "buried", "micro"].iter().any(|t| n.has_atom(t));
         let span = if let Some(ls) = n.child("layers") {
             let first = ls.arg_str(0).unwrap_or("");
             let last = ls.arg_str(1).unwrap_or("");
             match (self.layers.layer(first), self.layers.layer(last)) {
+                (Some(Layer::Copper(_)), Some(Layer::Copper(_))) if !typed => LayerSpan::THROUGH,
                 (Some(Layer::Copper(a)), Some(Layer::Copper(b))) if a != b => LayerSpan {
                     from: Layer::Copper(a.min(b)),
                     to: Layer::Copper(a.max(b)),
