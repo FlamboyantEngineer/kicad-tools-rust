@@ -571,6 +571,8 @@ fn symbol_libraries_carry_fields_and_inherit_from_their_parents() {
     );
 }
 
+/// KS6-4 corrected this test: as KiCad's `Flatten`, an empty mandatory field lets the
+/// inherited value through, and the exclusion flags come from the root symbol.
 #[test]
 fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
     use std::fmt::Write;
@@ -602,9 +604,8 @@ fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
     assert_eq!(child.pins[0].name, "IN");
     assert_eq!(child.designator, "U");
     assert_eq!(child.value, "Derived");
-    assert_eq!(child.properties["Datasheet"], "");
-    assert!(!child.properties.contains_key("datasheet"));
-    assert!(child.exclude_from_board && !child.exclude_from_bom);
+    assert_eq!(child.properties["datasheet"], "base.pdf");
+    assert!(child.exclude_from_board && child.exclude_from_bom);
     let base = &design.symbols[32];
     assert!(base.exclude_from_bom && base.exclude_from_board);
     assert_eq!(base.properties["datasheet"], "base.pdf");
@@ -636,8 +637,11 @@ fn invalid_library_links_are_diagnosed_without_borrowing_an_unrelated_body() {
     }
 }
 
+/// KS6-4 corrected this test: pin maps and footprint associations inherit as one bundle, so
+/// a derived symbol with its own maps has no association and its pins keep their numbers;
+/// a placed symbol without `in_bom` is in the BOM whatever its library symbol says.
 #[test]
-fn a_derived_symbol_uses_its_own_pin_map_with_the_parents_footprint_association() {
+fn a_derived_symbol_with_its_own_pin_maps_does_not_take_the_parents_association() {
     let lib = r#"
       (symbol "L:Child" (extends "Base") (pin_maps (pin_map "Flip" (entry "1" "8"))))
       (symbol "L:Base" (pin_names hide) (in_bom no)
@@ -653,10 +657,10 @@ fn a_derived_symbol_uses_its_own_pin_map_with_the_parents_footprint_association(
     let pin = &sheet.symbols[0].pins[0];
     assert_eq!(pin.position, ecad_model::Point::from_mm(1.0, -5.0));
     assert!(!pin.show_name);
-    assert_eq!(pin.pad_numbers(), ["8"]);
+    assert_eq!(pin.pad_numbers(), ["1"]);
     assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["2"]);
     assert_eq!(sheet.symbols[2].pins[0].pad_numbers(), ["1"]);
-    assert!(sheet.symbols[0].exclude_from_bom);
+    assert!(!sheet.symbols[0].exclude_from_bom);
     assert!(!sheet.symbols[2].exclude_from_bom);
 }
 

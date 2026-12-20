@@ -12,6 +12,15 @@ pub(super) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)
     Some((private, p.arg_str(first)?, p.arg_str(first + 1)?))
 }
 
+/// The fields every KiCad symbol has (`MANDATORY_FIELDS`).
+const MANDATORY_FIELDS: [&str; 5] = [
+    "Reference",
+    "Value",
+    "Footprint",
+    "Datasheet",
+    "Description",
+];
+
 type Unit<'s> = (&'s Node<'s>, (u32, u32));
 
 #[derive(Default, Clone)]
@@ -49,35 +58,59 @@ impl<'s> SymbolDefinition<'s> {
                 .unwrap_or(0)
                 .max(1);
         }
-        def.power = node
-            .child("power")
-            .map(|p| p.arg_str(0) == Some("local"))
-            .or_else(|| node.has_atom("power").then_some(false))
-            .or(def.power);
-        if node.child("in_bom").is_some() {
-            def.exclude_from_bom = !node.flag("in_bom");
+        // KiCad's `Flatten` starts from a copy of the root symbol: the power kind, the
+        // exclusion flags and the pin text settings are the root's, whatever a derived
+        // symbol states.
+        if parent.is_none() {
+            def.power = node
+                .child("power")
+                .map(|p| p.arg_str(0) == Some("local"))
+                .or_else(|| node.has_atom("power").then_some(false));
+            def.exclude_from_bom = node.child("in_bom").is_some() && !node.flag("in_bom");
+            def.exclude_from_board = node.child("on_board").is_some() && !node.flag("on_board");
+            def.pin_names = node.child("pin_names");
+            def.pin_numbers = node.child("pin_numbers");
         }
-        if node.child("on_board").is_some() {
-            def.exclude_from_board = !node.flag("on_board");
-        }
-        def.pin_names = node.child("pin_names").or(def.pin_names);
-        def.pin_numbers = node.child("pin_numbers").or(def.pin_numbers);
-        def.associations = node.child("associated_footprints").or(def.associations);
-        if let Some(maps) = node.child("pin_maps") {
-            for map in maps.items().iter().rev().filter(|m| m.is("pin_map")) {
+        // Pin maps and associated footprints inherit as one bundle: a symbol that defines
+        // either has its own bundle, else it takes its parent's whole bundle.
+        let maps = node
+            .child("pin_maps")
+            .filter(|m| m.items().iter().any(|i| i.is("pin_map")));
+        let associations = node
+            .child("associated_footprints")
+            .filter(|a| a.items().iter().skip(1).any(|i| matches!(i, Node::List(_))));
+        if parent.is_none() || maps.is_some() || associations.is_some() {
+            def.associations = associations;
+            let mut own = HashMap::new();
+            for map in maps
+                .into_iter()
+                .flat_map(|m| m.items().iter().rev().filter(|m| m.is("pin_map")))
+            {
                 if let Some(id) = map.arg_str(0) {
-                    Rc::make_mut(&mut def.pin_maps).insert(id, map);
+                    own.insert(id, map);
                 }
             }
+            def.pin_maps = Rc::new(own);
         }
-        // Derived properties come first. Preserve their order and let an
-        // explicitly empty value suppress the inherited field.
+        // Derived properties come first. Preserve their order; a derived field replaces the
+        // inherited one of its name, except that an empty mandatory field (KiCad writes them
+        // all, usually empty) lets the inherited value show through.
         // Placed symbols already carry their own fields. Only an independent
         // symbol library needs a merged list for every derived symbol.
         if standalone && node.child("property").is_some() {
+            let inherited: HashSet<&str> = def
+                .properties
+                .iter()
+                .filter_map(|&p| Some(property_parts(p)?.1))
+                .collect();
             let mut seen = HashSet::new();
             def.properties = node
                 .children("property")
+                .filter(|&p| {
+                    property_parts(p).is_none_or(|(_, k, v)| {
+                        !(v.is_empty() && MANDATORY_FIELDS.contains(&k) && inherited.contains(k))
+                    })
+                })
                 .chain(def.properties.iter().copied())
                 .filter(|&p| property_parts(p).is_some_and(|(_, k, _)| seen.insert(k)))
                 .collect();

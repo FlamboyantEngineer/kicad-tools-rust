@@ -225,3 +225,49 @@ fn unit_bodies_stop_at_the_file_budget() {
     assert!(sym.other_units.len() < 999, "{}", sym.other_units.len());
     assert_eq!(expansion_notes(&diagnostics), 1, "{diagnostics:?}");
 }
+
+const DERIVED_LIB: &str = r#"(kicad_symbol_lib (version 20241209) (generator "kicad_symbol_editor")
+  (symbol "Base" (in_bom no) (pin_names (offset 1.016)) (pin_numbers hide)
+    (property "Reference" "U")
+    (property "Value" "Base")
+    (property "Footprint" "Package_SO:SOIC-8")
+    (property "Datasheet" "http://base.pdf")
+    (property "Description" "Base part")
+    (property "Note" "from base")
+    (symbol "Base_1_1" (pin input line (at 0 0 0) (length 2.54) (name "IN") (number "1"))))
+  (symbol "Child" (extends "Base") (in_bom yes) (pin_names (offset 0) hide) (pin_numbers)
+    (property "Reference" "")
+    (property "Value" "Child")
+    (property "Footprint" "")
+    (property "Datasheet" "")
+    (property "Description" "")
+    (property "Note" "")))"#;
+
+/// KS6-4 (`derived_symbol_with_empty_mandatory_fields_shows_the_parents`): KiCad writes every
+/// mandatory field of a derived symbol, usually empty; `Flatten` keeps the parent's value for
+/// an empty one. Other fields replace the parent's, even when empty.
+#[test]
+fn derived_symbol_with_empty_mandatory_fields_shows_the_parents() {
+    let design = kicad_tools::read_symbol_library("ext.kicad_sym", DERIVED_LIB).unwrap();
+    let child = &design.symbols[1];
+    assert_eq!(child.lib_id, "Child");
+    assert_eq!(child.designator, "U");
+    assert_eq!(child.value, "Child");
+    assert_eq!(child.footprint.as_deref(), Some("Package_SO:SOIC-8"));
+    assert_eq!(child.properties["datasheet"], "http://base.pdf");
+    assert_eq!(child.properties["description"], "Base part");
+    assert_eq!(child.properties["Note"], "");
+}
+
+/// KS6-4 (`derived_symbol_flags_and_pin_text_come_from_the_root`): the exclusion flags and
+/// the pin name and number settings are the root symbol's.
+#[test]
+fn derived_symbol_flags_and_pin_text_come_from_the_root() {
+    let design = kicad_tools::read_symbol_library("ext.kicad_sym", DERIVED_LIB).unwrap();
+    let child = &design.symbols[1];
+    assert!(child.exclude_from_bom);
+    let pin = &child.pins[0];
+    assert!(pin.show_name);
+    assert!(!pin.show_number);
+    assert_eq!(pin.name_offset, ecad_model::geometry::mm(1.016));
+}

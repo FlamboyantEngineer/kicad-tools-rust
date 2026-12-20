@@ -1275,12 +1275,14 @@ impl<'s> SheetReader<'_, 's> {
             mirror_x: xf.mirror_x,
             mirror_y: xf.mirror_y,
             unit,
-            exclude_from_bom: n.child("in_bom").map_or(def.exclude_from_bom, |b| {
-                matches!(b.arg_str(0), Some("no" | "false"))
-            }),
-            exclude_from_board: n.child("on_board").map_or(def.exclude_from_board, |b| {
-                matches!(b.arg_str(0), Some("no" | "false"))
-            }),
+            // A placed symbol is included unless it says otherwise, whatever its library
+            // symbol states (`SYMBOL` defaults).
+            exclude_from_bom: n
+                .child("in_bom")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            exclude_from_board: n
+                .child("on_board")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
