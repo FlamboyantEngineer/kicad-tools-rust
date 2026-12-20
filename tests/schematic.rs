@@ -400,7 +400,8 @@ fn mirror_flags_follow_the_model_order_rotate_then_mirror_in_sheet_axes() {
 #[test]
 fn local_power_symbols_name_a_local_net() {
     // KS8 / D8: `(power local)` sets `power` and emits a local label; global ones a power label.
-    use ecad_model::schematic::LabelKind;
+    // KS6-8: the local one carries a power shape, so it can outrank a plain local label.
+    use ecad_model::schematic::{LabelKind, LabelShape};
     let lib = r#"(symbol "power:VCC" (power) (symbol "VCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))))
         (symbol "power:LVCC" (power local) (symbol "LVCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))))"#;
     let body = r#"(symbol (lib_id "power:VCC") (at 10 10 0) (unit 1) (property "Value" "VCC" (at 10 8 0)))
@@ -416,11 +417,26 @@ fn local_power_symbols_name_a_local_net() {
     let kinds: Vec<_> = sheet
         .labels
         .iter()
-        .map(|l| (l.kind, l.text.text.as_str()))
+        .map(|l| (l.kind, l.shape, l.text.text.as_str()))
         .collect();
     assert_eq!(
         kinds,
-        [(LabelKind::Power, "VCC"), (LabelKind::Local, "VCC")]
+        [
+            (LabelKind::Power, LabelShape::None, "VCC"),
+            (LabelKind::Local, LabelShape::PowerBar, "VCC")
+        ]
+    );
+    assert!(sheet.labels[1].shape.is_power());
+    // A plain local label never has a power shape, whatever the file says.
+    let body = r#"(label "ABC" (at 10 10 0) (shape dot)) (label "DEF" (at 20 10 0))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_318, "", body));
+    assert!(
+        sheet
+            .labels
+            .iter()
+            .all(|l| l.kind == LabelKind::Local && l.shape == LabelShape::None),
+        "{:?}",
+        sheet.labels
     );
 }
 

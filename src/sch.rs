@@ -943,6 +943,9 @@ impl<'s> SheetReader<'_, 's> {
                 common::length(n, "length").unwrap_or(DIRECTIVE_PIN_LENGTH),
             );
             LabelShape::None
+        } else if kind == LabelKind::Local {
+            // KiCad local labels have no outline; a power shape here would read as a power name.
+            LabelShape::None
         } else {
             label_shape(n.value("shape")).unwrap_or(LabelShape::None)
         };
@@ -1413,7 +1416,13 @@ impl<'s> SheetReader<'_, 's> {
                 } else {
                     LabelKind::Power
                 },
-                shape: LabelShape::None,
+                // A power shape on a local label marks a local power symbol, which names its
+                // net ahead of a local label (KiCad's LOCAL_POWER_PIN driver).
+                shape: if local {
+                    LabelShape::PowerBar
+                } else {
+                    LabelShape::None
+                },
                 text,
                 graphics: Vec::new(),
                 length: None,
