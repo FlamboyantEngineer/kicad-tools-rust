@@ -1920,6 +1920,23 @@ fn a_via_without_a_type_token_is_through_whatever_its_layers_say() {
     );
 }
 
+/// KP6-5: KiCad discards the drill of SMD and `connect` pads (old files carry a default size
+/// there); the offset of such a drill still moves the copper.
+#[test]
+fn a_drill_on_a_surface_pad_is_ignored() {
+    let source = r#"(kicad_pcb (version 20241229)
+        (net 1 "A")
+        (footprint "J" (layer "F.Cu") (at 0 0)
+          (pad "1" smd rect (at 10 0) (size 1 1) (drill 0.3) (layers "F.Cu" "F.Mask") (net 1 "A"))
+          (pad "2" connect rect (at 12 0) (size 1 1) (drill 0.3 (offset 0.5 0)) (layers "F.Cu"))
+          (pad "3" thru_hole circle (at 14 0) (size 1 1) (drill 0.3) (layers "*.Cu"))))"#;
+    let board = read_board("smd.kicad_pcb", source).unwrap().board.unwrap();
+    assert!(board.pads[0].drill.is_none(), "{:?}", board.pads[0].drill);
+    assert!(board.pads[1].drill.is_none(), "{:?}", board.pads[1].drill);
+    assert_eq!(board.pads[1].position, Point::from_mm(12.5, 0.0));
+    assert_eq!(board.pads[2].drill.unwrap().diameter, mm(0.3));
+}
+
 /// RC K4-6: huge pads with `remove_unused_layers` stay cheap: the connection grid no longer
 /// fills one cell per 2 mm of every pad (this took minutes before).
 #[test]

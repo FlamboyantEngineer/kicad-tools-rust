@@ -1475,7 +1475,11 @@ impl<'d> BoardReader<'d> {
                 }
             }
         });
-        let drill = drill.filter(|d| d.diameter > 0);
+        // KiCad discards the drill of a surface pad on load: old files carry a default size
+        // there. The `(offset …)` of such a drill still moves the copper (above).
+        let drill = drill.filter(|d| {
+            d.diameter > 0 && matches!(kind, PadKind::ThroughHole | PadKind::NonPlated)
+        });
         let mut layer_overrides = Vec::new();
         if let (Some(stack), Some(span)) = (n.child("padstack"), copper) {
             for l in stack.children("layer") {
