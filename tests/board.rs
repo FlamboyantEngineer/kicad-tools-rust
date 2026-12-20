@@ -1222,13 +1222,16 @@ fn only_same_net_copper_connects_unused_lands_and_custom_voids_stay_empty() {
     assert_eq!(board.pads[1].copper_on(bottom).unwrap().size.width, mm(1.0));
 }
 
+/// KP6-1: KiCad's connectivity sees a conditionally flashed via or pad as its hole, so a track
+/// keeps the land only where its stroke reaches the hole: `drill / 2 + width / 2` from the
+/// hole axis, here 0.25 mm for the vias and 0.35 mm for the pads.
 #[test]
 fn unused_lands_follow_the_full_width_and_path_of_routed_copper() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb
         (net 1 "A") (net 2 "B")
-        (via (at 0 -0.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
-        (via (at 10 2.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 0 -0.22) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
+        (via (at 10 2.24) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
         (via (at 10 0) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
         (footprint "P"
             (pad "1" thru_hole rect (at 20 0) (size 2 2) (drill 0.5)
@@ -1237,19 +1240,20 @@ fn unused_lands_follow_the_full_width_and_path_of_routed_copper() {
                 (layers "*.Cu") (remove_unused_layers yes) (net 1)))
         (segment (start -2100 0.02) (end 3 0.02) (width 0.2) (layer "F.Cu") (net 1))
         (segment (start -3 0.06) (end 3 0.06) (width 0.2) (layer "B.Cu") (net 1))
-        (segment (start -3 -0.55) (end 3 -0.55) (width 0.2) (layer "B.Cu") (net 2))
+        (segment (start -3 -0.22) (end 3 -0.22) (width 0.2) (layer "B.Cu") (net 2))
         (arc (start 8 0) (mid 10 2) (end 12 0) (width 0.2) (layer "F.Cu") (net 1))
         (arc (start 8 0) (mid 10 -2) (end 12 0) (width 0.2) (layer "B.Cu") (net 1))
         (segment (start 17 0) (end 23 0) (width 0.2) (layer "F.Cu") (net 1))
-        (segment (start 27 1.09) (end 33 1.09) (width 0.2) (layer "F.Cu") (net 1))
-        (segment (start 17 1.11) (end 33 1.11) (width 0.2) (layer "B.Cu") (net 1)))"#;
+        (segment (start 27 0.34) (end 33 0.34) (width 0.2) (layer "F.Cu") (net 1))
+        (segment (start 17 0.36) (end 33 0.36) (width 0.2) (layer "B.Cu") (net 1)))"#;
     let board = read_board("traces.kicad_pcb", source)
         .unwrap()
         .board
         .unwrap();
     let top = Layer::TOP_COPPER;
     let bottom = Layer::BOTTOM_COPPER;
-    // Both a very long straight track and a curved one graze a land midway.
+    // Both a very long straight track and a curved one graze a hole midway; on the bottom a
+    // track crosses the land of the first via short of its hole.
     for via in &board.vias[..2] {
         assert_eq!(via.diameter_on(top), Some(mm(1.0)));
         assert_eq!(via.diameter_on(bottom), Some(mm(0.3)));
@@ -1258,42 +1262,52 @@ fn unused_lands_follow_the_full_width_and_path_of_routed_copper() {
     for layer in [top, bottom] {
         assert_eq!(board.vias[2].diameter_on(layer), Some(mm(0.3)));
     }
+    // A track across the hole with no end there, and one grazing the hole, keep the land;
+    // one across the land 0.01 mm short of the hole does not.
     for pad in &board.pads {
         assert_eq!(pad.copper_on(top).unwrap().size.width, mm(2.0));
         assert_eq!(pad.copper_on(bottom).unwrap().size.width, mm(0.5));
     }
 }
 
+/// KP6-1: the arcs reach a 0.3 mm hole at 0.25 mm from their centre line. Each via is on a
+/// board of its own, since close vias of one net keep each other's lands.
 #[test]
 fn via_land_contacts_use_the_circular_path_between_arc_chords() {
     use ecad_model::layer::Layer;
-    let source = r#"(kicad_pcb
-        (net 1 "A")
-        (arc (start -2.1 0) (mid 0 2.1) (end 2.1 0) (width 0.2) (layer "F.Cu") (net 1))
-        (arc (start 2.1 0) (mid 0 2.1) (end -2.1 0) (width 0.2) (layer "B.Cu") (net 1))
-        (via (at 0 1.4995) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
-        (via (at 0 2.6995) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
-        (via (at 2.1 -0.55) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
-        (via (at 2.1 -0.61) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1))
-        (via (at 2.1 -0.6) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1)))"#;
-    let board = read_board("arc-vias.kicad_pcb", source)
-        .unwrap()
-        .board
-        .unwrap();
-    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
-        // A 51-chord approximation moves the apex inward by almost 1 µm,
-        // reversing both the 0.5 µm gap inside and the 0.5 µm overlap outside.
-        assert_eq!(board.vias[0].diameter_on(layer), Some(mm(0.3)));
-        assert_eq!(board.vias[1].diameter_on(layer), Some(mm(1.0)));
-        // Just past the end of the arc, only the round cap can connect.
-        assert_eq!(board.vias[2].diameter_on(layer), Some(mm(1.0)));
-        assert_eq!(board.vias[3].diameter_on(layer), Some(mm(0.3)));
-        assert_eq!(board.vias[4].diameter_on(layer), Some(mm(1.0)));
+    // A 51-chord approximation moves the apex inward by almost 1 µm, reversing both the
+    // 0.5 µm gap inside and the 0.5 µm overlap outside. Just past the end of the arc, only
+    // the round cap can connect.
+    let cases = [
+        ("0 1.8495", false),
+        ("0 2.3495", true),
+        ("2.1 -0.2", true),
+        ("2.1 -0.26", false),
+        ("2.1 -0.25", true),
+    ];
+    for (at, connected) in cases {
+        let source = format!(
+            r#"(kicad_pcb
+            (net 1 "A")
+            (arc (start -2.1 0) (mid 0 2.1) (end 2.1 0) (width 0.2) (layer "F.Cu") (net 1))
+            (arc (start 2.1 0) (mid 0 2.1) (end -2.1 0) (width 0.2) (layer "B.Cu") (net 1))
+            (via (at {at}) (size 1) (drill 0.3) (remove_unused_layers yes) (net 1)))"#
+        );
+        let board = read_board("arc-vias.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap();
+        let land = Some(mm(if connected { 1.0 } else { 0.3 }));
+        for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+            assert_eq!(board.vias[0].diameter_on(layer), land, "{at}");
+        }
     }
 }
 
+/// KP6-1: copper of a custom pad far from its hole does not keep the land; a track must reach
+/// the hole wall (0.15 mm + 0.1 mm from its axis).
 #[test]
-fn traces_in_a_custom_pad_void_only_connect_if_they_reach_its_wall() {
+fn traces_on_a_custom_pad_connect_only_if_they_reach_its_hole() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb
         (footprint "P"
@@ -1301,34 +1315,134 @@ fn traces_in_a_custom_pad_void_only_connect_if_they_reach_its_wall() {
                 (layers "*.Cu") (remove_unused_layers yes)
                 (primitives (gr_circle (center 5 0) (end 7 0) (width 0.5) (fill no)))))
         (segment (start 5 0) (end 6.7 0) (width 0.2) (layer "F.Cu"))
-        (segment (start 5 0) (end 6.6 0) (width 0.2) (layer "B.Cu")))"#;
+        (segment (start 0.24 0) (end 5 0) (width 0.2) (layer "B.Cu")))"#;
     let board = read_board("void.kicad_pcb", source).unwrap().board.unwrap();
     let pad = &board.pads[0];
     assert_eq!(
         pad.copper_on(Layer::TOP_COPPER).unwrap().size.width,
-        mm(1.0)
+        mm(0.3)
     );
     assert_eq!(
         pad.copper_on(Layer::BOTTOM_COPPER).unwrap().size.width,
-        mm(0.3)
+        mm(1.0)
     );
 }
 
+/// KP6-1: a track ending within `drill / 2 + width / 2` (0.35 mm) of the hole axis keeps the
+/// land, from either side; one ending 0.36 mm away does not, though it ends on the land.
 #[test]
-fn unused_land_detection_includes_track_ends_on_both_edges_of_a_pad() {
+fn unused_land_detection_includes_track_ends_on_both_sides_of_a_hole() {
     use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb
       (footprint "P"
         (pad "1" thru_hole rect (size 2 2) (drill 0.5) (layers "*.Cu")
           (remove_unused_layers yes)))
-      (segment (start 1 0) (end 2 0) (width 0.2) (layer "F.Cu"))
-      (segment (start -1 0) (end -2 0) (width 0.2) (layer "B.Cu")))"#;
+      (footprint "Q"
+        (pad "1" thru_hole rect (at 10 0) (size 2 2) (drill 0.5) (layers "*.Cu")
+          (remove_unused_layers yes)))
+      (segment (start 0.34 0) (end 2 0) (width 0.2) (layer "F.Cu"))
+      (segment (start -0.34 0) (end -2 0) (width 0.2) (layer "B.Cu"))
+      (segment (start 10.36 0) (end 12 0) (width 0.2) (layer "F.Cu"))
+      (segment (start 9.64 0) (end 8 0) (width 0.2) (layer "B.Cu")))"#;
     let board = read_board("edges.kicad_pcb", source)
         .unwrap()
         .board
         .unwrap();
     for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
         assert_eq!(board.pads[0].copper_on(layer).unwrap().size.width, mm(2.0));
+        assert_eq!(board.pads[1].copper_on(layer).unwrap().size.width, mm(0.5));
+    }
+}
+
+/// KP6-1 (`unused_lands_need_copper_at_the_hole`): copper on the annular ring short of the
+/// hole does not keep a land; a track across the hole with no end there does.
+#[test]
+fn unused_lands_need_copper_at_the_hole() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (net 1 "A")
+      (via (at 30 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (remove_unused_layers yes)
+        (keep_end_layers no) (net 1))
+      (segment (start 30.5 10) (end 35 10) (width 0.2) (layer "In1.Cu") (net 1))
+      (segment (start 29 10) (end 31 10) (width 0.2) (layer "In2.Cu") (net 1)))"#;
+    let board = read_board("hole.kicad_pcb", source).unwrap().board.unwrap();
+    let via = &board.vias[0];
+    let (land, none) = (Some(mm(0.8)), Some(mm(0.4)));
+    assert_eq!(via.diameter_on(Layer::TOP_COPPER), none);
+    assert_eq!(via.diameter_on(Layer::Copper(1)), none);
+    assert_eq!(via.diameter_on(Layer::Copper(2)), land);
+    assert_eq!(via.diameter_on(Layer::BOTTOM_COPPER), none);
+}
+
+/// KP6-1 (`stacked_vias_keep_their_shared_land`): vias count as connections. Two stacked
+/// micro vias whose holes meet keep their land on the shared layer; a via whose hole touches
+/// another via's fixed land keeps its land, one short of it does not.
+#[test]
+fn stacked_vias_keep_their_shared_land() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20241229)
+      (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
+      (net 1 "A")
+      (via micro (at 5 5) (size 0.3) (drill 0.1) (layers "F.Cu" "In1.Cu")
+        (remove_unused_layers yes) (keep_end_layers no) (net 1))
+      (via micro (at 5 5) (size 0.3) (drill 0.1) (layers "In1.Cu" "In2.Cu")
+        (remove_unused_layers yes) (keep_end_layers no) (net 1))
+      (via (at 8 5) (size 0.6) (drill 0.3) (net 1))
+      (via (at 8.35 5) (size 0.6) (drill 0.2) (remove_unused_layers yes) (net 1))
+      (via (at 20 5) (size 0.6) (drill 0.3) (net 1))
+      (via (at 20.5 5) (size 0.6) (drill 0.2) (remove_unused_layers yes) (net 1)))"#;
+    let board = read_board("stacked.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let lands = |i: usize| -> Vec<Option<ecad_model::geometry::Coord>> {
+        [
+            Layer::TOP_COPPER,
+            Layer::Copper(1),
+            Layer::Copper(2),
+            Layer::BOTTOM_COPPER,
+        ]
+        .iter()
+        .map(|&l| board.vias[i].diameter_on(l))
+        .collect()
+    };
+    let (land, hole) = (Some(mm(0.3)), Some(mm(0.1)));
+    assert_eq!(lands(0), [hole, land, None, None]);
+    assert_eq!(lands(1), [None, land, hole, None]);
+    assert_eq!(lands(3), [Some(mm(0.6)); 4]);
+    assert_eq!(lands(5), [Some(mm(0.2)); 4]);
+}
+
+/// KP6-1: a pad of another footprint over the hole keeps the land, a pad of the same
+/// footprint does not, and two pads that both remove unused lands never keep each other's.
+#[test]
+fn only_pads_of_other_footprints_keep_a_pad_land() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+      (net 1 "A")
+      (footprint "Same"
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu")
+          (remove_unused_layers yes) (net 1))
+        (pad "2" thru_hole circle (at 1 0) (size 2 2) (drill 0.5) (layers "*.Cu") (net 1)))
+      (footprint "Kept"
+        (pad "1" thru_hole circle (at 10 0) (size 2 2) (drill 1) (layers "*.Cu")
+          (remove_unused_layers yes) (net 1)))
+      (footprint "Other"
+        (pad "1" thru_hole circle (at 11 0) (size 2 2) (drill 0.5) (layers "*.Cu") (net 1)))
+      (footprint "Both"
+        (pad "1" thru_hole circle (at 20 0) (size 2 2) (drill 1) (layers "*.Cu")
+          (remove_unused_layers yes) (net 1)))
+      (footprint "Removing"
+        (pad "1" thru_hole circle (at 20.5 0) (size 2 2) (drill 1) (layers "*.Cu")
+          (remove_unused_layers yes) (net 1))))"#;
+    let board = read_board("pads.kicad_pcb", source).unwrap().board.unwrap();
+    let width = |i: usize, layer| board.pads[i].copper_on(layer).unwrap().size.width;
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        assert_eq!(width(0, layer), mm(1.0));
+        assert_eq!(width(2, layer), mm(2.0));
+        assert_eq!(width(4, layer), mm(1.0));
+        assert_eq!(width(5, layer), mm(1.0));
     }
 }
 
@@ -1453,8 +1567,8 @@ fn unused_via_layers_lose_their_land_where_nothing_connects() {
 }
 
 /// KC2 (round 3): through-hole pads honour `remove_unused_layers` / `keep_end_layers` like
-/// vias; a removed land becomes copper the size of the hole, and a track ending anywhere on the
-/// pad's copper keeps the land.
+/// vias; a removed land becomes copper the size of the hole, and a track reaching the hole
+/// (KP6-1: within `drill / 2 + width / 2` of its axis) keeps the land.
 #[test]
 fn unused_pad_layers_lose_their_land_where_nothing_connects() {
     use ecad_model::board::{PadCopper, PadShape};
@@ -1468,7 +1582,7 @@ fn unused_pad_layers_lose_their_land_where_nothing_connects() {
         (pad "2" thru_hole oval (at 10 0) (size 3 2) (drill oval 2 1) (layers "*.Cu" "*.Mask")
           (remove_unused_layers yes))
         (pad "3" thru_hole circle (at 20 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
-      (segment (start 0.9 0) (end 3 0) (width 0.2) (layer "In1.Cu")))"#;
+      (segment (start 0.45 0) (end 3 0) (width 0.2) (layer "In1.Cu")))"#;
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
     let copper = |i: usize| -> Vec<Option<PadCopper>> {
         [
@@ -1490,7 +1604,7 @@ fn unused_pad_layers_lose_their_land_where_nothing_connects() {
     };
     let rect = full(PadShape::Rect, 2.0, 1.0);
     let hole = full(PadShape::Circle, 0.8, 0.8);
-    // Track ends on the copper (outside the hole) on In1; outer layers kept.
+    // The track ends on the copper and reaches the hole wall on In1; outer layers kept.
     assert_eq!(copper(0), [rect.clone(), rect.clone(), hole, rect.clone()]);
     let slot = full(PadShape::Oval, 2.0, 1.0);
     assert_eq!(copper(1), [slot.clone(), slot.clone(), slot.clone(), slot]);
@@ -1826,6 +1940,50 @@ fn huge_pads_with_unused_layer_removal_read_quickly() {
             .width,
         mm(1.0)
     );
+}
+
+/// KP6-3: the land index holds each via and pad once for all its layers, within one budget
+/// for the whole board, so a small file of large pads on many layers stays cheap.
+#[test]
+fn many_large_pads_on_many_layers_read_quickly() {
+    use ecad_model::layer::Layer;
+    use std::fmt::Write;
+    let mut source = String::from(r#"(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal)"#);
+    for i in 1..31 {
+        write!(source, r#" ({i} "In{i}.Cu" signal)"#).unwrap();
+    }
+    source.push_str(r#" (31 "B.Cu" signal)) (net 1 "A") (footprint "L:J" (layer "F.Cu")"#);
+    for i in 0..300 {
+        // Every other pad keeps its outer lands, so its copper is indexed.
+        let keep = if i % 2 == 0 {
+            "(keep_end_layers yes)"
+        } else {
+            ""
+        };
+        write!(
+            source,
+            r#"(pad "{i}" thru_hole rect (at {x} {y}) (size 126 126) (drill 0.5)
+              (layers "*.Cu") (remove_unused_layers yes) {keep} (net 1 "A"))"#,
+            x = (i % 20) * 130,
+            y = (i / 20) * 130
+        )
+        .unwrap();
+    }
+    source.push_str(r#") (segment (start 0 0) (end 1 0) (width 0.2) (layer "In5.Cu") (net 1)))"#);
+    assert!(source.len() < 64 * 1024, "{}", source.len());
+    let start = std::time::Instant::now();
+    let board = read_board("many.kicad_pcb", &source)
+        .unwrap()
+        .board
+        .unwrap();
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert_eq!(board.copper_layer_count, 32);
+    let width = |i: usize, layer| board.pads[i].copper_on(layer).unwrap().size.width;
+    assert_eq!(width(0, Layer::Copper(5)), mm(126.0));
+    assert_eq!(width(0, Layer::Copper(6)), mm(0.5));
+    assert_eq!(width(0, Layer::TOP_COPPER), mm(126.0));
+    assert_eq!(width(1, Layer::TOP_COPPER), mm(0.5));
+    assert_eq!(width(299, Layer::Copper(5)), mm(0.5));
 }
 
 /// RC K4-12: ellipses and elliptical arcs (board version 20260508) are read, so an elliptical
