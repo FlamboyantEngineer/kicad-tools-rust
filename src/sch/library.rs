@@ -1,0 +1,188 @@
+//! Resolve symbol inheritance once per library entry. Parent definitions can
+//! follow their children in the file or be shared by many placed symbols.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::{Diagnostic, Node, common, sub_symbol_unit};
+
+pub(super) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)> {
+    let private = matches!(p.arg(0), Some(Node::Atom("private")));
+    let first = usize::from(private);
+    Some((private, p.arg_str(first)?, p.arg_str(first + 1)?))
+}
+
+type Unit<'s> = (&'s Node<'s>, (u32, u32));
+
+#[derive(Default, Clone)]
+pub(super) struct SymbolDefinition<'s> {
+    pub units: Rc<[Unit<'s>]>,
+    pub unit_count: u32,
+    pub properties: Rc<[&'s Node<'s>]>,
+    pub power: Option<bool>,
+    pub exclude_from_bom: bool,
+    pub exclude_from_board: bool,
+    pub pin_names: Option<&'s Node<'s>>,
+    pub pin_numbers: Option<&'s Node<'s>>,
+    pub pin_maps: Rc<HashMap<&'s str, &'s Node<'s>>>,
+    pub associations: Option<&'s Node<'s>>,
+}
+
+impl<'s> SymbolDefinition<'s> {
+    fn derive(node: &'s Node<'s>, parent: Option<&Self>, standalone: bool) -> Self {
+        let mut def = parent.cloned().unwrap_or_default();
+        if parent.is_none() {
+            let name = node.arg_str(0).unwrap_or("");
+            let item = name.rsplit_once(':').map_or(name, |(_, s)| s);
+            // Unit/style zero means common to all units/styles.
+            def.units = std::iter::once((node, (0, 0)))
+                .chain(node.children("symbol").map(|u| {
+                    let n = common::unescape_text(u.arg_str(0).unwrap_or(""));
+                    (u, sub_symbol_unit(&n, item))
+                }))
+                .collect();
+            def.unit_count = def
+                .units
+                .iter()
+                .map(|(_, (u, _))| *u)
+                .max()
+                .unwrap_or(0)
+                .max(1);
+        }
+        def.power = node
+            .child("power")
+            .map(|p| p.arg_str(0) == Some("local"))
+            .or_else(|| node.has_atom("power").then_some(false))
+            .or(def.power);
+        if node.child("in_bom").is_some() {
+            def.exclude_from_bom = !node.flag("in_bom");
+        }
+        if node.child("on_board").is_some() {
+            def.exclude_from_board = !node.flag("on_board");
+        }
+        def.pin_names = node.child("pin_names").or(def.pin_names);
+        def.pin_numbers = node.child("pin_numbers").or(def.pin_numbers);
+        def.associations = node.child("associated_footprints").or(def.associations);
+        if let Some(maps) = node.child("pin_maps") {
+            for map in maps.items().iter().rev().filter(|m| m.is("pin_map")) {
+                if let Some(id) = map.arg_str(0) {
+                    Rc::make_mut(&mut def.pin_maps).insert(id, map);
+                }
+            }
+        }
+        // Derived properties come first. Preserve their order and let an
+        // explicitly empty value suppress the inherited field.
+        // Placed symbols already carry their own fields. Only an independent
+        // symbol library needs a merged list for every derived symbol.
+        if standalone && node.child("property").is_some() {
+            let mut seen = HashSet::new();
+            def.properties = node
+                .children("property")
+                .chain(def.properties.iter().copied())
+                .filter(|&p| property_parts(p).is_some_and(|(_, k, _)| seen.insert(k)))
+                .collect();
+        }
+        def
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SymbolLibrary<'s> {
+    pub names: Vec<&'s str>,
+    standalone: bool,
+    nodes: HashMap<&'s str, &'s Node<'s>>,
+    resolved: HashMap<&'s str, Rc<SymbolDefinition<'s>>>,
+}
+
+impl<'s> SymbolLibrary<'s> {
+    pub fn index(root: Option<&'s Node<'s>>, diagnostics: &mut Vec<Diagnostic>) -> Self {
+        let mut lib = Self {
+            standalone: root.is_some_and(|r| r.is("kicad_symbol_lib")),
+            ..Self::default()
+        };
+        for symbol in root.into_iter().flat_map(|r| r.children("symbol")) {
+            let Some(name) = symbol.arg_str(0) else {
+                continue;
+            };
+            if lib.nodes.insert(name, symbol).is_none() {
+                if lib.standalone {
+                    lib.names.push(name);
+                }
+            } else {
+                diagnostics.push(Diagnostic::warning(
+                    "kicad.sch.duplicate-lib-symbol",
+                    format!("duplicate library symbol {name}, using the last definition"),
+                ));
+            }
+        }
+        lib
+    }
+
+    pub fn resolve(
+        &mut self,
+        name: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Rc<SymbolDefinition<'s>>> {
+        if let Some(def) = self.resolved.get(name) {
+            return Some(def.clone());
+        }
+        let (&id, &symbol) = self.nodes.get_key_value(name)?;
+        if symbol.child("extends").is_none() {
+            let def = Rc::new(SymbolDefinition::derive(symbol, None, self.standalone));
+            self.resolved.insert(id, def.clone());
+            return Some(def);
+        }
+        let (mut key, mut node) = (id, symbol);
+        let mut chain = Vec::new();
+        let mut visited = HashMap::new();
+        // Walk iteratively to the first known ancestor. Invalid cycles use each
+        // participant's own definition, never an arbitrary neighbour's pins.
+        let mut parent = loop {
+            if let Some(def) = self.resolved.get(key) {
+                break Some(def.clone());
+            }
+            if let Some(start) = visited.insert(key, chain.len()) {
+                diagnostics.push(Diagnostic::warning(
+                    "kicad.sch.inheritance-cycle",
+                    format!("cyclic symbol inheritance at {key}"),
+                ));
+                for (id, symbol) in chain.drain(start..) {
+                    self.resolved.insert(
+                        id,
+                        Rc::new(SymbolDefinition::derive(symbol, None, self.standalone)),
+                    );
+                }
+                break self.resolved.get(key).cloned();
+            }
+            chain.push((key, node));
+            let Some(base) = node.value("extends") else {
+                break None;
+            };
+            let next = self.nodes.get_key_value(base).or_else(|| {
+                // Embedded symbol IDs may be qualified while extends names
+                // just the item in that same library.
+                let (library, _) = key.split_once(':')?;
+                self.nodes
+                    .get_key_value(format!("{library}:{base}").as_str())
+            });
+            let Some((&id, &symbol)) = next else {
+                diagnostics.push(Diagnostic::warning(
+                    "kicad.sch.missing-parent",
+                    format!("symbol {key} extends missing library symbol {base}"),
+                ));
+                break None;
+            };
+            (key, node) = (id, symbol);
+        };
+        for (id, symbol) in chain.into_iter().rev() {
+            let def = Rc::new(SymbolDefinition::derive(
+                symbol,
+                parent.as_deref(),
+                self.standalone,
+            ));
+            self.resolved.insert(id, def.clone());
+            parent = Some(def);
+        }
+        parent
+    }
+}

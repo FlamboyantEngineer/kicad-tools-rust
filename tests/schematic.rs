@@ -73,6 +73,52 @@ fn instance_reference_reaches_properties_and_field_variables() {
 }
 
 #[test]
+fn instance_overrides_preserve_user_fields_and_unescape_their_values_once() {
+    let body = r#"(symbol (lib_id "L:Part") (uuid "PART")
+        (property "Reference" "Reference: U" (show_name yes))
+        (property "Value" "Old")
+        (property "Designator" "factory ID")
+        (property "Comment" "do not change")
+        (property "Footprint" "Old:Package"))
+        (symbol_instances (path "/PART" (reference "U{slash}1") (unit 1)
+          (value "A{slash}B") (footprint "Pkg:Part{space}A")))"#;
+    let (sheet, _) = read_one(&sheet_v(20_220_404, r#"(symbol "L:Part")"#, body));
+    let sym = &sheet.symbols[0];
+    let text = |name: &str| {
+        sym.fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap()
+            .text
+            .text
+            .as_str()
+    };
+    assert_eq!(text("Reference"), "U/1");
+    assert_eq!(text("Value"), "A/B");
+    assert_eq!(text("Footprint"), "Pkg:Part A");
+    assert_eq!(text("Designator"), "factory ID");
+    assert_eq!(text("Comment"), "do not change");
+    assert_eq!(sym.properties["Reference"], sym.designator);
+    assert!(sym.fields[0].show_name);
+}
+
+#[test]
+fn instance_unit_and_variant_without_reference_keep_the_placed_designator() {
+    let lib = r#"(symbol "L:Pair"
+      (symbol "Pair_1_1" (pin input line (at 0 0 0) (number "1")))
+      (symbol "Pair_2_1" (pin output line (at 1 0 0) (number "2"))))"#;
+    let body = r#"(symbol (lib_id "L:Pair") (unit 1) (property "Reference" "U4")
+        (instances (project "demo" (path "/ROOT" (unit 2)
+           (variant (name "Lite") (dnp yes))))))"#;
+    let design = kicad_tools::read_any("demo.kicad_sch", &sheet_v(20_261_015, lib, body)).unwrap();
+    let sym = &design.schematic.as_ref().unwrap().sheets[0].symbols[0];
+    assert_eq!(sym.designator_in("/"), "U4");
+    assert_eq!(sym.unit_in("/"), 2);
+    assert_eq!(sym.pins_in("/")[0].number, "2");
+    assert_eq!(design.variants[0].part("U4").unwrap().dnp, Some(true));
+}
+
+#[test]
 fn instance_data_of_other_projects_is_ignored() {
     // KS1: the first project listed is a stale one with another root UUID.
     let text = sheet(
@@ -523,6 +569,95 @@ fn symbol_libraries_carry_fields_and_inherit_from_their_parents() {
         design.source.generator.as_deref(),
         Some("kicad_symbol_editor")
     );
+}
+
+#[test]
+fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
+    use std::fmt::Write;
+    let mut lib = String::from("(kicad_symbol_lib (version 20250101)");
+    // A forward chain deeper than the previous 16-generation cut-off.
+    for i in (1..=32).rev() {
+        let property = match i {
+            32 => r#"(property "Value" "Derived") (in_bom yes)"#,
+            20 => r#"(property "Datasheet" "")"#,
+            _ => "",
+        };
+        write!(
+            lib,
+            r#"(symbol "Part{i}" (extends "Part{}") {property})"#,
+            i - 1
+        )
+        .unwrap();
+    }
+    lib.push_str(
+        r#"(symbol "Part0" (in_bom no) (on_board no)
+        (property "Reference" "U") (property "Value" "Base")
+        (property "Datasheet" "base.pdf")
+        (symbol "Part0_1_1" (pin input line (at 1 2 0) (name "IN") (number "1")))))"#,
+    );
+    let design = kicad_tools::read_symbol_library("deep.kicad_sym", &lib).unwrap();
+    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
+    let child = &design.symbols[0];
+    assert_eq!(child.lib_id, "Part32");
+    assert_eq!(child.pins[0].name, "IN");
+    assert_eq!(child.designator, "U");
+    assert_eq!(child.value, "Derived");
+    assert_eq!(child.properties["Datasheet"], "");
+    assert!(!child.properties.contains_key("datasheet"));
+    assert!(child.exclude_from_board && !child.exclude_from_bom);
+    let base = &design.symbols[32];
+    assert!(base.exclude_from_bom && base.exclude_from_board);
+    assert_eq!(base.properties["datasheet"], "base.pdf");
+}
+
+#[test]
+fn invalid_library_links_are_diagnosed_without_borrowing_an_unrelated_body() {
+    let lib = r#"(kicad_symbol_lib (version 20250101)
+      (symbol "A" (extends "B") (pin input line (at 0 0 0) (name "A") (number "1")))
+      (symbol "B" (extends "A") (pin output line (at 0 0 0) (name "B") (number "2")))
+      (symbol "C" (extends "Gone") (property "Reference" "C"))
+      (symbol "D" (property "Value" "old"))
+      (symbol "D" (property "Value" "new")))"#;
+    let design = kicad_tools::read_symbol_library("links.kicad_sym", lib).unwrap();
+    assert_eq!(design.symbols.len(), 4);
+    assert_eq!(design.symbols[0].pins[0].name, "A");
+    assert_eq!(design.symbols[1].pins[0].name, "B");
+    assert_eq!(design.symbols[2].designator, "C");
+    assert_eq!(design.symbols[3].value, "new");
+    for code in [
+        "kicad.sch.inheritance-cycle",
+        "kicad.sch.missing-parent",
+        "kicad.sch.duplicate-lib-symbol",
+    ] {
+        assert_eq!(
+            design.diagnostics.iter().filter(|d| d.code == code).count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_derived_symbol_uses_its_own_pin_map_with_the_parents_footprint_association() {
+    let lib = r#"
+      (symbol "L:Child" (extends "Base") (pin_maps (pin_map "Flip" (entry "1" "8"))))
+      (symbol "L:Base" (pin_names hide) (in_bom no)
+        (associated_footprints (footprint "Pkg:Test" (map "Flip")))
+        (pin_maps (pin_map "Flip" (entry "1" "2")))
+        (symbol "Base_1_1" (pin input line (at 1 2 0) (name "A") (number "1"))))"#;
+    let body = r#"
+      (symbol (lib_id "L:Child") (at 3 4 90) (mirror x) (property private "Footprint" "Pkg:Test"))
+      (symbol (lib_id "L:Base") (at 0 0 0) (property "Footprint" "Pkg:Test"))
+      (symbol (lib_id "L:Child") (at 0 0 0) (in_bom yes) (pin_map_override (mode identity)))"#;
+    let (sheet, diagnostics) = read_one(&sheet_v(20_261_015, lib, body));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let pin = &sheet.symbols[0].pins[0];
+    assert_eq!(pin.position, ecad_model::Point::from_mm(1.0, -5.0));
+    assert!(!pin.show_name);
+    assert_eq!(pin.pad_numbers(), ["8"]);
+    assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["2"]);
+    assert_eq!(sheet.symbols[2].pins[0].pad_numbers(), ["1"]);
+    assert!(sheet.symbols[0].exclude_from_bom);
+    assert!(!sheet.symbols[2].exclude_from_bom);
 }
 
 #[test]
