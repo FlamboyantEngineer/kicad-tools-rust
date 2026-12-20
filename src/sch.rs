@@ -1878,8 +1878,14 @@ fn apply_legacy_instances(sheets: &mut [Sheet], instances: &[SheetInstance], lin
     let mut done = HashSet::new();
     for (sheet, index, path, entry) in updates {
         let sym = &mut sheets[sheet].symbols[index];
-        if let Some(unit) = entry.unit.filter(|&u| u != sym.unit) {
-            sym.instance_units.insert(path.clone(), unit);
+        match entry.unit {
+            Some(unit) if unit != sym.unit => {
+                sym.instance_units.insert(path.clone(), unit);
+            }
+            Some(_) => {
+                sym.instance_units.remove(&path);
+            }
+            None => {}
         }
         sym.instance_designators
             .insert(path, entry.reference.clone());
@@ -2321,23 +2327,30 @@ fn resolve_instances(
         let Some(sym) = sheet.symbols.get_mut(*index) else {
             continue;
         };
+        // A path listed twice takes its last entry for both reference and unit, as KiCad's
+        // `AddHierarchicalReference` replaces the instance of that path.
         let mut first = None;
         for raw in paths {
             let Some(path) = model_path(&raw.path, roots).filter(|path| active(path)) else {
                 continue;
             };
-            if let Some(unit) = raw.unit.filter(|&u| u != sym.unit) {
-                sym.instance_units.insert(path.clone(), unit);
+            match raw.unit {
+                Some(unit) if unit != sym.unit => {
+                    sym.instance_units.insert(path.clone(), unit);
+                }
+                Some(_) => {
+                    sym.instance_units.remove(&path);
+                }
+                None => {}
             }
             if let Some(reference) = &raw.reference {
-                first.get_or_insert(reference);
-                sym.instance_designators
-                    .entry(path)
-                    .or_insert_with(|| reference.clone());
+                first.get_or_insert_with(|| path.clone());
+                sym.instance_designators.insert(path, reference.clone());
             }
         }
-        if let Some(reference) = first {
-            set_designator(sym, reference);
+        if let Some(reference) = first.and_then(|path| sym.instance_designators.get(&path)) {
+            let reference = reference.clone();
+            set_designator(sym, &reference);
         }
     }
 }
