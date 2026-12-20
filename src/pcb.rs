@@ -309,7 +309,7 @@ enum Unconnected {
 }
 
 /// The via or pad whose unconnected lands are removed.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum LandOf {
     /// Index into `Board.vias`.
     Via(usize),
@@ -564,8 +564,8 @@ impl<'d> BoardReader<'d> {
                     self.note(SKIPPED, n.head().unwrap_or(""));
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
-                | "generator" | "generator_version" | "page" | "property" | "embedded_fonts"
-                | "embedded_files" | "generated" | "net" => {}
+                | "generator" | "generator_version" | "host" | "page" | "property"
+                | "embedded_fonts" | "embedded_files" | "generated" | "net" => {}
                 // KiCad 5 net classes; later versions keep them in the project file.
                 "net_class" => {
                     if let Some(class) = n.arg_str(0) {
@@ -731,10 +731,14 @@ impl<'d> BoardReader<'d> {
 
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
+        // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
+        // is through, whatever pair it names (`PCB_VIA::SanitizeLayers`).
+        let typed = ["blind", "buried", "micro"].iter().any(|t| n.has_atom(t));
         let span = if let Some(ls) = n.child("layers") {
             let first = ls.arg_str(0).unwrap_or("");
             let last = ls.arg_str(1).unwrap_or("");
             match (self.layers.layer(first), self.layers.layer(last)) {
+                (Some(Layer::Copper(_)), Some(Layer::Copper(_))) if !typed => LayerSpan::THROUGH,
                 (Some(Layer::Copper(a)), Some(Layer::Copper(b))) if a != b => LayerSpan {
                     from: Layer::Copper(a.min(b)),
                     to: Layer::Copper(a.max(b)),
@@ -1471,7 +1475,11 @@ impl<'d> BoardReader<'d> {
                 }
             }
         });
-        let drill = drill.filter(|d| d.diameter > 0);
+        // KiCad discards the drill of a surface pad on load: old files carry a default size
+        // there. The `(offset …)` of such a drill still moves the copper (above).
+        let drill = drill.filter(|d| {
+            d.diameter > 0 && matches!(kind, PadKind::ThroughHole | PadKind::NonPlated)
+        });
         let mut layer_overrides = Vec::new();
         if let (Some(stack), Some(span)) = (n.child("padstack"), copper) {
             for l in stack.children("layer") {
@@ -1691,12 +1699,14 @@ impl<'d> BoardReader<'d> {
     }
 
     /// Removes the lands of vias and through-hole pads on copper layers where nothing
-    /// connects, as KiCad does for `remove_unused_layers`: a track or arc touching the land,
-    /// or a pad covering the hole centre on the same layer and net, keeps it. So does a zone
-    /// connection the file names (or, when the file names none, a zone of the item's net on
-    /// that layer around its hole). `keep_end_layers` keeps the end layers (the outer layers
-    /// for a pad), `start_end_only` keeps only those. A removed via land is stored as the
-    /// drill diameter, a removed pad land as copper the size of its hole: no annular ring.
+    /// connects, as KiCad does for `remove_unused_layers`. KiCad's connectivity sees such an
+    /// item as its bare hole on those layers, so a land stays where a track or arc of its net
+    /// reaches the hole, or a via or pad of its net touches the hole there (see
+    /// [`Connections::land_connects`]). So does a zone connection the file names (or, when
+    /// the file names none, a zone of the item's net on that layer around its hole).
+    /// `keep_end_layers` keeps the end layers (the outer layers for a pad), `start_end_only`
+    /// keeps only those. A removed via land is stored as the drill diameter, a removed pad
+    /// land as copper the size of its hole: no annular ring.
     fn remove_unused_layers(&mut self) {
         if self.unused_layers.is_empty() {
             return;
@@ -1713,11 +1723,18 @@ impl<'d> BoardReader<'d> {
                 LandOf::Pad(i) => self.board.pads[i].net,
             })
             .collect();
+        let modes: HashMap<LandOf, Unconnected> = self
+            .unused_layers
+            .iter()
+            .map(|e| (e.item, e.mode))
+            .collect();
         let index = if nets.is_empty() {
             Connections::default()
         } else {
-            Connections::new(&self.board, &nets)
+            Connections::new(&self.board, &nets, &modes)
         };
+        // Decide every item against the board as read, then remove.
+        let mut removals = Vec::new();
         for entry in std::mem::take(&mut self.unused_layers) {
             let (span, hole, net) = match entry.item {
                 LandOf::Via(i) => {
@@ -1730,8 +1747,7 @@ impl<'d> BoardReader<'d> {
                     let Some(drill) = pad.drill.as_ref().filter(|d| d.plated) else {
                         continue;
                     };
-                    let hole = pad.position + drill.offset.rotated(Point::ZERO, pad.rotation);
-                    (span, hole, pad.net)
+                    (span, drill.center(pad.position, pad.rotation), pad.net)
                 }
             };
             let mut removed = Vec::new();
@@ -1744,14 +1760,7 @@ impl<'d> BoardReader<'d> {
                     Unconnected::StartEndOnly => end,
                     Unconnected::KeepEnds if end => true,
                     _ => {
-                        let signal = (layer, net);
-                        let connects = match entry.item {
-                            LandOf::Via(i) => self.board.vias[i]
-                                .diameter_on(layer)
-                                .is_some_and(|land| index.connects(hole, land, signal)),
-                            LandOf::Pad(i) => index.pad_connects(i, hole, signal),
-                        };
-                        connects
+                        index.land_connects(&self.board, entry.item, layer)
                             || match &entry.flashed {
                                 Some(layers) => layers.contains(&layer),
                                 None => index.in_own_zone(hole, net, layer),
@@ -1762,7 +1771,10 @@ impl<'d> BoardReader<'d> {
                     removed.push(layer);
                 }
             }
-            match entry.item {
+            removals.push((entry.item, removed));
+        }
+        for (item, removed) in removals {
+            match item {
                 LandOf::Via(i) => {
                     let via = &mut self.board.vias[i];
                     for layer in removed {
@@ -2088,23 +2100,41 @@ impl Trace {
             return true;
         }
         // A trace may enter the copper through either the outline or a void.
-        // For non-crossing segments the closest pair includes an endpoint.
         std::iter::once(&region.outline)
             .chain(&region.holes)
             .any(|ring| {
                 let pts = &ring.points;
-                pts.iter().enumerate().any(|(i, &c)| {
-                    let d = pts[(i + 1) % pts.len()];
-                    let opposite = |u: i128, v: i128| (u < 0 && v > 0) || (u > 0 && v < 0);
-                    (opposite(cross(a, b, c), cross(a, b, d))
-                        && opposite(cross(c, d, a), cross(c, d, b)))
-                        || near_segment(a, c, d, r)
-                        || near_segment(b, c, d, r)
-                        || near_segment(c, a, b, r)
-                        || near_segment(d, a, b, r)
-                })
+                pts.iter()
+                    .enumerate()
+                    .any(|(i, &c)| segments_near(a, b, c, pts[(i + 1) % pts.len()], r))
             })
     }
+
+    /// Whether the stroke reaches `hole`. An arc is tested exactly against a round hole and
+    /// through its chords against a slot (they lie within a micrometre of the arc).
+    fn reaches(&self, hole: &Hole) -> bool {
+        let reach = self.radius + hole.radius;
+        match &self.arc {
+            Some(arc) if hole.a == hole.b => arc.near(hole.a, reach),
+            Some(arc) => {
+                arc.near(hole.a, reach)
+                    || arc.near(hole.b, reach)
+                    || segments_near(self.start, self.end, hole.a, hole.b, reach)
+            }
+            None => segments_near(self.start, self.end, hole.a, hole.b, reach),
+        }
+    }
+}
+
+/// Whether segments `a`–`b` and `c`–`d` cross or come within `reach` of each other. For
+/// non-crossing segments the closest pair includes an endpoint.
+fn segments_near(a: Point, b: Point, c: Point, d: Point, reach: f64) -> bool {
+    let opposite = |u: i128, v: i128| (u < 0 && v > 0) || (u > 0 && v < 0);
+    (opposite(cross(a, b, c), cross(a, b, d)) && opposite(cross(c, d, a), cross(c, d, b)))
+        || near_segment(a, c, d, reach)
+        || near_segment(b, c, d, reach)
+        || near_segment(c, a, b, reach)
+        || near_segment(d, a, b, reach)
 }
 
 /// Track copper on one layer of one net. Index the whole stroke so that
@@ -2196,23 +2226,139 @@ impl Traces {
     }
 }
 
-/// What can connect to a via land, indexed by layer and grid cell: tracks and arcs, pad
-/// copper, and copper zones by net.
+/// Most grid entries all lands of an index may use together. One land is already limited to
+/// [`MAX_CELLS`]; this keeps the whole index linear in the file size whatever sizes it gives.
+/// Lands past the budget are scanned linearly instead.
+const MAX_INDEX_CELLS: i64 = 1 << 20;
+
+/// Whether a via or pad with unconnected-layer `mode` flashes its land on `layer` only when
+/// something connects there, as KiCad's `ConditionallyFlashed`. Connectivity sees only the
+/// hole of such an item on such a layer.
+fn conditional(mode: Option<Unconnected>, span: LayerSpan, layer: Layer) -> bool {
+    match mode {
+        None => false,
+        Some(Unconnected::RemoveAll) => true,
+        Some(_) => layer != span.from && layer != span.to,
+    }
+}
+
+/// A plated hole as KiCad's connectivity sees it on a layer where the land is conditional:
+/// a round hole (both ends equal) or a slot, as the centre segment from `a` to `b` widened by
+/// `radius`.
+#[derive(Clone, Copy)]
+struct Hole {
+    a: Point,
+    b: Point,
+    radius: f64,
+}
+
+impl Hole {
+    fn of_via(via: &Via) -> Self {
+        Self {
+            a: via.position,
+            b: via.position,
+            radius: via.drill.max(0) as f64 / 2.0,
+        }
+    }
+
+    /// The plated hole of `pad`, or `None` when it has none.
+    fn of_pad(pad: &Pad) -> Option<Self> {
+        let drill = pad.drill.as_ref().filter(|d| d.plated)?;
+        let center = drill.center(pad.position, pad.rotation);
+        let (a, b) = match drill.slot_length.filter(|&l| l > drill.diameter) {
+            Some(len) => {
+                let half = len.saturating_sub(drill.diameter) / 2;
+                let angle = pad.rotation + drill.slot_rotation;
+                (
+                    Point::new(center.x.saturating_sub(half), center.y).rotated(center, angle),
+                    Point::new(center.x.saturating_add(half), center.y).rotated(center, angle),
+                )
+            }
+            None => (center, center),
+        };
+        Some(Self {
+            a,
+            b,
+            radius: drill.diameter.max(0) as f64 / 2.0,
+        })
+    }
+
+    fn bounds(&self) -> (Point, Point) {
+        let r = self.radius.ceil() as Coord;
+        (
+            Point::new(self.a.x.min(self.b.x) - r, self.a.y.min(self.b.y) - r),
+            Point::new(self.a.x.max(self.b.x) + r, self.a.y.max(self.b.y) + r),
+        )
+    }
+
+    fn as_trace(&self) -> Trace {
+        Trace {
+            start: self.a,
+            end: self.b,
+            radius: self.radius,
+            arc: None,
+        }
+    }
+
+    fn touches(&self, other: &Hole) -> bool {
+        segments_near(self.a, self.b, other.a, other.b, self.radius + other.radius)
+    }
+}
+
+/// A via or pad that may keep a conditional land: its hole, and its copper on the layers
+/// where it always flashes.
+struct Land {
+    item: LandOf,
+    footprint: Option<ComponentId>,
+    net: Option<NetId>,
+    span: LayerSpan,
+    mode: Option<Unconnected>,
+    hole: Option<Hole>,
+    /// Ranges into `Connections::regions` of a pad's copper on the layers where it always
+    /// flashes: `None` for the copper shared by every layer without its own entry.
+    rings: Vec<(Option<Layer>, std::ops::Range<usize>)>,
+    lo: Point,
+    hi: Point,
+}
+
+impl Land {
+    fn rings_on(&self, layer: Layer) -> std::ops::Range<usize> {
+        self.rings
+            .iter()
+            .find(|(l, _)| *l == Some(layer))
+            .or_else(|| self.rings.iter().find(|(l, _)| l.is_none()))
+            .map_or(0..0, |(_, range)| range.clone())
+    }
+}
+
+/// A grid cell of one net's lands.
+type NetCell = (Option<NetId>, (i64, i64));
+
+/// What can keep a conditional land, as KiCad's connectivity decides it: tracks and arcs by
+/// layer and net, vias and pads by net and grid cell (each indexed once for all its layers),
+/// and copper zones by net.
 #[derive(Default)]
 struct Connections {
     traces: HashMap<SignalLayer, Traces>,
-    pads: HashMap<(SignalLayer, (i64, i64)), Vec<usize>>,
-    /// Pad rings too large for the grid, by layer; every query scans them.
-    large_pads: HashMap<SignalLayer, Vec<usize>>,
-    /// Flattened copper geometry, shared across layers with the same land.
+    lands: Vec<Land>,
+    by_item: HashMap<LandOf, usize>,
+    grid: HashMap<NetCell, Vec<usize>>,
+    /// Lands too large for the grid, or past [`MAX_INDEX_CELLS`], by net; every query of that
+    /// net scans them.
+    large: HashMap<Option<NetId>, Vec<usize>>,
+    /// Flattened pad copper, shared across the layers with the same land.
     regions: Vec<Region>,
-    /// Region index, pad index and layer, sorted by pad then layer.
-    pad_rings: Vec<(usize, usize, Layer)>,
     zones: HashMap<(Layer, NetId), Vec<Region>>,
 }
 
 impl Connections {
-    fn new(board: &Board, nets: &HashSet<Option<NetId>>) -> Self {
+    /// Indexes the copper of `nets`. `modes` gives the unconnected-layer mode of every via and
+    /// pad that has one.
+    fn new(
+        board: &Board,
+        nets: &HashSet<Option<NetId>>,
+        modes: &HashMap<LandOf, Unconnected>,
+    ) -> Self {
         let mut traces: HashMap<_, Traces> = HashMap::new();
         for t in board.tracks.iter().filter(|t| nets.contains(&t.net)) {
             let paths = traces.entry((t.layer, t.net)).or_default();
@@ -2227,132 +2373,207 @@ impl Connections {
                 _ => {}
             }
         }
-        let mut pads: HashMap<_, Vec<usize>> = HashMap::new();
-        let mut large_pads: HashMap<_, Vec<usize>> = HashMap::new();
-        let mut pad_rings = Vec::new();
-        let mut regions = Vec::new();
+        let mut index = Self {
+            traces,
+            ..Self::default()
+        };
+        let mut lands = Vec::new();
+        for (i, via) in board.vias.iter().enumerate() {
+            if !nets.contains(&via.net) {
+                continue;
+            }
+            let item = LandOf::Via(i);
+            let r = via
+                .layer_diameters
+                .iter()
+                .map(|(_, d)| *d)
+                .chain([via.diameter, via.drill])
+                .max()
+                .unwrap_or(0)
+                .max(0)
+                / 2;
+            let mut bbox = ecad_model::geometry::BBox::default();
+            bbox.include_circle(via.position, r);
+            lands.push(Land {
+                item,
+                footprint: None,
+                net: via.net,
+                span: via.span,
+                mode: modes.get(&item).copied(),
+                hole: Some(Hole::of_via(via)),
+                rings: Vec::new(),
+                lo: bbox.min,
+                hi: bbox.max,
+            });
+        }
         let copper_layers = board.copper_layers();
-        for (pad_index, pad) in board
-            .pads
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| nets.contains(&p.net))
-        {
-            let Some(span) = pad.copper else {
+        for (i, pad) in board.pads.iter().enumerate() {
+            let Some(span) = pad.copper.filter(|_| nets.contains(&pad.net)) else {
                 continue;
             };
-            let mut common_rings: Option<std::ops::Range<usize>> = None;
+            let item = LandOf::Pad(i);
+            let mode = modes.get(&item).copied();
+            let hole = Hole::of_pad(pad);
+            let mut bbox = ecad_model::geometry::BBox::default();
+            if let Some(hole) = &hole {
+                let (lo, hi) = hole.bounds();
+                bbox.include(lo);
+                bbox.include(hi);
+            }
+            // Only copper the pad always flashes can connect; elsewhere it is its hole. A
+            // through-hole pad commonly uses identical copper on all layers: place and
+            // flatten that geometry only once.
+            let mut rings: Vec<(Option<Layer>, std::ops::Range<usize>)> = Vec::new();
             for &layer in &copper_layers {
-                if !span.contains(layer) {
+                if !span.contains(layer) || conditional(mode, span, layer) {
                     continue;
                 }
-                // A through-hole pad commonly uses identical copper on all
-                // layers. Place and flatten that geometry only once per pad.
                 let common = !pad.layer_overrides.iter().any(|(l, _)| *l == layer);
-                let range = if common && let Some(range) = &common_rings {
-                    range.clone()
-                } else {
-                    let first = regions.len();
-                    if let Some(copper) = pad.copper_on(layer) {
-                        for poly in pad.placed_polygons(&copper, 0) {
-                            regions.push(Region::new(&poly.outline, &poly.holes));
-                        }
-                    }
-                    let range = first..regions.len();
-                    if common {
-                        common_rings = Some(range.clone());
-                    }
-                    range
-                };
-                for ring in range {
-                    let bbox = &regions[ring].outline.bbox;
-                    let signal = (layer, pad.net);
-                    match cells(cell(bbox.min), cell(bbox.max), MAX_CELLS) {
-                        Some(covered) => {
-                            for c in covered {
-                                pads.entry((signal, c)).or_default().push(pad_rings.len());
-                            }
-                        }
-                        None => large_pads.entry(signal).or_default().push(pad_rings.len()),
-                    }
-                    pad_rings.push((ring, pad_index, layer));
+                if common && rings.iter().any(|(l, _)| l.is_none()) {
+                    continue;
                 }
+                let first = index.regions.len();
+                if let Some(copper) = pad.copper_on(layer) {
+                    for poly in pad.placed_polygons(&copper, 0) {
+                        let region = Region::new(&poly.outline, &poly.holes);
+                        bbox.union(&region.outline.bbox);
+                        index.regions.push(region);
+                    }
+                }
+                rings.push(((!common).then_some(layer), first..index.regions.len()));
+            }
+            if bbox.is_empty() {
+                continue;
+            }
+            lands.push(Land {
+                item,
+                footprint: pad.component,
+                net: pad.net,
+                span,
+                mode,
+                hole,
+                rings,
+                lo: bbox.min,
+                hi: bbox.max,
+            });
+        }
+        let mut used: i64 = 0;
+        for (n, land) in lands.iter().enumerate() {
+            index.by_item.insert(land.item, n);
+            let (lo, hi) = (cell(land.lo), cell(land.hi));
+            let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
+            match cells(lo, hi, MAX_CELLS.min(MAX_INDEX_CELLS - used)) {
+                Some(covered) => {
+                    used += count;
+                    for c in covered {
+                        index.grid.entry((land.net, c)).or_default().push(n);
+                    }
+                }
+                None => index.large.entry(land.net).or_default().push(n),
             }
         }
-        let mut zones: HashMap<_, Vec<Region>> = HashMap::new();
+        index.lands = lands;
         for z in board
             .zones
             .iter()
             .filter(|z| z.keepout.is_none() && nets.contains(&z.net))
         {
             if let Some(net) = z.net {
-                zones
+                index
+                    .zones
                     .entry((z.layer, net))
                     .or_default()
                     .push(Region::new(&z.outline, &z.holes));
             }
         }
-        Self {
-            traces,
-            pads,
-            large_pads,
-            regions,
-            pad_rings,
-            zones,
-        }
+        index
     }
 
-    /// Indices into `pad_rings` of the rings on `layer` that may cover `p`.
-    fn pads_at(&self, layer: SignalLayer, p: Point) -> impl Iterator<Item = usize> + '_ {
-        let grid = self.pads.get(&(layer, cell(p))).into_iter().flatten();
-        let large = self.large_pads.get(&layer).into_iter().flatten();
-        grid.chain(large).copied()
-    }
-
-    /// Whether a track or arc on `layer` touches a land of diameter `land` at `center`, or pad
-    /// copper on that layer covers the centre.
-    fn connects(&self, center: Point, land: Coord, layer: SignalLayer) -> bool {
-        let reach = land as f64 / 2.0;
-        let r = reach.ceil() as Coord;
-        let (lo, hi) = (center - Point::new(r, r), center + Point::new(r, r));
-        if self.traces.get(&layer).is_some_and(|paths| {
-            paths.any(lo, hi, |t| {
-                let reach = reach + t.radius;
-                match &t.arc {
-                    Some(arc) => arc.near(center, reach),
-                    None => near_segment(center, t.start, t.end, reach),
-                }
-            })
-        }) {
+    /// Whether something of its net keeps the land of `item` on `layer`, where the land is
+    /// conditional, as KiCad's `IsConnectedOnLayer`: a track or arc reaching its hole, or a
+    /// via or pad (not one of the same footprint) whose shape on that layer touches the hole.
+    /// Such a via or pad shows its own hole where it flashes conditionally too, and two pads
+    /// that both remove unused lands never keep each other's.
+    fn land_connects(&self, board: &Board, item: LandOf, layer: Layer) -> bool {
+        let Some(&x) = self.by_item.get(&item) else {
+            return false;
+        };
+        let this = &self.lands[x];
+        let Some(hole) = this.hole else {
+            return false;
+        };
+        let (lo, hi) = hole.bounds();
+        if self
+            .traces
+            .get(&(layer, this.net))
+            .is_some_and(|paths| paths.any(lo, hi, |t| t.reaches(&hole)))
+        {
             return true;
         }
-        self.pads_at(layer, center)
-            .any(|i| self.regions[self.pad_rings[i].0].contains(center))
+        let test = |y: usize| {
+            let other = &self.lands[y];
+            y != x
+                && other.lo.x <= hi.x
+                && lo.x <= other.hi.x
+                && other.lo.y <= hi.y
+                && lo.y <= other.hi.y
+                && self.touches_hole(board, this, other, layer, &hole)
+        };
+        let large = self.large.get(&this.net).into_iter().flatten();
+        match cells(cell(lo), cell(hi), MAX_CELLS) {
+            Some(mut covered) => {
+                covered.any(|c| {
+                    self.grid
+                        .get(&(this.net, c))
+                        .is_some_and(|ys| ys.iter().any(|&y| test(y)))
+                }) || large.into_iter().any(|&y| test(y))
+            }
+            None => (0..self.lands.len()).any(|y| self.lands[y].net == this.net && test(y)),
+        }
     }
 
-    /// Whether a track or arc on `layer` touches the copper of pad `pad` there, or another
-    /// pad's copper on that layer covers its hole centre `hole`.
-    fn pad_connects(&self, pad: usize, hole: Point, layer: SignalLayer) -> bool {
-        let key = (pad, layer.0);
-        let first = self.pad_rings.partition_point(|&(_, i, l)| (i, l) < key);
-        for (ring, i, l) in &self.pad_rings[first..] {
-            if (*i, *l) != key {
-                break;
+    /// Whether `other` touches `hole`, the shape of `this` on `layer`.
+    fn touches_hole(
+        &self,
+        board: &Board,
+        this: &Land,
+        other: &Land,
+        layer: Layer,
+        hole: &Hole,
+    ) -> bool {
+        if !other.span.contains(layer) {
+            return false;
+        }
+        if let (LandOf::Pad(_), LandOf::Pad(_)) = (this.item, other.item) {
+            if this.footprint.is_some() && this.footprint == other.footprint {
+                return false;
             }
-            let ring = &self.regions[*ring];
-            let bbox = &ring.outline.bbox;
-            if self
-                .traces
-                .get(&layer)
-                .is_some_and(|paths| paths.any(bbox.min, bbox.max, |t| t.touches(ring)))
-            {
-                return true;
+            let removes = |m| matches!(m, Some(Unconnected::RemoveAll | Unconnected::KeepEnds));
+            if removes(this.mode) && removes(other.mode) {
+                return false;
             }
         }
-        self.pads_at(layer, hole).any(|i| {
-            let (ring, owner, _) = &self.pad_rings[i];
-            *owner != pad && self.regions[*ring].contains(hole)
-        })
+        if conditional(other.mode, other.span, layer) {
+            return other.hole.is_some_and(|h| h.touches(hole));
+        }
+        match other.item {
+            LandOf::Via(v) => board.vias.get(v).is_some_and(|via| {
+                via.diameter_on(layer).is_some_and(|d| {
+                    near_segment(
+                        via.position,
+                        hole.a,
+                        hole.b,
+                        hole.radius + d.max(0) as f64 / 2.0,
+                    )
+                })
+            }),
+            LandOf::Pad(_) => {
+                let trace = hole.as_trace();
+                self.regions[other.rings_on(layer)]
+                    .iter()
+                    .any(|region| trace.touches(region))
+            }
+        }
     }
 
     /// Whether a copper zone of `net` on `layer` covers `center`, as KiCad's zone filler
@@ -2963,18 +3184,50 @@ mod tests {
           (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
           (footprint "P"
             (pad "1" thru_hole circle (size 2 2) (drill 0.25) (layers "*.Cu")
-              (padstack (layer "In1.Cu" (shape rect) (size 1 1))))))"#;
+              (padstack (layer "In1.Cu" (shape rect) (size 1 1)))))
+          (via (at 0.8 0) (size 0.4) (drill 0.2) (remove_unused_layers yes)))"#;
         let board = read_board("c", source).unwrap().board.unwrap();
-        let index = Connections::new(&board, &HashSet::from([None]));
+        let modes = HashMap::from([(LandOf::Via(0), Unconnected::RemoveAll)]);
+        let index = Connections::new(&board, &HashSet::from([None]), &modes);
+        // One region for the shared circle, one for the In1.Cu square; one grid entry each.
         assert_eq!(index.regions.len(), 2);
-        assert_eq!(index.pad_rings.len(), 4);
-        let at = Point::from_mm(0.8, 0.0);
+        assert_eq!(index.lands.len(), 2);
         for layer in board.copper_layers() {
             assert_eq!(
-                index.connects(at, mm(0.4), (layer, None)),
+                index.land_connects(&board, LandOf::Via(0), layer),
                 layer != Layer::Copper(1)
             );
         }
+    }
+
+    /// KP6-3: each land takes its grid cells once for all layers, and all lands together
+    /// stay within [`MAX_INDEX_CELLS`]; the rest are scanned.
+    #[test]
+    fn the_land_index_stays_within_its_cell_budget() {
+        use std::fmt::Write;
+        let mut source = String::from(r#"(kicad_pcb (layers (0 "F.Cu" signal)"#);
+        for i in 1..31 {
+            write!(source, r#" ({i} "In{i}.Cu" signal)"#).unwrap();
+        }
+        source.push_str(r#" (31 "B.Cu" signal)) (footprint "J""#);
+        for i in 0..300 {
+            write!(
+                source,
+                r#"(pad "{i}" thru_hole rect (at {x} 0) (size 126 126) (drill 0.5) (layers "*.Cu"))"#,
+                x = i * 130
+            )
+            .unwrap();
+        }
+        source.push_str("))");
+        let board = read_board("c", &source).unwrap().board.unwrap();
+        let index = Connections::new(&board, &HashSet::from([None]), &HashMap::new());
+        let entries: usize = index.grid.values().map(Vec::len).sum();
+        assert!(entries as i64 <= MAX_INDEX_CELLS, "{entries}");
+        assert!(entries > 200 * 3000, "{entries}");
+        let large = index.large.get(&None).map_or(0, Vec::len);
+        assert!((1..100).contains(&large), "{large}");
+        // One shared outline per pad, not one per layer.
+        assert_eq!(index.regions.len(), 300);
     }
 
     #[test]

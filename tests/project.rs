@@ -151,7 +151,7 @@ fn board_model_is_unchanged() {
 
 #[test]
 fn schematic_model_is_unchanged() {
-    assert_model("golden.kicad_sch", GOLDEN_SCH, 0xfde7_87d5_88da_6ef8);
+    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x3bd8_ebd4_7b87_ce45);
 }
 
 #[test]

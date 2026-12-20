@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use ecad_model::geometry::{
-    Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
+    BBox, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
     VAlign, mm, normalize_degrees,
 };
 use ecad_model::schematic::{
@@ -178,6 +178,8 @@ fn read_sheet_raw(
         },
         version: file_version(&root),
         legacy_units: units,
+        expanded: 0,
+        unit_one_overrides: unit_one_overrides(&root),
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -534,6 +536,8 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         links: Links::default(),
         version: file_version(&root),
         legacy_units: std::borrow::Cow::Owned(HashMap::new()),
+        expanded: 0,
+        unit_one_overrides: HashMap::new(),
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -681,6 +685,12 @@ struct SheetReader<'d, 's> {
     version: u32,
     /// Units that KiCad 6 root instance lists give symbols, by symbol uuid.
     legacy_units: std::borrow::Cow<'d, HashMap<String, BTreeSet<u32>>>,
+    /// Pins and unit-body items made so far from this file, against
+    /// [`MAX_EXPANDED_ITEMS`].
+    expanded: usize,
+    /// The `pin_map_override` of each unit-1 placement on this sheet, by reference, for the
+    /// other units that delegate to it.
+    unit_one_overrides: HashMap<&'s str, &'s Node<'s>>,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -717,6 +727,8 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(tb) = root.child("title_block") {
             self.sheet.title_block.extend(common::title_block(tb));
         }
+        // Rule areas with fitting flags, applied once every symbol and sheet is read.
+        let mut rule_areas: Vec<(Vec<Point>, [bool; 3])> = Vec::new();
         for n in root.lists() {
             match n.head().unwrap_or("") {
                 "symbol" => self.read_symbol(n),
@@ -774,6 +786,16 @@ impl<'s> SheetReader<'_, 's> {
                 "rule_area" => {
                     if let Some(poly) = n.child("polyline") {
                         let pts = common::pts(poly);
+                        let excluded = |name: &str| {
+                            n.child(name)
+                                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false")))
+                        };
+                        // `dnp`, `in_bom no` and `on_board no` (from 20250610) apply to
+                        // everything inside; the model has no simulation flag.
+                        let flags = [n.flag("dnp"), excluded("in_bom"), excluded("on_board")];
+                        if pts.len() >= 3 && flags.contains(&true) {
+                            rule_areas.push((pts.clone(), flags));
+                        }
                         if pts.len() >= 3 {
                             let fill = self.fill(poly);
                             let region = Polygon::simple(Contour::from_points(&pts));
@@ -837,6 +859,64 @@ impl<'s> SheetReader<'_, 's> {
                 other => self.note(SKIPPED, other),
             }
         }
+        for (outline, flags) in &rule_areas {
+            self.apply_rule_area(outline, *flags);
+        }
+    }
+
+    /// Gives the symbols and sheet symbols inside a rule area its fitting flags `[dnp,
+    /// excluded from BOM, excluded from board]`, as KiCad's `ResolveDNP` and its kin combine
+    /// an item's own flag with those of the rule areas containing it. An item is inside when
+    /// its bounding box (a symbol's body and pins, a sheet's box) meets the area, as
+    /// `SCH_RULE_AREA::RefreshContainedItemsAndDirectives` finds them. A sheet passes the
+    /// flags to everything below it.
+    fn apply_rule_area(&mut self, outline: &[Point], flags: [bool; 3]) {
+        for sym in &mut self.sheet.symbols {
+            let mut bbox = BBox::EMPTY;
+            for g in &sym.graphics {
+                bbox.union(&g.shape.bbox());
+            }
+            for pin in &sym.pins {
+                bbox.include(pin.position);
+                bbox.include(pin.body_end());
+            }
+            if bbox.is_empty() {
+                bbox.include(sym.position);
+            }
+            if polygon_meets_box(outline, &bbox) {
+                let own = [
+                    &mut sym.do_not_populate,
+                    &mut sym.exclude_from_bom,
+                    &mut sym.exclude_from_board,
+                ];
+                for (flag, area) in own.into_iter().zip(flags) {
+                    *flag |= area;
+                }
+            }
+        }
+        for (index, sheet) in self.sheet.sheet_symbols.iter().enumerate() {
+            let mut bbox = BBox::EMPTY;
+            bbox.include(sheet.position);
+            bbox.include(Point::new(
+                sheet.position.x.saturating_add(sheet.size.width),
+                sheet.position.y.saturating_sub(sheet.size.height),
+            ));
+            if !polygon_meets_box(outline, &bbox) {
+                continue;
+            }
+            let states = &mut self.links.sheet_states;
+            let at = match states.binary_search_by_key(&index, |(i, _)| *i) {
+                Ok(at) => at,
+                Err(at) => {
+                    states.insert(at, (index, SheetState::default()));
+                    at
+                }
+            };
+            let state = &mut states[at].1;
+            state.dnp |= flags[0];
+            state.exclude_from_bom |= flags[1];
+            state.exclude_from_board |= flags[2];
+        }
     }
 
     /// Reads a fill, counting the hatch patterns the model cannot draw.
@@ -850,7 +930,8 @@ impl<'s> SheetReader<'_, 's> {
     }
 
     fn label(&mut self, n: &Node, kind: LabelKind) {
-        let text = sheet_text(n, self.version);
+        let mut text = sheet_text(n, self.version);
+        text.rotation = label_direction(n, text.rotation);
         let mut graphics = Vec::new();
         let shape = if kind == LabelKind::Directive {
             // A directive label (net-class flag) is a stem and a flag, already in sheet
@@ -861,6 +942,9 @@ impl<'s> SheetReader<'_, 's> {
                 n.value("shape").unwrap_or("round"),
                 common::length(n, "length").unwrap_or(DIRECTIVE_PIN_LENGTH),
             );
+            LabelShape::None
+        } else if kind == LabelKind::Local {
+            // KiCad local labels have no outline; a power shape here would read as a power name.
             LabelShape::None
         } else {
             label_shape(n.value("shape")).unwrap_or(LabelShape::None)
@@ -1200,12 +1284,14 @@ impl<'s> SheetReader<'_, 's> {
             mirror_x: xf.mirror_x,
             mirror_y: xf.mirror_y,
             unit,
-            exclude_from_bom: n.child("in_bom").map_or(def.exclude_from_bom, |b| {
-                matches!(b.arg_str(0), Some("no" | "false"))
-            }),
-            exclude_from_board: n.child("on_board").map_or(def.exclude_from_board, |b| {
-                matches!(b.arg_str(0), Some("no" | "false"))
-            }),
+            // A placed symbol is included unless it says otherwise, whatever its library
+            // symbol states (`SYMBOL` defaults).
+            exclude_from_bom: n
+                .child("in_bom")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            exclude_from_board: n
+                .child("on_board")
+                .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
@@ -1282,8 +1368,13 @@ impl<'s> SheetReader<'_, 's> {
             if other == unit || other > sym.unit_count {
                 continue;
             }
+            if self.expanded >= MAX_EXPANDED_ITEMS {
+                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                break;
+            }
             let mut body = SchSymbol::default();
             self.instantiate(&def, &mut body, xf, other, style, &selection);
+            self.expanded = self.expanded.saturating_add(body.graphics.len());
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -1325,7 +1416,13 @@ impl<'s> SheetReader<'_, 's> {
                 } else {
                     LabelKind::Power
                 },
-                shape: LabelShape::None,
+                // A power shape on a local label marks a local power symbol, which names its
+                // net ahead of a local label (KiCad's LOCAL_POWER_PIN driver).
+                shape: if local {
+                    LabelShape::PowerBar
+                } else {
+                    LabelShape::None
+                },
                 text,
                 graphics: Vec::new(),
                 length: None,
@@ -1380,7 +1477,15 @@ impl<'s> SheetReader<'_, 's> {
                 .collect(),
             ..PinSelection::default()
         };
-        let requested = n.child("pin_map_override");
+        let mut requested = n.child("pin_map_override");
+        if requested.and_then(|r| r.value("mode")) == Some("delegate") {
+            // Units 2..N of a part follow unit 1's override (`DELEGATE_TO_UNIT_1`); without
+            // a unit-1 sibling of the same reference on this sheet, or when that one delegates
+            // too, the library default applies.
+            requested = instance_references(n)
+                .find_map(|r| self.unit_one_overrides.get(r).copied())
+                .filter(|r| r.value("mode") != Some("delegate"));
+        }
         let mode = requested
             .and_then(|r| r.value("mode"))
             .unwrap_or("library_default");
@@ -1547,12 +1652,13 @@ impl SheetReader<'_, '_> {
     /// notation wherever it finds it, whatever the file's version (its own QA files use it in
     /// older versions), so the reader does too.
     fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
+        self.expanded = self.expanded.saturating_add(1);
         // Look up the complete logical number before expanding stacks. A mapped
         // stack is one drawn pin driving several physical pads.
         if let Some(&target) = pads.get(pin.number.as_str())
             && target != pin.number
         {
-            pin.pad_numbers = expand_stacked_pin_number(target).unwrap_or_else(|| {
+            let pads = expand_stacked_pin_number(target).unwrap_or_else(|| {
                 if target.starts_with('[') {
                     self.note(
                         UNSUPPORTED,
@@ -1561,6 +1667,13 @@ impl SheetReader<'_, '_> {
                 }
                 vec![target.to_owned()]
             });
+            pin.pad_numbers = if self.expanded.saturating_add(pads.len()) > MAX_EXPANDED_ITEMS {
+                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                vec![target.to_owned()]
+            } else {
+                self.expanded += pads.len().saturating_sub(1);
+                pads
+            };
             sym.pins.push(pin);
             return;
         }
@@ -1576,6 +1689,13 @@ impl SheetReader<'_, '_> {
             sym.pins.push(pin);
             return;
         };
+        // The file's budget bounds the expansion over all pins and placements.
+        if self.expanded.saturating_add(numbers.len()) > MAX_EXPANDED_ITEMS {
+            self.note(UNSUPPORTED, EXPANSION_BUDGET);
+            sym.pins.push(pin);
+            return;
+        }
+        self.expanded += numbers.len().saturating_sub(1);
         // The complete list can be thousands of characters. Cloning it with
         // every generated pin just to overwrite it would be quadratic.
         pin.number.clear();
@@ -1878,8 +1998,14 @@ fn apply_legacy_instances(sheets: &mut [Sheet], instances: &[SheetInstance], lin
     let mut done = HashSet::new();
     for (sheet, index, path, entry) in updates {
         let sym = &mut sheets[sheet].symbols[index];
-        if let Some(unit) = entry.unit.filter(|&u| u != sym.unit) {
-            sym.instance_units.insert(path.clone(), unit);
+        match entry.unit {
+            Some(unit) if unit != sym.unit => {
+                sym.instance_units.insert(path.clone(), unit);
+            }
+            Some(_) => {
+                sym.instance_units.remove(&path);
+            }
+            None => {}
         }
         sym.instance_designators
             .insert(path, entry.reference.clone());
@@ -2321,23 +2447,30 @@ fn resolve_instances(
         let Some(sym) = sheet.symbols.get_mut(*index) else {
             continue;
         };
+        // A path listed twice takes its last entry for both reference and unit, as KiCad's
+        // `AddHierarchicalReference` replaces the instance of that path.
         let mut first = None;
         for raw in paths {
             let Some(path) = model_path(&raw.path, roots).filter(|path| active(path)) else {
                 continue;
             };
-            if let Some(unit) = raw.unit.filter(|&u| u != sym.unit) {
-                sym.instance_units.insert(path.clone(), unit);
+            match raw.unit {
+                Some(unit) if unit != sym.unit => {
+                    sym.instance_units.insert(path.clone(), unit);
+                }
+                Some(_) => {
+                    sym.instance_units.remove(&path);
+                }
+                None => {}
             }
             if let Some(reference) = &raw.reference {
-                first.get_or_insert(reference);
-                sym.instance_designators
-                    .entry(path)
-                    .or_insert_with(|| reference.clone());
+                first.get_or_insert_with(|| path.clone());
+                sym.instance_designators.insert(path, reference.clone());
             }
         }
-        if let Some(reference) = first {
-            set_designator(sym, reference);
+        if let Some(reference) = first.and_then(|path| sym.instance_designators.get(&path)) {
+            let reference = reference.clone();
+            set_designator(sym, &reference);
         }
     }
 }
@@ -2478,6 +2611,13 @@ const LITERAL_TILDE: u32 = 20_250_318;
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
 /// Most pins one stacked pin number may expand to; longer lists stay as written.
 const MAX_STACKED_PINS: usize = 4096;
+/// Most pins and other-unit body items one file may produce, so that stacked pin numbers
+/// and unit bodies, each bounded on its own, cannot multiply a small file into gigabytes.
+/// Past it a stacked pin stays one pin with its number as written, and further unit bodies
+/// are left out.
+const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+/// The note for [`MAX_EXPANDED_ITEMS`].
+const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
 const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
 /// Up to this format, sheet graphic lines of the default style were dashed.
@@ -2520,6 +2660,24 @@ fn sheet_text(n: &Node, version: u32) -> Text {
     let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
     t.visible = true;
     t
+}
+
+/// The direction a label points, as KiCad's parser sets its spin style: the angle kept
+/// upright (180° reads as 0°, 270° as 90°), turned half round when the text is justified
+/// right. A label drawn pointing left is written either way, `180` or `0` with `justify
+/// right`. Angles off the right angles are kept.
+fn label_direction(n: &Node, angle: f64) -> f64 {
+    let a = normalize_degrees(angle);
+    let quarter = (a / 90.0).round();
+    if (a - quarter * 90.0).abs() > 1e-6 {
+        return angle;
+    }
+    let upright = if quarter as i64 % 2 == 0 { 0.0 } else { 90.0 };
+    let right = n
+        .child("effects")
+        .and_then(|e| e.child("justify"))
+        .is_some_and(|j| j.has_atom("right"));
+    if right { upright + 180.0 } else { upright }
 }
 
 /// [`common::text`] without the `mirror` justification, which schematics ignore.
@@ -2882,6 +3040,92 @@ pub fn image_info(data: &[u8]) -> ImageInfo {
         ));
     }
     info
+}
+
+/// The references a placed symbol goes by: those of its instance paths, then its Reference
+/// property.
+fn instance_references<'n>(n: &'n Node<'n>) -> impl Iterator<Item = &'n str> {
+    n.child("instances")
+        .into_iter()
+        .flat_map(|i| i.children("project"))
+        .flat_map(|p| p.children("path"))
+        .filter_map(|p| p.value("reference"))
+        .chain(
+            n.children("property")
+                .filter_map(property_parts)
+                .find_map(|(_, key, v)| (key == "Reference").then_some(v)),
+        )
+}
+
+/// The `pin_map_override` of each placed unit-1 symbol of a sheet, by each of its references;
+/// the first placement of a reference wins, as KiCad takes the first sibling it finds.
+fn unit_one_overrides<'s>(root: &'s Node<'s>) -> HashMap<&'s str, &'s Node<'s>> {
+    let mut out = HashMap::new();
+    for n in root.children("symbol") {
+        if n.number("unit").is_some_and(|u| u.round() as i64 != 1) {
+            continue;
+        }
+        let Some(over) = n.child("pin_map_override") else {
+            continue;
+        };
+        for reference in instance_references(n) {
+            out.entry(reference).or_insert(over);
+        }
+    }
+    out
+}
+
+/// Whether the polygon `outline` and the box meet: one contains a point of the other, or
+/// their edges cross.
+fn polygon_meets_box(outline: &[Point], bbox: &BBox) -> bool {
+    if outline.len() < 3 || bbox.is_empty() {
+        return false;
+    }
+    let inside_box = |p: &Point| {
+        p.x >= bbox.min.x && p.x <= bbox.max.x && p.y >= bbox.min.y && p.y <= bbox.max.y
+    };
+    if outline.iter().any(inside_box) {
+        return true;
+    }
+    let corners = [
+        bbox.min,
+        Point::new(bbox.max.x, bbox.min.y),
+        bbox.max,
+        Point::new(bbox.min.x, bbox.max.y),
+    ];
+    // Even-odd test of one corner; with no vertex inside the box, the box is either wholly
+    // inside the polygon, or outside it unless an edge crosses it.
+    let p = corners[0];
+    let mut inside = false;
+    for (i, &a) in outline.iter().enumerate() {
+        let b = outline[(i + 1) % outline.len()];
+        if (a.y > p.y) != (b.y > p.y) {
+            let t = (p.y - a.y) as f64 / (b.y - a.y) as f64;
+            if p.x as f64 <= a.x as f64 + t * (b.x - a.x) as f64 {
+                inside = !inside;
+            }
+        }
+    }
+    if inside {
+        return true;
+    }
+    let cross = |a: Point, b: Point, p: Point| {
+        i128::from(b.x - a.x) * i128::from(p.y - a.y)
+            - i128::from(b.y - a.y) * i128::from(p.x - a.x)
+    };
+    let crosses = |a: Point, b: Point, c: Point, d: Point| {
+        let (d1, d2) = (cross(a, b, c), cross(a, b, d));
+        let (d3, d4) = (cross(c, d, a), cross(c, d, b));
+        let overlap = a.x.min(b.x) <= c.x.max(d.x)
+            && c.x.min(d.x) <= a.x.max(b.x)
+            && a.y.min(b.y) <= c.y.max(d.y)
+            && c.y.min(d.y) <= a.y.max(b.y);
+        overlap && d1.signum() * d2.signum() <= 0 && d3.signum() * d4.signum() <= 0
+    };
+    outline.iter().enumerate().any(|(i, &a)| {
+        let b = outline[(i + 1) % outline.len()];
+        (0..4).any(|k| crosses(a, b, corners[k], corners[(k + 1) % 4]))
+    })
 }
 
 #[cfg(test)]

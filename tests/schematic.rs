@@ -400,7 +400,8 @@ fn mirror_flags_follow_the_model_order_rotate_then_mirror_in_sheet_axes() {
 #[test]
 fn local_power_symbols_name_a_local_net() {
     // KS8 / D8: `(power local)` sets `power` and emits a local label; global ones a power label.
-    use ecad_model::schematic::LabelKind;
+    // KS6-8: the local one carries a power shape, so it can outrank a plain local label.
+    use ecad_model::schematic::{LabelKind, LabelShape};
     let lib = r#"(symbol "power:VCC" (power) (symbol "VCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))))
         (symbol "power:LVCC" (power local) (symbol "LVCC_1_1" (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))))"#;
     let body = r#"(symbol (lib_id "power:VCC") (at 10 10 0) (unit 1) (property "Value" "VCC" (at 10 8 0)))
@@ -416,11 +417,26 @@ fn local_power_symbols_name_a_local_net() {
     let kinds: Vec<_> = sheet
         .labels
         .iter()
-        .map(|l| (l.kind, l.text.text.as_str()))
+        .map(|l| (l.kind, l.shape, l.text.text.as_str()))
         .collect();
     assert_eq!(
         kinds,
-        [(LabelKind::Power, "VCC"), (LabelKind::Local, "VCC")]
+        [
+            (LabelKind::Power, LabelShape::None, "VCC"),
+            (LabelKind::Local, LabelShape::PowerBar, "VCC")
+        ]
+    );
+    assert!(sheet.labels[1].shape.is_power());
+    // A plain local label never has a power shape, whatever the file says.
+    let body = r#"(label "ABC" (at 10 10 0) (shape dot)) (label "DEF" (at 20 10 0))"#;
+    let (sheet, _) = read_one(&sheet_v(20_250_318, "", body));
+    assert!(
+        sheet
+            .labels
+            .iter()
+            .all(|l| l.kind == LabelKind::Local && l.shape == LabelShape::None),
+        "{:?}",
+        sheet.labels
     );
 }
 
@@ -571,6 +587,8 @@ fn symbol_libraries_carry_fields_and_inherit_from_their_parents() {
     );
 }
 
+/// KS6-4 corrected this test: as KiCad's `Flatten`, an empty mandatory field lets the
+/// inherited value through, and the exclusion flags come from the root symbol.
 #[test]
 fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
     use std::fmt::Write;
@@ -602,9 +620,8 @@ fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
     assert_eq!(child.pins[0].name, "IN");
     assert_eq!(child.designator, "U");
     assert_eq!(child.value, "Derived");
-    assert_eq!(child.properties["Datasheet"], "");
-    assert!(!child.properties.contains_key("datasheet"));
-    assert!(child.exclude_from_board && !child.exclude_from_bom);
+    assert_eq!(child.properties["datasheet"], "base.pdf");
+    assert!(child.exclude_from_board && child.exclude_from_bom);
     let base = &design.symbols[32];
     assert!(base.exclude_from_bom && base.exclude_from_board);
     assert_eq!(base.properties["datasheet"], "base.pdf");
@@ -636,8 +653,11 @@ fn invalid_library_links_are_diagnosed_without_borrowing_an_unrelated_body() {
     }
 }
 
+/// KS6-4 corrected this test: pin maps and footprint associations inherit as one bundle, so
+/// a derived symbol with its own maps has no association and its pins keep their numbers;
+/// a placed symbol without `in_bom` is in the BOM whatever its library symbol says.
 #[test]
-fn a_derived_symbol_uses_its_own_pin_map_with_the_parents_footprint_association() {
+fn a_derived_symbol_with_its_own_pin_maps_does_not_take_the_parents_association() {
     let lib = r#"
       (symbol "L:Child" (extends "Base") (pin_maps (pin_map "Flip" (entry "1" "8"))))
       (symbol "L:Base" (pin_names hide) (in_bom no)
@@ -653,10 +673,10 @@ fn a_derived_symbol_uses_its_own_pin_map_with_the_parents_footprint_association(
     let pin = &sheet.symbols[0].pins[0];
     assert_eq!(pin.position, ecad_model::Point::from_mm(1.0, -5.0));
     assert!(!pin.show_name);
-    assert_eq!(pin.pad_numbers(), ["8"]);
+    assert_eq!(pin.pad_numbers(), ["1"]);
     assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["2"]);
     assert_eq!(sheet.symbols[2].pins[0].pad_numbers(), ["1"]);
-    assert!(sheet.symbols[0].exclude_from_bom);
+    assert!(!sheet.symbols[0].exclude_from_bom);
     assert!(!sheet.symbols[2].exclude_from_bom);
 }
 

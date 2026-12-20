@@ -219,11 +219,41 @@ fn read_project_dyn(
             })
             .collect(),
     };
+    // KiCad 10 keeps bus aliases in the project, `schematic.bus_aliases` = {name: [members]};
+    // when that object is present, KiCad ignores the aliases stored in the sheets.
+    let bus_aliases = project
+        .as_ref()
+        .and_then(|p| p.path(&["schematic", "bus_aliases"]))
+        .filter(|aliases| matches!(aliases, json::Json::Object(_)))
+        .map(|aliases| {
+            let mut map = std::collections::BTreeMap::new();
+            for (name, members) in aliases.members() {
+                let name = name.trim();
+                if name.is_empty() || !matches!(members, json::Json::Array(_)) {
+                    continue;
+                }
+                let members: Vec<String> = members
+                    .as_array()
+                    .iter()
+                    .filter_map(json::Json::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                map.entry(name.to_owned()).or_insert(members);
+            }
+            map
+        });
     let mut found = false;
     match sch::read_hierarchy(name, &roots, &project_text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
             design.variants = sch.variants;
+            if let (Some(schematic), Some(aliases)) = (design.schematic.as_mut(), &bus_aliases) {
+                for sheet in &mut schematic.sheets {
+                    sheet.bus_aliases.clone_from(aliases);
+                }
+            }
             if let (Some(schematic), Some(ratio)) = (
                 design.schematic.as_mut(),
                 project
