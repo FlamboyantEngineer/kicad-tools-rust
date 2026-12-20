@@ -271,3 +271,24 @@ fn derived_symbol_flags_and_pin_text_come_from_the_root() {
     assert!(!pin.show_number);
     assert_eq!(pin.name_offset, ecad_model::geometry::mm(1.016));
 }
+
+/// KS6-5: units 2..N of a part store `(pin_map_override (mode delegate))` and follow the
+/// override of unit 1 of the same reference; without one the library default applies.
+#[test]
+fn delegated_pin_map_override_follows_unit_one() {
+    let lib = r#"(symbol "L:Dual"
+      (pin_maps (pin_map "Alt" (entry "1" "7") (entry "2" "8")))
+      (symbol "Dual_1_1" (pin input line (at 0 0 0) (number "1")))
+      (symbol "Dual_2_1" (pin output line (at 1 0 0) (number "2"))))"#;
+    let body = r#"(symbol (lib_id "L:Dual") (at 0 0 0) (unit 2) (uuid "B")
+        (property "Reference" "U1") (pin_map_override (mode delegate)))
+      (symbol (lib_id "L:Dual") (at 10 0 0) (unit 1) (uuid "A")
+        (property "Reference" "U1") (pin_map_override (mode named_map) (map "Alt")))
+      (symbol (lib_id "L:Dual") (at 20 0 0) (unit 2) (uuid "C")
+        (property "Reference" "U5") (pin_map_override (mode delegate)))"#;
+    let (sheet, diagnostics) = read_one(&sheet_v(20_261_015, lib, body));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(sheet.symbols[0].pins[0].pad_numbers(), ["8"]);
+    assert_eq!(sheet.symbols[1].pins[0].pad_numbers(), ["7"]);
+    assert_eq!(sheet.symbols[2].pins[0].pad_numbers(), ["2"]);
+}

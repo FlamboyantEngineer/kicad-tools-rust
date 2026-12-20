@@ -179,6 +179,7 @@ fn read_sheet_raw(
         version: file_version(&root),
         legacy_units: units,
         expanded: 0,
+        unit_one_overrides: unit_one_overrides(&root),
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -536,6 +537,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         version: file_version(&root),
         legacy_units: std::borrow::Cow::Owned(HashMap::new()),
         expanded: 0,
+        unit_one_overrides: HashMap::new(),
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -686,6 +688,9 @@ struct SheetReader<'d, 's> {
     /// Pins and unit-body items made so far from this file, against
     /// [`MAX_EXPANDED_ITEMS`].
     expanded: usize,
+    /// The `pin_map_override` of each unit-1 placement on this sheet, by reference, for the
+    /// other units that delegate to it.
+    unit_one_overrides: HashMap<&'s str, &'s Node<'s>>,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -1462,7 +1467,15 @@ impl<'s> SheetReader<'_, 's> {
                 .collect(),
             ..PinSelection::default()
         };
-        let requested = n.child("pin_map_override");
+        let mut requested = n.child("pin_map_override");
+        if requested.and_then(|r| r.value("mode")) == Some("delegate") {
+            // Units 2..N of a part follow unit 1's override (`DELEGATE_TO_UNIT_1`); without
+            // a unit-1 sibling of the same reference on this sheet, or when that one delegates
+            // too, the library default applies.
+            requested = instance_references(n)
+                .find_map(|r| self.unit_one_overrides.get(r).copied())
+                .filter(|r| r.value("mode") != Some("delegate"));
+        }
         let mode = requested
             .and_then(|r| r.value("mode"))
             .unwrap_or("library_default");
@@ -2999,6 +3012,39 @@ pub fn image_info(data: &[u8]) -> ImageInfo {
         ));
     }
     info
+}
+
+/// The references a placed symbol goes by: those of its instance paths, then its Reference
+/// property.
+fn instance_references<'n>(n: &'n Node<'n>) -> impl Iterator<Item = &'n str> {
+    n.child("instances")
+        .into_iter()
+        .flat_map(|i| i.children("project"))
+        .flat_map(|p| p.children("path"))
+        .filter_map(|p| p.value("reference"))
+        .chain(
+            n.children("property")
+                .filter_map(property_parts)
+                .find_map(|(_, key, v)| (key == "Reference").then_some(v)),
+        )
+}
+
+/// The `pin_map_override` of each placed unit-1 symbol of a sheet, by each of its references;
+/// the first placement of a reference wins, as KiCad takes the first sibling it finds.
+fn unit_one_overrides<'s>(root: &'s Node<'s>) -> HashMap<&'s str, &'s Node<'s>> {
+    let mut out = HashMap::new();
+    for n in root.children("symbol") {
+        if n.number("unit").is_some_and(|u| u.round() as i64 != 1) {
+            continue;
+        }
+        let Some(over) = n.child("pin_map_override") else {
+            continue;
+        };
+        for reference in instance_references(n) {
+            out.entry(reference).or_insert(over);
+        }
+    }
+    out
 }
 
 /// Whether the polygon `outline` and the box meet: one contains a point of the other, or
