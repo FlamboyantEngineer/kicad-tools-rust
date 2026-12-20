@@ -178,6 +178,7 @@ fn read_sheet_raw(
         },
         version: file_version(&root),
         legacy_units: units,
+        expanded: 0,
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -534,6 +535,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         links: Links::default(),
         version: file_version(&root),
         legacy_units: std::borrow::Cow::Owned(HashMap::new()),
+        expanded: 0,
     };
     let mut symbols = Vec::new();
     for name in names {
@@ -681,6 +683,9 @@ struct SheetReader<'d, 's> {
     version: u32,
     /// Units that KiCad 6 root instance lists give symbols, by symbol uuid.
     legacy_units: std::borrow::Cow<'d, HashMap<String, BTreeSet<u32>>>,
+    /// Pins and unit-body items made so far from this file, against
+    /// [`MAX_EXPANDED_ITEMS`].
+    expanded: usize,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -1352,8 +1357,13 @@ impl<'s> SheetReader<'_, 's> {
             if other == unit || other > sym.unit_count {
                 continue;
             }
+            if self.expanded >= MAX_EXPANDED_ITEMS {
+                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                break;
+            }
             let mut body = SchSymbol::default();
             self.instantiate(&def, &mut body, xf, other, style, &selection);
+            self.expanded = self.expanded.saturating_add(body.graphics.len());
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -1617,12 +1627,13 @@ impl SheetReader<'_, '_> {
     /// notation wherever it finds it, whatever the file's version (its own QA files use it in
     /// older versions), so the reader does too.
     fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
+        self.expanded = self.expanded.saturating_add(1);
         // Look up the complete logical number before expanding stacks. A mapped
         // stack is one drawn pin driving several physical pads.
         if let Some(&target) = pads.get(pin.number.as_str())
             && target != pin.number
         {
-            pin.pad_numbers = expand_stacked_pin_number(target).unwrap_or_else(|| {
+            let pads = expand_stacked_pin_number(target).unwrap_or_else(|| {
                 if target.starts_with('[') {
                     self.note(
                         UNSUPPORTED,
@@ -1631,6 +1642,13 @@ impl SheetReader<'_, '_> {
                 }
                 vec![target.to_owned()]
             });
+            pin.pad_numbers = if self.expanded.saturating_add(pads.len()) > MAX_EXPANDED_ITEMS {
+                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                vec![target.to_owned()]
+            } else {
+                self.expanded += pads.len().saturating_sub(1);
+                pads
+            };
             sym.pins.push(pin);
             return;
         }
@@ -1646,6 +1664,13 @@ impl SheetReader<'_, '_> {
             sym.pins.push(pin);
             return;
         };
+        // The file's budget bounds the expansion over all pins and placements.
+        if self.expanded.saturating_add(numbers.len()) > MAX_EXPANDED_ITEMS {
+            self.note(UNSUPPORTED, EXPANSION_BUDGET);
+            sym.pins.push(pin);
+            return;
+        }
+        self.expanded += numbers.len().saturating_sub(1);
         // The complete list can be thousands of characters. Cloning it with
         // every generated pin just to overwrite it would be quadratic.
         pin.number.clear();
@@ -2561,6 +2586,13 @@ const LITERAL_TILDE: u32 = 20_250_318;
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
 /// Most pins one stacked pin number may expand to; longer lists stay as written.
 const MAX_STACKED_PINS: usize = 4096;
+/// Most pins and other-unit body items one file may produce, so that stacked pin numbers
+/// and unit bodies, each bounded on its own, cannot multiply a small file into gigabytes.
+/// Past it a stacked pin stays one pin with its number as written, and further unit bodies
+/// are left out.
+const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+/// The note for [`MAX_EXPANDED_ITEMS`].
+const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
 const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
 /// Up to this format, sheet graphic lines of the default style were dashed.

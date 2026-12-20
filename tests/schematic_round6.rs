@@ -154,3 +154,74 @@ fn rule_area_flags_reach_the_symbols_inside() {
     assert_eq!(flags("R2"), [false; 3]);
     assert_eq!(flags("R20"), [false; 3]);
 }
+
+/// The per-file budget of `MAX_EXPANDED_ITEMS` in the reader, with room for the pins that
+/// are always kept.
+const EXPANSION_BUDGET: usize = 1 << 19;
+
+fn expansion_notes(diagnostics: &[ecad_model::Diagnostic]) -> usize {
+    diagnostics
+        .iter()
+        .filter(|d| d.message.contains("over the file's budget"))
+        .count()
+}
+
+/// KS6-3: stacked pin numbers expand within one budget for the whole file; past it a stacked
+/// pin stays one pin, with one note.
+#[test]
+fn stacked_pin_expansion_stops_at_the_file_budget() {
+    use std::fmt::Write;
+    let mut lib = String::from(r#"(symbol "L:Wide" (symbol "Wide_1_1""#);
+    for i in 0..100 {
+        write!(
+            lib,
+            r#" (pin passive line (at 0 {i} 0) (length 1) (number "[A{i}_1-A{i}_4096]"))"#
+        )
+        .unwrap();
+    }
+    lib.push_str("))");
+    let mut body = String::new();
+    for i in 0..5 {
+        write!(body, r#"(symbol (lib_id "L:Wide") (at {i}0 0 0) (unit 1))"#).unwrap();
+    }
+    let text = sheet_v(20_250_901, &lib, &body);
+    assert!(text.len() < 16 * 1024, "{}", text.len());
+    let (sheet, diagnostics) = read_one(&text);
+    let pins: usize = sheet.symbols.iter().map(|s| s.pins.len()).sum();
+    assert!(pins <= EXPANSION_BUDGET + 500, "{pins}");
+    // The budget holds whole stacks: 127 of the 500, the rest as written.
+    assert!(pins > EXPANSION_BUDGET - 4096, "{pins}");
+    assert_eq!(expansion_notes(&diagnostics), 1, "{diagnostics:?}");
+}
+
+/// KS6-3: the bodies of the other units that instances show come within the same budget.
+#[test]
+fn unit_bodies_stop_at_the_file_budget() {
+    use std::fmt::Write;
+    let mut lib = String::from(r#"(symbol "L:Many" (symbol "Many_0_1""#);
+    for i in 0..600 {
+        write!(
+            lib,
+            r#" (pin passive line (at 0 {i} 0) (length 1) (number "{i}"))"#
+        )
+        .unwrap();
+    }
+    lib.push_str(r#") (symbol "Many_1000_1"))"#);
+    let mut paths = String::new();
+    for u in 1..=1000 {
+        write!(paths, r#" (path "/ROOT/S{u}" (reference "U1") (unit {u}))"#).unwrap();
+    }
+    let body = format!(
+        r#"(symbol (lib_id "L:Many") (at 0 0 0) (unit 1) (uuid "S")
+        (instances (project "p"{paths})))"#
+    );
+    let text = sheet_v(20_250_114, &lib, &body);
+    assert!(text.len() < 128 * 1024, "{}", text.len());
+    let (sheet, diagnostics) = read_one(&text);
+    let sym = &sheet.symbols[0];
+    let pins: usize = sym.other_units.iter().map(|u| u.pins.len()).sum();
+    assert!(pins <= EXPANSION_BUDGET + 600, "{pins}");
+    assert!(sym.other_units.len() > 500, "{}", sym.other_units.len());
+    assert!(sym.other_units.len() < 999, "{}", sym.other_units.len());
+    assert_eq!(expansion_notes(&diagnostics), 1, "{diagnostics:?}");
+}
