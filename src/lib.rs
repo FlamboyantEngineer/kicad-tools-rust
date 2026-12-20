@@ -120,7 +120,8 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
 ///
 /// `name` is the file name of the `.kicad_pro`, root `.kicad_sch` or `.kicad_pcb`. `load`
 /// receives paths relative to the project's folder (the project files and child sheets) and
-/// returns their text, or `None` when a file does not exist.
+/// returns their text, or `None` when a file does not exist. If `name` includes a folder
+/// prefix, the requested paths include that folder too.
 ///
 /// # Errors
 ///
@@ -137,7 +138,7 @@ fn read_project_dyn(
     name: &str,
     load: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<ecad_model::Design, Error> {
-    use ecad_model::{Design, Diagnostic, SourceFormat};
+    use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let pcb_name = format!("{stem}.kicad_pcb");
     let mut design = Design::new(SourceFormat::KiCad, name);
@@ -153,6 +154,7 @@ fn read_project_dyn(
     });
     // KiCad 10 projects may list several top-level sheets; older ones have one root named
     // after the project.
+    let dir = stem.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
     let mut roots: Vec<sch::RootSheet> = project
         .as_ref()
         .and_then(|p| p.path(&["schematic", "top_level_sheets"]))
@@ -160,8 +162,12 @@ fn read_project_dyn(
         .unwrap_or_default()
         .iter()
         .filter_map(|entry| {
+            let file = entry.get("filename")?.as_str()?.trim();
+            if file.is_empty() {
+                return None;
+            }
             Some(sch::RootSheet {
-                file: entry.get("filename")?.as_str()?.to_owned(),
+                file: sch::resolve_path(dir, file),
                 uuid: entry
                     .get("uuid")
                     .and_then(json::Json::as_str)
@@ -180,7 +186,8 @@ fn read_project_dyn(
         });
     }
     // Text variables are expanded while reading: the model has no place for them.
-    let text = sch::ProjectText {
+    let mut variant_names = std::collections::HashSet::new();
+    let project_text = sch::ProjectText {
         name: Some(stem.rsplit(['/', '\\']).next().unwrap_or(stem).to_owned()),
         variables: project
             .as_ref()
@@ -198,17 +205,21 @@ fn read_project_dyn(
             .unwrap_or_default()
             .iter()
             .filter_map(|v| {
-                let name = v.get("name")?.as_str()?.to_owned();
-                let description = v
+                let name = v.get("name")?.as_str()?;
+                if name.is_empty() || !variant_names.insert(name) {
+                    return None;
+                }
+                let mut variant = Variant::new(name);
+                variant.description = v
                     .get("description")
                     .and_then(json::Json::as_str)
+                    .filter(|d| !d.is_empty())
                     .map(str::to_owned);
-                Some((name, description))
+                Some(variant)
             })
             .collect(),
     };
     let mut found = false;
-    let project_text = text;
     match sch::read_hierarchy(name, &roots, &project_text, true, load) {
         Ok(sch) => {
             design.schematic = sch.schematic;
@@ -230,6 +241,7 @@ fn read_project_dyn(
             found = true;
         }
         Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            design.variants.clone_from(&project_text.variants);
             design.diagnostics.push(Diagnostic::info(
                 "kicad.project.no-schematic",
                 "the project has no schematic",

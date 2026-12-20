@@ -463,8 +463,7 @@ impl LayerMap {
             "Eco1.User" | "User.Eco1" => Layer::User(2),
             "Eco2.User" | "User.Eco2" => Layer::User(3),
             _ => {
-                if let Some(n) = name.strip_prefix("In").and_then(|r| r.strip_suffix(".Cu")) {
-                    let n: u8 = n.parse().ok()?;
+                if let Some(n) = inner_number(name) {
                     if n == 0 || u16::from(n) + 1 >= u16::from(self.copper_count.max(2)) {
                         return None;
                     }
@@ -485,18 +484,6 @@ impl LayerMap {
                 .map(Layer::Copper)
                 .collect();
         }
-        if let Some(i) = name
-            .strip_prefix("Inner")
-            .and_then(|r| r.strip_suffix(".Cu"))
-            .and_then(|i| i.parse::<u8>().ok())
-            .filter(|i| (1..=14).contains(i))
-        {
-            // Inner{i} is In{15 - i}.Cu in today's numbering.
-            return self
-                .layer(&format!("In{}.Cu", 15 - i))
-                .into_iter()
-                .collect();
-        }
         if let Some(kind) = name
             .strip_prefix("*.")
             .or_else(|| name.strip_prefix("F&B."))
@@ -514,6 +501,17 @@ impl LayerMap {
         }
         self.layer(name).into_iter().collect()
     }
+}
+
+/// Number of an inner copper layer from the top. Early `Inner{i}.Cu`
+/// numbering ran from the bottom of a 16-layer stack.
+pub(crate) fn inner_number(name: &str) -> Option<u8> {
+    let token = name.strip_suffix(".Cu")?;
+    if let Some(i) = token.strip_prefix("Inner") {
+        let i = i.parse::<u8>().ok()?;
+        return (1..=14).contains(&i).then(|| 15 - i);
+    }
+    token.strip_prefix("In")?.parse().ok()
 }
 
 /// A footprint placement used to move footprint-local items onto the board: scale (in the

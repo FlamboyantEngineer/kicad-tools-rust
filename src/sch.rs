@@ -123,7 +123,7 @@ pub(crate) struct ProjectText {
     pub(crate) name: Option<String>,
     pub(crate) variables: BTreeMap<String, String>,
     /// The project's variants in order: name and description.
-    pub(crate) variants: Vec<(String, Option<String>)>,
+    pub(crate) variants: Vec<Variant>,
 }
 
 /// Reads one `.kicad_sch` file without following its child sheets. Symbol instance data is
@@ -406,7 +406,9 @@ pub(crate) fn read_hierarchy(
         sheets,
         ..Schematic::default()
     };
-    let complete = match schematic.try_build_instances() {
+    // All sheet references are already relative to the same root. Falling
+    // back to a basename can substitute a different sheet for a missing one.
+    let complete = match schematic.try_build_instances_by_path() {
         Ok(()) => follow,
         Err(message) => {
             design
@@ -467,7 +469,7 @@ fn parent_dir(path: &str) -> &str {
 }
 
 /// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path.
-fn resolve_path(dir: &str, name: &str) -> String {
+pub(crate) fn resolve_path(dir: &str, name: &str) -> String {
     let name = name.replace('\\', "/");
     let absolute = name.starts_with('/') || name.as_bytes().get(1) == Some(&b':');
     if absolute || dir.is_empty() {
@@ -1633,6 +1635,10 @@ impl SheetReader<'_, '_> {
             sym.pins.push(pin);
             return;
         };
+        // The complete list can be thousands of characters. Cloning it with
+        // every generated pin just to overwrite it would be quadratic.
+        pin.number.clear();
+        sym.pins.reserve(numbers.len());
         for (i, number) in numbers.into_iter().enumerate() {
             let mut p = pin.clone();
             p.number = number;
@@ -1843,43 +1849,46 @@ fn read_pin(
 /// a backslash escaping `[`, `]`, `,`, `-` or a backslash. `None` when the notation is malformed or
 /// expands to more than [`MAX_STACKED_PINS`] numbers.
 fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
+    fn split(s: &str) -> Option<(&str, u64)> {
+        let s = s.trim();
+        let prefix = s.trim_end_matches(|c: char| c.is_ascii_digit());
+        Some((prefix, s[prefix.len()..].parse().ok()?))
+    }
+
     let inner = number.strip_prefix('[')?.strip_suffix(']')?;
     let special = |c: char| matches!(c, '[' | ']' | ',' | '-' | '\\');
-    // Split on unescaped commas, keeping escapes; each item is (text, unescaped dash index).
-    let mut items: Vec<Vec<(char, bool)>> = vec![Vec::new()];
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|&n| special(n)) {
-            let escaped = chars.next()?;
-            items.last_mut()?.push((escaped, true));
-        } else if c == ',' {
-            items.push(Vec::new());
-        } else {
-            items.last_mut()?.push((c, false));
-        }
-    }
-    let text = |chars: &[(char, bool)]| chars.iter().map(|&(c, _)| c).collect::<String>();
+    // Consume one item at a time so excessive lists stop at the expansion
+    // limit without allocating a character buffer per remaining item.
     let mut out = Vec::new();
-    for item in items {
-        let literal = text(&item);
-        if literal.trim().is_empty() {
+    let mut item = String::new();
+    let mut chars = inner.chars().peekable();
+    while chars.peek().is_some() {
+        item.clear();
+        let mut dash = None;
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek().is_some_and(|&n| special(n)) {
+                item.push(chars.next()?);
+            } else if c == ',' {
+                break;
+            } else {
+                if c == '-' && dash.is_none() {
+                    dash = Some(item.len());
+                }
+                item.push(c);
+            }
+        }
+        if item.trim().is_empty() {
             continue;
         }
-        let Some(dash) = item.iter().position(|&(c, escaped)| c == '-' && !escaped) else {
+        let Some(dash) = dash else {
             if out.len() == MAX_STACKED_PINS {
                 return None;
             }
-            out.push(literal.trim().to_owned());
+            out.push(item.trim().to_owned());
             continue;
         };
-        let split = |s: &str| -> Option<(String, u64)> {
-            let s = s.trim();
-            let digits = s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-            let (prefix, value) = s.split_at(s.len() - digits);
-            Some((prefix.to_owned(), value.parse().ok()?))
-        };
-        let (prefix, start) = split(&text(&item[..dash]))?;
-        let (end_prefix, end) = split(&text(&item[dash + 1..]))?;
+        let (prefix, start) = split(&item[..dash])?;
+        let (end_prefix, end) = split(&item[dash + 1..])?;
         if prefix != end_prefix
             || start > end
             || end - start >= (MAX_STACKED_PINS - out.len()) as u64
@@ -2014,19 +2023,12 @@ fn read_variants(
     links: &[Links],
     roots: &HashMap<String, String>,
     placements: &HashMap<(usize, &str), usize>,
-    project: &[(String, Option<String>)],
+    project: &[Variant],
 ) -> Vec<Variant> {
     // The same file may contain paths for unrelated projects or deleted placements.
     // Resolve each path with overrides once, before discovering any variant names.
-    let mut variants: Vec<_> = project
-        .iter()
-        .map(|(name, description)| {
-            let mut variant = Variant::new(name);
-            variant.description = description.clone().filter(|d| !d.is_empty());
-            variant
-        })
-        .collect();
-    let mut known: HashSet<_> = project.iter().map(|(n, _)| n.as_str()).collect();
+    let mut variants = project.to_vec();
+    let mut known: HashSet<_> = project.iter().map(|v| v.name.as_str()).collect();
     let mut parts = Overrides::new();
     let mut sheets = Overrides::new();
     for (sheet, link) in links.iter().enumerate() {
@@ -3065,5 +3067,11 @@ mod tests {
         assert_eq!(expand("[,]"), None);
         assert_eq!(expand("[1-1000000000]"), None);
         assert_eq!(expand("1"), None);
+        assert_eq!(
+            expand(r"[α\-β1-α\-β3, Z\,4,]").unwrap(),
+            ["α-β1", "α-β2", "α-β3", "Z,4"]
+        );
+        assert_eq!(expand("[1-4095,Z]").unwrap().len(), 4096);
+        assert_eq!(expand("[1-4095,Z,Y]"), None);
     }
 }

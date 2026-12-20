@@ -551,6 +551,51 @@ fn design_has_no_skips(design: &ecad_model::Design) -> bool {
 }
 
 #[test]
+fn wide_and_nearly_closed_custom_pad_arcs_keep_their_copper() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb (version 20171130)
+      (module "P" (layer F.Cu)
+        (pad "1" smd custom (at 0 0) (size 0.2 0.2) (layers F.Cu)
+          (primitives
+            (gr_arc (start 10 0) (end 11 0) (angle 90) (width 4))
+            (gr_arc (start 20 0) (end 22 0) (angle 360) (width 1))
+            (gr_arc (start 30 0) (end 32 0) (angle 350) (width 1)))))
+      (via (at 11 -1.5) (size 0.6) (drill 0.3) (remove_unused_layers yes))
+      (via (at 22 0) (size 0.6) (drill 0.3) (remove_unused_layers yes))
+      (via (at 20 0) (size 0.6) (drill 0.3) (remove_unused_layers yes))
+      (via (at 32 -0.2) (size 0.6) (drill 0.3) (remove_unused_layers yes))
+      (via (at 30 0) (size 0.6) (drill 0.3) (remove_unused_layers yes)))"#;
+    let board = read_board("bands.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    // The wide start cap extends past the centre. The full and near-full turns
+    // keep the copper where their ends meet, but both centres remain empty.
+    let widths: Vec<_> = board
+        .vias
+        .iter()
+        .map(|v| v.diameter_on(Layer::TOP_COPPER).unwrap())
+        .collect();
+    assert_eq!(widths, [mm(0.6), mm(0.6), mm(0.3), mm(0.6), mm(0.3)]);
+}
+
+#[test]
+fn rounded_rectangles_keep_the_rectangular_fill_default_when_rotated() {
+    let source = r#"(kicad_pcb (version 20250101)
+      (gr_rect (start 0 0) (end 4 2) (radius 0.5) (layer "F.Cu") (width 0.2))
+      (footprint "R" (at 10 20 35)
+        (fp_rect (start 0 0) (end 4 2) (radius 0.5) (layer "F.Cu") (width 0.2))
+        (fp_rect (start 0 0) (end 4 2) (radius 0.5) (layer "F.Cu") (width 0))
+        (fp_rect (start 0 0) (end 4 2) (radius 0.5) (layer "F.Cu") (width 0.2) (fill yes))))"#;
+    let board = read_board("round.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let fills: Vec<_> = board.graphics.iter().map(|g| g.filled).collect();
+    assert_eq!(fills, [false, false, true, true]);
+}
+
+#[test]
 fn legacy_graphics_get_kicads_fill_and_width_defaults() {
     let board = read_board(
         "legacy.kicad_pcb",
@@ -658,6 +703,28 @@ fn paste_ratio_inherits_and_grows_each_axis_by_its_own_size() {
     assert_eq!(pads[2].paste, [false, false]);
     assert_eq!(pads[2].paste_margin_ratio, Some(-0.5));
     assert_eq!(pads[3].paste, [false, false]);
+}
+
+#[test]
+fn padstack_apertures_follow_the_land_on_each_face() {
+    let source = r#"(kicad_pcb (version 20250101)
+      (setup (pad_to_paste_clearance -0.3) (pad_to_mask_clearance -0.3))
+      (footprint "P"
+        (pad "1" connect rect (size 0.5 1) (layers "F&B.Cu" "*.Paste" "*.Mask")
+          (padstack (layer "B.Cu" (shape rect) (size 1 2))))
+        (pad "2" connect rect (size 1 2) (layers "F&B.Cu" "*.Paste" "*.Mask")
+          (padstack (layer "B.Cu" (shape rect) (size 1 0.5))))))"#;
+    let board = read_board("paste.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    let first = &board.pads[0];
+    assert_eq!(first.paste, [false, true]);
+    assert_eq!(first.mask_margin, Some(mm(-0.3)));
+    assert_eq!(first.paste_polygons(Side::Top).len(), 0);
+    let bounds = first.paste_polygons(Side::Bottom)[0].outline.bbox();
+    assert_eq!(bounds.max - bounds.min, Point::from_mm(0.4, 1.4));
+    assert_eq!(board.pads[1].paste, [true, false]);
 }
 
 #[test]
@@ -827,6 +894,39 @@ fn footprint_files_accept_inner_copper_and_report_unknown_layers() {
             .iter()
             .any(|d| d.message.contains("Rescue"))
     );
+}
+
+#[test]
+fn library_layer_inference_ignores_field_values_and_recognizes_old_inner_names() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_footprint_lib (version 20260101)
+        (footprint "In28.Cu" (property "Value" "In30.Cu")
+          (fp_text user "In27.Cu" (layer "F.SilkS"))
+          (pad "1" smd rect (size 2 2) (layers "In2.Cu")))
+        (footprint "Old" (pad "1" smd rect (size 2 2) (layers "Inner14.Cu"))
+          (fp_line (start 0 0) (end 1 1) (layer "Inner14.Cu") (width 0.1))))"#;
+    let design = read_any("test.kicad_mod", source).unwrap();
+    assert_eq!(design.footprints[0].copper_layer_count, 4);
+    let old = &design.footprints[1];
+    assert_eq!(old.copper_layer_count, 3);
+    assert_eq!(old.pads[0].copper.unwrap().from, Layer::Copper(1));
+    assert_eq!(old.graphics[0].layer, Layer::Copper(1));
+}
+
+#[test]
+fn legacy_footprint_metadata_and_substitution_agree_with_drawn_fields() {
+    let source = r#"(kicad_pcb (version 20171130)
+        (module "Part" (layer F.Cu)
+          (fp_text reference "J{slash}1" (layer F.SilkS))
+          (fp_text value "~EN~" (layer F.Fab))
+          (fp_text user "%R %V" (layer F.SilkS))))"#;
+    let board = read_board("legacy.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    assert_eq!(board.components[0].designator, "J/1");
+    assert_eq!(board.components[0].value, "~{EN}");
+    assert_eq!(board.texts[2].text.text, "J/1 ~{EN}");
 }
 
 #[test]
@@ -1120,6 +1220,24 @@ fn only_same_net_copper_connects_unused_lands_and_custom_voids_stay_empty() {
     assert_eq!(board.vias[2].diameter_on(bottom), Some(mm(0.3)));
     assert_eq!(board.pads[1].copper_on(top).unwrap().size.width, mm(2.0));
     assert_eq!(board.pads[1].copper_on(bottom).unwrap().size.width, mm(1.0));
+}
+
+#[test]
+fn unused_land_detection_includes_track_ends_on_both_edges_of_a_pad() {
+    use ecad_model::layer::Layer;
+    let source = r#"(kicad_pcb
+      (footprint "P"
+        (pad "1" thru_hole rect (size 2 2) (drill 0.5) (layers "*.Cu")
+          (remove_unused_layers yes)))
+      (segment (start 1 0) (end 2 0) (width 0.2) (layer "F.Cu"))
+      (segment (start -1 0) (end -2 0) (width 0.2) (layer "B.Cu")))"#;
+    let board = read_board("edges.kicad_pcb", source)
+        .unwrap()
+        .board
+        .unwrap();
+    for layer in [Layer::TOP_COPPER, Layer::BOTTOM_COPPER] {
+        assert_eq!(board.pads[0].copper_on(layer).unwrap().size.width, mm(2.0));
+    }
 }
 
 #[test]
