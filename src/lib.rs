@@ -4,7 +4,8 @@
 //! - [`read_footprint`]: `.kicad_mod` footprints, [`read_footprints`] for library files with
 //!   several;
 //! - [`read_schematic`]: `.kicad_sch` schematics, following hierarchical sheets;
-//! - [`read_symbol_library`]: `.kicad_sym` symbol libraries.
+//! - [`read_symbol_library`]: `.kicad_sym` symbol libraries;
+//! - [`write::footprint`]: writes a `.kicad_mod` footprint back from the model.
 //!
 //! KiCad 6 and later files are supported, including KiCad 9 and 10 net and layer spellings;
 //! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis.
@@ -16,6 +17,7 @@ pub mod pcb;
 mod rules;
 pub mod sch;
 pub mod sexpr;
+pub mod write;
 
 use std::fmt;
 
