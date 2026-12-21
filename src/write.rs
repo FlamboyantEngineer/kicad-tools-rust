@@ -136,9 +136,8 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
     if !tags.is_empty() {
         let _ = writeln!(o, "\t(tags {})", quote(&tags));
     }
-    if let Some(h) = comp.height.filter(|&h| h > 0) {
-        let _ = writeln!(o, "\t(height {})", mm(h));
-    }
+    // The component height is left out: its `height` token came with KiCad 10, and KiCad 9
+    // refuses a file with a token it does not know.
     // Fields: Reference and Value from their texts, the rest hidden on the fab layer.
     let field_text = |role: TextRole| {
         board
@@ -638,6 +637,7 @@ mod tests {
             designator: "REF**".into(),
             value: "TEST".into(),
             footprint: "TEST".into(),
+            height: Some(1_500_000),
             ..Component::default()
         });
         b.pads.push(Pad {
@@ -678,6 +678,7 @@ mod tests {
             ..Pad::default()
         });
         let text = footprint(&b, &FootprintOptions::default()).unwrap();
+        assert!(!text.contains("(height"), "KiCad 9 refuses the token");
         let d = crate::read_footprint("t.kicad_mod", &text).unwrap();
         let fp = &d.footprints[0];
         assert_eq!(fp.components[0].footprint, "TEST");
