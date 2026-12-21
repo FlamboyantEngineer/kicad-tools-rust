@@ -20,6 +20,9 @@ For symbols with KiCad 10.99 pin maps, `Pin.number` is the logical number
 shown on the schematic. Use `Pin::pad_numbers()` to match its physical pads.
 The reader applies the footprint association, selected map and placement edits.
 
+To serialize a parsed design, depend on `ecad-model` directly with its default
+`serde` feature. The reader leaves that feature off.
+
 ## Building
 
 Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
