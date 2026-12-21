@@ -232,11 +232,19 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
             let _ = writeln!(o, "\t(property {} {})", quote(key), quote(v));
         }
     }
-    let smd = board
+    // Through-hole when a plated hole is a pin of its own; holes that share an SMD pad's
+    // number (thermal vias) leave the footprint SMD.
+    let smd_numbers: Vec<&str> = board
         .pads
         .iter()
-        .any(|p| p.kind == PadKind::Smd && p.copper.is_some());
-    let th = board.pads.iter().any(|p| p.kind == PadKind::ThroughHole);
+        .filter(|p| p.kind == PadKind::Smd && p.copper.is_some())
+        .map(|p| p.number.as_str())
+        .collect();
+    let smd = !smd_numbers.is_empty();
+    let th = board
+        .pads
+        .iter()
+        .any(|p| p.kind == PadKind::ThroughHole && !smd_numbers.contains(&p.number.as_str()));
     let mut attr = vec![if th {
         "through_hole"
     } else if smd {
