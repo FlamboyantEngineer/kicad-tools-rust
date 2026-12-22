@@ -7,9 +7,11 @@
 //! | --- | --- |
 //! | Add a symbol, or write one anew | [`put_symbol`], [`put_symbol_with_report`] |
 //! | Change, rename or remove a symbol | [`update_symbol`], [`remove_symbol`] |
-//! | Change a footprint | [`update_footprint`] |
+//! | Copy or rename a symbol | [`copy_symbol`], [`rename_symbol`] |
+//! | Change or rename a footprint | [`update_footprint`], [`rename_footprint`] |
+//! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
-//! | Add a library to a table | [`put_table_row`] |
+//! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
 //!
 //! A footprint library is a `.pretty` directory with one file per footprint: save the text of
 //! [`crate::write::footprint`] there to add one, and delete the file to remove one.
@@ -63,6 +65,7 @@ use std::fmt::Write as _;
 use ecad_model::board::Board;
 use ecad_model::schematic::SchSymbol;
 
+pub use crate::links::{Link, links, relink};
 use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
 use crate::write::patch::Unmatched;
 use crate::write::{self, SYMBOL_VERSION, Unmodelled, Written, quote};
@@ -79,11 +82,11 @@ pub enum LibraryError {
         /// The root keyword found.
         found: String,
     },
-    /// The symbol has no name.
+    /// The symbol, footprint or library has no name.
     NoName,
-    /// The library already has a symbol of this name.
+    /// The library or table already has something of this name.
     Exists(String),
-    /// The library has no symbol or footprint of this name.
+    /// The library or table has nothing of this name.
     Missing(String),
     /// The change cannot be made in this file without redrawing the item; holds the reason.
     Unsupported(String),
@@ -96,9 +99,9 @@ impl std::fmt::Display for LibraryError {
             Self::WrongFile { expected, found } => {
                 write!(f, "expected a `{expected}` document, found `{found}`")
             }
-            Self::NoName => f.write_str("the symbol has no name"),
-            Self::Exists(name) => write!(f, "the library already has a symbol named {name}"),
-            Self::Missing(name) => write!(f, "the library has nothing named {name}"),
+            Self::NoName => f.write_str("the name is empty"),
+            Self::Exists(name) => write!(f, "there is already something named {name}"),
+            Self::Missing(name) => write!(f, "there is nothing named {name}"),
             Self::Unsupported(why) => f.write_str(why),
         }
     }
@@ -242,6 +245,47 @@ pub fn update_footprint(text: &str, after: &Board) -> Result<String, LibraryErro
     write::patch::footprint(text, after)
 }
 
+/// A symbol to copy, for [`copy_symbol`].
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolCopy<'a> {
+    /// The `.kicad_sym` library that has it.
+    pub from: &'a str,
+    /// Its name there.
+    pub name: &'a str,
+    /// The library to add it to, which may be the same. `None` for a new one.
+    pub into: Option<&'a str>,
+    /// Its name in that library.
+    pub new_name: &'a str,
+}
+
+/// Copies a symbol as it is written, with all this crate does not understand. Returns the text of
+/// the library it is added to. A Value field that is the old name becomes the new one.
+///
+/// # Errors
+/// When there is no such symbol, the new name is empty or taken, the symbol is derived from one
+/// that the other library does not have, or that library is of an older format than this symbol.
+pub fn copy_symbol(copy: &SymbolCopy<'_>) -> Result<String, LibraryError> {
+    crate::links::copy_symbol(copy)
+}
+
+/// Renames the symbol `name`, with its units and the symbols derived from it. A Value field that is
+/// the old name follows.
+///
+/// # Errors
+/// When there is no such symbol, or the new name is empty or taken.
+pub fn rename_symbol(text: &str, name: &str, new_name: &str) -> Result<String, LibraryError> {
+    crate::links::rename_symbol(text, name, new_name)
+}
+
+/// Renames the footprint in the `.kicad_mod` file `text`. A Value field that is the old name
+/// follows. The file has to be renamed as well.
+///
+/// # Errors
+/// When `text` is not a footprint or the name is empty.
+pub fn rename_footprint(text: &str, name: &str) -> Result<String, LibraryError> {
+    crate::links::rename_footprint(text, name)
+}
+
 /// The names of the symbols in the `.kicad_sym` library `text`, in file order.
 ///
 /// # Errors
@@ -333,8 +377,49 @@ pub fn put_table_row(
     Ok(Some(insert(text, table.end, &entry)))
 }
 
+/// Gives the row `name` of the table `text` the name and place of `after`, or removes it. The type,
+/// options and description stay.
+///
+/// # Errors
+/// When `text` is not a table of this kind, has no such row, or has another row of the new name.
+pub fn change_table_row(
+    text: &str,
+    kind: LibraryKind,
+    name: &str,
+    after: Option<&TableRow>,
+) -> Result<String, LibraryError> {
+    let table = read_root(text, kind.root())?;
+    let find = |name: &str| {
+        let mut rows = table.lists.iter().filter(|(_, n)| n.is("lib"));
+        rows.find(|(_, n)| n.value("name") == Some(name))
+    };
+    let (range, _) = find(name).ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    let Some(after) = after else {
+        return Ok(write::patch::without(text, range));
+    };
+    if after.name.is_empty() {
+        return Err(LibraryError::NoName);
+    }
+    if after.name != name && find(&after.name).is_some() {
+        return Err(LibraryError::Exists(after.name.clone()));
+    }
+    let mut row = text[range.clone()].to_owned();
+    for (key, value) in [("uri", &after.uri), ("name", &after.name)] {
+        let lists = root_lists(&row)?.lists;
+        let place = lists.into_iter().find(|(_, n)| n.is(key)).map(|(r, _)| r);
+        if let Some(place) = place {
+            row.replace_range(place, &format!("({key} {})", quote(value)));
+        }
+    }
+    Ok(format!(
+        "{}{row}{}",
+        &text[..range.start],
+        &text[range.end..]
+    ))
+}
+
 /// `entry` put on lines of its own before the closing parenthesis at `end`.
-fn insert(text: &str, end: usize, entry: &str) -> String {
+pub(crate) fn insert(text: &str, end: usize, entry: &str) -> String {
     let head = text[..end].trim_end_matches([' ', '\t']);
     let gap = if head.ends_with('\n') { "" } else { "\n" };
     format!("{head}{gap}{entry}{}", &text[end..])
@@ -349,7 +434,10 @@ pub(crate) fn wrong_file(text: &str, expected: &'static str) -> LibraryError {
 }
 
 /// The lists of a file whose root is `expected`.
-fn read_root<'t>(text: &'t str, expected: &'static str) -> Result<RootLists<'t>, LibraryError> {
+pub(crate) fn read_root<'t>(
+    text: &'t str,
+    expected: &'static str,
+) -> Result<RootLists<'t>, LibraryError> {
     if root_keyword(text) == expected {
         return Ok(root_lists(text)?);
     }
@@ -474,6 +562,39 @@ mod tests {
                 expected: "sym_lib_table",
                 found: "fp_lib_table".into()
             })
+        );
+    }
+
+    #[test]
+    fn changes_and_removes_table_rows() {
+        let table = "(fp_lib_table\n  (version 7)\n  (lib (name \"a\")(type \"KiCad\")(uri \"x\")(options \"o\")(descr \"d\"))\n  (lib (name b)(type KiCad)(uri y))\n)\n";
+        let kind = LibraryKind::Footprint;
+        let row = |name: &str, uri: &str| TableRow {
+            name: name.into(),
+            uri: uri.into(),
+        };
+        let changed = change_table_row(table, kind, "a", Some(&row("c", "z"))).unwrap();
+        assert!(
+            changed.contains(
+                "(lib (name \"c\")(type \"KiCad\")(uri \"z\")(options \"o\")(descr \"d\"))"
+            )
+        );
+        assert_eq!(
+            table_rows(&changed, kind).unwrap(),
+            [row("c", "z"), row("b", "y")]
+        );
+        let removed = change_table_row(table, kind, "a", None).unwrap();
+        assert_eq!(
+            removed,
+            "(fp_lib_table\n  (version 7)\n  (lib (name b)(type KiCad)(uri y))\n)\n"
+        );
+        assert_eq!(
+            change_table_row(table, kind, "a", Some(&row("b", "x"))),
+            Err(LibraryError::Exists("b".into()))
+        );
+        assert_eq!(
+            change_table_row(table, kind, "n", None),
+            Err(LibraryError::Missing("n".into()))
         );
     }
 }
