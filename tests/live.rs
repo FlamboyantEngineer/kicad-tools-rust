@@ -429,6 +429,130 @@ fn schematic_tools() {
     );
 }
 
+/// KT-LIVE-10
+#[test]
+#[ignore = "needs KiCad 11"]
+fn burst() {
+    use ecad_edit::{Change, Options, Target, run};
+    use ecad_model::geometry::{Point, Shape};
+    use kicad_tools::live::BurstBoard;
+
+    let sample = Sample::new("burst");
+    let server = sample.open("kicad_pcb");
+    let mut board = BurstBoard::new(server.client().board().unwrap());
+    let live = board.board().clone();
+
+    // One part on the bottom, where angles start elsewhere.
+    let part = |reference: &str| {
+        let all = live.items(&["KOT_PCB_FOOTPRINT"]).unwrap();
+        let text = "reference_field.text.text.text";
+        all.into_iter().find(|f| f.text(text) == reference).unwrap()
+    };
+    live.flip(&[item_id(&part("H1"))], false).unwrap();
+
+    let start = board.read().unwrap();
+    // KT-LIVE-10.3
+    assert!(start.board.nets.iter().all(|n| n.class.is_some()));
+    assert!(start.rules.default.clearance > 0 && start.rules.default.via_drill > 0);
+
+    // A track is laid again in two pieces and a via, and three parts are turned.
+    let old =
+        start.board.tracks.iter().position(
+            |t| matches!(t.shape, Shape::Line { start, end } if start.distance(end) > 3e6),
+        );
+    let old = old.unwrap();
+    let track = &start.board.tracks[old];
+    let Shape::Line { start: a, end: b } = track.shape else {
+        unreachable!()
+    };
+    let middle = Point::new(i64::midpoint(a.x, b.x), i64::midpoint(a.y, b.y));
+    let net = track.net.map(|n| start.board.nets[n].name.clone());
+    let piece = |start, end| Change::AddTrack {
+        layer: track.layer,
+        width: track.width,
+        shape: Shape::Line { start, end },
+        net: net.clone(),
+    };
+    let turned = |reference: &str, by: f64| {
+        let parts = &start.board.components;
+        let i = parts.iter().position(|c| c.designator == reference);
+        let i = i.unwrap();
+        Change::MoveComponent {
+            id: start.ids.components[i].clone().unwrap(),
+            position: parts[i].position,
+            rotation: parts[i].rotation + by,
+        }
+    };
+    let changes = vec![
+        Change::RemoveTrack {
+            id: start.ids.tracks[old].clone().unwrap(),
+        },
+        piece(a, middle),
+        piece(middle, b),
+        turned("H1", 30.0),
+        turned("H2", 45.0),
+        turned("TP1", 90.0),
+    ];
+
+    // Meanwhile the user moves another part, and the zones are filled again.
+    let c2 = part("C2");
+    let mut moved = c2.clone();
+    let [x, y] = geometry::point(c2.message("position").unwrap());
+    geometry::place(&mut moved, [x + nm(0.05), y], None);
+    live.commit("Nudge", |b| b.update(&[moved])).unwrap();
+    live.refill_zones(&[]).unwrap();
+
+    let options = Options {
+        undo_on_errors: false,
+        ..Options::default()
+    };
+    // The nudged part is on the net of the track, so that net is planned again.
+    let report = run(
+        &mut board,
+        &start,
+        changes.clone(),
+        &options,
+        |now, conflicts| {
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].net, net);
+            assert_eq!(now.board.tracks.len(), start.board.tracks.len());
+            changes[..3].to_vec()
+        },
+    );
+    let report = report.unwrap();
+    assert_eq!((report.rounds, &report.conflicts[..]), (1, &[][..]));
+    assert_eq!(report.applied.len(), changes.len());
+
+    // KT-LIVE-10.2: KiCad now has what the plan says, and the user's change.
+    let now = board.read().unwrap();
+    assert_eq!(now.board.tracks.len(), start.board.tracks.len() + 1);
+    let nudged = part("C2");
+    assert_eq!(
+        geometry::point(nudged.message("position").unwrap())[0],
+        x + nm(0.05)
+    );
+    for change in &changes {
+        if let Change::MoveComponent { id, rotation, .. } = change {
+            let i = now
+                .ids
+                .components
+                .iter()
+                .position(|c| c.as_ref() == Some(id));
+            let got = now.board.components[i.unwrap()].rotation;
+            assert!(
+                ((got - rotation).rem_euclid(360.0) + 1e-6) % 360.0 < 1e-5,
+                "{got} {rotation}"
+            );
+        }
+    }
+
+    // KT-LIVE-10.4: a plan for another board is refused and leaves no trace.
+    let text = live.to_text().unwrap();
+    let refused = board.apply("Late", &start, &changes);
+    assert!(refused.is_err());
+    assert_eq!(live.to_text().unwrap(), text);
+}
+
 /// KT-TOOLS-7
 #[test]
 #[ignore = "needs KiCad 11"]
