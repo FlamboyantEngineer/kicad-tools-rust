@@ -17,6 +17,7 @@
 //! # Ok::<(), kicad_tools::live::ApiError>(())
 //! ```
 
+mod arguments;
 mod board;
 mod files;
 mod items;
@@ -99,24 +100,29 @@ const EDIT: &str = r#"
 pub fn tools() -> Vec<Tool> {
     let entries = GROUPS.iter().copied().flatten();
     entries
-        .map(|e| {
-            let mut properties = object(e.properties);
-            if e.effect == Effect::Edits {
-                properties.extend(object(EDIT));
-            }
-            Tool {
-                name: e.name,
-                description: e.description,
-                effect: e.effect,
-                schema: json!({
-                    "type": "object",
-                    "properties": properties,
-                    "required": e.required,
-                    "additionalProperties": false,
-                }),
-            }
+        .map(|e| Tool {
+            name: e.name,
+            description: e.description,
+            effect: e.effect,
+            schema: schema(e),
         })
         .collect()
+}
+
+/// The schema of a tool's arguments, in which every object with named members allows no others.
+fn schema(tool: &Entry) -> Json {
+    let mut properties = Map::new();
+    if tool.effect == Effect::Edits {
+        properties.extend(object(EDIT));
+    }
+    properties.extend(object(tool.properties));
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+        "required": tool.required,
+    });
+    arguments::close(&mut schema);
+    schema
 }
 
 fn object(inside: &str) -> Map<String, Json> {
@@ -169,16 +175,7 @@ impl Toolbox {
             Json::Object(map) => map,
             _ => return Err(invalid("the arguments are not an object")),
         };
-        let known = object(tool.properties);
-        for key in map.keys() {
-            let of_edits = tool.effect == Effect::Edits && object(EDIT).contains_key(key);
-            if !known.contains_key(key) && !of_edits {
-                return Err(invalid(format!("{name} takes no argument {key}")));
-            }
-        }
-        if let Some(missing) = tool.required.iter().find(|r| !map.contains_key(**r)) {
-            return Err(invalid(format!("{name} needs the argument {missing}")));
-        }
+        arguments::check(name, &schema(tool), map)?;
         (tool.run)(self, &Args(map))
     }
 
@@ -516,6 +513,147 @@ mod tests {
         assert!(error("get_items", json!({})).contains("needs the argument ids"));
         assert!(error("get_session", json!({"x": 1})).contains("no argument x"));
         assert!(error("get_session", json!([])).contains("not an object"));
+    }
+
+    /// KT-TOOLS-1.1
+    #[test]
+    fn objects_in_lists_allow_no_other_members_either() {
+        fn all_closed(schema: &Json) -> bool {
+            match schema {
+                Json::Object(map) => {
+                    let named = map.get("properties").is_some_and(Json::is_object);
+                    (!named || map.get("additionalProperties") == Some(&json!(false)))
+                        && map.values().all(all_closed)
+                }
+                Json::Array(list) => list.iter().all(all_closed),
+                _ => true,
+            }
+        }
+        for tool in tools() {
+            assert!(all_closed(&tool.schema), "{}", tool.name);
+        }
+    }
+
+    /// KT-TOOLS-1.2: what is inside lists and objects, for the tools of every group.
+    #[test]
+    fn members_and_values_inside_lists_are_checked() {
+        let kicad = Toolbox::new(Vec::new());
+        for (name, args, says) in [
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1"}, {"reference": "U2", "side": "bottom"}]}),
+                "changes[1].side cannot be \"bottom\"; it is one of front, back",
+            ),
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1", "fields": {"Value": {"siz": 2}}}]}),
+                "changes[0].fields.Value has no member siz",
+            ),
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1", "add_models": [{"file": "a", "scal": 1}]}]}),
+                "changes[0].add_models[0] has no member scal",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "tracks": [{"layer": "F.Cu", "points": [[0, "1"]]}]}),
+                "tracks[0].points[0][1] is not a number",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "vias": [{"at": null}]}),
+                "vias[0] needs the member at",
+            ),
+            (
+                "add_tracks",
+                json!({"net": null}),
+                "add_tracks needs the argument net",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "tracks": [{"layer": "F.Cu", "width": 1e300, "points": []}]}),
+                "tracks[0].width is 1e+300: out of range",
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": ["tracks"]}),
+                "kinds[0] cannot be \"tracks\"",
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": "tracks"}),
+                "kinds cannot be \"tracks\"",
+            ),
+            (
+                "run_design_checks",
+                json!({"severity": "errors"}),
+                "severity cannot be \"errors\"",
+            ),
+            (
+                "connect_pins",
+                json!({"connections": [{"reference": "R1", "pin": "1", "net": "A", "kind": "Global"}]}),
+                "connections[0].kind cannot be \"Global\"",
+            ),
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "Value": "4k7"}]}),
+                "changes[0] has no member Value",
+            ),
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "angle": -90}]}),
+                "changes[0].angle cannot be -90",
+            ),
+            (
+                "place_symbols",
+                json!({"symbols": [{"library_id": "a:b", "x": 0, "y": 0, "unit": 1.9}]}),
+                "symbols[0].unit is not a whole number",
+            ),
+            (
+                "add_sheets",
+                json!({"sheets": [{"name": "a", "file": "b", "x": 0, "y": 0, "pins": [{"name": "p", "side": "Right"}]}]}),
+                "sheets[0].pins[0].side cannot be \"Right\"",
+            ),
+            (
+                "update_net_classes",
+                json!({"classes": [{"name": "A", "clearence": 1}]}),
+                "classes[0] has no member clearence",
+            ),
+            (
+                "manage_library_items",
+                json!({"action": "copy", "kind": "symbol", "items": [{"id": "a:b", "too": "c:d"}]}),
+                "items[0] has no member too",
+            ),
+        ] {
+            let error = kicad.call(name, &args).unwrap_err().to_string();
+            assert!(error.contains(says), "{name} {args}: {error}");
+        }
+    }
+
+    /// KT-TOOLS-1.2: what the check leaves to the tools.
+    #[test]
+    fn what_fits_the_schema_goes_through() {
+        let kicad = Toolbox::new(Vec::new());
+        for (name, args) in [
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "angle": 90.0, "fields": {"MPN": null}, "x": null}]}),
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": "track", "delete": true, "net": null}),
+            ),
+            (
+                "edit_items",
+                json!({"document": "pcb", "create": [{"@type": "board.types.Track", "width": {"valueNm": "1"}}]}),
+            ),
+        ] {
+            let error = kicad.call(name, &args).unwrap_err();
+            assert!(
+                matches!(error, ApiError::NotRunning(_)),
+                "{name} {args}: {error}"
+            );
+        }
     }
 
     #[test]

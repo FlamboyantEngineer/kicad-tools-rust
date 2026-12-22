@@ -15,9 +15,12 @@ without a window.
 
 ## KT-TOOLS-1 The tools
 
-- **1.1** Every tool has a name of its own, a description and an object schema that allows no other arguments.
-- **1.2** Arguments are checked before KiCad is asked. An unknown argument, a missing one and one of the wrong type are errors that
-  name it.
+- **1.1** Every tool has a name of its own, a description and an object schema that allows no other arguments. An object inside it with
+  named members allows no others either.
+- **1.2** Arguments are checked against that schema at every level before KiCad is asked. An unknown argument or member, a missing one, one
+  of the wrong type, a value that is not among those listed (in this exact spelling) and a number out of range are errors that name it
+  by its path, such as `changes[2].side`. `null` counts as not given, and one text as a list of one. The names of fields, nets and
+  settings are free.
 - **1.3** `Effect` says whether a tool only reads, edits the document in one undo step, or writes files or settings outside KiCad's undo.
 - **1.4** Lengths are millimetres with Y down, angles degrees. `get_items`, `edit_items`, `get_settings`, `update_settings` and
   `send_command` use KiCad's own messages in JSON, with nanometres.

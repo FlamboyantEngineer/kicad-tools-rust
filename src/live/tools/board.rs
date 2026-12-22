@@ -51,8 +51,16 @@ pub(super) const TOOLS: &[Entry] = &[
                 "dnp": {"type": "boolean"}, "exclude_from_bom": {"type": "boolean"},
                 "exclude_from_position_files": {"type": "boolean"}, "not_in_schematic": {"type": "boolean"},
                 "exempt_from_courtyard": {"type": "boolean"}, "allow_soldermask_bridges": {"type": "boolean"},
-                "fields": {"type": "object", "description": "Field name to what changes: text, x and y on the board, dx and dy from the footprint, angle, size, thickness, visible, layer. Such as {\"Reference\": {\"dx\": 0, \"dy\": -2, \"size\": 0.8}}."},
-                "add_models": {"type": "array", "items": {"type": "object"}, "description": "Each file, and optional offset, rotation and scale as [x, y, z]."},
+                "fields": {"type": "object", "description": "Field name to what changes: x and y on the board, or dx and dy from the footprint. Such as {\"Reference\": {\"dx\": 0, \"dy\": -2, \"size\": 0.8}}.", "additionalProperties": {"type": "object", "properties": {
+                    "text": {"type": "string"},
+                    "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"},
+                    "angle": {"type": "number"}, "size": {"type": "number"}, "thickness": {"type": "number"},
+                    "visible": {"type": "boolean"}, "layer": {"type": "string"}}}},
+                "add_models": {"type": "array", "items": {"type": "object", "properties": {
+                    "file": {"type": "string"},
+                    "offset": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z]."},
+                    "rotation": {"type": "array", "items": {"type": "number"}},
+                    "scale": {"type": "array", "items": {"type": "number"}}}, "required": ["file"]}},
                 "remove_models": {"type": "array", "items": {"type": "string"}, "description": "File names or patterns."}}}},
             "move_locked": {"type": "boolean", "description": "Default false: moving a locked footprint is an error."}"#,
         required: &["changes"],
@@ -360,11 +368,6 @@ fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if names.is_empty() {
             return Err(invalid("a change names no footprint"));
         }
-        for key in change.0.keys() {
-            if !CHANGES.contains(&key.as_str()) {
-                return Err(invalid(format!("a change has no member {key}")));
-            }
-        }
         for footprint in named(&all, &names)? {
             let moves = ["x", "y", "dx", "dy", "angle", "turn", "side"];
             let moves = moves.iter().any(|k| change.get(k).is_some());
@@ -417,29 +420,6 @@ fn flip_over(
     });
     Ok(flipped.collect())
 }
-
-const CHANGES: [&str; 20] = [
-    "footprints",
-    "reference",
-    "x",
-    "y",
-    "dx",
-    "dy",
-    "angle",
-    "turn",
-    "side",
-    "locked",
-    "dnp",
-    "exclude_from_bom",
-    "exclude_from_position_files",
-    "not_in_schematic",
-    "exempt_from_courtyard",
-    "allow_soldermask_bridges",
-    "fields",
-    "add_models",
-    "remove_models",
-    "id",
-];
 
 fn change_footprint(board: &Board, footprint: &mut Message, change: &Args) -> Result<(), ApiError> {
     let [x, y] = footprint.message("position").map(point).unwrap_or_default();

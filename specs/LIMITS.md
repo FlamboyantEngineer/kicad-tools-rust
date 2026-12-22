@@ -66,6 +66,7 @@
 | Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live` (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
 | Connections given up that cannot be closed (Windows) | 8 (`ipc::MAX_ABANDONED`) | `IpcError::NoApi`, `AS_BUSY` |
 | Messages inside packed messages | 64 levels as JSON (`proto::MAX_DEPTH`), 16 when moved (`geometry::MAX_NESTED`) | Stays packed; not moved, an error |
+| Numbers in the arguments of a tool | ±1,000,000; whole numbers ±2^53 | Error that names the argument |
 
 ## KT-LIMIT-4 Not supported
 
