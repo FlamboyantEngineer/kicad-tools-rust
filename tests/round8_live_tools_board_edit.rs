@@ -749,3 +749,110 @@ fn changes_are_counted_within_one_document() {
     let error = ask(json!({"since": first})).unwrap_err().to_string();
     assert!(error.contains("another document"), "{error}");
 }
+
+// ---- What is chosen ----
+
+/// KT-TOOLS-1.7
+#[test]
+fn an_empty_list_is_never_all() {
+    let kicad = KiCad::new(board());
+    for (tool, args) in [
+        ("edit_tracks", json!({"ids": [], "delete": true})),
+        ("edit_tracks", json!({"nets": [], "delete": true})),
+        ("edit_tracks", json!({"kinds": [], "delete": true})),
+        ("edit_tracks", json!({"layers": [], "width": 1})),
+        (
+            "edit_tracks",
+            json!({"ids": [], "nets": ["GND"], "delete": true}),
+        ),
+        (
+            "fillet_tracks",
+            json!({"ids": [], "nets": ["GND"], "radius": 1}),
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": [], "ids": ["t1", "t2"], "radius": 1}),
+        ),
+        (
+            "snap_to_grid",
+            json!({"ids": [], "footprints": ["U1"], "grid": 7}),
+        ),
+        ("refresh_footprints", json!({"footprints": []})),
+        ("list_items", json!({"kinds": []})),
+        ("check_connectivity", json!({"nets": []})),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains("is empty"), "{error}");
+    }
+    let error = kicad.refusal("snap_to_grid", json!({"grid": 1}));
+    assert!(error.contains("give footprints or ids"), "{error}");
+    assert_eq!((kicad.count("Track"), kicad.count("Via")), (3, 2));
+}
+
+/// KT-TOOLS-1.7
+#[test]
+fn names_and_ids_that_are_not_there_are_errors() {
+    let kicad = KiCad::new(board());
+    for (tool, args, says) in [
+        (
+            "check_connectivity",
+            json!({"nets": ["Gnd"]}),
+            "similar: GND",
+        ),
+        ("list_track_corners", json!({"nets": ["Gnd"]}), "no net Gnd"),
+        ("list_items", json!({"nets": ["Gnd"]}), "no net Gnd"),
+        (
+            "get_footprint_pads",
+            json!({"footprints": ["U1"], "nets": ["Gnd"]}),
+            "no net Gnd",
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": ["Gnd"], "radius": 1}),
+            "no net Gnd",
+        ),
+        (
+            "fillet_tracks",
+            json!({"ids": ["t1", "gone"], "radius": 1}),
+            "no track gone",
+        ),
+        (
+            "edit_tracks",
+            json!({"nets": ["Gnd"], "width": 0.3}),
+            "no net Gnd",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1", "gone"], "width": 0.3}),
+            "arc or via gone",
+        ),
+        (
+            "snap_to_grid",
+            json!({"ids": ["t1", "gone"], "grid": 7}),
+            "no item gone",
+        ),
+        (
+            "list_items",
+            json!({"sheet": "/"}),
+            "sheet is for a schematic",
+        ),
+        (
+            "edit_items",
+            json!({"sheet": "/", "delete": ["t1"]}),
+            "sheet is for a schematic",
+        ),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains(says), "{tool}: {error}");
+    }
+    let none = kicad.run("list_items", json!({"nets": ["X*"], "kinds": ["track"]}));
+    assert_eq!(none["total"], 0);
+    let gnd = kicad.run("list_items", json!({"nets": ["GN?"], "kinds": ["track"]}));
+    assert_eq!(gnd["total"], 2);
+
+    let mut world = board();
+    world.documents = vec![("DOCTYPE_SCHEMATIC", "a")];
+    let kicad = KiCad::new(world);
+    let error = kicad.refusal("list_items", json!({"layers": ["F.Cu"]}));
+    assert!(error.contains("layers is for a board"), "{error}");
+}

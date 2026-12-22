@@ -6,6 +6,7 @@ use serde_json::{Value as Json, json};
 
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
+use super::board::wanted_nets;
 use super::pictures::Copy;
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
@@ -430,19 +431,38 @@ fn session(kicad: &Toolbox, _: &Args) -> Result<Json, ApiError> {
 fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
     let board = is_board(&document);
-    let types = types(&args.texts("kinds")?, board)?;
-    let nets = args.texts("nets")?;
+    let others: &[&str] = if board {
+        &["sheet"]
+    } else {
+        &["nets", "layers"]
+    };
+    if let Some(wrong) = others.iter().find(|k| args.get(k).is_some()) {
+        let (this, other) = if board {
+            ("board", "schematic")
+        } else {
+            ("schematic", "board")
+        };
+        return Err(invalid(format!(
+            "{wrong} is for a {other}, and this is a {this}"
+        )));
+    }
+    let types = types(&args.filter("kinds")?, board)?;
+    let nets = if board {
+        wanted_nets(&Board::new(document.clone()), args)?
+    } else {
+        Vec::new()
+    };
     let layers: Vec<String> = args
-        .texts("layers")?
+        .filter("layers")?
         .iter()
         .map(|l| Ok(layer_name(&layer(&Board::new(document.clone()), l)?)))
         .collect::<Result<_, ApiError>>()?;
     let items = match args.text("sheet")? {
-        Some(name) if !board => {
+        Some(name) => {
             let schematic = Schematic::new(&document);
             schematic.on(&sheet(&schematic, name)?).items(&types)?
         }
-        _ => document.items(&types)?,
+        None => document.items(&types)?,
     };
     let (query, region) = (args.text("query")?, args.region("region")?);
     let fitting = items.iter().filter(|item| {
@@ -482,7 +502,12 @@ pub(super) fn within(item: &Message, [left, top, right, bottom]: [f64; 4]) -> bo
 
 fn get(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let ids = args.texts("ids")?;
-    let items = kicad.document(args)?.items_by_id(&ids)?;
+    let document = kicad.document(args)?;
+    let items = if ids.is_empty() {
+        Vec::new()
+    } else {
+        document.items_by_id(&ids)?
+    };
     let missing: Vec<_> = ids
         .iter()
         .filter(|i| !items.iter().any(|item| item_id(item) == **i))
@@ -515,6 +540,9 @@ fn schema(_: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 
 fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
+    if is_board(&document) && args.get("sheet").is_some() {
+        return Err(invalid("sheet is for a schematic, and this is a board"));
+    }
     let mut create = Vec::new();
     for item in args.objects("create")? {
         let name = item.needs_text("@type")?;
@@ -621,7 +649,7 @@ fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let count = counts.entry(f.code.clone()).or_insert(json!(0));
         *count = json!(count.as_u64().unwrap_or(0) + 1);
     }
-    let (severity, codes) = (args.text("severity")?, args.texts("codes")?);
+    let (severity, codes) = (args.text("severity")?, args.filter("codes")?);
     let findings: Vec<_> = check
         .findings
         .iter()
@@ -785,7 +813,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let mut job = Message::from_json(name, &preset).map_err(bad)?;
     if job.has_field("plot_settings.layers") {
         let board = Board::new(document.clone());
-        let mut layers = layers(&board, &args.texts("layers")?)?;
+        let mut layers = layers(&board, &args.filter("layers")?)?;
         if layers.is_empty() && kind != "gerbers" {
             layers = ["BL_F_Cu", "BL_F_SilkS", "BL_Edge_Cuts"]
                 .map(String::from)

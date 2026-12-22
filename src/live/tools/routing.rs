@@ -7,11 +7,11 @@ use serde_json::{Value as Json, json};
 use super::super::geometry::{self, Motion, point};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
-use super::board::{named, net_filter, parts, reference};
+use super::board::{named, net_filter, parts, reference, wanted_nets};
 use super::items::{field_text, layer_name, net_of, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, invalid, load_libraries, page, tried,
-    update,
+    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries, page,
+    tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -84,7 +84,7 @@ pub(super) const TOOLS: &[Entry] = &[
 
 fn connectivity(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
-    let wanted = net_filter(&args.texts("nets")?);
+    let wanted = net_filter(&wanted_nets(&board, args)?);
     let mut nets: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (_, footprint) in board.footprints()? {
         for pad in parts(&footprint, "Pad") {
@@ -152,7 +152,7 @@ fn length([x, y]: [f64; 2]) -> f64 {
 
 impl Copper {
     fn read(board: &Board, args: &Args) -> Result<Self, ApiError> {
-        let wanted = net_filter(&args.texts("nets")?);
+        let wanted = net_filter(&wanted_nets(board, args)?);
         let items = board.items(&["KOT_PCB_TRACE", "KOT_PCB_ARC", "KOT_PCB_VIA"])?;
         let mut out = Self {
             tracks: Vec::new(),
@@ -242,12 +242,16 @@ fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if radius < 1000.0 {
         return Err(invalid("radius is a length in mm above 0"));
     }
-    let ids = args.texts("ids")?;
-    if ids.is_empty() && args.texts("nets")?.is_empty() {
+    let ids = args.filter("ids")?;
+    if ids.is_empty() && args.filter("nets")?.is_empty() {
         return Err(invalid("give nets or ids"));
     }
     let board = kicad.board()?;
     let mut copper = Copper::read(&board, args)?;
+    let known: BTreeSet<_> = copper.tracks.iter().map(item_id).collect();
+    if let Some(gone) = ids.iter().find(|i| !known.contains(**i)) {
+        return Err(invalid(format!("there is no track {gone} on these nets")));
+    }
     let mut corners = copper.corners(args.flag("right_angles_only")?.unwrap_or(false));
     let chosen = |c: &Corner| {
         c.tracks
@@ -339,6 +343,12 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if grid <= 0 {
         return Err(invalid("grid is a length in mm above 0"));
     }
+    let (names, mut ids) = (args.filter("footprints")?, args.filter("ids")?);
+    if names.is_empty() && ids.is_empty() {
+        return Err(invalid("give footprints or ids"));
+    }
+    ids.sort_unstable();
+    ids.dedup();
     let board = kicad.board()?;
     let origin = board.origin(false)?.map(nm);
     let on = |p: [i64; 2]| {
@@ -348,17 +358,11 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         })
     };
     let all = board.footprints()?;
-    let mut items: Vec<Message> = named(&all, &args.texts("footprints")?)?
-        .into_iter()
-        .cloned()
-        .collect();
-    let ids = args.texts("ids")?;
-    if !ids.is_empty() {
-        let found = board.items_by_id(&ids)?;
-        if found.len() != ids.len() {
-            return Err(invalid("not every id is on the board"));
+    let mut items: Vec<Message> = named(&all, &names)?.into_iter().cloned().collect();
+    for item in existing(&board, &ids)? {
+        if !items.iter().any(|i| item_id(i) == item_id(&item)) {
+            items.push(item);
         }
-        items.extend(found);
     }
     let locked = args.flag("include_locked")? != Some(true);
     let before = items.len();
@@ -416,7 +420,7 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let all = board.footprints()?;
-    let chosen = named(&all, &args.texts("footprints")?)?;
+    let chosen = named(&all, &args.filter("footprints")?)?;
     let other = args
         .text("library_id")?
         .map(super::library_id)

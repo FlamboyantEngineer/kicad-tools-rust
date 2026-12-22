@@ -529,6 +529,16 @@ impl<'a> Args<'a> {
             .unwrap_or_default())
     }
 
+    /// A list that limits what a tool takes; empty when it is not given. One that is given and empty
+    /// fits nothing, so it must not pass for one that is left out, which means all.
+    fn filter(&self, key: &str) -> Result<Vec<&'a str>, ApiError> {
+        let list = self.texts(key)?;
+        if list.is_empty() && self.get(key).is_some() {
+            return Err(invalid(format!("{key} is empty, so it fits nothing")));
+        }
+        Ok(list)
+    }
+
     fn objects(&self, key: &str) -> Result<Vec<Args<'a>>, ApiError> {
         let read = |v: &'a Json| {
             let list = v.as_array()?.iter();

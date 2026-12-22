@@ -99,7 +99,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "edit_tracks",
-        description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed. The reply counts them; use dry_run first for a wide filter.",
+        description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed; an empty list and a name or id that is not there are errors. The reply counts them; use dry_run first for a wide filter.",
         effect: Effect::Edits,
         properties: r#"
             "ids": {"type": "array", "items": {"type": "string"}},
@@ -331,9 +331,10 @@ pub(super) fn named<'a>(
 }
 
 fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let all = kicad.board()?.footprints()?;
-    let nets = args.texts("nets")?;
-    let footprints = named(&all, &args.texts("footprints")?)?;
+    let board = kicad.board()?;
+    let nets = wanted_nets(&board, args)?;
+    let all = board.footprints()?;
+    let footprints = named(&all, &args.filter("footprints")?)?;
     let rows = footprints.into_iter().map(|footprint| {
         let pads = parts(footprint, "Pad")
             .filter(|p| nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(p))))
@@ -600,8 +601,11 @@ fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 
 /// The net with this name.
 fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
-    let nets = board.nets(&[])?;
-    let found = nets.iter().find(|n| n.text("name") == name).cloned();
+    known_net(&board.nets(&[])?, name).cloned()
+}
+
+fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
+    let found = nets.iter().find(|n| n.text("name") == name);
     found.ok_or_else(|| {
         let near = nets
             .iter()
@@ -613,6 +617,21 @@ fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
             near.join(" ")
         ))
     })
+}
+
+/// The names and patterns of the argument `nets`; none when it is not given. A name that no net has is an
+/// error, a pattern that fits none is not.
+pub(super) fn wanted_nets<'a>(board: &Board, args: &Args<'a>) -> Result<Vec<&'a str>, ApiError> {
+    let names = args.filter("nets")?;
+    let exact = |n: &&&str| !n.is_empty() && !n.contains(['*', '?']);
+    let mut exact = names.iter().filter(exact).peekable();
+    if exact.peek().is_some() {
+        let nets = board.nets(&[])?;
+        for name in exact {
+            known_net(&nets, name)?;
+        }
+    }
+    Ok(names)
 }
 
 /// Gives a pad stack of a via its size and drill in millimetres.
@@ -737,15 +756,26 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if !filters.iter().any(|f| args.get(f).is_some()) {
         return Err(invalid("give at least one filter"));
     }
-    let board = kicad.board()?;
-    let (ids, nets, kinds) = (
-        args.texts("ids")?,
-        args.texts("nets")?,
-        args.texts("kinds")?,
+    let (ids, kinds, on) = (
+        args.filter("ids")?,
+        args.filter("kinds")?,
+        args.filter("layers")?,
     );
-    let on = layers(&board, &args.texts("layers")?)?;
+    let board = kicad.board()?;
+    let nets = wanted_nets(&board, args)?;
+    let on = layers(&board, &on)?;
     let region = args.region("region")?;
     let all = board.items(&["KOT_PCB_TRACE", "KOT_PCB_ARC", "KOT_PCB_VIA"])?;
+    let gone = ids
+        .iter()
+        .filter(|id| !all.iter().any(|i| item_id(i) == **id));
+    let gone: Vec<_> = gone.copied().collect();
+    if !gone.is_empty() {
+        return Err(invalid(format!(
+            "there is no track, arc or via {}",
+            gone.join(", ")
+        )));
+    }
     let kind = |item: &Message| item.kind().to_lowercase();
     let fitting = all.into_iter().filter(|item| {
         let is_via = item.kind() == "Via";
@@ -1086,7 +1116,7 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let (source_name, source) = find(args.needs_text("source")?)?;
     let file = source[0].text("symbol_sheet_filename");
     let mut targets = Vec::new();
-    for name in args.texts("targets")? {
+    for name in args.filter("targets")? {
         targets.push(find(name)?);
     }
     if targets.is_empty() {

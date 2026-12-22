@@ -28,6 +28,9 @@ without a window.
   which. Several open boards, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
   instead. A KiCad that was closed is left out. Library tools ask each until one has the libraries.
 - **1.6** Long lists come in parts, with `total` and `next_offset`.
+- **1.7** A list that limits what a tool takes (`ids`, `nets`, `kinds`, `layers`, `targets`, ...) is an error when it is empty: it fits nothing, and
+  is never taken for all. A net name or an id that is not there is an error; a pattern that fits nothing is not. An argument for the other
+  kind of document is an error.
 
 ## KT-TOOLS-2 Editing
 
