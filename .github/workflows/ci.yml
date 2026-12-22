@@ -40,7 +40,7 @@ jobs:
       # A fixed version, bumped on purpose: a new Rust release brings new lints.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.97.0
+          toolchain: 1.100.1
           components: clippy, rustfmt
           targets: x86_64-pc-windows-gnu, wasm32-unknown-unknown
       - name: Format
