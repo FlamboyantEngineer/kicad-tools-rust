@@ -27,6 +27,10 @@ symbol passes on what the model has no place for, such as alternate pin function
 body styles, and `library::put_symbol_with_report` lists what is gone. `library::put_table_row` lists a
 library in a project's table.
 
+`library::update_symbol` and `library::update_footprint` change an item that exists: pass a
+changed copy of what the reader gives, and only what differs is written into the file.
+`library::remove_symbol` takes a symbol out.
+
 The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
 refuses when KiCad 9 or 10 is open, when any open KiCad does not answer, or when the library
 has unsaved edits or KiCad does not say whether it has. `reload` tells KiCad 11 to load the

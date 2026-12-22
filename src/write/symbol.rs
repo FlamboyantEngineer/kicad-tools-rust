@@ -190,6 +190,32 @@ pub(crate) fn symbol_keeping(
     }
 }
 
+/// One pin as a symbol with names and numbers shown has it.
+pub(super) fn pin(p: &Pin, version: u32) -> String {
+    let shown = Hidden {
+        names: false,
+        numbers: false,
+    };
+    one(version, |w, o| w.pin(o, p, 1, shown, &mut []))
+}
+
+/// One drawn shape.
+pub(super) fn graphic(g: &SchGraphic, version: u32) -> String {
+    one(version, |w, o| w.graphic(o, g))
+}
+
+fn one(version: u32, write: impl FnOnce(&mut Writer<'_>, &mut String)) -> String {
+    let mut o = String::new();
+    let mut w = Writer {
+        version,
+        kept: &Unmodelled::default(),
+        lost: Vec::new(),
+        o: String::new(),
+    };
+    write(&mut w, &mut o);
+    o
+}
+
 /// Which pin texts the symbol hides for all its pins.
 #[derive(Clone, Copy)]
 struct Hidden {

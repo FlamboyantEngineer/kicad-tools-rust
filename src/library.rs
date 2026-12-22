@@ -7,9 +7,11 @@
 
 use std::fmt::Write as _;
 
+use ecad_model::board::Board;
 use ecad_model::schematic::SchSymbol;
 
 use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
+use crate::write::patch::Unmatched;
 use crate::write::{self, SYMBOL_VERSION, Unmodelled, Written, quote};
 
 /// Why a library or table could not be changed.
@@ -28,6 +30,10 @@ pub enum LibraryError {
     NoName,
     /// The library already has a symbol of this name.
     Exists(String),
+    /// The library has no symbol or footprint of this name.
+    Missing(String),
+    /// The change cannot be made in this file without redrawing the item; holds the reason.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for LibraryError {
@@ -39,6 +45,8 @@ impl std::fmt::Display for LibraryError {
             }
             Self::NoName => f.write_str("the symbol has no name"),
             Self::Exists(name) => write!(f, "the library already has a symbol named {name}"),
+            Self::Missing(name) => write!(f, "the library has nothing named {name}"),
+            Self::Unsupported(why) => f.write_str(why),
         }
     }
 }
@@ -48,6 +56,12 @@ impl std::error::Error for LibraryError {}
 impl From<ParseError> for LibraryError {
     fn from(e: ParseError) -> Self {
         Self::Syntax(e)
+    }
+}
+
+impl From<Unmatched> for LibraryError {
+    fn from(e: Unmatched) -> Self {
+        Self::Unsupported(e.to_string())
     }
 }
 
@@ -121,6 +135,49 @@ pub fn put_symbol_with_report(
         &text[range.end..]
     );
     Ok(w)
+}
+
+/// Changes the symbol `name` of the `.kicad_sym` library `text` into `after`, a changed copy of
+/// what [`crate::read_symbol_library`] reads. Only what differs is written: fields, pins and
+/// rectangles that stay the same keep their text, and so does everything this crate does not
+/// read. A new `lib_id` renames the symbol, also for the symbols derived from it.
+///
+/// # Errors
+/// When there is no such symbol, the new name is taken, or the change is to a drawing other than
+/// pins and rectangles, to the pins of a derived symbol or to a symbol with an alternate body.
+pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
+    read_root(text, "kicad_symbol_lib")?;
+    write::patch::symbol(text, name, after)
+}
+
+/// Removes the symbol `name` from the `.kicad_sym` library `text`.
+///
+/// # Errors
+/// When there is no such symbol, or another one is derived from it.
+pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
+    let root = read_root(text, "kicad_symbol_lib")?;
+    let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
+    let (range, _) = symbols()
+        .find(|(_, n)| n.arg_str(0) == Some(name))
+        .ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    if let Some((_, n)) = symbols().find(|(_, n)| n.value("extends") == Some(name)) {
+        return Err(LibraryError::Unsupported(format!(
+            "{} is derived from {name}",
+            n.arg_str(0).unwrap_or_default()
+        )));
+    }
+    Ok(write::patch::without(text, range))
+}
+
+/// Changes the footprint in the `.kicad_mod` file `text` into the one `after` holds, a changed
+/// copy of what [`crate::read_footprint`] reads. Only what differs is written, as in
+/// [`update_symbol`]. New embedded 3D models are stored in the file.
+///
+/// # Errors
+/// When `text` is not one footprint, or something changed that the reader and the file do not
+/// hold alike, such as the lines of an outline the reader joins.
+pub fn update_footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
+    write::patch::footprint(text, after)
 }
 
 /// The names of the symbols in the `.kicad_sym` library `text`, in file order.
@@ -221,16 +278,20 @@ fn insert(text: &str, end: usize, entry: &str) -> String {
     format!("{head}{gap}{entry}{}", &text[end..])
 }
 
+/// Says that `text` should have been a file whose root is `expected`.
+pub(crate) fn wrong_file(text: &str, expected: &'static str) -> LibraryError {
+    LibraryError::WrongFile {
+        expected,
+        found: root_keyword(text).to_owned(),
+    }
+}
+
 /// The lists of a file whose root is `expected`.
 fn read_root<'t>(text: &'t str, expected: &'static str) -> Result<RootLists<'t>, LibraryError> {
-    let found = root_keyword(text);
-    if found == expected {
+    if root_keyword(text) == expected {
         return Ok(root_lists(text)?);
     }
-    Err(LibraryError::WrongFile {
-        expected,
-        found: found.to_owned(),
-    })
+    Err(wrong_file(text, expected))
 }
 
 #[cfg(test)]
