@@ -132,3 +132,20 @@ fn another_spelling_of_one_file_is_still_one_sheet() {
         assert_eq!(codes(&design), [""; 0]);
     }
 }
+
+/// KS8-12: a sheet inside itself is left out, and said so once per sheet symbol.
+#[test]
+fn a_sheet_inside_itself_is_reported() {
+    let root = sheet("A1", "a", "c.kicad_sch") + &sheet("A2", "again", "c.kicad_sch");
+    let design = project(&[
+        ("p.kicad_sch", doc(20_250_114, "ROOT", "", &root)),
+        (
+            "c.kicad_sch",
+            doc(20_250_114, "C", "", &sheet("B", "back", "p.kicad_sch")),
+        ),
+    ]);
+    assert_eq!(texts_by_path(&design).len(), 3);
+    assert_eq!(codes(&design), ["kicad.sch.sheet-cycle"]);
+    let message = &design.diagnostics[0].message;
+    assert!(message.contains("back in c.kicad_sch"), "{message}");
+}

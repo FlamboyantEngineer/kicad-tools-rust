@@ -413,6 +413,9 @@ pub(crate) fn read_hierarchy(
             false
         }
     };
+    if complete {
+        report_cycles(&schematic, &mut design.diagnostics);
+    }
     // The model keeps instance paths unique, so the path of a further root can differ from the
     // prefix predicted by its name. A root that another sheet places has no root instance.
     let mut root_paths: Vec<Option<&str>> = vec![None; schematic.sheets.len()];
@@ -527,6 +530,56 @@ impl SheetFiles {
         }
         for name in self.loose.iter().filter(|n| several(n)) {
             diagnostics.push(missing_sheet(name));
+        }
+    }
+}
+
+/// Reports the sheet symbols that place a sheet inside itself: their file was read, but the
+/// expanded hierarchy has nothing below them.
+fn report_cycles(schematic: &Schematic, diagnostics: &mut Vec<Diagnostic>) {
+    let fold = |name: &str| name.to_ascii_lowercase();
+    let exact: HashSet<&str> = schematic
+        .sheets
+        .iter()
+        .map(|s| s.file_name.as_str())
+        .collect();
+    // Case does not matter where one sheet only fits, as in the model.
+    let mut folded: HashMap<String, usize> = HashMap::new();
+    for name in &exact {
+        *folded.entry(fold(name)).or_default() += 1;
+    }
+    let read = |name: &str| {
+        !name.is_empty() && (exact.contains(name) || folded.get(&fold(name)) == Some(&1))
+    };
+    let symbols: Vec<Vec<usize>> = schematic
+        .sheets
+        .iter()
+        .map(|s| {
+            let symbols = s.sheet_symbols.iter().enumerate();
+            let symbols = symbols.filter(|(_, symbol)| read(&symbol.file_name));
+            symbols.map(|(i, _)| i).collect()
+        })
+        .collect();
+    let placed: HashSet<(usize, usize)> = schematic
+        .instances
+        .iter()
+        .filter_map(|i| i.parent.zip(i.symbol))
+        .collect();
+    let mut reported = HashSet::new();
+    for (index, inst) in schematic.instances.iter().enumerate() {
+        for &symbol in &symbols[inst.sheet] {
+            if placed.contains(&(index, symbol)) || !reported.insert((inst.sheet, symbol)) {
+                continue;
+            }
+            let sheet = &schematic.sheets[inst.sheet];
+            let symbol = &sheet.sheet_symbols[symbol];
+            diagnostics.push(Diagnostic::warning(
+                "kicad.sch.sheet-cycle",
+                format!(
+                    "sheet {} in {} places {}, which contains it; left out there",
+                    symbol.name, sheet.file_name, symbol.file_name
+                ),
+            ));
         }
     }
 }

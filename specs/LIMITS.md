@@ -34,6 +34,7 @@
 | `kicad.sch.missing-lib-symbol` | warning | A placed symbol has no library symbol in the file |
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
 | `kicad.sch.missing-sheet` | warning | A child sheet was not found |
+| `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
 | `kicad.sch.skipped` | info | Items the reader does not know |
 | `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be parsed |

@@ -28,7 +28,8 @@
 - **3.1** A child sheet's file is resolved against the folder of the sheet that names it. Each file is read once, whatever
   the case of its name; names that differ only in case are two sheets when both files exist and their text differs. A missing file is never replaced by one of the same name elsewhere.
 - **3.2** A missing child gives the warning `kicad.sch.missing-sheet`, an unreadable one the error
-  `kicad.sch.unreadable-sheet`. Reading goes on.
+  `kicad.sch.unreadable-sheet`. A sheet placed inside itself is left out there, with one warning `kicad.sch.sheet-cycle` per sheet
+  symbol. Reading goes on.
 - **3.3** `Schematic::instances` lists every placement of every sheet. The first root has the path `/`, further roots
   `/<name>`, and children add the UUIDs of their sheet symbols. A path that is taken gets the suffix ` #2`, ` #3` and so on.
 - **3.4** Designators and units are kept per instance path. Paths of other projects, and of placements that no longer
