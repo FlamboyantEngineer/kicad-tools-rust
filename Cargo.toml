@@ -1,6 +1,6 @@
 [package]
 name = "kicad-tools"
-description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model"
+description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model, and writes footprints and symbols"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"

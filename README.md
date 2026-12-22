@@ -1,6 +1,7 @@
 # KiCad Tools Rust
 
-Reads KiCad files into the format-neutral `ecad-model`:
+Reads KiCad files into the format-neutral `ecad-model`, and writes footprints and symbols
+from it. It reads:
 
 - boards (`.kicad_pcb`, including KiCad 10.99 footprint transforms): stack-up, outline, pads of every shape,
   tracks and arcs, vias, filled zones, graphics, text, footprints with 3D models;
@@ -16,14 +17,17 @@ let design = kicad_tools::read_any("board.kicad_pcb", &std::fs::read_to_string(p
 let project = kicad_tools::read_project(std::path::Path::new("design.kicad_pro"))?;
 ```
 
-It also writes library parts for KiCad 9 and later: `write::footprint` (with the 3D model
-inside the file when `embed_models` is set) and `write::symbol`; `library::put_symbol` adds a
-symbol to a `.kicad_sym` library and leaves the rest of the file as it is, and
-`library::put_table_row` lists a library in a project's table.
+It writes library parts for KiCad 9 and later: `write::footprint` (with the 3D model inside
+the file when `embed_models` is set) and `write::symbol`. `write::footprint_with_report` also
+lists what the file does not hold; a pad whose hole or copper KiCad cannot express is an error.
+`library::put_symbol` adds a symbol to a `.kicad_sym` library and leaves the rest of the file as
+it is; it writes the symbol in the format version of that library, which can be older than
+KiCad 9. `library::put_table_row` lists a library in a project's table.
 
 The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
-refuses when KiCad 9 or 10 is open or the library has unsaved edits, and `reload` tells
-KiCad 11 to load the changed library again. `examples/add_symbol.rs` shows the order.
+refuses when KiCad 9 or 10 is open, when any open KiCad does not answer, or when the library
+has unsaved edits or KiCad does not say whether it has. `reload` tells KiCad 11 to load the
+changed library again, which it does in the background. `examples/add_symbol.rs` shows the order.
 
 For symbols with KiCad 10.99 pin maps, `Pin.number` is the logical number
 shown on the schematic. Use `Pin::pad_numbers()` to match its physical pads.
