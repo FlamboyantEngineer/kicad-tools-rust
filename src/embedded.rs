@@ -32,7 +32,7 @@ fn records<'n, 'a>(parent: &'n Node<'a>) -> HashMap<&'n str, &'n Node<'a>> {
 }
 
 /// Decoded payloads shared by every model that names the same record, with the total budget
-/// charged once per distinct record.
+/// charged once per distinct record, whether or not its frame turns out to be damaged.
 struct Payloads<'n, 'd> {
     budget: usize,
     cache: HashMap<*const Node<'n>, Option<Arc<[u8]>>>,
@@ -81,9 +81,11 @@ impl<'n, 'd> Payloads<'n, 'd> {
                 .cache
                 .entry(std::ptr::from_ref(record))
                 .or_insert_with(|| {
-                    let bytes = decode(record, *budget)?;
-                    *budget -= bytes.len();
-                    Some(Arc::from(bytes))
+                    let frame = frame(record)?;
+                    let size = checked_size(&frame)?;
+                    // Charged before decoding: a damaged frame costs the same work.
+                    *budget = budget.checked_sub(size)?;
+                    Some(Arc::from(decode(&frame, size)?))
                 });
             let Some(bytes) = bytes.clone() else {
                 self.report(name, "is damaged or too large");
@@ -154,7 +156,8 @@ pub(crate) fn resolve_footprints<'n>(
     }
 }
 
-fn decode(record: &Node, budget: usize) -> Option<Vec<u8>> {
+/// The compressed bytes of a record.
+fn frame(record: &Node) -> Option<Vec<u8>> {
     // KiCad line wraps the base64 payload between vertical bars. Quoted
     // strings also occur. Keep the original spelling of number-like atoms.
     let mut encoded = String::new();
@@ -171,14 +174,14 @@ fn decode(record: &Node, budget: usize) -> Option<Vec<u8>> {
     } else {
         &encoded
     };
-    let frame = STANDARD.decode(data).ok()?;
-    let size = checked_size(&frame)?;
-    if size > budget {
-        return None;
-    }
+    STANDARD.decode(data).ok()
+}
+
+/// Decompresses a `frame` that states `size` bytes.
+fn decode(frame: &[u8], size: usize) -> Option<Vec<u8>> {
     // A StreamingDecoder consumes exactly one frame. Do not accept data left
     // over after decoding it, including an additional unchecked frame.
-    let mut stream = StreamingDecoder::new(frame.as_slice()).ok()?;
+    let mut stream = StreamingDecoder::new(frame).ok()?;
     let mut bytes = Vec::new();
     (&mut stream)
         .take(size as u64 + 1)
