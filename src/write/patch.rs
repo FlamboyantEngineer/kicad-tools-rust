@@ -790,7 +790,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
 }
 
 /// The symbol `entry` and its units under a new name.
-fn renamed(entry: &str, old: &str, new: &str) -> Result<String, LibraryError> {
+pub(crate) fn renamed(entry: &str, old: &str, new: &str) -> Result<String, LibraryError> {
     /// The place of the first argument.
     fn argument(text: &str) -> Range<usize> {
         let start = text.find("symbol").map_or(0, |i| i + "symbol".len());

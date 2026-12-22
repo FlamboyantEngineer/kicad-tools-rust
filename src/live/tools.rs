@@ -18,8 +18,12 @@
 //! ```
 
 mod board;
+mod files;
 mod items;
+mod librarian;
 mod library;
+mod models;
+mod pictures;
 mod review;
 mod routing;
 mod schematic;
@@ -68,15 +72,18 @@ struct Entry {
     run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
 }
 
-const GROUPS: [&[Entry]; 8] = [
+const GROUPS: [&[Entry]; 11] = [
     items::TOOLS,
     board::TOOLS,
     schematic::TOOLS,
     settings::TOOLS,
     library::TOOLS,
+    librarian::TOOLS,
     routing::TOOLS,
     review::TOOLS,
     sheets::TOOLS,
+    pictures::TOOLS,
+    models::TOOLS,
 ];
 
 /// What every tool that edits takes besides its own arguments.
@@ -230,23 +237,16 @@ fn is_board(document: &Document) -> bool {
     document.spec().enumeration("type") == "DOCTYPE_PCB"
 }
 
-/// A number that is the same as long as the document is.
+/// A text that is the same as long as the items of the document are. Zone fills do not count, nor do
+/// settings, so that a refill or a changed page does not get in the way of an edit.
 fn revision(document: &Document) -> Result<String, ApiError> {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    let mut add = |text: &str| {
-        for byte in text.bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    if is_board(document) {
-        add(&document.to_text()?);
-    } else {
-        for (path, text) in Schematic::new(document).files()? {
-            add(&path.to_string_lossy());
-            add(&text);
-        }
-    }
-    Ok(format!("{hash:016x}"))
+    Ok(review::revision_of(&review::read_items(document)?))
+}
+
+/// A short text that differs when the bytes do.
+fn digest(bytes: &[u8]) -> String {
+    let add = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
 }
 
 /// Makes the changes of `change` one undo step, or drops them in a dry run, and says which.

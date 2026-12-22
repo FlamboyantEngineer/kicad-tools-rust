@@ -6,6 +6,7 @@ use serde_json::{Value as Json, json};
 
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
+use super::pictures::Copy;
 use super::{
     Args, Effect, Entry, Toolbox, at, fits, invalid, is_board, mm, page, revision, sheet, step,
 };
@@ -658,7 +659,7 @@ pub(super) fn project_path(document: &Document, given: &str) -> Result<PathBuf, 
 }
 
 /// The message, its preset options as JSON, and whether it writes a folder.
-fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
+pub(super) fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
     let picture = json!({ "plotSettings": { "scale": 1.0, "drillMarks": "PDM_SMALL" },
         "pageMode": "BJPM_ALL_LAYERS_ONE_PAGE" });
     let model = |format: &str| {
@@ -666,6 +667,9 @@ fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
             "exportBoardBody": true, "exportComponents": true, "substituteModels": true,
             "boardOutlinesChainingEpsilon": 0.01 })
     };
+    // KiCad uses its message for places here too; the numbers are shares from 0 to 1. Without them
+    // the picture is black.
+    let light = |share: f64| json!({ "xNm": share, "yNm": share, "zNm": share });
     let pages = json!({ "plotSettings": { "plotAll": true, "plotDrawingSheet": true } });
     Some(match kind {
         "gerbers" => (
@@ -708,7 +712,10 @@ fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
         "render" => (
             "board.jobs.RunBoardJobExportRender",
             json!({ "format": "RF_PNG", "quality": "RQ_BASIC", "side": "RS_TOP", "width": 1600,
-                "height": 900, "zoom": 1.0, "useBoardStackupColors": true }),
+                "height": 900, "zoom": 1.0, "appearancePreset": "follow_plot_settings", "antiAlias": true,
+                "lightTopIntensity": light(0.3), "lightBottomIntensity": light(0.1),
+                "lightSideIntensity": light(0.2), "lightCameraIntensity": light(0.2),
+                "lightSideElevation": 60 }),
             false,
         ),
         "schematic_pdf" => ("schematic.jobs.RunSchematicJobExportPdf", pages, false),
@@ -785,7 +792,9 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         job.merge_json(&Json::Object(options.0.clone()))
             .map_err(bad)?;
     }
-    let done = document.export(job, &output)?;
+    let copy = Copy::to_export(kicad, &document)?;
+    let source = copy.as_ref().map_or(&document, |c| &c.document);
+    let done = source.export(job, &output)?;
     let mut out = json!({ "files": done.files });
     if !done.warning.is_empty() {
         out["warning"] = json!(done.warning);

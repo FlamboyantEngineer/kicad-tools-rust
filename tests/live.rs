@@ -428,3 +428,256 @@ fn schematic_tools() {
         json!("/Sensor/")
     );
 }
+
+/// KT-TOOLS-7
+#[test]
+#[ignore = "needs KiCad 11"]
+fn library_tools() {
+    let sample = Sample::new("libraries");
+    let at = |name: &str| sample.0.join(name);
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/samples");
+    std::fs::copy(from.join("parts.kicad_sym"), at("parts.kicad_sym")).unwrap();
+    std::fs::create_dir(at("parts.pretty")).unwrap();
+    let qfn = "QFN-16-1EP_3x3mm_P0.5mm";
+    let file = format!("parts.pretty/{qfn}.kicad_mod");
+    std::fs::copy(from.join(&file), at(&file)).unwrap();
+    let table = |root: &str, name: &str| {
+        format!(
+            "({root}\n  (version 7)\n  (lib (name \"parts\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{name}\")(options \"\")(descr \"\"))\n)\n"
+        )
+    };
+    std::fs::write(
+        at("sym-lib-table"),
+        table("sym_lib_table", "parts.kicad_sym"),
+    )
+    .unwrap();
+    std::fs::write(at("fp-lib-table"), table("fp_lib_table", "parts.pretty")).unwrap();
+    // A second project uses the same footprints.
+    std::fs::create_dir(at("second")).unwrap();
+    std::fs::write(at("second/b.kicad_pro"), "{}").unwrap();
+    std::fs::copy(at("sensor-module.kicad_pcb"), at("second/b.kicad_pcb")).unwrap();
+    std::fs::write(
+        at("second/fp-lib-table"),
+        table("fp_lib_table", "../parts.pretty"),
+    )
+    .unwrap();
+    let all = || {
+        let files = [
+            "sensor-module.kicad_sch",
+            "sensor-module.kicad_pcb",
+            "parts.kicad_sym",
+            "fp-lib-table",
+            "sym-lib-table",
+            "second/b.kicad_pcb",
+            &file,
+        ];
+        files.map(|f| std::fs::read(at(f)).ok())
+    };
+    let before = all();
+
+    let (board, sheet) = (sample.open("kicad_pcb"), sample.open("kicad_sch"));
+    let kicad = Toolbox::new(vec![board.client().clone(), sheet.client().clone()]);
+    let run = |name: &str, args: Json| tool(&kicad, name, &args);
+    let uses = |kind: &str, id: &str| {
+        let found = run(
+            "find_library_uses",
+            json!({"kind": kind, "library": id, "projects": ["second"]}),
+        );
+        let rows = found["uses"].as_array().unwrap().clone();
+        let files = rows.iter().map(|r| r["file"].as_str().unwrap().to_owned());
+        files.collect::<Vec<_>>()
+    };
+    let old = format!("parts:{qfn}");
+    let everywhere = [
+        "parts.kicad_sym",
+        "second/b.kicad_pcb",
+        "sensor-module.kicad_pcb",
+        "sensor-module.kicad_sch",
+    ];
+    assert_eq!(uses("footprint", &old), everywhere);
+
+    // A footprint moves with all that use it, and the open designs show it.
+    let rename = json!({"action": "move", "kind": "footprint", "projects": ["second"],
+        "items": [{"id": old, "to": "parts:QFN 16"}]});
+    let mut dry = rename.clone();
+    dry["dry_run"] = json!(true);
+    assert_eq!(run("manage_library_items", dry)["applied"], json!(false));
+    assert_eq!(all(), before);
+    let done = run("manage_library_items", rename);
+    assert_eq!(done["files_with_uses"], json!(4));
+    assert_eq!(uses("footprint", "parts:QFN 16"), everywhere);
+    assert_eq!(uses("footprint", &old), [""; 0]);
+    let found = run(
+        "find_library_items",
+        json!({"kind": "footprint", "libraries": ["parts"]}),
+    );
+    assert_eq!(found["items"], json!(["parts:QFN 16"]));
+    let text = kicad.call(
+        "send_command",
+        &json!({"command": "SaveDocumentToString", "document": "pcb"}),
+    );
+    assert!(text.unwrap().to_string().contains("parts:QFN 16"));
+
+    // The restored files are the old ones, byte for byte.
+    run("restore_library_backup", json!({"backup": done["backup"]}));
+    assert_eq!(all(), before);
+    assert_eq!(
+        run("restore_library_backup", json!({}))["backups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Symbols: into a new library, whose table row comes along.
+    let made = json!({"action": "create", "kind": "symbol", "library": "basics", "path": "basics.kicad_sym"});
+    run("manage_library", made);
+    let r = json!({"action": "move", "kind": "symbol", "items": [{"id": "parts:R", "to": "basics:RES"}]});
+    run("manage_library_items", r);
+    assert_eq!(uses("symbol", "basics:RES"), ["sensor-module.kicad_sch"]);
+    let checks = run(
+        "run_design_checks",
+        json!({"document": "schematic", "limit": 1}),
+    );
+    assert!(
+        checks["counts"].get("lib_symbol_mismatch").is_none(),
+        "{checks}"
+    );
+
+    // What is used stays, and a design with unsaved changes is left alone.
+    let delete = json!({"action": "delete", "kind": "symbol", "library": "basics"});
+    assert!(kicad.call("manage_library", &delete).is_err());
+    let name =
+        json!({"action": "rename", "kind": "footprint", "library": "parts", "new_name": "mine"});
+    run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "R1", "dx": 1}]}),
+    );
+    let error = kicad.call("manage_library", &name).unwrap_err().to_string();
+    assert!(error.contains("save it first"), "{error}");
+    run("save_document", json!({"document": "pcb"}));
+    assert_eq!(run("manage_library", name)["files_with_uses"], json!(4));
+    let compared = run(
+        "compare_footprints",
+        json!({"library": "mine", "with": "parts.pretty"}),
+    );
+    assert_eq!(compared["counts"], json!({"identical": 1}));
+}
+
+/// KT-TOOLS-8, and exports with unsaved changes (KT-TOOLS-5.3)
+#[test]
+#[ignore = "needs KiCad 11"]
+fn pictures_and_models() {
+    let sample = Sample::new("pictures");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::copy(fixtures.join("box.step"), sample.0.join("box.step")).unwrap();
+    let (board, sheet) = (sample.open("kicad_pcb"), sample.open("kicad_sch"));
+    let kicad = Toolbox::new(vec![board.client().clone(), sheet.client().clone()]);
+    let run = |name: &str, args: Json| tool(&kicad, name, &args);
+
+    // The model is a cube of 1 mm with a corner in its origin.
+    let models = json!([{"file": "${KIPRJMOD}/box.step", "offset": [1, 2, 0.5]},
+        {"file": "${KIPRJMOD}/box.step", "offset": [-3, 0, 0], "rotation": [0, 90, 0]},
+        {"file": "${KIPRJMOD}/none.step"}]);
+    run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "R1", "add_models": models}]}),
+    );
+    let measure = || {
+        let regions = json!([[1.2, -2.8, 1.5, -2.5], [10, 10, 11, 11]]);
+        run(
+            "measure_3d_models",
+            json!({"footprint": "R1", "regions": regions}),
+        )
+    };
+    let front = measure();
+    let first = &front["models"][0];
+    assert_eq!(first["size"], json!([1.0, 1.0, 1.0]), "{front}");
+    assert_eq!(first["area"], json!([1.0, -3.0, 2.0, -2.0]), "{front}");
+    assert_eq!(
+        (&first["lowest"], &first["highest"]),
+        (&json!(0.5), &json!(1.5))
+    );
+    assert_eq!(first["regions"][0]["lowest"], json!(0.5));
+    assert_eq!(first["regions"][1]["empty"], json!(true));
+    assert_eq!(front["models"].as_array().unwrap().len(), 2);
+    assert_eq!(front["not_measured"].as_array().unwrap().len(), 1);
+    run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "R1", "side": "back"}]}),
+    );
+    let back = measure();
+    assert_eq!(back["side"], json!("back"));
+    assert_eq!(
+        (&back["models"][0]["lowest"], &back["models"][0]["highest"]),
+        (&json!(0.5), &json!(1.5))
+    );
+
+    let picture = |args: Json| {
+        let out = run("capture_image", args);
+        let path = PathBuf::from(out["image"].as_str().unwrap());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        (out, bytes)
+    };
+    for args in [
+        json!({"document": "pcb"}),
+        json!({"document": "schematic"}),
+        json!({"document": "pcb", "items": ["U1"]}),
+        json!({"document": "schematic", "items": ["U1"], "margin": 5}),
+        json!({"footprint": "U1"}),
+        json!({"document": "schematic", "region": [20, 20, 60, 50]}),
+    ] {
+        let (out, bytes) = picture(args.clone());
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("<svg") && text.contains("<path"), "{args}");
+        if let Some(region) = out["region"].as_array() {
+            let left = region[0].as_f64().unwrap();
+            assert!(text.contains(&format!("viewBox=\"{left} ")), "{args}");
+        }
+    }
+    // Pictures and exports follow changes that are not saved.
+    let views = [
+        json!({"document": "pcb", "view": "3d"}),
+        json!({"document": "pcb"}),
+        json!({"document": "schematic"}),
+    ];
+    let before = views.clone().map(|v| picture(v).1);
+    assert!(before[0].starts_with(b"\x89PNG"));
+    run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "U1", "dx": -10}]}),
+    );
+    run(
+        "edit_symbols",
+        json!({"changes": [{"reference": "R1", "fields": {"Value": "77k7"}}]}),
+    );
+    // A sheet below the first one, in a folder of its own.
+    run(
+        "add_sheets",
+        json!({"sheets": [{"name": "More", "file": "sub/more.kicad_sch", "x": 150, "y": 20}]}),
+    );
+    for (view, before) in views.into_iter().zip(before) {
+        assert_ne!(picture(view.clone()).1, before, "{view}");
+    }
+    let export = |kind: &str, output: &str| {
+        let done = run("export_file", json!({"kind": kind, "output": output}));
+        let files = done["files"].as_array().unwrap().iter();
+        let texts = files.map(|f| std::fs::read_to_string(f.as_str().unwrap()).unwrap());
+        texts.collect::<String>()
+    };
+    let mut place = Vec::new();
+    for line in export("position", "place.csv").lines() {
+        if line.starts_with("\"U1\"") || line.starts_with("U1") {
+            place = line.split(',').map(str::to_owned).collect();
+        }
+    }
+    assert!(place[3].starts_with("113."), "{place:?}");
+    assert!(export("netlist", "sensor.net").contains("77k7"));
+    assert!(export("bom", "sensor.csv").contains("77k7"));
+    let error = kicad.call(
+        "capture_image",
+        &json!({"view": "3d", "region": [0, 0, 1, 1]}),
+    );
+    assert!(error.is_err());
+}
