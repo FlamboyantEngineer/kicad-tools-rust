@@ -25,9 +25,10 @@
 
 mod wire;
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 use crate::library::LibraryKind;
@@ -35,6 +36,9 @@ use wire::{Fields, Message};
 
 /// How long KiCad may take to answer one request.
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Most connections that wait for a KiCad that hangs, where they cannot be closed (Windows). Each
+/// holds a thread and a handle until KiCad answers or ends.
+const MAX_ABANDONED: usize = 8;
 /// The first version with library commands.
 const LIBRARY_COMMANDS: u64 = 11;
 
@@ -267,6 +271,55 @@ fn same(a: &Path, b: &Path) -> bool {
     a == b || full(a).is_some_and(|a| Some(a) == full(b))
 }
 
+/// What a [`Session`] talks over.
+pub(crate) trait Stream: Read + Write + Send + 'static {
+    /// A function that ends a read another thread waits in, by closing the connection. `None`
+    /// where that cannot be done.
+    fn closer(&self) -> Option<Closer>;
+}
+
+/// See [`Stream::closer`].
+pub(crate) type Closer = Box<dyn FnOnce() + Send>;
+
+#[cfg(unix)]
+impl Stream for std::os::unix::net::UnixStream {
+    fn closer(&self) -> Option<Closer> {
+        let stream = self.try_clone().ok()?;
+        Some(Box::new(move || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }))
+    }
+}
+
+/// A named pipe: the standard library cannot end a read of it.
+#[cfg(not(unix))]
+impl Stream for std::fs::File {
+    fn closer(&self) -> Option<Closer> {
+        None
+    }
+}
+
+/// The connections given up that still wait for an answer. Each is alive as long as its thread.
+#[derive(Default)]
+struct Abandoned(Mutex<Vec<Weak<()>>>);
+
+impl Abandoned {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    fn add(&self, thread: Weak<()>) {
+        let mut threads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        threads.push(thread);
+    }
+
+    fn is_full(&self) -> bool {
+        let mut threads = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        threads.retain(|t| t.strong_count() > 0);
+        threads.len() >= MAX_ABANDONED
+    }
+}
+
 /// A connection to one KiCad instance.
 pub(crate) struct Session {
     requests: mpsc::Sender<(u32, Vec<u8>)>,
@@ -275,6 +328,18 @@ pub(crate) struct Session {
     pub(crate) timeout: Duration,
     /// Set once an answer failed to arrive. A late one would be taken for the next answer.
     dead: bool,
+    /// Closes the connection. Taken when it was given up.
+    closer: Option<Closer>,
+    /// Alive as long as the connection's thread.
+    thread: Weak<()>,
+    abandoned: &'static Abandoned,
+}
+
+/// The thread waits for KiCad, perhaps for ever: it must not outlive the session.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 impl std::fmt::Debug for Session {
@@ -285,27 +350,35 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     /// Runs the stream on its own thread: named pipes on Windows have no read timeout.
-    pub(crate) fn start(
-        mut stream: impl Read + Write + Send + 'static,
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::WouldBlock`] when too many connections given up still wait for KiCad.
+    pub(crate) fn start(stream: impl Stream, timeout: Duration) -> io::Result<Self> {
+        static ABANDONED: Abandoned = Abandoned::new();
+        Self::start_beside(stream, timeout, &ABANDONED)
+    }
+
+    fn start_beside(
+        mut stream: impl Stream,
         timeout: Duration,
+        abandoned: &'static Abandoned,
     ) -> io::Result<Self> {
+        if abandoned.is_full() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "KiCad still works on earlier commands",
+            ));
+        }
+        let closer = stream.closer();
+        let alive = Arc::new(());
+        let thread = Arc::downgrade(&alive);
         let (requests, todo) = mpsc::channel::<(u32, Vec<u8>)>();
         let (done, replies) = mpsc::channel();
         std::thread::Builder::new()
             .name("kicad-api".into())
             .spawn(move || {
-                let hello = wire::greet(&mut stream).map(|()| Vec::new());
-                let failed = hello.is_err();
-                if done.send(hello).is_err() || failed {
-                    return;
-                }
-                while let Ok((id, request)) = todo.recv() {
-                    let reply = wire::exchange(&mut stream, id, &request);
-                    let failed = reply.is_err();
-                    if done.send(reply).is_err() || failed {
-                        return;
-                    }
-                }
+                Self::talk(&mut stream, &todo, &done);
+                drop(alive);
             })?;
         let mut session = Self {
             requests,
@@ -313,9 +386,42 @@ impl Session {
             next: 1,
             timeout,
             dead: false,
+            closer,
+            thread,
+            abandoned,
         };
         session.wait()?;
         Ok(session)
+    }
+
+    /// What the thread does: greets KiCad, then sends each request and waits for its answer.
+    fn talk(
+        stream: &mut impl Stream,
+        todo: &mpsc::Receiver<(u32, Vec<u8>)>,
+        done: &mpsc::Sender<io::Result<Vec<u8>>>,
+    ) {
+        let hello = wire::greet(stream).map(|()| Vec::new());
+        let failed = hello.is_err();
+        if done.send(hello).is_err() || failed {
+            return;
+        }
+        while let Ok((id, request)) = todo.recv() {
+            let reply = wire::exchange(stream, id, &request);
+            let failed = reply.is_err();
+            if done.send(reply).is_err() || failed {
+                return;
+            }
+        }
+    }
+
+    /// Gives the connection up. KiCad's answer, if it comes, is not read.
+    fn close(&mut self) {
+        match self.closer.take() {
+            Some(close) => close(),
+            // An idle thread ends by itself when the session goes.
+            None if self.dead => self.abandoned.add(std::mem::take(&mut self.thread)),
+            None => {}
+        }
     }
 
     fn wait(&mut self) -> io::Result<Vec<u8>> {
@@ -325,7 +431,10 @@ impl Session {
                 "KiCad does not answer",
             ))
         });
-        self.dead = reply.is_err();
+        if reply.is_err() {
+            self.dead = true;
+            self.close();
+        }
         reply
     }
 
@@ -470,31 +579,47 @@ impl Session {
 
 /// The API sockets of the KiCad instances of this user, running or not.
 pub(crate) fn sockets() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(path) = std::env::var_os("KICAD_API_SOCKET") {
-        let path = PathBuf::from(path);
-        let path = path
-            .to_str()
-            .and_then(|p| p.strip_prefix("ipc://"))
-            .map_or(path.clone(), PathBuf::from);
-        return vec![path];
+    if let Some(socket) = named(std::env::var_os("KICAD_API_SOCKET")) {
+        return vec![socket];
     }
-    if cfg!(target_os = "macos") {
-        dirs.push(PathBuf::from("/tmp/kicad"));
-    } else {
-        dirs.push(std::env::temp_dir().join("kicad"));
-    }
-    if cfg!(target_os = "linux")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        // The Flatpak build has its own temporary directory.
-        dirs.push(Path::new(&home).join(".var/app/org.kicad.KiCad/cache/tmp/kicad"));
-    }
+    let temp = std::env::temp_dir();
     if cfg!(windows) {
-        return windows_pipes(&dirs[0]);
+        return windows_pipes(&temp.join("kicad"));
     }
+    listening(&folders(&temp, std::env::var_os("HOME").as_deref()))
+}
+
+/// The socket `KICAD_API_SOCKET` names. An empty variable names none.
+fn named(variable: Option<OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(variable.filter(|v| !v.is_empty())?);
+    let plain = path.to_str().and_then(|p| p.strip_prefix("ipc://"));
+    Some(plain.map_or_else(|| path.clone(), PathBuf::from))
+}
+
+/// The folders KiCad puts its sockets in, for a program with this temporary and home folder.
+fn folders(temp: &Path, home: Option<&OsStr>) -> Vec<PathBuf> {
+    // Where a KiCad is that was started without a `TMPDIR` of its own, whatever this program has.
+    let usual = PathBuf::from("/tmp/kicad");
+    if cfg!(target_os = "macos") {
+        return vec![usual];
+    }
+    let mut out = vec![temp.join("kicad")];
+    if cfg!(target_os = "linux") {
+        out.push(usual);
+        // The Flatpak build has its own temporary directory.
+        out.extend(home.map(|h| Path::new(h).join(".var/app/org.kicad.KiCad/cache/tmp/kicad")));
+    }
+    out
+}
+
+/// The API sockets in `folders`, each once although two of the folders may be the same.
+fn listening(folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for dir in dirs {
+    let mut seen = std::collections::HashSet::new();
+    for dir in folders {
+        if !dir.canonicalize().is_ok_and(|full| seen.insert(full)) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -513,20 +638,45 @@ fn is_api_socket(name: &str) -> bool {
     name.starts_with("api") && Path::new(name).extension().is_some_and(|e| e == "sock")
 }
 
-/// Named pipes carry the socket's path in their name.
+/// Where Windows lists its named pipes. What follows is the pipe's name.
+const PIPES: &str = r"\\.\pipe\";
+
+/// The named pipes of the editors: a pipe's name is the socket's full path.
 fn windows_pipes(dir: &Path) -> Vec<PathBuf> {
-    let prefix = dir.to_string_lossy().to_lowercase();
-    let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") else {
+    let dir = dir.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(PIPES) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            let p = p.to_string_lossy().to_lowercase();
-            p.contains(&prefix) && is_api_socket(p.rsplit(['\\', '/']).next().unwrap_or_default())
-        })
+        // `DirEntry::path` would lose the folder of the pipes: a name with a drive replaces it.
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| is_editor_pipe(name, &dir))
+        .map(|name| pipe_name(&name).into())
         .collect()
+}
+
+/// The named pipe Windows has for a socket's path.
+fn pipe_name(socket: &str) -> String {
+    let is_pipe = socket
+        .get(..PIPES.len())
+        .is_some_and(|start| start.replace('/', r"\").eq_ignore_ascii_case(PIPES));
+    if is_pipe {
+        socket.to_owned()
+    } else {
+        format!("{PIPES}{socket}")
+    }
+}
+
+/// Whether a pipe of this name belongs to an editor whose sockets are in `dir` itself. A folder
+/// below it is another program's.
+fn is_editor_pipe(name: &str, dir: &str) -> bool {
+    let plain = |path: &str| {
+        let path = path.replace('/', r"\").to_lowercase();
+        path.trim_end_matches('\\').to_owned()
+    };
+    name.rsplit_once(['\\', '/'])
+        .is_some_and(|(folder, file)| plain(folder) == plain(dir) && is_api_socket(file))
 }
 
 #[cfg(unix)]
@@ -539,7 +689,7 @@ pub(crate) fn open(socket: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(socket)
+        .open(pipe_name(&socket.to_string_lossy()))
 }
 
 /// Programs of KiCad that open libraries.
@@ -799,6 +949,136 @@ mod tests {
         assert!(session.call("Slow", &Message::default()).is_err());
         std::thread::sleep(Duration::from_millis(400));
         assert!(session.call("GetVersion", &Message::default()).is_err());
+    }
+
+    /// A stream that cannot be closed from another thread, as a named pipe on Windows.
+    struct Pipe(UnixStream);
+
+    impl Read for Pipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    impl Stream for Pipe {
+        fn closer(&self) -> Option<Closer> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_connection_given_up_is_closed() {
+        for give_up in [true, false] {
+            let (ours, mut theirs) = UnixStream::pair().unwrap();
+            let (answered, answer) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let mut hello = [0; 8];
+                theirs.read_exact(&mut hello).unwrap();
+                theirs.write_all(b"\0SP\0\0\x31\0\0").unwrap();
+                answered.send(()).unwrap();
+                // Takes the command, if any, and never answers it. Ends when the socket closes.
+                theirs.read_to_end(&mut Vec::new()).unwrap();
+            });
+            let mut session = Session::start(ours, TIMEOUT).unwrap();
+            answer.recv().unwrap();
+            let thread = session.thread.clone();
+            if give_up {
+                session.timeout = Duration::from_millis(20);
+                assert!(session.exchange(vec![1]).is_err());
+            } else {
+                drop(session);
+            }
+            server.join().unwrap();
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while thread.strong_count() > 0 {
+                assert!(std::time::Instant::now() < end, "the thread goes on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn connections_that_cannot_be_closed_are_few() {
+        let abandoned: &'static Abandoned = Box::leak(Box::default());
+        let mut mute = Vec::new();
+        let start = |mute: &mut Vec<UnixStream>| {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            mute.push(theirs);
+            Session::start_beside(Pipe(ours), Duration::from_millis(5), abandoned)
+        };
+        for _ in 0..MAX_ABANDONED {
+            let e = start(&mut mute).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        }
+        let e = start(&mut mute).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        // KiCad ends, and with it the threads.
+        mute.clear();
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while abandoned.is_full() {
+            assert!(std::time::Instant::now() < end, "the threads go on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Runs on every platform, but no Windows has tried it.
+    #[test]
+    fn windows_pipes_are_named_by_the_whole_path() {
+        let socket = r"C:\T\kicad\api.sock";
+        let pipe = r"\\.\pipe\C:\T\kicad\api.sock";
+        assert_eq!(pipe_name(socket), pipe);
+        assert_eq!(pipe_name(pipe), pipe);
+        assert_eq!(pipe_name(r"\\.\PIPE\x"), r"\\.\PIPE\x");
+        let dir = r"C:\T\kicad";
+        for (name, expected) in [
+            (socket, true),
+            (r"c:\t\KiCad\api-12.sock", true),
+            ("C:/T/kicad/api.sock", true),
+            // A `Server`'s, another program's and another folder's.
+            (r"C:\T\kicad\kicad-tools\api-1-0.sock", false),
+            (r"C:\T\kicad\other.sock", false),
+            (r"D:\C:\T\kicad\api.sock", false),
+            ("api.sock", false),
+        ] {
+            assert_eq!(is_editor_pipe(name, dir), expected, "{name}");
+        }
+        assert!(is_editor_pipe(socket, r"C:\T\kicad\"));
+    }
+
+    #[test]
+    fn an_empty_variable_names_no_socket() {
+        assert_eq!(named(None), None);
+        assert_eq!(named(Some("".into())), None);
+        for name in ["/a/api.sock", "ipc:///a/api.sock"] {
+            assert_eq!(named(Some(name.into())), Some("/a/api.sock".into()));
+        }
+    }
+
+    #[test]
+    fn a_program_with_its_own_temporary_folder_finds_kicad() {
+        let usual = PathBuf::from("/tmp/kicad");
+        assert!(folders(Path::new("/run/sandbox"), None).contains(&usual));
+        let dir = std::env::temp_dir().join(format!("kicad-tools-find-{}", std::process::id()));
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        for file in [a.join("api.sock"), b.join("api-7.sock"), b.join("x.sock")] {
+            std::fs::write(file, "").unwrap();
+        }
+        // A folder named twice, also by another spelling, gives its sockets once.
+        let found = listening(&[a.clone(), dir.join("b/../a"), b.clone(), dir.join("gone")]);
+        assert_eq!(found, [a.join("api.sock"), b.join("api-7.sock")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

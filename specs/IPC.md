@@ -9,8 +9,9 @@ KiCad, not against KiCad itself.
 
 ## KT-IPC-2 Finding KiCad
 
-- **2.1** Sockets: the one `KICAD_API_SOCKET` names, else every `api*.sock` in the folder `kicad` of the temporary folder (`/tmp/kicad` on
-  macOS), on Linux also in the Flatpak's. On Windows, named pipes of that path.
+- **2.1** Sockets: the one `KICAD_API_SOCKET` names, if it is not empty, else every `api*.sock` in the folder `kicad` of the temporary
+  folder (`/tmp/kicad` on macOS), on Linux also in `/tmp/kicad` and in the Flatpak's. On Windows, the named pipes
+  `\\.\pipe\<path of such a socket>`; this has not been tried on Windows.
 - **2.2** A socket that is missing, refuses, or belongs to another user is skipped.
 - **2.3** Running programs named `kicad`, `eeschema` or `pcbnew` are counted. When more run than answer, the result is `IpcError::NoApi`.
 - **2.4** When no KiCad runs, `prepare` succeeds and `reload` does nothing.
@@ -35,5 +36,6 @@ KiCad, not against KiCad itself.
 ## KT-IPC-5 Connection
 
 - **5.1** Messages are Protocol Buffers over NNG's request and reply protocol. An answer may take 5 seconds and have 64 MiB. After a failure
-  the connection is not used again.
+  the connection is closed and not used again. A named pipe on Windows cannot be closed while it waits; after 8 of them a command
+  fails until KiCad answers. An answer over the limit is an error that names its size.
 - **5.2** Any refusal or broken connection gives `Failed` with the reason.

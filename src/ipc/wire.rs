@@ -159,7 +159,18 @@ pub(super) fn exchange(
         let mut head = [0; 9];
         stream.read_exact(&mut head)?;
         let len = u64::from_be_bytes(head[1..].try_into().unwrap_or_default());
-        if head[0] != 1 || !(4..=MAX_REPLY).contains(&len) {
+        if head[0] == 1 && len > MAX_REPLY {
+            let mib = 1024 * 1024;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!(
+                    "the answer has {} MiB, and the limit is {} MiB",
+                    len.div_ceil(mib),
+                    MAX_REPLY / mib
+                ),
+            ));
+        }
+        if head[0] != 1 || len < 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the KiCad API sent a malformed reply",
