@@ -26,7 +26,7 @@
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
-| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, or limits of custom rules that cannot be read |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
 | `kicad.sch.instance-limit` | error | The hierarchy is too large to expand |

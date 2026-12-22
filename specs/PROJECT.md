@@ -44,11 +44,15 @@
 ## KT-PROJECT-4 Length rules from `.kicad_dru`
 
 - **4.1** Constraints `length` and `skew` become length rules. Lengths are mm unless they carry `mm`, `um`, `mil` or `in`;
-  `ps`, `fs` and `ns` make a delay rule. `severity ignore` disables a rule.
+  `ps`, `fs` and `ns` make a delay rule. The unit may stand apart (`2000 mil`). A limit that cannot be read is left out
+  with `kicad.project.unsupported`. `severity ignore` disables a rule.
 - **4.2** The nets are found for a condition that is a single `A.NetClass == '…'`, `A.hasNetclass('…')`,
-  `A.NetName == '…'` or `A.inDiffPair('…')`. Any other condition gives a rule without nets; its text stays in `scope`.
+  `A.NetName == '…'` or `A.inDiffPair('…')`. A rule without a condition, or with a blank one, has every net. Any other
+  condition gives a rule without nets; its text stays in `scope`.
 - **4.3** A file that is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
   before it count, with the same warning. Other constraints are ignored.
+- **4.4** A later rule overrides an earlier one. `priority` counts the rules from the end of the file, the last is 1: of the
+  rules of one kind that have a net, the one with the lowest number applies. The nets stay in every rule.
 
 ## KT-PROJECT-5 Text variables
 
