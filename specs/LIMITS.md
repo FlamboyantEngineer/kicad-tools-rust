@@ -70,6 +70,9 @@
 | Places and lengths in a tool's arguments | ±2,147.483647 mm | Error that names the argument |
 | `unit`, `reference_offset` of a tool | 10,000 and 1,000,000,000 | Error that names the argument |
 | Library tables that name each other, for `live::tools` | 8 deep | The table counts as unread, which the tools say |
+| 3D models exported one by one for one footprint | 16 | Listed in `not_measured` |
+| Region and margin of a picture | 2,147 mm | Error |
+| Zoom of a 3D view | 100 | Error |
 
 ## KT-LIMIT-4 Not supported
 

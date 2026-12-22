@@ -123,6 +123,8 @@ without a window.
   by an absolute path outside the project has to be saved first.
 - **5.4** `update_net_classes` checks all names and numbers before it changes anything. The reply lists nets and patterns that are still
   assigned to a class it deleted.
+  by an absolute path outside the project has to be saved first. The copy names its sheets by their places in the copy, also those named
+  by `${KIPRJMOD}` or their whole path.
 
 ## KT-TOOLS-6 Tests
 
@@ -177,10 +179,16 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   in 3D as PNG. `image` is the file, in a folder of its own in the system's temporary folder. The caller deletes that folder.
 - **8.2** `region` is the part shown, in millimetres of the document, so that a place in the picture can be found on the board.
 - **8.3** One footprint is drawn on a board of its own with the settings and layers of the open one, in a second KiCad without a window.
+  All its pads and drawings are in the picture, however it is turned. 3D models named from the project's folder are found.
 - **8.4** `measure_3d_models` gives the size and area of each model of a footprint, its lowest and highest point, and those over each region
   asked for. Heights count from where KiCad seats parts on the footprint's side, away from the board. The numbers come from KiCad's
   own export, so they include offset, rotation and scale.
-- **8.5** A model whose file is missing or cannot be read is listed in `not_measured`.
+- **8.5** A model whose file is missing or cannot be read, that is hidden or has no solid shape is listed in `not_measured`. Where some of
+  several models at one place are missing, each is exported by itself, up to the limit in KT-LIMIT-3, so that none gets the numbers of
+  another.
+- **8.6** KiCad is asked for a sheet by its page number. Without one, or when another sheet has the same, a picture of it is an error.
+- **8.7** An argument of `capture_image` that does not go with the view or the document is an error, as is an item with nothing to show. A
+  region may have its corners in any order.
 
 ## Not covered
 
