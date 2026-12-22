@@ -23,3 +23,4 @@
   incomplete last block differently.
 - **2.4** Two models of one name with different data get different names (`name_2.step`).
 - **2.5** Data that cannot be compressed gives `WriteError::Model`.
+- **2.6** A name without the extension of the model's format gets it, and a model without data is not stored but reported.

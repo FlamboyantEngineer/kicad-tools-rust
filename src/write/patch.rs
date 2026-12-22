@@ -641,7 +641,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         }
         // What the unit shows: its own items and those of all units.
         let shown = || inside.iter().filter(|(_, _, u)| *u == 0 || *u == old.0);
-        let write = |p: &Pin| super::symbol::pin(p, version);
+        let write = |p: &Pin| super::symbol::pin(p, version, false);
         let number = |a: &Pin, b: &Pin| a.number == b.number;
         let place = |a: &Pin, b: &Pin| a.position == b.position;
         for (i, j) in align(old.1, new.1, |a, b| a == b, &[&number, &place]) {

@@ -1,9 +1,9 @@
 //! What a library's symbol holds beyond the model, so that replacing the symbol keeps it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use ecad_model::geometry::Point;
-use ecad_model::schematic::SchSymbol;
+use ecad_model::schematic::{Pin, SchSymbol};
 
 use super::base_name;
 use crate::common;
@@ -17,7 +17,7 @@ pub(crate) struct Unmodelled<'t> {
     pub lists: Vec<(String, &'t str)>,
     /// Its fields.
     pub fields: Vec<OldField<'t>>,
-    /// The pins that have more than the model holds.
+    /// Its pins.
     pub pins: Vec<OldPin<'t>>,
     /// Items by unit and body style; zero stands for every one.
     pub bodies: BTreeMap<(u32, u32), Vec<&'t str>>,
@@ -38,7 +38,12 @@ pub(crate) struct OldPin<'t> {
     /// Its unit; zero for every one.
     pub unit: u32,
     pub numbers: Vec<String>,
+    /// As the reader gives it.
+    pub name: String,
     pub position: Point,
+    /// Whether the name and the number have a text size of zero.
+    pub zero_sizes: [bool; 2],
+    /// What it has beyond the model.
     pub lists: Vec<&'t str>,
 }
 
@@ -117,6 +122,52 @@ pub(crate) fn find<'r, 't>(
 }
 
 impl<'t> Unmodelled<'t> {
+    /// Which of the old pins each of `pins`, given with its unit, is. A pin that kept its number
+    /// and name is itself, then one at the same place with the same name, whose number changed,
+    /// then one of the same number. So two pins that exchange their numbers stay the pins they are.
+    pub fn pins_of(&self, pins: &[(u32, &Pin)]) -> Vec<Option<usize>> {
+        let mut by_number: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut by_place: HashMap<Point, Vec<usize>> = HashMap::new();
+        for (i, old) in self.pins.iter().enumerate() {
+            for number in &old.numbers {
+                by_number.entry(number).or_default().push(i);
+            }
+            by_place.entry(old.position).or_default().push(i);
+        }
+        // How many pins of a unit an old one is already; one for each of its numbers.
+        let mut taken: HashMap<(usize, u32), usize> = HashMap::new();
+        let mut found = vec![None; pins.len()];
+        let same_name = |old: &OldPin<'_>, p: &Pin| {
+            let old = if old.name == "~" { "" } else { &old.name };
+            let new = if p.name == "~" { "" } else { &p.name };
+            old == new || common::convert_overbars(old) == new
+        };
+        for rank in 0..3 {
+            for (found, &(unit, p)) in found.iter_mut().zip(pins) {
+                if found.is_some() {
+                    continue;
+                }
+                let candidates = if rank == 1 {
+                    by_place.get(&p.position)
+                } else {
+                    by_number.get(p.number.as_str())
+                };
+                let free = candidates.into_iter().flatten().copied().filter(|&i| {
+                    let old = &self.pins[i];
+                    (old.unit == 0 || old.unit == unit)
+                        && (rank == 2 || same_name(old, p))
+                        && taken.get(&(i, unit)).is_none_or(|n| *n < old.numbers.len())
+                });
+                let best = free.min_by_key(|&i| self.pins[i].position != p.position);
+                if let Some(i) = best {
+                    *taken.entry((i, unit)).or_default() += 1;
+                    *found = Some(i);
+                }
+            }
+        }
+        found
+    }
+
     /// Collects what `text`, a library with the lists `root`, holds for the symbol that
     /// `symbol` replaces, itself or through the symbols it is derived from. What cannot stay
     /// with the new symbol goes to `lost`.
@@ -291,16 +342,19 @@ impl<'t> Unmodelled<'t> {
             match head {
                 "pin" => {
                     let known = ["at", "length", "name", "number", "hide"];
-                    let lists = other_lists(text, &known)?;
-                    if !lists.is_empty() {
-                        let at = common::at(node).0;
-                        self.pins.push(OldPin {
-                            unit,
-                            numbers: pin_numbers(node),
-                            position: Point::new(at.x, -at.y),
-                            lists,
-                        });
-                    }
+                    let at = common::at(node).0;
+                    let zero = |key| {
+                        let text = node.child(key);
+                        text.is_some_and(|t| common::effects(t, u64::MAX).0.height == 0)
+                    };
+                    self.pins.push(OldPin {
+                        unit,
+                        numbers: pin_numbers(node),
+                        name: node.value("name").unwrap_or("").to_owned(),
+                        position: Point::new(at.x, -at.y),
+                        zero_sizes: [zero("name"), zero("number")],
+                        lists: other_lists(text, &known)?,
+                    });
                     continue;
                 }
                 "text" | "text_box" if unit == 0 => {
