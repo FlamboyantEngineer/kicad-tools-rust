@@ -25,7 +25,8 @@ without a window.
 - **1.4** Lengths are millimetres with Y down, angles degrees. `get_items`, `edit_items`, `get_settings`, `update_settings` and
   `send_command` use KiCad's own messages in JSON, with nanometres.
 - **1.5** `Toolbox` holds every KiCad that answers. A tool takes the board or schematic that is open; where both are, `document` says
-  which. Library tools ask each until one has the libraries.
+  which. Several open boards, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
+  instead. A KiCad that was closed is left out. Library tools ask each until one has the libraries.
 - **1.6** Long lists come in parts, with `total` and `next_offset`.
 
 ## KT-TOOLS-2 Editing

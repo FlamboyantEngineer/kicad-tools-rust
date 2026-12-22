@@ -1,0 +1,571 @@
+//! The board tools against a stand-in for KiCad that keeps items and undo steps (KT-TOOLS-1 to 3).
+//! No KiCad is needed.
+#![cfg(all(feature = "live", unix))]
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use kicad_tools::live::proto::Message;
+use kicad_tools::live::tools::Toolbox;
+use kicad_tools::live::{ApiError, Client, Options, geometry, item_id, vector};
+use serde_json::{Value as Json, json};
+
+// ---- The stand-in ----
+
+/// What the stand-in has open, and what it was told.
+#[derive(Default)]
+struct World {
+    items: Vec<Message>,
+    /// The items at the start of the open undo step.
+    before: Option<Vec<Message>>,
+    made: u32,
+    /// The commands that change something, or ask to.
+    log: Vec<String>,
+    /// Type and project of the open documents.
+    documents: Vec<(&'static str, &'static str)>,
+    /// Documents of this type are answered with this status.
+    refuse: Option<(&'static str, &'static str)>,
+    refuse_drop: bool,
+    closed: bool,
+}
+
+const TYPES: [(&str, &str); 9] = [
+    ("Track", "KOT_PCB_TRACE"),
+    ("Arc", "KOT_PCB_ARC"),
+    ("Via", "KOT_PCB_VIA"),
+    ("Zone", "KOT_PCB_ZONE"),
+    ("FootprintInstance", "KOT_PCB_FOOTPRINT"),
+    ("Group", "KOT_PCB_GROUP"),
+    ("BoardGraphicShape", "KOT_PCB_SHAPE"),
+    ("Field", "KOT_PCB_FIELD"),
+    ("Pad", "KOT_PCB_PAD"),
+];
+
+fn m(name: &str) -> Message {
+    Message::new(name)
+}
+
+impl World {
+    fn ids(command: &Message, field: &str) -> Vec<String> {
+        let ids = command.messages(field);
+        ids.map(|i| i.text("value").to_owned()).collect()
+    }
+
+    fn place(&self, id: &str) -> usize {
+        let found = self.items.iter().position(|i| item_id(i) == id);
+        found.unwrap_or_else(|| panic!("no item {id}"))
+    }
+
+    /// The items and what is in footprints.
+    fn all(&self) -> Vec<Message> {
+        let mut all = self.items.clone();
+        for item in self
+            .items
+            .iter()
+            .filter(|i| i.kind() == "FootprintInstance")
+        {
+            all.extend(item.message("reference_field").cloned());
+            all.extend(
+                item.messages("definition.items")
+                    .filter_map(Message::unpack),
+            );
+        }
+        all
+    }
+
+    fn answer(&mut self, command: &Message) -> Result<Message, &'static str> {
+        let items = |found: Vec<Message>| {
+            m("common.commands.GetItemsResponse")
+                .with("status", "IRS_OK")
+                .with_all("items", found.iter().map(Message::pack))
+        };
+        let accepted = |answer: &str, field: &str, result: &str, done: &[Message]| {
+            let one = |i: &Message| {
+                m(result)
+                    .with("status.code", "ISC_OK")
+                    .with("item", i.pack())
+            };
+            m(answer)
+                .with("status", "IRS_OK")
+                .with_all(field, done.iter().map(one))
+        };
+        let kind = command.kind();
+        if ["Commit", "Items", "Task", "Place", "Revert"]
+            .iter()
+            .any(|k| kind.contains(k))
+            && !kind.starts_with("Get")
+        {
+            self.log.push(match kind {
+                "EndCommit" => command.enumeration("action"),
+                "RevertDocument" => format!("revert {}", command.enumeration("document.type")),
+                _ => kind.to_owned(),
+            });
+        }
+        Ok(match kind {
+            "GetVersion" => m("common.commands.GetVersionResponse").with("version.major", 11),
+            "GetOpenDocuments" => {
+                let wanted = command.enumeration("type");
+                if let Some((_, status)) = self.refuse.filter(|r| r.0 == wanted) {
+                    return Err(status);
+                }
+                let open = self.documents.iter().filter(|d| d.0 == wanted);
+                let open = open.map(|(kind, project)| {
+                    m("common.types.DocumentSpecifier")
+                        .with("type", *kind)
+                        .with("project.name", *project)
+                        .with("project.path", "/nowhere")
+                        .with("board_filename", format!("{project}.kicad_pcb"))
+                });
+                m("common.commands.GetOpenDocumentsResponse").with_all("documents", open)
+            }
+            "BeginCommit" => {
+                self.before = Some(self.items.clone());
+                m("common.commands.BeginCommitResponse").with("id.value", "step")
+            }
+            "EndCommit" => {
+                if command.enumeration("action") == "CMA_DROP" {
+                    if self.refuse_drop {
+                        return Err("AS_BUSY");
+                    }
+                    self.items = self.before.take().unwrap();
+                }
+                self.before = None;
+                m("google.protobuf.Empty")
+            }
+            "GetItems" => {
+                let wanted = command.enums("types");
+                let fits = |i: &Message| {
+                    let of_kind = TYPES.iter().find(|t| t.0 == i.kind());
+                    of_kind.is_some_and(|t| wanted.iter().any(|w| w == t.1))
+                };
+                items(self.all().into_iter().filter(fits).collect())
+            }
+            "GetItemsById" => {
+                let ids = Self::ids(command, "items");
+                let found = |i: &Message| ids.iter().any(|id| id == item_id(i));
+                items(self.all().into_iter().filter(found).collect())
+            }
+            "CreateItems" => {
+                let mut done = Vec::new();
+                for item in command.messages("items") {
+                    self.made += 1;
+                    let id = format!("new-{}", self.made);
+                    let item = item.unpack().unwrap().with("id.value", id);
+                    self.items.push(item.clone());
+                    done.push(item);
+                }
+                accepted(
+                    "common.commands.CreateItemsResponse",
+                    "created_items",
+                    "common.commands.ItemCreationResult",
+                    &done,
+                )
+            }
+            "UpdateItems" => {
+                let done: Vec<_> = command
+                    .messages("items")
+                    .filter_map(Message::unpack)
+                    .collect();
+                for item in &done {
+                    let place = self.place(item_id(item));
+                    self.items[place] = item.clone();
+                }
+                accepted(
+                    "common.commands.UpdateItemsResponse",
+                    "updated_items",
+                    "common.commands.ItemUpdateResult",
+                    &done,
+                )
+            }
+            "FlipItems" => {
+                let mut done = Vec::new();
+                for id in Self::ids(command, "items") {
+                    let place = self.place(&id);
+                    let front = self.items[place].enumeration("layer") == "BL_F_Cu";
+                    let layer = if front { "BL_B_Cu" } else { "BL_F_Cu" };
+                    done.push(self.items[place].set("layer", layer).clone());
+                }
+                accepted(
+                    "board.commands.FlipItemsResponse",
+                    "flipped_items",
+                    "board.commands.ItemFlipResult",
+                    &done,
+                )
+            }
+            "DeleteItems" => {
+                let ids = Self::ids(command, "item_ids");
+                self.items
+                    .retain(|i| !ids.iter().any(|id| id == item_id(i)));
+                let done = ids.iter().map(|id| {
+                    m("common.commands.ItemDeletionResult")
+                        .with("status", "IDS_OK")
+                        .with("id.value", id.as_str())
+                });
+                m("common.commands.DeleteItemsResponse")
+                    .with("status", "IRS_OK")
+                    .with_all("deleted_items", done)
+            }
+            "GetNets" => {
+                let nets = ["", "GND", "VCC", "CH1_A", "CH1_B", "CH2_A", "CH2_B"];
+                let nets = nets.map(|n| m("board.types.Net").with("name", n));
+                m("board.commands.NetsResponse").with_all("nets", nets)
+            }
+            "GetNetClassForNets" => {
+                let class = m("common.project.NetClass")
+                    .with("name", "Default")
+                    .with("board.track_width.value_nm", 200_000)
+                    .with("board.via_stack", stack(0.6, 0.3));
+                let entry = "board.commands.NetClassForNetsResponse.ClassesEntry";
+                let classes = command.messages("net").map(|n| {
+                    m(entry)
+                        .with("key", n.text("name"))
+                        .with("value", class.clone())
+                });
+                m("board.commands.NetClassForNetsResponse").with_all("classes", classes)
+            }
+            "GetBoundingBox" => {
+                let mut reply = m("common.commands.GetBoundingBoxResponse");
+                let all = self.all();
+                for id in Self::ids(command, "items") {
+                    let item = all.iter().find(|i| item_id(i) == id);
+                    let Some([left, top, right, bottom]) = item.and_then(extent) else {
+                        continue;
+                    };
+                    reply.push("items", m("common.types.KIID").with("value", id));
+                    reply.push(
+                        "boxes",
+                        m("common.types.Box2")
+                            .with("position.x_nm", left)
+                            .with("position.y_nm", top)
+                            .with("size.x_nm", right - left)
+                            .with("size.y_nm", bottom - top),
+                    );
+                }
+                reply
+            }
+            "PlaceFootprintFromLibrary" => {
+                self.made += 1;
+                let pads = vec![
+                    pad("p-1", "1", "", [10.0, 10.0]),
+                    pad("p-3", "3", "", [14.0, 10.0]),
+                ];
+                let id = format!("placed-{}", self.made);
+                let mut placed = footprint(&id, "REF**", [10.0, 10.0], pads);
+                placed.push("definition.items", field("MPN", "FROM-LIBRARY").pack());
+                placed.push("definition.items", field("Series", "LIBRARY").pack());
+                self.items.push(placed.clone());
+                m("common.commands.ItemCreationResult").with("item", placed.pack())
+            }
+            "GetBoardOrigin" => vector(0.0, 0.0),
+            "RevertDocument" => m("google.protobuf.Empty"),
+            "StartRefillZonesTask" => {
+                m("common.tasks.StartTaskResponse").with("token.value", "task")
+            }
+            "GetTaskStatus" => m("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED"),
+            "GetDocumentModifiedState" => m("common.commands.GetDocumentModifiedStateResponse")
+                .with("state", "DMS_UNMODIFIED"),
+            "GetConnectedItems" => items(Vec::new()),
+            "GetBoardLayerByName" => return Err("AS_BAD_REQUEST"),
+            _ => return Err("AS_UNHANDLED"),
+        })
+    }
+}
+
+/// The box of an item in nanometres, without the width of lines.
+fn extent(item: &Message) -> Option<[i64; 4]> {
+    let around = |[x, y]: [i64; 2], half: i64| [x - half, y - half, x + half, y + half];
+    let points: Vec<_> = match item.kind() {
+        "FootprintInstance" => {
+            return Some(around(geometry::position(item)?, 2_000_000));
+        }
+        "Pad" => return Some(around(geometry::position(item)?, 500_000)),
+        "Zone" => item
+            .messages("outline.polygons.outline.nodes.point")
+            .map(geometry::point)
+            .collect(),
+        "BoardGraphicShape" => ["shape.segment.start", "shape.segment.end"]
+            .iter()
+            .filter_map(|f| item.message(f).map(geometry::point))
+            .collect(),
+        _ => return None,
+    };
+    let [x, y] = [0, 1].map(|i| points.iter().map(move |p| p[i]));
+    Some([x.clone().min()?, y.clone().min()?, x.max()?, y.max()?])
+}
+
+/// Answers what comes over one connection.
+fn serve(mut stream: UnixStream, world: &Mutex<World>) {
+    let mut hello = [0; 8];
+    if stream.read_exact(&mut hello).is_err() {
+        return;
+    }
+    let _ = stream.write_all(b"\0SP\0\0\x31\0\0");
+    let mut head = [0; 9];
+    while stream.read_exact(&mut head).is_ok() {
+        let mut body = vec![0; u64::from_be_bytes(head[1..].try_into().unwrap()) as usize];
+        stream.read_exact(&mut body).unwrap();
+        let mut world = world.lock().unwrap();
+        if world.closed {
+            return;
+        }
+        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
+        let command = request
+            .message("message")
+            .and_then(Message::unpack)
+            .unwrap();
+        let mut reply = m("common.ApiResponse").with("header.kicad_token", "token");
+        match world.answer(&command) {
+            Ok(m) => reply.set("status.status", "AS_OK").set("message", m.pack()),
+            Err(status) => reply.set("status.status", status),
+        };
+        let reply = reply.encode();
+        let mut out = vec![1];
+        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
+        out.extend_from_slice(&body[..4]);
+        out.extend_from_slice(&reply);
+        let _ = stream.write_all(&out);
+    }
+}
+
+/// A running stand-in.
+struct KiCad {
+    client: Client,
+    world: Arc<Mutex<World>>,
+    socket: PathBuf,
+}
+
+impl KiCad {
+    fn new(world: World) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ltb8-{}-{count}.sock", std::process::id());
+        let socket = std::env::temp_dir().join(name);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let world = Arc::new(Mutex::new(world));
+        let shared = Arc::clone(&world);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let world = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream.unwrap(), &world));
+            }
+        });
+        let options = Options {
+            timeout: Duration::from_secs(60),
+            busy_wait: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let client = Client::open(&socket, options).unwrap();
+        Self {
+            client,
+            world,
+            socket,
+        }
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.world.lock().unwrap()
+    }
+
+    fn tools(&self) -> Toolbox {
+        Toolbox::new(vec![self.client.clone()])
+    }
+
+    fn call(&self, name: &str, args: &Json) -> Result<Json, ApiError> {
+        let done = self.tools().call(name, args);
+        assert!(
+            self.world().before.is_none() || self.world().refuse_drop,
+            "{name}: open step"
+        );
+        done
+    }
+
+    /// Runs a tool that has to work.
+    fn run(&self, name: &str, args: impl Into<Json>) -> Json {
+        let args = args.into();
+        self.call(name, &args)
+            .unwrap_or_else(|e| panic!("{name} {args}: {e}"))
+    }
+
+    /// Runs a tool that has to refuse before it sends anything that changes the board, and gives its
+    /// text.
+    fn refusal(&self, name: &str, args: impl Into<Json>) -> String {
+        let args = args.into();
+        let before = self.world().log.len();
+        let done = self.call(name, &args);
+        let error = done.expect_err(&format!("{name} {args}")).to_string();
+        let sent = self.world().log[before..].to_vec();
+        assert!(sent.is_empty(), "{name} {args}: {sent:?}, {error}");
+        error
+    }
+
+    fn item(&self, id: &str) -> Message {
+        let world = self.world();
+        world.items[world.place(id)].clone()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.world().items.iter().any(|i| item_id(i) == id)
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.world()
+            .items
+            .iter()
+            .filter(|i| i.kind() == kind)
+            .count()
+    }
+}
+
+impl Drop for KiCad {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+// ---- Items ----
+
+fn stack(size: f64, drill: f64) -> Message {
+    let mut stack = m("board.types.PadStack")
+        .with("type", "PST_NORMAL")
+        .with("drill.diameter", vector(drill, drill));
+    let land = m("board.types.PadStackLayer").with("layer", "BL_F_Cu");
+    stack.push("copper_layers", land.with("size", vector(size, size)));
+    stack
+}
+
+fn pad(id: &str, number: &str, net: &str, [x, y]: [f64; 2]) -> Message {
+    let mut pad = m("board.types.Pad")
+        .with("id.value", id)
+        .with("number", number)
+        .with("position", vector(x, y))
+        .with("pad_stack", stack(1.0, 0.0));
+    if !net.is_empty() {
+        pad.set("net.name", net);
+    }
+    pad
+}
+
+fn field(name: &str, text: &str) -> Message {
+    m("board.types.Field")
+        .with("name", name)
+        .with("text.id.value", format!("{name}-id"))
+        .with("text.text.text", text)
+}
+
+fn footprint(id: &str, reference: &str, [x, y]: [f64; 2], pads: Vec<Message>) -> Message {
+    let own = field("Reference", reference)
+        .with("text.id.value", format!("{id}-ref"))
+        .with("text.text.position", vector(x, y - 2.0));
+    m("board.types.FootprintInstance")
+        .with("id.value", id)
+        .with("position", vector(x, y))
+        .with("layer", "BL_F_Cu")
+        .with("orientation.value_degrees", 0.0)
+        .with("reference_field", own)
+        .with_all("definition.items", pads.into_iter().map(|p| p.pack()))
+}
+
+fn track(id: &str, net: &str, a: [f64; 2], b: [f64; 2]) -> Message {
+    m("board.types.Track")
+        .with("id.value", id)
+        .with("start", vector(a[0], a[1]))
+        .with("end", vector(b[0], b[1]))
+        .with("width.value_nm", 200_000)
+        .with("layer", "BL_F_Cu")
+        .with("net.name", net)
+}
+
+fn via(id: &str, net: &str, at: [f64; 2], layers: [&str; 2]) -> Message {
+    m("board.types.Via")
+        .with("id.value", id)
+        .with("position", vector(at[0], at[1]))
+        .with("net.name", net)
+        .with("type", "VT_THROUGH")
+        .with("pad_stack", stack(0.6, 0.3))
+        .with_all("pad_stack.layers", layers)
+}
+
+/// Two parts, two mounting holes without a number, a corner of GND, a track of VCC and two vias.
+fn board() -> World {
+    let pads = vec![
+        pad("p1", "1", "CH1_A", [10.0, 10.0]),
+        pad("p2", "2", "GND", [12.0, 10.0]),
+    ];
+    World {
+        items: vec![
+            footprint("f1", "U1", [10.0, 10.0], pads),
+            footprint("f2", "H1", [50.0, 10.0], Vec::new()),
+            footprint("f3", "REF**", [60.0, 10.0], Vec::new()),
+            footprint("f4", "REF**", [70.0, 10.0], Vec::new()),
+            track("t1", "GND", [20.0, 20.0], [30.0, 20.0]),
+            track("t2", "GND", [30.0, 20.0], [30.0, 30.0]),
+            track("t3", "VCC", [40.0, 20.0], [50.0, 20.0]),
+            via("v1", "GND", [30.0, 30.0], ["BL_F_Cu", "BL_B_Cu"]),
+            via("v2", "GND", [5.0, 5.0], ["BL_In1_Cu", "BL_In2_Cu"]),
+        ],
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    }
+}
+
+// ---- Which document ----
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_board_that_cannot_be_told_is_not_no_board() {
+    let mut busy = board();
+    busy.documents.push(("DOCTYPE_SCHEMATIC", "a"));
+    busy.refuse = Some(("DOCTYPE_PCB", "AS_BUSY"));
+    let mut two = board();
+    two.documents.push(("DOCTYPE_PCB", "b"));
+    two.documents.push(("DOCTYPE_SCHEMATIC", "a"));
+    for (world, says) in [(busy, "busy"), (two, "a board and a schematic are open")] {
+        let kicad = KiCad::new(world);
+        for tool in ["revert_document", "save_document"] {
+            let error = kicad.refusal(tool, json!({}));
+            assert!(error.contains(says) || error.contains("AS_BUSY"), "{error}");
+        }
+    }
+    let mut two = board();
+    two.documents.push(("DOCTYPE_PCB", "b"));
+    let error = KiCad::new(two).refusal("revert_document", json!({}));
+    assert!(error.contains("more than one board"), "{error}");
+}
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_document_that_is_open_alone_needs_no_name() {
+    let mut world = board();
+    world.documents = vec![("DOCTYPE_SCHEMATIC", "a")];
+    let kicad = KiCad::new(world);
+    kicad.run("revert_document", json!({}));
+    assert_eq!(kicad.world().log, ["revert DOCTYPE_SCHEMATIC"]);
+    let kicad = KiCad::new(board());
+    kicad.run("revert_document", json!({}));
+    assert_eq!(kicad.world().log, ["revert DOCTYPE_PCB"]);
+}
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_kicad_that_was_closed_does_not_stop_the_other() {
+    let (open, closed) = (KiCad::new(board()), KiCad::new(World::default()));
+    let both = Toolbox::new(vec![closed.client.clone(), open.client.clone()]);
+    both.call("list_nets", &json!({})).unwrap();
+    closed.world().closed = true;
+    std::fs::remove_file(&closed.socket).unwrap();
+    // The connection breaks in the first call.
+    let _ = both.call("list_nets", &json!({}));
+    for tool in ["list_nets", "get_session"] {
+        both.call(tool, &json!({})).unwrap();
+    }
+    let version = json!({"command": "GetVersion"});
+    both.call("send_command", &version).unwrap();
+
+    let none = Toolbox::new(vec![closed.client.clone()]);
+    let error = none.call("list_nets", &json!({})).unwrap_err();
+    assert!(matches!(error, ApiError::NotRunning(_)), "{error}");
+}

@@ -179,31 +179,35 @@ impl Toolbox {
         (tool.run)(self, &Args(map))
     }
 
-    fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
-        let mut found = Vec::new();
+    /// Asks every KiCad that still runs. One that was closed takes its documents with it, so it does not
+    /// get in the way of the others; one that is busy or gives no answer may have the document.
+    ///
+    /// # Errors
+    /// The one of `ask`, or when no KiCad runs any more.
+    fn each<T>(&self, ask: impl Fn(&Client) -> Result<T, ApiError>) -> Result<Vec<T>, ApiError> {
+        let (mut answers, mut closed) = (Vec::new(), None);
         for client in &self.clients {
-            found.extend(client.documents(kind)?);
+            match ask(client) {
+                Ok(answer) => answers.push(answer),
+                Err(e @ ApiError::NotRunning(_)) => closed = Some(e),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(found)
+        closed
+            .filter(|_| answers.is_empty())
+            .map_or(Ok(answers), Err)
+    }
+
+    fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        Ok(self.each(|c| c.documents(kind))?.concat())
     }
 
     fn board(&self) -> Result<Board, ApiError> {
-        let mut found = self.find("DOCTYPE_PCB")?;
-        match found.len() {
-            1 => Ok(Board::new(found.remove(0))),
-            0 => Err(ApiError::NotRunning("no board is open".into())),
-            _ => Err(invalid("more than one board is open; close the others")),
-        }
+        only_board(self.find("DOCTYPE_PCB")?)
     }
 
     fn schematic(&self) -> Result<Schematic, ApiError> {
-        let mut found = self.find("DOCTYPE_SCHEMATIC")?;
-        found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
-        match found.len() {
-            1 => Ok(Schematic::new(&found[0])),
-            0 => Err(ApiError::NotRunning("no schematic is open".into())),
-            _ => Err(invalid("more than one schematic is open; close the others")),
-        }
+        only_schematic(self.find("DOCTYPE_SCHEMATIC")?)
     }
 
     /// The document an argument `document` names: `pcb` or `schematic`; without it, the only open
@@ -213,15 +217,39 @@ impl Toolbox {
             Some("pcb") => Ok((*self.board()?).clone()),
             Some("schematic") => Ok((*self.schematic()?).clone()),
             Some(_) => Err(invalid("document is pcb or schematic")),
-            None => match (self.board(), self.schematic()) {
-                (Ok(_), Ok(_)) => Err(invalid(
-                    "a board and a schematic are open: name one with document",
-                )),
-                (Ok(board), Err(_)) => Ok((*board).clone()),
-                (Err(_), Ok(schematic)) => Ok((*schematic).clone()),
-                (Err(e), Err(_)) => Err(e),
-            },
+            None => {
+                // An error of one is no sign that the other is meant.
+                let boards = self.find("DOCTYPE_PCB")?;
+                let schematics = self.find("DOCTYPE_SCHEMATIC")?;
+                match (boards.is_empty(), schematics.is_empty()) {
+                    (true, true) => {
+                        Err(ApiError::NotRunning("no board or schematic is open".into()))
+                    }
+                    (false, true) => Ok((*only_board(boards)?).clone()),
+                    (true, false) => Ok((*only_schematic(schematics)?).clone()),
+                    (false, false) => Err(invalid(
+                        "a board and a schematic are open: name one with document",
+                    )),
+                }
+            }
         }
+    }
+}
+
+fn only_board(mut found: Vec<Document>) -> Result<Board, ApiError> {
+    match found.len() {
+        1 => Ok(Board::new(found.remove(0))),
+        0 => Err(ApiError::NotRunning("no board is open".into())),
+        _ => Err(invalid("more than one board is open; close the others")),
+    }
+}
+
+fn only_schematic(mut found: Vec<Document>) -> Result<Schematic, ApiError> {
+    found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
+    match found.len() {
+        1 => Ok(Schematic::new(&found[0])),
+        0 => Err(ApiError::NotRunning("no schematic is open".into())),
+        _ => Err(invalid("more than one schematic is open; close the others")),
     }
 }
 

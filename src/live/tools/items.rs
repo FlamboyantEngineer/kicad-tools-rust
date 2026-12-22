@@ -421,12 +421,8 @@ fn session(kicad: &Toolbox, _: &Args) -> Result<Json, ApiError> {
             documents.push(out);
         }
     }
-    let versions: Result<Vec<_>, _> = kicad
-        .clients
-        .iter()
-        .map(super::super::Client::version)
-        .collect();
-    let versions: Vec<_> = versions?.into_iter().map(|v| v.full).collect();
+    let versions = kicad.each(super::super::Client::version)?;
+    let versions: Vec<_> = versions.into_iter().map(|v| v.full).collect();
     Ok(json!({ "kicad": versions, "open": documents }))
 }
 
@@ -818,9 +814,15 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let reply = if of_a_document {
         kicad.document(args)?.call(command)?
     } else {
-        let client = kicad.clients.first();
-        let client = client.ok_or_else(|| ApiError::NotRunning("nothing is open".into()))?;
-        client.call(&command)?
+        // To the first that still runs. A closed one was sent nothing.
+        let mut reply = Err(ApiError::NotRunning("nothing is open".into()));
+        for client in &kicad.clients {
+            reply = client.call(&command);
+            if !matches!(reply, Err(ApiError::NotRunning(_))) {
+                break;
+            }
+        }
+        reply?
     };
     Ok(reply.to_json())
 }
