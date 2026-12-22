@@ -599,7 +599,7 @@ fn rows_of(uses: &[Use], folder: &Path) -> Vec<Json> {
     }
     let rows = found.into_iter().map(|((file, id), owners)| {
         json!({
-            "file": file.strip_prefix(folder).unwrap_or(file),
+            "file": file.strip_prefix(folder).unwrap_or(file).to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"),
             "id": id,
             "used_by": owners,
         })
@@ -1143,6 +1143,20 @@ fn compare(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_and_unix_report_the_same_relative_file() {
+        let root = Path::new("project");
+        let usage = Use {
+            file: root.join("sub").join("one.kicad_pcb"),
+            link: Link {
+                kind: LibraryKind::Footprint,
+                id: "parts:R".into(),
+                owner: "R1".into(),
+            },
+        };
+        assert_eq!(rows_of(&[usage], root)[0]["file"], "sub/one.kicad_pcb");
+    }
 
     #[test]
     fn a_table_address_moves_with_the_project() {
