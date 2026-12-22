@@ -26,10 +26,10 @@ impl Json {
         (p.pos == p.bytes.len()).then_some(value)
     }
 
-    /// The member `key` of an object.
+    /// The member `key` of an object; of a repeated key the last one, as JSON readers commonly do.
     pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
-            Json::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Json::Object(members) => members.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
@@ -291,5 +291,13 @@ mod tests {
         assert_eq!(j.get("s").unwrap().as_str(), Some("x\"é😀"));
         assert!(Json::parse("{\"a\": 1,}").is_none());
         assert!(Json::parse(&"[".repeat(10_000)).is_none());
+    }
+
+    /// KC8-7: the last value of a repeated key counts.
+    #[test]
+    fn the_last_of_repeated_keys_counts() {
+        let json = Json::parse(r#"{"a":{"b":1},"a":{"b":2,"b":3}}"#).unwrap();
+        let found = json.path(&["a", "b"]).and_then(Json::as_f64);
+        assert_eq!(found, Some(3.0));
     }
 }

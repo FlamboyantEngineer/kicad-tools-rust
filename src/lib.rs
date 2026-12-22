@@ -140,10 +140,18 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
             })
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
-        other => Err(Error::NotKicad {
-            expected: "kicad_pcb, footprint, kicad_sch or kicad_symbol_lib",
-            found: other.to_owned(),
-        }),
+        other => {
+            let mut found = other.to_owned();
+            if found.is_empty() {
+                // An empty or unbalanced text is a syntax error, as for the other readers.
+                sexpr::parse(text)?;
+                found = sexpr::first_word(text);
+            }
+            Err(Error::NotKicad {
+                expected: "kicad_pcb, footprint, kicad_sch or kicad_symbol_lib",
+                found,
+            })
+        }
     }
 }
 
@@ -151,13 +159,14 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
 ///
 /// `path` may name the `.kicad_pro`, the root `.kicad_sch` or the `.kicad_pcb`. Either half may
 /// be missing; a missing half is reported as a diagnostic. The schematic's roots are the
-/// project file's top-level sheets (KiCad 10), else `<project>.kicad_sch`; the project's text
-/// variables are expanded in sheet texts, title blocks and symbol fields while reading.
+/// project file's top-level sheets (KiCad 10), else, or when none of them exists,
+/// `<project>.kicad_sch`; the project's text variables are expanded in sheet texts, title blocks and symbol fields
+/// while reading.
 ///
 /// # Errors
 ///
-/// Fails when there is neither a schematic nor a board, or when the root sheet or the board is
-/// present but is not a well-formed KiCad file.
+/// Fails when there is neither a schematic nor a board, or when the first root sheet or the board
+/// is present but cannot be read or is not a well-formed KiCad file.
 ///
 /// # Examples
 ///
@@ -175,11 +184,131 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    read_project_with(&name, |rel| std::fs::read_to_string(dir.join(rel)).ok()).map_err(|e| match e
-    {
-        Error::Io(_, io) => Error::Io(path.display().to_string(), io),
+    let mut load = |rel: &str| read_if_present(&dir.join(rel));
+    read_project_dyn(&name, &mut load).map_err(|e| match e {
+        Error::Io(_, io) if io.kind() == std::io::ErrorKind::NotFound => {
+            Error::Io(path.display().to_string(), io)
+        }
+        Error::Io(rel, io) => Error::Io(dir.join(rel).display().to_string(), io),
         other => other,
     })
+}
+
+/// The text of a file, or `None` when there is none.
+fn read_if_present(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Most folders in the path of a sheet file. Real projects nest a few; a loader that answers by
+/// file name alone would else give a sheet that contains itself a new, longer path for ever.
+const MAX_SHEET_FOLDERS: usize = 64;
+/// Most sheet files of one hierarchy, the number of instances it may have.
+const MAX_SHEET_FILES: usize = 1 << 16;
+/// Most text of the sheet files of one hierarchy together; each may be loaded under many paths.
+const MAX_SHEET_BYTES: usize = 256 << 20;
+
+/// Loads the sheet files of one hierarchy within limits, and remembers the files that exist but
+/// could not be loaded: [`sch::read_hierarchy`] can only tell that a file is missing.
+struct SheetLoader<'l> {
+    load: &'l mut dyn FnMut(&str) -> std::io::Result<Option<String>>,
+    files: usize,
+    bytes: usize,
+    /// The first root's error: nothing was loaded before it.
+    root_error: Option<(String, std::io::Error)>,
+    failed: std::collections::BTreeMap<String, std::io::Error>,
+    refused: std::collections::HashSet<String>,
+}
+
+impl<'l> SheetLoader<'l> {
+    fn new(load: &'l mut dyn FnMut(&str) -> std::io::Result<Option<String>>) -> Self {
+        Self {
+            load,
+            files: 0,
+            bytes: 0,
+            root_error: None,
+            failed: std::collections::BTreeMap::new(),
+            refused: std::collections::HashSet::new(),
+        }
+    }
+
+    fn load(&mut self, path: &str) -> Option<String> {
+        // The first file is the root the caller asked for; it is always read.
+        let limited = self.files > 0;
+        if limited
+            && (self.files >= MAX_SHEET_FILES
+                || self.bytes >= MAX_SHEET_BYTES
+                || path.split('/').count() > MAX_SHEET_FOLDERS)
+        {
+            self.refused.insert(path.to_owned());
+            return None;
+        }
+        match (self.load)(path) {
+            Ok(text) => {
+                let text = text?;
+                self.files += 1;
+                self.bytes = self.bytes.saturating_add(text.len());
+                if limited && self.bytes > MAX_SHEET_BYTES {
+                    self.refused.insert(path.to_owned());
+                    return None;
+                }
+                Some(text)
+            }
+            Err(e) => {
+                if limited || self.root_error.is_some() {
+                    self.failed.insert(path.to_owned(), e);
+                } else {
+                    self.root_error = Some((path.to_owned(), e));
+                }
+                None
+            }
+        }
+    }
+
+    /// Corrects the diagnostics that call a file missing which is there.
+    fn correct(mut self, diagnostics: &mut Vec<ecad_model::Diagnostic>) {
+        use ecad_model::Diagnostic;
+        if self.failed.is_empty() && self.refused.is_empty() {
+            return;
+        }
+        let unreadable = |path: &str, e: &std::io::Error| {
+            Diagnostic::error("kicad.sch.unreadable-sheet", format!("{path}: {e}"))
+        };
+        diagnostics.retain_mut(|d| {
+            let Some(path) = d
+                .message
+                .strip_prefix("child sheet ")
+                .or_else(|| d.message.strip_prefix("top-level sheet "))
+                .and_then(|rest| rest.strip_suffix(" not found"))
+            else {
+                return true;
+            };
+            if self.refused.contains(path) {
+                return false;
+            }
+            if let Some((path, e)) = self.failed.remove_entry(path) {
+                *d = unreadable(&path, &e);
+            }
+            true
+        });
+        // Files that no diagnostic called missing.
+        diagnostics.extend(self.failed.iter().map(|(path, e)| unreadable(path, e)));
+        if !self.refused.is_empty() {
+            diagnostics.push(Diagnostic::error(
+                "kicad.sch.instance-limit",
+                format!(
+                    "{} sheet file(s) not read: the hierarchy has more than {MAX_SHEET_FOLDERS} \
+                     nested folders, {MAX_SHEET_FILES} files or {} MiB of text",
+                    self.refused.len(),
+                    MAX_SHEET_BYTES >> 20
+                ),
+            ));
+        }
+    }
 }
 
 /// Reads a KiCad project from any file source, such as files held in memory on the web.
@@ -215,31 +344,43 @@ pub fn read_project_with(
     mut load: impl FnMut(&str) -> Option<String>,
 ) -> Result<ecad_model::Design, Error> {
     // A thin generic shell: the body is compiled once, not once per caller's loader.
-    read_project_dyn(name, &mut load)
+    read_project_dyn(name, &mut |path| Ok(load(path)))
 }
+
+/// Largest `text_offset_ratio` of a project, in text heights: more only moves labels off the sheet.
+const MAX_TEXT_OFFSET_RATIO: f64 = 10.0;
 
 fn read_project_dyn(
     name: &str,
-    load: &mut dyn FnMut(&str) -> Option<String>,
+    load: &mut dyn FnMut(&str) -> std::io::Result<Option<String>>,
 ) -> Result<ecad_model::Design, Error> {
     use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let pcb_name = format!("{stem}.kicad_pcb");
     let mut design = Design::new(SourceFormat::KiCad, name);
-    let project = load(&format!("{stem}.kicad_pro")).and_then(|text| {
-        let parsed = json::Json::parse(&text);
-        if parsed.is_none() {
-            design.diagnostics.push(Diagnostic::warning(
-                "kicad.project.invalid-project-file",
-                format!("{stem}.kicad_pro is not valid JSON; its settings are ignored"),
-            ));
+    let mut invalid_project = |why: &str| {
+        design.diagnostics.push(Diagnostic::warning(
+            "kicad.project.invalid-project-file",
+            format!("{stem}.kicad_pro {why}; its settings are ignored"),
+        ));
+    };
+    let project = match load(&format!("{stem}.kicad_pro")) {
+        Ok(text) => text.and_then(|text| {
+            let parsed = json::Json::parse(&text);
+            if parsed.is_none() {
+                invalid_project("is not valid JSON");
+            }
+            parsed
+        }),
+        Err(e) => {
+            invalid_project(&format!("cannot be read ({e})"));
+            None
         }
-        parsed
-    });
+    };
     // KiCad 10 projects may list several top-level sheets; older ones have one root named
     // after the project.
     let dir = stem.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
-    let mut roots: Vec<sch::RootSheet> = project
+    let listed: Vec<sch::RootSheet> = project
         .as_ref()
         .and_then(|p| p.path(&["schematic", "top_level_sheets"]))
         .map(json::Json::as_array)
@@ -251,7 +392,7 @@ fn read_project_dyn(
                 return None;
             }
             Some(sch::RootSheet {
-                file: sch::resolve_path(dir, file),
+                file: sch::resolve_path(dir, dir, file),
                 uuid: entry
                     .get("uuid")
                     .and_then(json::Json::as_str)
@@ -263,12 +404,10 @@ fn read_project_dyn(
             })
         })
         .collect();
-    if roots.is_empty() {
-        roots.push(sch::RootSheet {
-            file: format!("{stem}.kicad_sch"),
-            ..sch::RootSheet::default()
-        });
-    }
+    let own_root = [sch::RootSheet {
+        file: format!("{stem}.kicad_sch"),
+        ..sch::RootSheet::default()
+    }];
     // Text variables are expanded while reading: the model has no place for them.
     let mut variant_names = std::collections::HashSet::new();
     let project_text = sch::ProjectText {
@@ -312,7 +451,8 @@ fn read_project_dyn(
         .map(|aliases| {
             let mut map = std::collections::BTreeMap::new();
             for (name, members) in aliases.members() {
-                let name = name.trim();
+                // Labels are compared without their escapes, so the aliases lose them too.
+                let name = common::unescape_text(name.trim());
                 if name.is_empty() || !matches!(members, json::Json::Array(_)) {
                     continue;
                 }
@@ -322,14 +462,45 @@ fn read_project_dyn(
                     .filter_map(json::Json::as_str)
                     .map(str::trim)
                     .filter(|m| !m.is_empty())
-                    .map(str::to_owned)
+                    .map(common::unescape_text)
                     .collect();
-                map.entry(name.to_owned()).or_insert(members);
+                map.insert(name, members);
             }
             map
         });
     let mut found = false;
-    match sch::read_hierarchy(name, &roots, &project_text, true, load) {
+    let mut sheets = SheetLoader::new(load);
+    let mut read = |roots: &[sch::RootSheet]| {
+        let read = sch::read_hierarchy(name, roots, &project_text, true, &mut |p| sheets.load(p));
+        match sheets.root_error.take() {
+            Some((file, e)) => Err(Error::Io(file, e)),
+            None => read,
+        }
+    };
+    let is_missing =
+        |e: &Error| matches!(e, Error::Io(_, e) if e.kind() == std::io::ErrorKind::NotFound);
+    let schematic = if listed.is_empty() {
+        read(&own_root)
+    } else {
+        read(&listed).or_else(|e| {
+            if !is_missing(&e) {
+                return Err(e);
+            }
+            // None of the listed sheets exists, as after renaming the files of a project: the
+            // sheet with the project's name is its root.
+            let mut seen = std::collections::HashSet::new();
+            for root in &listed {
+                if seen.insert(root.file.to_ascii_lowercase()) {
+                    design.diagnostics.push(Diagnostic::warning(
+                        "kicad.project.missing-sheet",
+                        format!("top-level sheet {} not found", root.file),
+                    ));
+                }
+            }
+            read(&own_root)
+        })
+    };
+    match schematic {
         Ok(sch) => {
             design.schematic = sch.schematic;
             design.variants = sch.variants;
@@ -345,8 +516,22 @@ fn read_project_dyn(
                     .and_then(|p| p.path(&["schematic", "drawing", "text_offset_ratio"]))
                     .and_then(json::Json::as_f64),
             ) {
+                let used = if (0.0..=MAX_TEXT_OFFSET_RATIO).contains(&ratio) {
+                    ratio
+                } else {
+                    // The JSON reader gives finite numbers only.
+                    let used = ratio.clamp(0.0, MAX_TEXT_OFFSET_RATIO);
+                    design.diagnostics.push(Diagnostic::warning(
+                        "kicad.project.unsupported",
+                        format!(
+                            "text_offset_ratio {ratio:e} is outside 0 to \
+                             {MAX_TEXT_OFFSET_RATIO}; {used} is used"
+                        ),
+                    ));
+                    used
+                };
                 for sheet in &mut schematic.sheets {
-                    sheet.label_offset_ratio = Some(ratio);
+                    sheet.label_offset_ratio = Some(used);
                 }
             }
             design.diagnostics.extend(sch.diagnostics);
@@ -354,7 +539,7 @@ fn read_project_dyn(
             design.source.generator = sch.source.generator;
             found = true;
         }
-        Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if is_missing(&e) => {
             design.variants.clone_from(&project_text.variants);
             design.diagnostics.push(Diagnostic::info(
                 "kicad.project.no-schematic",
@@ -363,8 +548,15 @@ fn read_project_dyn(
         }
         Err(e) => return Err(e),
     }
-    if let Some(text) = load(&pcb_name) {
-        let dru = load(&format!("{stem}.kicad_dru"));
+    sheets.correct(&mut design.diagnostics);
+    if let Some(text) = load(&pcb_name).map_err(|e| Error::Io(pcb_name.clone(), e))? {
+        let dru = load(&format!("{stem}.kicad_dru")).unwrap_or_else(|e| {
+            design.diagnostics.push(Diagnostic::warning(
+                "kicad.project.invalid-rules-file",
+                format!("{stem}.kicad_dru cannot be read ({e}); its rules are ignored"),
+            ));
+            None
+        });
         let pcb = pcb::read_board_with(
             &pcb_name,
             &text,

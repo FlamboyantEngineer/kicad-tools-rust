@@ -20,6 +20,10 @@ pub(super) const TOOLS: &[Entry] = &[Entry {
 
 type Point = [f64; 3];
 
+/// Models at one place whose files are partly missing are exported each by itself, which starts a
+/// KiCad every time. More than this many are not measured.
+const MAX_ALONE: usize = 16;
+
 /// The triangles of each mesh of a GLB file by the node that places it: its name, its place, and the
 /// points in the file's frame.
 struct Part {
@@ -234,6 +238,68 @@ fn round(mm: f64) -> f64 {
     (mm * 1e4).round() / 1e4
 }
 
+/// The parts of the footprint in what KiCad exports.
+fn exported(stage: &Stage) -> Result<Vec<Part>, ApiError> {
+    let file = stage.file("models.glb");
+    let options = json!({ "exportBoardBody": false, "includeDnp": true });
+    picture(&stage.board, "glb", &options, &file)?;
+    let glb = std::fs::read(&file).map_err(io(&file))?;
+    let mut found = models(&glb).ok_or_else(|| invalid("KiCad's 3D file cannot be read"))?;
+    found.retain(|p| p.name == reference(&stage.footprint));
+    Ok(found)
+}
+
+/// Which part each model is, as (model, part), and the models that have to be exported alone to
+/// know. KiCad leaves out hidden models and files it does not find, and a part has no name of its
+/// model, only its place: that says nothing where some of several models at one place are left out.
+fn matched(
+    offsets: &[Point],
+    is_shown: &[bool],
+    places: &[Point],
+) -> (Vec<(usize, usize)>, Vec<usize>) {
+    /// Offsets are nanometres, and the file's places 32-bit numbers of metres.
+    const SAME: f64 = 0.01;
+    let apart = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let hidden_too = places.len() > is_shown.iter().filter(|s| **s).count();
+    // Models with the same offset in x and y.
+    let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (model, offset) in offsets.iter().enumerate() {
+        if !is_shown[model] && !hidden_too {
+            continue;
+        }
+        let mut all = groups.iter_mut();
+        match all.find(|(models, _)| apart(offsets[models[0]], *offset) <= SAME) {
+            Some((models, _)) => models.push(model),
+            None => groups.push((vec![model], Vec::new())),
+        }
+    }
+    for (part, place) in places.iter().enumerate() {
+        let near = groups.iter_mut().min_by(|(a, _), (b, _)| {
+            let far = |models: &[usize]| apart(offsets[models[0]], *place);
+            far(a).total_cmp(&far(b))
+        });
+        if let Some((_, parts)) = near {
+            parts.push(part);
+        }
+    }
+    let (mut certain, mut alone) = (Vec::new(), Vec::new());
+    for (mut models, mut parts) in groups {
+        if parts.is_empty() {
+            continue;
+        }
+        if parts.len() < models.len() {
+            alone.extend(models);
+            continue;
+        }
+        // All are there and stand on the same board, so their heights have the order of their offsets.
+        models.sort_by(|a, b| offsets[*a][2].total_cmp(&offsets[*b][2]));
+        // A micrometre is no difference: parts of one height keep their order.
+        parts.sort_by_key(|p| (places[*p][2] * 1e3).round() as i64);
+        certain.extend(models.into_iter().zip(parts));
+    }
+    (certain, alone)
+}
+
 fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let name = args.needs_text("footprint")?;
     let regions = args.typed("regions", "a list of [left, top, right, bottom]", |v| {
@@ -244,13 +310,14 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         v.as_array()?.iter().map(one).collect::<Option<Vec<_>>>()
     })?;
     let regions = regions.unwrap_or_default();
+    // The corners in any order, as for the other tools.
+    let areas: Vec<[f64; 4]> = regions
+        .iter()
+        .map(|[a, b, c, d]| [a.min(*c), b.min(*d), a.max(*c), b.max(*d)])
+        .collect();
     let stage = Stage::new(kicad, args, name)?;
     let listed: Vec<_> = parts(&stage.footprint, "Footprint3DModel").collect();
-    let file = stage.file("models.glb");
-    let options = json!({ "exportBoardBody": false, "includeDnp": true });
-    picture(&stage.board, "glb", &options, &file)?;
-    let glb = std::fs::read(&file).map_err(io(&file))?;
-    let found = models(&glb).ok_or_else(|| invalid("KiCad's 3D file cannot be read"))?;
+    let found = exported(&stage)?;
 
     let back = stage.is_back();
     let [x, y] = stage.origin();
@@ -266,28 +333,35 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let height = if back { -py * 1e3 } else { py * 1e3 };
         [dx * cos - dy * sin, dx * sin + dy * cos, height]
     };
+    // Places as an offset has them: models have Y up, and on the back the footprint is seen from below.
+    let place = |part: &Part| {
+        let [x, y, z] = local(part.place);
+        [x, if back { y } else { -y }, z]
+    };
+    let offset =
+        |i: usize| ["x_nm", "y_nm", "z_nm"].map(|k| listed[i].number(&format!("offset.{k}")));
+    let is_shown: Vec<_> = listed.iter().map(|m| m.flag("visible")).collect();
+    let offsets: Vec<_> = (0..listed.len()).map(offset).collect();
+    let places: Vec<_> = found.iter().map(place).collect();
+    let (certain, alone) = matched(&offsets, &is_shown, &places);
+    let mut pairs: Vec<(usize, Part)> = Vec::new();
+    let mut found: Vec<_> = found.into_iter().map(Some).collect();
+    for (model, part) in certain {
+        pairs.extend(found[part].take().map(|p| (model, p)));
+    }
+    let too_many = alone.len() > MAX_ALONE;
+    for model in alone.into_iter().filter(|_| !too_many) {
+        if let Some(stage) = stage.with_model(kicad, model, listed.len())? {
+            pairs.extend(exported(&stage)?.into_iter().next().map(|p| (model, p)));
+        }
+    }
+    pairs.sort_by_key(|(model, _)| *model);
+
     let mut left: Vec<usize> = (0..listed.len()).collect();
     let mut rows = Vec::new();
-    for part in found
-        .iter()
-        .filter(|p| p.name == reference(&stage.footprint))
-    {
-        // A model stands at its offset; KiCad leaves out files it does not find.
-        let place = local(part.place);
-        let offset =
-            |i: usize| ["x_nm", "y_nm", "z_nm"].map(|k| listed[i].number(&format!("offset.{k}")));
-        let near = |i: &usize| {
-            let [ox, oy, _] = offset(*i);
-            // Models have Y up; on the back the footprint is seen from below.
-            let oy = if back { -oy } else { oy };
-            (place[0] - ox).hypot(place[1] + oy)
-        };
-        let best = left
-            .iter()
-            .enumerate()
-            .min_by(|a, b| near(a.1).total_cmp(&near(b.1)));
-        let Some((at, &model)) = best else { continue };
-        left.remove(at);
+    for (model, part) in &pairs {
+        // A model stands at its offset.
+        let (model, place) = (*model, local(part.place));
         let seat = place[2] - offset(model)[2];
         let shape = part.triangles.iter();
         let shape: Vec<_> = shape
@@ -308,13 +382,17 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if shape.is_empty() {
             continue;
         }
+        left.retain(|m| *m != model);
         let [low, high] = ends.map(|p| p.map(round));
-        let regions = regions.iter().map(|r| match over(&shape, *r) {
-            Some([low, high]) => {
-                json!({ "region": r, "lowest": round(low), "highest": round(high) })
-            }
-            None => json!({ "region": r, "empty": true }),
-        });
+        let regions = regions
+            .iter()
+            .zip(&areas)
+            .map(|(r, area)| match over(&shape, *area) {
+                Some([low, high]) => {
+                    json!({ "region": r, "lowest": round(low), "highest": round(high) })
+                }
+                None => json!({ "region": r, "empty": true }),
+            });
         let regions: Vec<_> = regions.collect();
         let size = [0, 1, 2].map(|k| round(high[k] - low[k]));
         let mut row = json!({
@@ -334,8 +412,13 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         json!({ "footprint": name, "side": if back { "back" } else { "front" }, "models": rows });
     if !missing.is_empty() {
         out["not_measured"] = json!(missing);
-        out["note"] =
-            json!("KiCad did not find these files, or they are hidden or hold no solid shape.");
+        out["note"] = if too_many {
+            json!(
+                "KiCad did not find these files, they are hidden or hold no solid shape, or too many models at one place are missing to tell which is which."
+            )
+        } else {
+            json!("KiCad did not find these files, or they are hidden or hold no solid shape.")
+        };
     }
     Ok(out)
 }
@@ -393,6 +476,25 @@ mod tests {
         assert!(models(b"glTF").is_none() && models(b"solid").is_none());
         let whole = file();
         assert!(models(&whole[..whole.len() - 12]).is_none());
+    }
+
+    /// KT-TOOLS-8.5
+    #[test]
+    fn a_part_is_the_model_at_its_place_or_none() {
+        let two = [[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]];
+        // Both are there, in any order.
+        let both = matched(&two, &[true; 2], &[[0.0, 0.0, 3.6], [0.0, 0.0, 1.6]]);
+        assert_eq!(both, (vec![(0, 1), (1, 0)], vec![]));
+        // One of them is, and nothing says which.
+        let one = matched(&two, &[true; 2], &[[0.0, 0.0, 3.6]]);
+        assert_eq!(one, (vec![], vec![0, 1]));
+        let one = matched(&two, &[false, true], &[[0.0, 0.0, 3.6]]);
+        assert_eq!(one, (vec![(1, 0)], vec![]));
+        let apart = [[0.0, 0.0, 0.0], [5.0, -3.0, 0.0]];
+        let far = matched(&apart, &[true; 2], &[[5.000_01, -3.0, 1.6]]);
+        assert_eq!(far, (vec![(1, 0)], vec![]));
+        assert_eq!(matched(&two, &[true; 2], &[]), (vec![], vec![]));
+        assert_eq!(matched(&[], &[], &[[0.0; 3]]), (vec![], vec![]));
     }
 
     #[test]

@@ -4,10 +4,11 @@
 
 ## KT-BOARD-1 Layers and stack-up
 
-- **1.1** Copper layers are the table entries of type `signal`, `power`, `mixed` or `jumper`, in table order:
-  the first is the top, the last the bottom. There are at least two. `User.1` to `User.45` are none, although
-  development versions of KiCad 9 gave them the type `signal`. A renamed copper layer (KiCad 5)
-  resolves by its new name everywhere.
+- **1.1** Copper layers are the table entries of type `signal`, `power`, `mixed` or `jumper`. There are at least two.
+  `User.1` to `User.45` are none, although development versions of KiCad 9 gave them the type `signal`. An entry
+  named `F.Cu`, `B.Cu` or `In<n>.Cu` is that layer, wherever it stands in the table. Renamed copper layers (KiCad 5)
+  take the layers still free: the first entry of the table is the top, the last the bottom, the others the inner
+  layers in table order. They resolve by their new names everywhere.
 - **1.2** The board lists every known table entry, with its user name when one is quoted and the version is
   20200922 or later.
 - **1.3** Thickness is `general/thickness`, else 1.6 mm.
@@ -32,7 +33,9 @@
 - **3.2** A via spans its two layers only when it is `blind`, `buried` or `micro`; every other via is through. A
   via whose layers are not known copper, or a typed via with twice the same layer, is skipped with
   `kicad.pcb.unknown-layer`.
-- **3.3** A via without a drill gets 0 and `kicad.pcb.unsupported`. A padstack gives layers their own land.
+- **3.3** A via without a drill takes `via_drill` (a `micro` via `uvia_drill`) of its net's `net_class` in the file, else
+  of the class `Default` there. Without either it gets 0 and `kicad.pcb.unsupported`. A padstack gives layers their
+  own land.
 - **3.4** A via opens the mask on an outer side it reaches unless it is tented there: by its own `tenting`, else
   the board's, else (older files) `viasonmask` in the plot settings, else tented. The opening is the
   land grown by `pad_to_mask_clearance`.
@@ -64,21 +67,26 @@
 - **5.6** Text boxes place their text inside the box by justification and margins, and draw their border when it
   is enabled and has a width. Before version 20230825 a stroke width enables it.
 - **5.7** Dimensions become a text and lines (KT-BOARD-8). `target` becomes a cross and a circle. Tables become
-  their cells, separators and borders; cells covered by a span are left out.
+  their cells, separators and borders; cells covered by a span are left out. The lines of a turned table follow the
+  angle of its first cell: the header line is under the first row as read.
 - **5.8** Text variables expand as in KT-PROJECT-5.
 
 ## KT-BOARD-6 Outline
 
 - **6.1** `Edge.Cuts` drawings of the board and its footprints are joined where their ends are within 10 µm, giving
   outlines and cut-outs. The drawings are kept as graphics too.
-- **6.2** Drawings that do not close give the warning `kicad.pcb.open-outline`. When no closed outline spans them
-  all, their bounding box becomes the outline and closed shapes inside it cut-outs.
+- **6.2** Drawings that do not close give the warning `kicad.pcb.open-outline`. When no closed outline is around them,
+  their bounding box becomes an outline and closed shapes inside it cut-outs. Closed outlines beside the box stay
+  boards. A single straight line makes a box only when nothing closes.
+- **6.3** An arc whose start and end are one point, with another point as `mid`, is a circle. A closed shape without an
+  area is left out with `kicad.pcb.unsupported`.
 
 ## KT-BOARD-7 Not read
 
 - **7.1** `image`, `point` and `barcode`, on the board or in a footprint, are skipped with `kicad.pcb.skipped`. So is
   every unknown item of the board or of a footprint.
-- **7.2** An item on an unknown layer is dropped with `kicad.pcb.unknown-layer`.
+- **7.2** An item on an unknown layer, or without one, is dropped with `kicad.pcb.unknown-layer`. The same code names
+  every unknown layer of a pad or zone, which keeps its other layers, and that of a footprint, which goes to the top.
 - **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and plot settings other
   than `viasonmask` are ignored without a diagnostic.
 

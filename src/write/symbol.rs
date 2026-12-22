@@ -1,5 +1,6 @@
 //! Writes library symbols.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -9,8 +10,10 @@ use ecad_model::schematic::{
     SchTextBox, SimModel,
 };
 
+use super::unmodelled::OldPin;
 use super::{
-    Unmodelled, Written, color, contour_points, effects, flag, mm, num, on_circle, quote, stroke,
+    Unmodelled, Written, arc_parts, color, contour_points, effects, flag, is_finite, mm, num,
+    on_circle, quote, stroke,
 };
 use crate::common;
 use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE};
@@ -21,6 +24,8 @@ pub const SYMBOL_VERSION: u32 = 20_241_209;
 // Library format versions that changed a spelling. KiCad refuses a whole library over one
 // token it does not know, so each is written only from its version on.
 
+/// Up to this version `~CS~` is an overbar, later `~{CS}`.
+const OLD_OVERBARS_UNTIL: u32 = 20_210_605;
 /// KiCad 7: fields have no `(id n)`, texts have colors and font faces, and there are text boxes
 /// and shown field names.
 const KICAD_7: u32 = 20_220_914;
@@ -40,6 +45,9 @@ const FIELD_FLAGS: u32 = 20_251_024;
 const ELLIPSES: u32 = 20_260_508;
 /// Line endings.
 const LINE_ENDINGS: u32 = 20_260_710;
+
+/// The version of a library that states none: all the newest rules hold, as for the reader.
+pub(crate) const NEWEST: u32 = u32::MAX;
 
 /// KiCad's default text size, 50 mil.
 const TEXT_SIZE: Coord = 1_270_000;
@@ -71,11 +79,39 @@ pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
 /// `version`.
 ///
 /// Stacked pins are written one by one, and shapes the version lacks as short straight edges.
+/// An angle that is not a finite number is written as zero and listed. A pin text of size zero has
+/// no size of its own and gets KiCad's default.
 /// What [`crate::read_symbol_library`] itself does not keep is not listed: alternate pin
 /// functions, body styles after the first, texts of units after the first, private items, pin
 /// maps and embedded files. [`crate::library::put_symbol`] keeps those of a symbol it replaces.
 pub fn symbol_with_report(symbol: &SchSymbol, version: u32) -> Written {
     symbol_keeping(symbol, version, &Unmodelled::default(), Vec::new())
+}
+
+/// The parts of a symbol with an angle that is not finite.
+pub(crate) fn not_finite(symbol: &SchSymbol) -> Vec<String> {
+    let mut found = Vec::new();
+    let texts = symbol.fields.iter().map(|f| (&f.name, &f.text));
+    let boxes = symbol.text_boxes.iter().map(|b| (&b.text.text, &b.text));
+    for (name, text) in texts.chain(boxes) {
+        if !text.rotation.is_finite() {
+            let name = if name.is_empty() { &text.text } else { name };
+            found.push(format!(
+                "the angle of the text {name:?}, which is no number"
+            ));
+        }
+    }
+    let units = symbol.other_units.iter().map(|u| (&u.pins, &u.graphics));
+    for (pins, graphics) in std::iter::once((&symbol.pins, &symbol.graphics)).chain(units) {
+        for p in pins.iter().filter(|p| !p.direction.is_finite()) {
+            let number = &p.number;
+            found.push(format!("the direction of pin {number}, which is no number"));
+        }
+        if !graphics.iter().all(|g| is_finite(&g.shape)) {
+            found.push("the angle of a drawing, which is no number".to_owned());
+        }
+    }
+    found
 }
 
 /// [`symbol_with_report`] for a symbol that takes the place of one that held `kept`; `lost` is
@@ -93,6 +129,7 @@ pub(crate) fn symbol_keeping(
         lost,
         o: String::new(),
     };
+    w.lost.extend(not_finite(symbol));
     if name.is_empty() {
         w.lost.push("the name, which is empty".to_owned());
     }
@@ -145,7 +182,13 @@ pub(crate) fn symbol_keeping(
     w.fields(symbol);
 
     let mut bodies: BTreeMap<(u32, u32), String> = BTreeMap::new();
+    let numbered: Vec<(u32, &Pin)> = units
+        .iter()
+        .flat_map(|(unit, _, pins)| pins.iter().map(|p| (*unit, p)))
+        .collect();
+    let old_pins = kept.pins_of(&numbered);
     let mut used = vec![false; kept.pins.len()];
+    let mut old_pins = old_pins.into_iter();
     for (i, (unit, graphics, pins)) in units.into_iter().enumerate() {
         let body = bodies.entry((unit, 1)).or_default();
         for g in graphics {
@@ -160,10 +203,15 @@ pub(crate) fn symbol_keeping(
             }
         }
         for p in pins {
-            w.pin(body, p, unit, hidden, &mut used);
+            let old = old_pins.next().flatten();
+            if let Some(i) = old {
+                used[i] = true;
+            }
+            w.pin(body, p, hidden, old.map(|i| &kept.pins[i]), false);
         }
     }
-    for (old, _) in kept.pins.iter().zip(&used).filter(|(_, used)| !**used) {
+    let lost_pins = kept.pins.iter().zip(&used);
+    for (old, _) in lost_pins.filter(|(old, used)| !**used && !old.lists.is_empty()) {
         w.lost.push(format!(
             "the alternate functions or settings of pin {}",
             old.numbers.join(", ")
@@ -190,13 +238,14 @@ pub(crate) fn symbol_keeping(
     }
 }
 
-/// One pin as a symbol with names and numbers shown has it.
-pub(super) fn pin(p: &Pin, version: u32) -> String {
+/// One pin as a symbol with names and numbers shown has it. With `exact`, a text of size zero is
+/// written as such and not as one without a size.
+pub(super) fn pin(p: &Pin, version: u32, exact: bool) -> String {
     let shown = Hidden {
         names: false,
         numbers: false,
     };
-    one(version, |w, o| w.pin(o, p, 1, shown, &mut []))
+    one(version, |w, o| w.pin(o, p, shown, None, exact))
 }
 
 /// One drawn shape.
@@ -230,7 +279,38 @@ struct Writer<'a> {
     o: String,
 }
 
+/// `text` with its overbars (`~{CS}`) as in files before version 20210606 (`~CS~`); undoes
+/// [`common::convert_overbars`]. A text without one is given back as it is.
+fn old_overbars(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut any = false;
+    while let Some((before, after)) = rest.split_once("~{") {
+        let (under, after) = after.split_once('}')?;
+        out.extend([before, "~", under, "~"]);
+        any = true;
+        rest = after;
+    }
+    out.push_str(rest);
+    // Two bars in a row, or a bar with a blank, have no form there.
+    (any && common::convert_overbars(&out) == text).then_some(out)
+}
+
 impl Writer<'_> {
+    /// A name or value with overbars in the notation of the version.
+    fn overbars<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
+        if self.version > OLD_OVERBARS_UNTIL || !text.contains("~{") {
+            return text.into();
+        }
+        old_overbars(text).map_or_else(
+            || {
+                self.lost.push(format!("the overbars of {text:?}"));
+                text.into()
+            },
+            Cow::Owned,
+        )
+    }
+
     /// The fields every symbol has, in KiCad's order, then the rest in the symbol's.
     fn fields(&mut self, symbol: &SchSymbol) {
         let simulation = symbol
@@ -262,6 +342,21 @@ impl Writer<'_> {
         let described = self.version >= DESCRIPTION_FIELD;
         let standard = &standard[..if described { 5 } else { 4 }];
         let mut written: Vec<&str> = vec!["description", "datasheet"];
+        // The model's own keys for these facts, which are the fields' unless both are given.
+        for (key, name) in [("description", "Description"), ("datasheet", "Datasheet")] {
+            let main = if key == "datasheet" {
+                &standard[3].2
+            } else {
+                &description
+            };
+            let own = symbol.properties.get(key);
+            let old = symbol.properties.get("ki_description");
+            let same = own == Some(main) || key == "description" && own == old;
+            if own.is_some_and(|v| !v.is_empty()) && !same {
+                self.lost
+                    .push(format!("the field {key:?}, which KiCad takes for {name}"));
+            }
+        }
         for (i, (key, role, value)) in standard.iter().enumerate() {
             let named = symbol.fields.iter().find(|f| f.name == *key);
             let field = named.or_else(|| {
@@ -277,7 +372,11 @@ impl Writer<'_> {
                 1 => Some(Point::new(0, -TEXT_SIZE)),
                 _ => None,
             };
-            self.field(i, key, value, field, place);
+            let value = match i {
+                1 => self.overbars(value),
+                _ => value.into(),
+            };
+            self.field(i, key, &value, field, place);
         }
         let mut id = standard.len();
         let names = symbol.fields.iter().map(|f| f.name.as_str());
@@ -299,6 +398,11 @@ impl Writer<'_> {
                 .unwrap_or_default();
             if key == "ki_description" {
                 if described {
+                    if !value.is_empty() && value != description {
+                        self.lost.push(format!(
+                            "the field {key:?}, which KiCad takes for Description"
+                        ));
+                    }
                     continue;
                 }
             } else if key == "Description" && !described {
@@ -425,7 +529,7 @@ impl Writer<'_> {
         let _ = writeln!(
             o,
             "\t\t\t(text {} (at {} {}) {effects})",
-            quote(&t.text),
+            quote(&self.overbars(&t.text)),
             xy(t.position),
             num(t.rotation.rem_euclid(360.0) * 10.0),
         );
@@ -518,17 +622,22 @@ impl Writer<'_> {
                 start_angle,
                 sweep,
             } => {
-                // KiCad 7 and newer draw a longer arc of an old library the short way round, and
-                // no arc has its two ends in one place.
+                // KiCad 7 and newer draw a longer arc of an old library the short way round.
                 let most = if self.version <= LEGACY_ARC_FIX_UNTIL {
                     180.0
                 } else {
                     359.0
                 };
-                let parts = if sweep.abs() > most { 2 } else { 1 };
-                let sweep = sweep / f64::from(parts);
-                let arcs = (0..parts).map(|i| {
-                    let start = start_angle + sweep * f64::from(i);
+                let Some(parts) = arc_parts(*start_angle, *sweep, most) else {
+                    let circle = format!(
+                        "(circle (center {}) (radius {}) {tail})",
+                        xy(*center),
+                        mm(*radius)
+                    );
+                    let _ = writeln!(o, "\t\t\t{circle}");
+                    return;
+                };
+                let arcs = parts.into_iter().map(|(start, sweep)| {
                     let at = |a: f64| xy(on_circle(*center, *radius, a));
                     format!(
                         "(arc (start {}) (mid {}) (end {}) {tail})",
@@ -573,7 +682,14 @@ impl Writer<'_> {
         let _ = writeln!(o, "\t\t\t{line}");
     }
 
-    fn pin(&mut self, o: &mut String, p: &Pin, unit: u32, hidden: Hidden, used: &mut [bool]) {
+    fn pin(
+        &mut self,
+        o: &mut String,
+        p: &Pin,
+        hidden: Hidden,
+        old: Option<&OldPin<'_>>,
+        exact: bool,
+    ) {
         let number = &p.number;
         // KiCad reads whole quarter turns only.
         let direction = (p.direction / 90.0).round() * 90.0;
@@ -584,23 +700,39 @@ impl Writer<'_> {
             self.lost
                 .push(format!("the net pin {number} joins while hidden"));
         }
-        let size = |s: Coord| mm(if s > 0 { s } else { TEXT_SIZE });
-        let text = |s: Coord, shown: bool| {
+        for (given, what) in [
+            (p.color.is_some(), "the colors of pins"),
+            (p.decoration_width.is_some(), "the line width of pin marks"),
+        ] {
+            // Tools that have these set them for every pin.
+            if given && !self.lost.iter().any(|l| l == what) {
+                self.lost.push(what.to_owned());
+            }
+        }
+        if p.pad_numbers() != std::slice::from_ref(number) {
+            let pads = p.pad_numbers.join(", ");
+            self.lost.push(format!("the pads {pads} of pin {number}"));
+        }
+        let name = match p.name.as_str() {
+            "" if self.version < LITERAL_TILDE => "~",
+            name => name,
+        };
+        let name = self.overbars(name);
+        // Zero stands for a text without a size, unless the pin had it in the file.
+        let zero = old.map_or([exact; 2], |old| old.zero_sizes);
+        let size = |s: Coord, zero: bool| mm(if s > 0 || zero { s.max(0) } else { TEXT_SIZE });
+        let text = |s: Coord, zero: bool, shown: bool| {
             let hide = if shown {
                 String::new()
             } else {
                 flag("hide", self.version < EFFECTS_FLAGS)
             };
-            format!("(effects (font (size {s} {s})){hide})", s = size(s))
+            format!("(effects (font (size {s} {s})){hide})", s = size(s, zero))
         };
         let hide = if p.hidden {
             flag("hide", self.version < SYMBOL_FLAGS)
         } else {
             String::new()
-        };
-        let name = match p.name.as_str() {
-            "" if self.version < LITERAL_TILDE => "~",
-            name => name,
         };
         let _ = write!(
             o,
@@ -610,20 +742,13 @@ impl Writer<'_> {
             xy(p.position),
             num(direction.rem_euclid(360.0)),
             mm(p.length),
-            quote(name),
-            text(p.name_size, p.show_name || hidden.names),
+            quote(&name),
+            text(p.name_size, zero[0], p.show_name || hidden.names),
             quote(number),
-            text(p.number_size, p.show_number || hidden.numbers),
+            text(p.number_size, zero[1], p.show_number || hidden.numbers),
         );
-        let old = self.kept.pins.iter().enumerate();
-        let old = old
-            .filter(|(_, old)| (old.unit == 0 || old.unit == unit) && old.numbers.contains(number))
-            .min_by_key(|(_, old)| old.position != p.position);
-        if let Some((i, old)) = old {
-            used[i] = true;
-            for list in &old.lists {
-                let _ = writeln!(o, "\t\t\t\t{list}");
-            }
+        for list in old.iter().flat_map(|old| &old.lists) {
+            let _ = writeln!(o, "\t\t\t\t{list}");
         }
         o.push_str("\t\t\t)\n");
     }

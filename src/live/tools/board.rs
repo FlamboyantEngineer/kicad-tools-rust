@@ -7,9 +7,14 @@ use serde_json::{Value as Json, json};
 use super::super::geometry::{self, Motion, point};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
-use super::items::{field_text, layer, layer_name, layers, net_of, row, rows, same_net, within};
+use super::items::{
+    copper_layer, depth, field_text, is_on, layer, layer_name, layers, net_of, row, rows, same_net,
+    within,
+};
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, step, update,
+    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
+    invalid, is_dry, library_id, load_libraries, nanometres, on_document, page, step, update,
+    vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -41,8 +46,8 @@ pub(super) const TOOLS: &[Entry] = &[
         properties: r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
-                "reference": {"type": "string", "description": "One reference or id."},
-                "x": {"type": "number"}, "y": {"type": "number"},
+                "reference": {"type": "string", "description": "One reference or id; when several footprints have it, an error."},
+                "x": {"type": "number"}, "y": {"type": "number", "description": "x and y together are for one footprint."},
                 "dx": {"type": "number"}, "dy": {"type": "number"},
                 "angle": {"type": "number", "description": "The new angle, counterclockwise."},
                 "turn": {"type": "number", "description": "Added to the angle."},
@@ -51,9 +56,17 @@ pub(super) const TOOLS: &[Entry] = &[
                 "dnp": {"type": "boolean"}, "exclude_from_bom": {"type": "boolean"},
                 "exclude_from_position_files": {"type": "boolean"}, "not_in_schematic": {"type": "boolean"},
                 "exempt_from_courtyard": {"type": "boolean"}, "allow_soldermask_bridges": {"type": "boolean"},
-                "fields": {"type": "object", "description": "Field name to what changes: text, x and y on the board, dx and dy from the footprint, angle, size, thickness, visible, layer. Such as {\"Reference\": {\"dx\": 0, \"dy\": -2, \"size\": 0.8}}."},
-                "add_models": {"type": "array", "items": {"type": "object"}, "description": "Each file, and optional offset, rotation and scale as [x, y, z]."},
-                "remove_models": {"type": "array", "items": {"type": "string"}, "description": "File names or patterns."}}}},
+                "fields": {"type": "object", "description": "Field name to what changes: x and y on the board, or dx and dy from the footprint. Such as {\"Reference\": {\"dx\": 0, \"dy\": -2, \"size\": 0.8}}.", "additionalProperties": {"type": "object", "properties": {
+                    "text": {"type": "string"},
+                    "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"},
+                    "angle": {"type": "number"}, "size": {"type": "number"}, "thickness": {"type": "number"},
+                    "visible": {"type": "boolean"}, "layer": {"type": "string"}}}},
+                "add_models": {"type": "array", "items": {"type": "object", "properties": {
+                    "file": {"type": "string"},
+                    "offset": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z]."},
+                    "rotation": {"type": "array", "items": {"type": "number"}},
+                    "scale": {"type": "array", "items": {"type": "number"}}}, "required": ["file"]}},
+                "remove_models": {"type": "array", "items": {"type": "string"}, "description": "File names, paths or patterns of either."}}}},
             "move_locked": {"type": "boolean", "description": "Default false: moving a locked footprint is an error."}"#,
         required: &["changes"],
         run: footprints,
@@ -90,12 +103,12 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "edit_tracks",
-        description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed. The reply counts them; use dry_run first for a wide filter.",
+        description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed; an empty list and a name or id that is not there are errors. The reply counts them; use dry_run first for a wide filter.",
         effect: Effect::Edits,
         properties: r#"
             "ids": {"type": "array", "items": {"type": "string"}},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
-            "layers": {"type": "array", "items": {"type": "string"}, "description": "Tracks and arcs on these layers. Vias are left out unless kinds names them."},
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "Tracks and arcs on these layers. Vias are left out unless kinds names them; then those that go through one of the layers."},
             "kinds": {"type": "array", "items": {"enum": ["track", "arc", "via"]}},
             "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items that lie inside."},
             "width": {"type": "number", "description": "New width of tracks and arcs."},
@@ -105,7 +118,7 @@ pub(super) const TOOLS: &[Entry] = &[
             "dx": {"type": "number"}, "dy": {"type": "number"},
             "locked": {"type": "boolean"},
             "delete": {"type": "boolean"},
-            "include_locked": {"type": "boolean", "description": "Default false: locked items are left as they are, and counted."}"#,
+            "include_locked": {"type": "boolean", "description": "Default false: locked items are left as they are, and counted. A call that only locks or unlocks reaches them anyway."}"#,
         required: &[],
         run: edit_tracks,
     },
@@ -119,7 +132,7 @@ pub(super) const TOOLS: &[Entry] = &[
                 "keep_out": {"type": "array", "items": {"enum": ["copper", "tracks", "vias", "pads", "footprints"]}, "description": "Makes it a rule area."},
                 "layers": {"type": "array", "items": {"type": "string"}},
                 "outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Corners [x, y] in mm."},
-                "name": {"type": "string"}, "priority": {"type": "integer"},
+                "name": {"type": "string"}, "priority": {"type": "integer", "description": "From 0, the default. The higher one is filled first."},
                 "clearance": {"type": "number"}, "min_width": {"type": "number"},
                 "pads": {"enum": ["thermal", "solid", "none", "thermal_for_through_holes"]},
                 "thermal_gap": {"type": "number"}, "spoke_width": {"type": "number"}},
@@ -131,13 +144,15 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "refill_zones",
         description: "Fill the copper zones of the open board again and wait for it.",
         effect: Effect::Edits,
-        properties: "",
+        properties: r#""description": null"#,
         required: &[],
         run: |kicad, args| {
-            if args.flag("dry_run")? == Some(true) {
+            if is_dry(args)? {
                 return Err(invalid("filling zones has no dry run"));
             }
-            kicad.board()?.refill_zones(&[])?;
+            let board = kicad.board()?;
+            expect_revision(&board, args)?;
+            board.refill_zones(&[])?;
             Ok(json!({ "applied": true }))
         },
     },
@@ -171,7 +186,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "repeat_layout",
-        description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too.",
+        description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too, and rule areas around its parts.",
         effect: Effect::Edits,
         properties: r#"
             "source": {"type": "string", "description": "Sheet name or path of the finished channel, such as /Channel 1/."},
@@ -293,47 +308,52 @@ pub(super) fn reference(footprint: &Message) -> &str {
     field_text(footprint, "reference_field")
 }
 
-/// The footprints that references, patterns and ids name. A name that fits none is an error.
+/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
+/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
 pub(super) fn named<'a>(
     all: &'a [(String, Message)],
     names: &[&str],
 ) -> Result<Vec<&'a Message>, ApiError> {
     let mut out: Vec<&Message> = Vec::new();
     for name in names {
-        let before = out.len();
-        for (reference, footprint) in all {
-            let fit = if name.contains(['*', '?']) {
-                fits(name, reference)
-            } else {
-                reference == name || item_id(footprint) == *name
-            };
-            if fit && !out.iter().any(|f| item_id(f) == item_id(footprint)) {
+        let same = |(reference, footprint): &&(String, Message)| {
+            reference == name || item_id(footprint) == *name
+        };
+        let mut found: Vec<_> = all.iter().filter(same).collect();
+        if found.is_empty() && name.contains(['*', '?']) {
+            found.extend(all.iter().filter(|(reference, _)| fits(name, reference)));
+        }
+        if found.is_empty() {
+            return Err(invalid(format!("there is no footprint {name}")));
+        }
+        for (_, footprint) in found {
+            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
                 out.push(footprint);
             }
-        }
-        let known = || all.iter().any(|(r, f)| r == name || item_id(f) == *name);
-        if out.len() == before && !known() {
-            return Err(invalid(format!("there is no footprint {name}")));
         }
     }
     Ok(out)
 }
 
 fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let all = kicad.board()?.footprints()?;
-    let nets = args.texts("nets")?;
-    let footprints = named(&all, &args.texts("footprints")?)?;
+    let board = kicad.board()?;
+    let nets = wanted_nets(&board, args)?;
+    let all = board.footprints()?;
+    let footprints = named(&all, &args.filter("footprints")?)?;
     let rows = footprints.into_iter().map(|footprint| {
         let pads = parts(footprint, "Pad")
             .filter(|p| nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(p))))
             .map(|pad| {
                 let mut out = row(&pad);
                 let size = pad.messages("pad_stack.copper_layers").next();
-                if let (Some(size), Some(out)) = (size.and_then(|s| s.message("size")), out.as_object_mut()) {
-                    out.insert("size".into(), at(point(size)));
+                if let Some(out) = out.as_object_mut() {
                     out.remove("kind");
                     if let Some(number) = out.remove("name") {
                         out.insert("number".into(), number);
+                    }
+                    // A hole without copper has none.
+                    if let Some(size) = size.and_then(|s| s.message("size")) {
+                        out.insert("size".into(), at(point(size)));
                     }
                     let angle = pad.number("pad_stack.angle.value_degrees");
                     out.insert("angle".into(), json!(angle));
@@ -345,58 +365,161 @@ fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(json!({ "footprints": rows.collect::<Vec<_>>() }))
 }
 
+/// A change of [`footprints`] with the ids of those it is for.
+type Plan<'a> = (Args<'a>, Vec<String>);
+
+fn is_back(footprint: &Message) -> bool {
+    footprint.enumeration("layer") == "BL_B_Cu"
+}
+
 fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let changes = args.objects("changes")?;
+    if changes.is_empty() {
+        return Err(invalid("changes is empty: there is nothing to change"));
+    }
     let board = kicad.board()?;
     let all = board.footprints()?;
     let move_locked = args.flag("move_locked")?.unwrap_or(false);
     // By id, so that a footprint two changes name gets both.
-    let mut changed: BTreeMap<String, Message> = BTreeMap::new();
-    let mut flip = BTreeSet::new();
-    let changes = args.objects("changes")?;
-    let mut plans = Vec::new();
-    for change in &changes {
-        let mut names = change.texts("footprints")?;
-        names.extend(change.text("reference")?);
-        if names.is_empty() {
-            return Err(invalid("a change names no footprint"));
+    let mut old: BTreeMap<String, &Message> = BTreeMap::new();
+    let mut sides: BTreeMap<String, bool> = BTreeMap::new();
+    let mut plans: Vec<Plan> = Vec::new();
+    for (index, change) in changes.into_iter().enumerate() {
+        let which = format!("changes[{index}]");
+        let chosen = chosen(&all, &change, &which)?;
+        let names = ["footprints", "reference"];
+        if !change
+            .0
+            .keys()
+            .any(|k| change.get(k).is_some() && !names.contains(&k.as_str()))
+        {
+            return Err(invalid(format!("{which} says no change")));
         }
-        for key in change.0.keys() {
-            if !CHANGES.contains(&key.as_str()) {
-                return Err(invalid(format!("a change has no member {key}")));
-            }
-        }
-        for footprint in named(&all, &names)? {
-            let moves = ["x", "y", "dx", "dy", "angle", "turn", "side"];
-            let moves = moves.iter().any(|k| change.get(k).is_some());
+        let moves = ["x", "y", "dx", "dy", "angle", "turn", "side"];
+        let moves = moves.iter().any(|k| change.get(k).is_some());
+        for footprint in &chosen {
             if moves && !move_locked && footprint.enumeration("locked") == "LS_LOCKED" {
                 return Err(invalid(format!("{} is locked", reference(footprint))));
             }
             let id = item_id(footprint).to_owned();
             if let Some(side) = change.text("side")? {
-                let is_back = footprint.enumeration("layer") == "BL_B_Cu";
-                if is_back != (side == "back") {
-                    flip.insert(id.clone());
-                }
+                sides.insert(id.clone(), side == "back");
             }
-            changed.insert(id.clone(), footprint.clone());
-            plans.push((id, change));
+            old.insert(id, footprint);
+        }
+        let ids = chosen.into_iter().map(|f| item_id(f).to_owned()).collect();
+        plans.push((change, ids));
+    }
+    let flip = sides
+        .iter()
+        .filter(|(id, back)| is_back(old[*id]) != **back);
+    let flip: Vec<&str> = flip.map(|(id, _)| id.as_str()).collect();
+
+    // All changes are made on copies first: a flip that has to be dropped can crash KiCad later.
+    let mut new: BTreeMap<String, Message> = BTreeMap::new();
+    for (id, footprint) in &old {
+        let turned = flip.contains(&id.as_str());
+        let footprint = if turned {
+            flipped(footprint)
+        } else {
+            (*footprint).clone()
+        };
+        new.insert(id.clone(), footprint);
+    }
+    change_footprints(&board, &plans, &mut new)?;
+    let same: Vec<_> = old
+        .iter()
+        .filter(|(id, footprint)| new.get(*id) == Some(**footprint))
+        .map(|(_, footprint)| reference(footprint))
+        .collect();
+    if same.len() == old.len() {
+        return Ok(json!({ "applied": false, "footprints": [], "unchanged": same }));
+    }
+    edit_step(&board, args, "Edit footprints", || {
+        if !flip.is_empty() && !is_dry(args)? {
+            // KiCad's own flip moves more than the side, so the changes start again from there.
+            for (id, footprint) in &old {
+                new.insert(id.clone(), (*footprint).clone());
+            }
+            for footprint in board.flip(&flip, false)? {
+                new.insert(item_id(&footprint).to_owned(), footprint);
+            }
+            change_footprints(&board, &plans, &mut new)?;
+        }
+        new.retain(|id, footprint| flip.contains(&id.as_str()) || *old[id] != *footprint);
+        let changed = update(&board, args, new.into_values().collect())?;
+        let mut out = json!({ "footprints": rows(&changed) });
+        if !same.is_empty() {
+            out["unchanged"] = json!(same);
+        }
+        Ok(out)
+    })
+}
+
+/// The footprints a change names. What only one can have is refused for several.
+fn chosen<'a>(
+    all: &'a [(String, Message)],
+    change: &Args,
+    which: &str,
+) -> Result<Vec<&'a Message>, ApiError> {
+    let ids = |found: &[&Message]| {
+        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
+        ids.join(", ")
+    };
+    let mut names = change.filter("footprints")?;
+    if let Some(name) = change.text("reference")? {
+        let found = named(all, &[name])?;
+        if found.len() > 1 {
+            return Err(invalid(format!(
+                "{which}.reference: {} footprints are called {name}; give an id: {}",
+                found.len(),
+                ids(&found)
+            )));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(invalid(format!("{which} names no footprint")));
+    }
+    let found = named(all, &names)?;
+    if found.len() > 1 && change.get("x").is_some() && change.get("y").is_some() {
+        return Err(invalid(format!(
+            "{which} puts {} footprints on one place: {}",
+            found.len(),
+            ids(&found)
+        )));
+    }
+    Ok(found)
+}
+
+/// Makes the changes on `footprints`, which are by id.
+fn change_footprints(
+    board: &Board,
+    plans: &[Plan],
+    footprints: &mut BTreeMap<String, Message>,
+) -> Result<(), ApiError> {
+    for (change, ids) in plans {
+        let mut left = change.texts("remove_models")?;
+        for id in ids {
+            if let Some(footprint) = footprints.get_mut(id) {
+                change_footprint(board, footprint, change, &mut left)?;
+            }
+        }
+        if let Some(name) = left.first() {
+            return Err(invalid(format!("there is no model {name} to remove")));
         }
     }
-    step(&board, args, "Edit footprints", || {
-        if !flip.is_empty() {
-            let ids: Vec<_> = flip.iter().map(String::as_str).collect();
-            for footprint in flip_over(&board, args, &all, &ids)? {
-                changed.insert(item_id(&footprint).to_owned(), footprint);
-            }
-        }
-        for (id, change) in &plans {
-            if let Some(footprint) = changed.get_mut(id) {
-                change_footprint(&board, footprint, change)?;
-            }
-        }
-        let items: Vec<_> = changed.into_values().collect();
-        Ok(json!({ "footprints": rows(&update(&board, args, items)?) }))
-    })
+    Ok(())
+}
+
+/// How a footprint is shown in a dry run that turns it over. KiCad moves what is in it as well.
+fn flipped(footprint: &Message) -> Message {
+    let layer = if is_back(footprint) {
+        "BL_F_Cu"
+    } else {
+        "BL_B_Cu"
+    };
+    footprint.clone().with("layer", layer)
 }
 
 /// Flips footprints. A dry run only says so, as [`update`] does.
@@ -406,52 +529,45 @@ fn flip_over(
     all: &[(String, Message)],
     ids: &[&str],
 ) -> Result<Vec<Message>, ApiError> {
-    if args.flag("dry_run")? != Some(true) {
+    if !is_dry(args)? {
         return board.flip(ids, false);
     }
     let footprints = all.iter().filter(|(_, f)| ids.contains(&item_id(f)));
-    let flipped = footprints.map(|(_, footprint)| {
-        let front = footprint.enumeration("layer") == "BL_B_Cu";
-        let layer = if front { "BL_F_Cu" } else { "BL_B_Cu" };
-        footprint.clone().with("layer", layer)
-    });
-    Ok(flipped.collect())
+    Ok(footprints
+        .map(|(_, footprint)| flipped(footprint))
+        .collect())
 }
 
-const CHANGES: [&str; 20] = [
-    "footprints",
-    "reference",
-    "x",
-    "y",
-    "dx",
-    "dy",
-    "angle",
-    "turn",
-    "side",
-    "locked",
-    "dnp",
-    "exclude_from_bom",
-    "exclude_from_position_files",
-    "not_in_schematic",
-    "exempt_from_courtyard",
-    "allow_soldermask_bridges",
-    "fields",
-    "add_models",
-    "remove_models",
-    "id",
-];
+/// Puts a footprint at a place with everything in it, or says which one cannot go there whole.
+pub(super) fn put_at(
+    footprint: &mut Message,
+    place: [i64; 2],
+    angle: Option<f64>,
+) -> Result<(), ApiError> {
+    let moved = geometry::try_place(footprint, place, angle);
+    moved.map_err(|e| invalid(format!("{}: {e}", reference(footprint))))
+}
 
-fn change_footprint(board: &Board, footprint: &mut Message, change: &Args) -> Result<(), ApiError> {
+/// Makes one change on a footprint. The models it removes are taken out of `left`.
+fn change_footprint(
+    board: &Board,
+    footprint: &mut Message,
+    change: &Args,
+    left: &mut Vec<&str>,
+) -> Result<(), ApiError> {
     let [x, y] = footprint.message("position").map(point).unwrap_or_default();
-    let to = |now: i64, set: Option<f64>, add: Option<f64>| set.map_or(now, nm) + add.map_or(0, nm);
-    let place = [
-        to(x, change.number("x")?, change.number("dx")?),
-        to(y, change.number("y")?, change.number("dy")?),
-    ];
+    let to = |now: i64, set: &str, add: &str| {
+        let set = change.length(set)?.unwrap_or(now);
+        Ok::<_, ApiError>(set + change.length(add)?.unwrap_or(0))
+    };
+    let place = on_document(
+        &format!("the place of {}", reference(footprint)),
+        [to(x, "x", "dx")?, to(y, "y", "dy")?],
+    )?;
     let now = footprint.number("orientation.value_degrees");
     let angle = change.number("angle")?.unwrap_or(now) + change.number("turn")?.unwrap_or(0.0);
     if place != [x, y] || (angle - now).abs() > 1e-9 {
-        geometry::place(footprint, place, Some(angle));
+        put_at(footprint, place, Some(angle))?;
     }
     if let Some(locked) = change.flag("locked")? {
         footprint.set("locked", lock(locked));
@@ -485,9 +601,14 @@ fn change_footprint(board: &Board, footprint: &mut Message, change: &Args) -> Re
             model.is_none_or(|m| {
                 let path = m.text("filename");
                 let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                !remove
-                    .iter()
-                    .any(|r| *r == path || *r == file || r.contains(['*', '?']) && fits(r, path))
+                let is = |name: &str| {
+                    let pattern = name.contains(['*', '?']);
+                    name == path
+                        || name == file
+                        || pattern && (fits(name, path) || fits(name, file))
+                };
+                left.retain(|name| !is(name));
+                !remove.iter().any(|name| is(name))
             })
         });
         for model in &add {
@@ -538,31 +659,30 @@ fn change_field(
         if let Some(text) = values.text("text")? {
             field.set("text.text.text", text);
         }
-        let [x, y] = field
-            .message("text.text.position")
-            .map(point)
-            .unwrap_or_default();
-        let coordinate = |now: i64, origin: i64, on_board: &str, from: &str| {
-            let on_board = values.number(on_board)?.map(nm);
-            let from = values.number(from)?.map(|d| origin + nm(d));
-            Ok::<_, ApiError>(on_board.or(from).unwrap_or(now))
-        };
-        field.set(
-            "text.text.position.x_nm",
-            coordinate(x, place[0], "x", "dx")?,
-        );
-        field.set(
-            "text.text.position.y_nm",
-            coordinate(y, place[1], "y", "dy")?,
-        );
+        for (at, from, axis, origin) in
+            [("x", "dx", "x_nm", place[0]), ("y", "dy", "y_nm", place[1])]
+        {
+            let to = match (values.length(at)?, values.length(from)?) {
+                (Some(_), Some(_)) => {
+                    return Err(invalid(format!(
+                        "the field {name} has both {at} and {from}"
+                    )));
+                }
+                (Some(to), None) => to,
+                (None, Some(by)) => origin + by,
+                (None, None) => continue,
+            };
+            nanometres(at, to_mm(to))?;
+            field.set(&format!("text.text.position.{axis}"), to);
+        }
         if let Some(angle) = values.number("angle")? {
             field.set("text.text.attributes.angle.value_degrees", angle);
         }
-        if let Some(size) = values.number("size")? {
-            field.set("text.text.attributes.size", vector(size, size));
+        if let Some(size) = values.size("size")? {
+            field.set("text.text.attributes.size", vector_nm([size, size]));
         }
-        if let Some(thickness) = values.number("thickness")? {
-            field.set("text.text.attributes.stroke_width.value_nm", nm(thickness));
+        if let Some(thickness) = values.distance("thickness")? {
+            field.set("text.text.attributes.stroke_width.value_nm", thickness);
         }
         if let Some(visible) = values.flag("visible")? {
             field.set("visible", visible);
@@ -592,24 +712,25 @@ fn change_field(
 }
 
 fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let mut wanted = Vec::new();
+    for one in args.objects("footprints")? {
+        let (Some(x), Some(y)) = (one.length("x")?, one.length("y")?) else {
+            return Err(invalid("a footprint has no x and y"));
+        };
+        let (library, name) = library_id(one.needs_text("library_id")?)?;
+        let back = one.text("side")? == Some("back");
+        let angle = one.number("angle")?.unwrap_or(0.0);
+        wanted.push((library, name, [x, y].map(to_mm), angle, back));
+    }
+    if wanted.is_empty() {
+        return Err(invalid("there are no footprints to add"));
+    }
     let board = kicad.board()?;
-    let wanted = args.objects("footprints")?;
     load_libraries(board.client(), LibraryType::Footprint);
     step(&board, args, "Add footprints", || {
         let mut placed = Vec::new();
-        for one in &wanted {
-            let (x, y) = (one.number("x")?, one.number("y")?);
-            let (Some(x), Some(y)) = (x, y) else {
-                return Err(invalid("a footprint has no x and y"));
-            };
-            let (library, name) = library_id(one.needs_text("library_id")?)?;
-            placed.push(board.place(
-                library,
-                name,
-                [x, y],
-                one.number("angle")?.unwrap_or(0.0),
-                one.text("side")? == Some("back"),
-            )?);
+        for (library, name, at, angle, back) in &wanted {
+            placed.push(board.place(library, name, *at, *angle, *back)?);
         }
         Ok(json!({ "footprints": rows(&placed) }))
     })
@@ -617,8 +738,11 @@ fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 
 /// The net with this name.
 fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
-    let nets = board.nets(&[])?;
-    let found = nets.iter().find(|n| n.text("name") == name).cloned();
+    known_net(&board.nets(&[])?, name).cloned()
+}
+
+fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
+    let found = nets.iter().find(|n| n.text("name") == name);
     found.ok_or_else(|| {
         let near = nets
             .iter()
@@ -630,6 +754,21 @@ fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
             near.join(" ")
         ))
     })
+}
+
+/// The names and patterns of the argument `nets`; none when it is not given. A name that no net has is an
+/// error, a pattern that fits none is not.
+pub(super) fn wanted_nets<'a>(board: &Board, args: &Args<'a>) -> Result<Vec<&'a str>, ApiError> {
+    let names = args.filter("nets")?;
+    let exact = |n: &&&str| !n.is_empty() && !n.contains(['*', '?']);
+    let mut exact = names.iter().filter(exact).peekable();
+    if exact.peek().is_some() {
+        let nets = board.nets(&[])?;
+        for name in exact {
+            known_net(&nets, name)?;
+        }
+    }
+    Ok(names)
 }
 
 /// Gives a pad stack of a via its size and drill in millimetres.
@@ -654,6 +793,51 @@ pub(super) fn size_via(item: &mut Message, stack: &str, size: Option<f64>, drill
     }
 }
 
+/// The first and last layer of a via and its type in KiCad, from its two layers in either order. Without
+/// layers it goes through the board.
+fn via_span(layers: &[String], micro: bool) -> Result<(&str, &str, &'static str), ApiError> {
+    let (a, b) = match layers {
+        [] if micro => return Err(invalid("a micro via needs its two layers")),
+        [] => ("BL_F_Cu", "BL_B_Cu"),
+        [a, b] => (a.as_str(), b.as_str()),
+        _ => return Err(invalid("layers of a via are its first and its last")),
+    };
+    let depth = |layer: &str| {
+        let depth = depth(layer);
+        depth.ok_or_else(|| invalid(format!("{} is not a copper layer", layer_name(layer))))
+    };
+    let (from, to) = (depth(a)?, depth(b)?);
+    if from == to {
+        return Err(invalid("a via goes from one layer to another one"));
+    }
+    let kind = match (from.min(to), from.max(to)) {
+        _ if micro => "VT_MICRO",
+        (0, u32::MAX) => "VT_THROUGH",
+        (0, _) | (_, u32::MAX) => "VT_BLIND",
+        _ => "VT_BURIED",
+    };
+    Ok(if from < to {
+        (a, b, kind)
+    } else {
+        (b, a, kind)
+    })
+}
+
+/// Refuses a via without a drill, or with one that leaves no copper on some layer.
+fn check_via(via: &Message) -> Result<(), ApiError> {
+    let sizes = via.messages("pad_stack.copper_layers");
+    let size = sizes.map(|s| s.int("size.x_nm")).min().unwrap_or(0);
+    let drill = via.int("pad_stack.drill.diameter.x_nm");
+    if drill <= 0 || size <= drill {
+        return Err(invalid(format!(
+            "a via needs a drill and a larger diameter, not {} and {} mm",
+            to_mm(drill),
+            to_mm(size)
+        )));
+    }
+    Ok(())
+}
+
 fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let net = net(&board, args.needs_text("net")?)?;
@@ -662,26 +846,25 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let from_class = |path: &str| Some(class.int(path)).filter(|n| *n > 0);
     let mut items = Vec::new();
     for track in args.objects("tracks")? {
-        let layer = layer(&board, track.needs_text("layer")?)?;
-        if !layer.ends_with("_Cu") {
-            return Err(invalid(format!(
-                "{} is not a copper layer",
-                layer_name(&layer)
-            )));
-        }
-        let width = track.number("width")?.map(nm);
+        let layer = copper_layer(&board, track.needs_text("layer")?)?;
+        let width = track.size("width")?;
         let width = width.or_else(|| from_class("board.track_width.value_nm"));
-        let width = width.filter(|w| *w > 0);
         let width = width.ok_or_else(|| invalid("a track has no width"))?;
-        let points = track.points("points")?;
+        let points = track.places("points")?;
         if points.len() < 2 {
             return Err(invalid("a track needs two points or more"));
         }
         for pair in points.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(invalid(format!(
+                    "a track has the point {} twice in a row",
+                    at(pair[0])
+                )));
+            }
             items.push(
                 Message::new("board.types.Track")
-                    .with("start", vector(pair[0][0], pair[0][1]))
-                    .with("end", vector(pair[1][0], pair[1][1]))
+                    .with("start", vector_nm(pair[0]))
+                    .with("end", vector_nm(pair[1]))
                     .with("width.value_nm", width)
                     .with("layer", layer.as_str())
                     .with("net", net.clone()),
@@ -690,29 +873,15 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     for via in args.objects("vias")? {
         let place = via
-            .point("at")?
+            .place("at")?
             .ok_or_else(|| invalid("a via has no place"))?;
-        let ends = layers(&board, &via.texts("layers")?)?;
-        let (first, last) = match ends.as_slice() {
-            [] => ("BL_F_Cu", "BL_B_Cu"),
-            [a, b] => (a.as_str(), b.as_str()),
-            _ => return Err(invalid("layers of a via are its first and its last")),
-        };
-        let through = (first, last) == ("BL_F_Cu", "BL_B_Cu");
-        let outer = |l: &str| l == "BL_F_Cu" || l == "BL_B_Cu";
         let micro = via.flag("micro")? == Some(true);
+        let ends = layers(&board, &via.filter("layers")?)?;
+        let (first, last, kind) = via_span(&ends, micro)?;
         let mut item = Message::new("board.types.Via")
-            .with("position", vector(place[0], place[1]))
+            .with("position", vector_nm(place))
             .with("net", net.clone())
-            .with(
-                "type",
-                match () {
-                    () if micro => "VT_MICRO",
-                    () if through => "VT_THROUGH",
-                    () if outer(first) || outer(last) => "VT_BLIND",
-                    () => "VT_BURIED",
-                },
-            );
+            .with("type", kind);
         let stack = if micro {
             "board.microvia_stack"
         } else {
@@ -724,8 +893,8 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         size_via(
             &mut item,
             "pad_stack",
-            via.number("diameter")?,
-            via.number("drill")?,
+            via.size("diameter")?.map(to_mm),
+            via.size("drill")?.map(to_mm),
         );
         item.clear("pad_stack.layers");
         for layer in [first, last] {
@@ -733,19 +902,14 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         item.set("pad_stack.drill.start_layer", first);
         item.set("pad_stack.drill.end_layer", last);
-        let size = item.messages("pad_stack.copper_layers").next();
-        let size = size.map_or(0, |s| s.int("size.x_nm"));
-        let drill = item.int("pad_stack.drill.diameter.x_nm");
-        if drill <= 0 || size <= drill {
-            return Err(invalid("a via needs a drill and a larger diameter"));
-        }
+        check_via(&item)?;
         items.push(item);
     }
     if items.is_empty() {
         return Err(invalid("there are no tracks or vias to add"));
     }
-    step(&board, args, "Add tracks", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add tracks", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -754,32 +918,63 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if !filters.iter().any(|f| args.get(f).is_some()) {
         return Err(invalid("give at least one filter"));
     }
-    let board = kicad.board()?;
-    let (ids, nets, kinds) = (
-        args.texts("ids")?,
-        args.texts("nets")?,
-        args.texts("kinds")?,
+    let changes = [
+        "width",
+        "layer",
+        "net",
+        "via_diameter",
+        "via_drill",
+        "dx",
+        "dy",
+        "locked",
+    ];
+    let changes: Vec<_> = changes
+        .into_iter()
+        .filter(|c| args.get(c).is_some())
+        .collect();
+    let deletes = args.flag("delete")? == Some(true);
+    match changes.first() {
+        Some(change) if deletes => {
+            return Err(invalid(format!("delete and {change} do not go together")));
+        }
+        None if !deletes => return Err(invalid("give a change or delete")),
+        _ => {}
+    }
+    // Locking is what a locked item is open to.
+    let include_locked = args.flag("include_locked")?.unwrap_or(false) || changes == ["locked"];
+    let width = args.size("width")?;
+    let (size, drill) = (args.size("via_diameter")?, args.size("via_drill")?);
+    let shift = [args.length("dx")?, args.length("dy")?].map(|d| d.unwrap_or(0));
+    let (ids, kinds, on) = (
+        args.filter("ids")?,
+        args.filter("kinds")?,
+        args.filter("layers")?,
     );
-    let on = layers(&board, &args.texts("layers")?)?;
+    let board = kicad.board()?;
+    let nets = wanted_nets(&board, args)?;
+    let on = layers(&board, &on)?;
     let region = args.region("region")?;
     let all = board.items(&["KOT_PCB_TRACE", "KOT_PCB_ARC", "KOT_PCB_VIA"])?;
+    let gone = ids
+        .iter()
+        .filter(|id| !all.iter().any(|i| item_id(i) == **id));
+    let gone: Vec<_> = gone.copied().collect();
+    if !gone.is_empty() {
+        return Err(invalid(format!(
+            "there is no track, arc or via {}",
+            gone.join(", ")
+        )));
+    }
     let kind = |item: &Message| item.kind().to_lowercase();
     let fitting = all.into_iter().filter(|item| {
-        let is_via = item.kind() == "Via";
         (ids.is_empty() || ids.contains(&item_id(item)))
             && (kinds.is_empty() || kinds.contains(&kind(item).as_str()))
             && (nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(item))))
             && (on.is_empty()
-                || if is_via {
-                    !kinds.is_empty()
-                } else {
-                    on.contains(&item.enumeration("layer"))
-                })
+                || is_on(item, &on) && (item.kind() != "Via" || kinds.contains(&"via")))
             && region.is_none_or(|r| within(item, r))
     });
-    let include_locked =
-        args.flag("include_locked")?.unwrap_or(false) || args.get("locked").is_some();
-    let (locked, mut items): (Vec<_>, Vec<_>) =
+    let (locked, items): (Vec<_>, Vec<_>) =
         fitting.partition(|i| !include_locked && i.enumeration("locked") == "LS_LOCKED");
     let summary = |items: &[Message]| {
         let count = |k: &str| items.iter().filter(|i| i.kind() == k).count();
@@ -788,27 +983,25 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if items.is_empty() {
         return Ok(json!({ "applied": false, "changed": summary(&items) }));
     }
-    if args.flag("delete")? == Some(true) {
+    if deletes {
         let ids: Vec<_> = items.iter().map(item_id).collect();
-        return step(&board, args, "Delete tracks", || {
-            board.delete(&ids)?;
+        return edit_step(&board, args, "Delete tracks", || {
+            delete(&board, args, &ids)?;
             Ok(json!({ "deleted": summary(&items) }))
         });
     }
     let new_net = args.text("net")?.map(|n| net(&board, n)).transpose()?;
-    let new_layer = args.text("layer")?.map(|l| layer(&board, l)).transpose()?;
-    let (width, locked_now) = (args.number("width")?, args.flag("locked")?);
-    if width.is_some_and(|w| w <= 0.0) {
-        return Err(invalid("a width is more than 0"));
-    }
-    let (size, drill) = (args.number("via_diameter")?, args.number("via_drill")?);
-    let shift = [args.number("dx")?, args.number("dy")?].map(|d| d.map_or(0, nm));
+    let new_layer = args.text("layer")?;
+    let new_layer = new_layer.map(|l| copper_layer(&board, l)).transpose()?;
+    let locked_now = args.flag("locked")?;
     let motion = Motion {
         center: [0, 0],
         angle: 0.0,
         shift,
     };
-    for item in &mut items {
+    let mut changed = Vec::new();
+    for old in &items {
+        let mut item = old.clone();
         if let Some(net) = &new_net {
             item.set("net", net.clone());
         }
@@ -816,31 +1009,70 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             item.set("locked", lock(locked));
         }
         if shift != [0, 0] {
-            geometry::transform(item, &motion);
+            geometry::try_transform(&mut item, &motion)?;
+            for end in ["position", "start", "mid", "end"] {
+                if item.has_field(end) {
+                    on_document(end, item.message(end).map(point).unwrap_or_default())?;
+                }
+            }
         }
         if item.kind() == "Via" {
             if size.is_some() || drill.is_some() {
-                size_via(item, "pad_stack", size, drill);
+                size_via(&mut item, "pad_stack", size.map(to_mm), drill.map(to_mm));
+                check_via(&item)
+                    .map_err(|e| invalid(format!("the via {}: {e}", item_id(&item))))?;
             }
-            continue;
+        } else {
+            if let Some(width) = width {
+                item.set("width.value_nm", width);
+            }
+            if let Some(layer) = &new_layer {
+                item.set("layer", layer.as_str());
+            }
         }
-        if let Some(width) = width {
-            item.set("width.value_nm", nm(width));
-        }
-        if let Some(layer) = &new_layer {
-            item.set("layer", layer.as_str());
+        if item != *old {
+            changed.push(item);
         }
     }
-    step(&board, args, "Edit tracks", || {
-        let changed = update(&board, args, items)?;
-        Ok(json!({ "changed": summary(&changed) }))
+    let unchanged = items.len() - changed.len();
+    if changed.is_empty() {
+        return Ok(
+            json!({ "applied": false, "changed": summary(&changed), "unchanged": unchanged }),
+        );
+    }
+    edit_step(&board, args, "Edit tracks", || {
+        let changed = update(&board, args, changed)?;
+        Ok(json!({ "changed": summary(&changed), "unchanged": unchanged }))
     })
 }
 
-fn outline(points: &[[f64; 2]]) -> Message {
+/// The corners of an outline that has an area.
+fn corners(given: Vec<[i64; 2]>) -> Result<Vec<[i64; 2]>, ApiError> {
+    let mut points = given;
+    // The first corner may be given again at the end.
+    points.dedup();
+    while points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 3 {
+        return Err(invalid("an outline needs three corners or more"));
+    }
+    let next = points.iter().cycle().skip(1);
+    let twice: i128 = points
+        .iter()
+        .zip(next)
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
+        .sum();
+    if twice == 0 {
+        return Err(invalid("the outline has no area"));
+    }
+    Ok(points)
+}
+
+fn outline(points: &[[i64; 2]]) -> Message {
     let nodes = points
         .iter()
-        .map(|[x, y]| Message::new("common.types.PolyLineNode").with("point", vector(*x, *y)));
+        .map(|p| Message::new("common.types.PolyLineNode").with("point", vector_nm(*p)));
     let line = Message::new("common.types.PolyLine")
         .with_all("nodes", nodes)
         .with("closed", true);
@@ -851,14 +1083,15 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let mut items = Vec::new();
     for zone in args.objects("zones")? {
-        let points = zone.points("outline")?;
-        if points.len() < 3 {
-            return Err(invalid("an outline needs three corners or more"));
-        }
-        let on = layers(&board, &zone.texts("layers")?)?;
-        if on.is_empty() {
-            return Err(invalid("a zone needs a layer"));
-        }
+        let points = corners(zone.places("outline")?)?;
+        let keep_out = zone.filter("keep_out")?;
+        let names = zone.filter("layers")?;
+        let on = if keep_out.is_empty() {
+            let on = names.iter().map(|n| copper_layer(&board, n));
+            on.collect::<Result<_, _>>()?
+        } else {
+            layers(&board, &names)?
+        };
         let mut item = Message::new("board.types.Zone")
             .with_all("layers", on)
             .with("outline.polygons", outline(&points))
@@ -867,7 +1100,6 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if let Some(name) = zone.text("name")? {
             item.set("name", name);
         }
-        let keep_out = zone.texts("keep_out")?;
         if keep_out.is_empty() {
             let net = net(&board, zone.needs_text("net")?)?;
             let pads = match zone.text("pads")?.unwrap_or("thermal") {
@@ -877,31 +1109,53 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 "thermal_for_through_holes" => "ZCS_PTH_THERMAL",
                 other => return Err(invalid(format!("pads cannot be {other}"))),
             };
-            let length =
-                |key: &str, usual: f64| Ok::<_, ApiError>(nm(zone.number(key)?.unwrap_or(usual)));
+            let distance = |key: &str, usual| {
+                Ok::<_, ApiError>(zone.distance(key)?.unwrap_or_else(|| nm(usual)))
+            };
+            let size =
+                |key: &str, usual| Ok::<_, ApiError>(zone.size(key)?.unwrap_or_else(|| nm(usual)));
+            // Whole, says the schema.
+            let priority = zone.number("priority")?.unwrap_or(0.0);
+            if !(0.0..=f64::from(u32::MAX)).contains(&priority) {
+                return Err(invalid(format!(
+                    "priority is {priority}: it is a whole number from 0; 0 is filled last"
+                )));
+            }
             item.set("type", "ZT_COPPER")
-                .set("priority", zone.number("priority")?.unwrap_or(0.0) as i64)
+                .set("priority", priority as i64)
                 .set("copper_settings.net", net)
                 .set(
                     "copper_settings.clearance.value_nm",
-                    length("clearance", 0.2)?,
+                    distance("clearance", 0.2)?,
                 )
                 .set(
                     "copper_settings.min_thickness.value_nm",
-                    length("min_width", 0.25)?,
+                    size("min_width", 0.25)?,
                 )
                 .set("copper_settings.connection.zone_connection", pads)
                 .set(
                     "copper_settings.connection.thermal_spokes.gap.value_nm",
-                    length("thermal_gap", 0.5)?,
+                    distance("thermal_gap", 0.5)?,
                 )
                 .set(
                     "copper_settings.connection.thermal_spokes.width.value_nm",
-                    length("spoke_width", 0.5)?,
+                    size("spoke_width", 0.5)?,
                 )
                 .set("copper_settings.fill_mode", "ZFM_SOLID")
                 .set("copper_settings.island_mode", "IRM_ALWAYS");
         } else {
+            let of_copper = [
+                "net",
+                "priority",
+                "clearance",
+                "min_width",
+                "pads",
+                "thermal_gap",
+                "spoke_width",
+            ];
+            if let Some(key) = of_copper.iter().find(|k| zone.get(k).is_some()) {
+                return Err(invalid(format!("{key} is for copper, not with keep_out")));
+            }
             item.set("type", "ZT_RULE_AREA");
             item.set("rule_area_settings.placement_enabled", false);
             for what in keep_out {
@@ -914,8 +1168,8 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         items.push(item);
     }
-    step(&board, args, "Add zones", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add zones", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -947,7 +1201,9 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         for footprint in named(&all, &group.texts("footprints")?)? {
             ids.push(item_id(footprint).to_owned());
         }
-        ids.extend(group.texts("ids")?.into_iter().map(str::to_owned));
+        let items = group.texts("ids")?;
+        existing(&board, &items)?;
+        ids.extend(items.into_iter().map(str::to_owned));
         groups.push((group.needs_text("name")?.to_owned(), ids));
     }
     if args.flag("per_sheet")? == Some(true) {
@@ -981,8 +1237,8 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 .with_all("items", ids)
         })
         .collect();
-    step(&board, args, "Group items", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Group items", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -996,7 +1252,7 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let groups = board.items(&["KOT_PCB_GROUP"])?;
     let mut areas: Vec<Area> = Vec::new();
     for area in args.objects("areas")? {
-        let margin = area.number("margin")?.unwrap_or(1.0);
+        let margin = area.distance("margin")?.map_or(1.0, to_mm);
         let region = area.region("region")?;
         let ids = |f: Vec<&Message>| f.into_iter().map(|f| item_id(f).to_owned()).collect();
         let (kind, name, inside): (_, _, Vec<String>) = if let Some(sheet) = area.text("sheet")? {
@@ -1044,7 +1300,14 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             Some(region) => region,
             None => around(&board, &inside, margin)?,
         };
-        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        let edge = |mm| nanometres("an edge of the area", mm);
+        let (left, top, right, bottom) = (edge(left)?, edge(top)?, edge(right)?, edge(bottom)?);
+        let corners = corners(vec![
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+        ])?;
         items.push(
             Message::new("board.types.Zone")
                 .with("type", "ZT_RULE_AREA")
@@ -1058,8 +1321,8 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 .with("rule_area_settings.placement_source", name),
         );
     }
-    step(&board, args, "Add placement areas", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add placement areas", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -1070,17 +1333,18 @@ fn around(board: &Board, ids: &[String], margin: f64) -> Result<[f64; 4], ApiErr
         return Err(invalid("an area needs footprints or a region"));
     }
     let start = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    let [l, t, r, b] = board
-        .bounds(&ids, false)?
-        .into_iter()
-        .fold(start, |all, (_, one)| {
-            [
-                all[0].min(one[0]),
-                all[1].min(one[1]),
-                all[2].max(one[2]),
-                all[3].max(one[3]),
-            ]
-        });
+    let boxes = board.bounds(&ids, false)?;
+    if boxes.is_empty() {
+        return Err(invalid("KiCad does not say where the area's items are"));
+    }
+    let [l, t, r, b] = boxes.into_iter().fold(start, |all, (_, one)| {
+        [
+            all[0].min(one[0]),
+            all[1].min(one[1]),
+            all[2].max(one[2]),
+            all[3].max(one[3]),
+        ]
+    });
     Ok([l - margin, t - margin, r + margin, b + margin])
 }
 
@@ -1103,8 +1367,15 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let (source_name, source) = find(args.needs_text("source")?)?;
     let file = source[0].text("symbol_sheet_filename");
     let mut targets = Vec::new();
-    for name in args.texts("targets")? {
-        targets.push(find(name)?);
+    for name in args.filter("targets")? {
+        let target = find(name)?;
+        if target.0 == source_name {
+            return Err(invalid(format!("{name} is the source itself")));
+        }
+        // A sheet has a name and a path, and can be given by both.
+        if !targets.iter().any(|(name, _)| *name == target.0) {
+            targets.push(target);
+        }
     }
     if targets.is_empty() {
         let same = |f: &[&Message]| f[0].text("symbol_sheet_filename") == file;
@@ -1174,25 +1445,33 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             };
             let theirs = nets(other);
             for (pad, net) in nets(footprint) {
-                let Some(to) = theirs.get(&pad) else { continue };
-                if net_map
-                    .insert(net.clone(), to.clone())
-                    .is_some_and(|old| old != *to)
-                {
+                let Some(to) = theirs.get(&pad).filter(|_| !net.is_empty()) else {
+                    continue;
+                };
+                let before = net_map.insert(net.clone(), to.clone());
+                if to.is_empty() || before.is_some_and(|old| old != *to) {
                     mixed.insert(net);
                 }
             }
             if item_id(other) == item_id(base) {
                 continue;
             }
+            let to = motion.apply(place(footprint));
+            let turned = geometry::normalized(angle(footprint) + motion.angle);
+            let turns = other.enumeration("layer") != footprint.enumeration("layer");
+            let off = geometry::normalized(turned - angle(other)).abs();
+            if !turns && to == place(other) && off < 1e-6 {
+                continue;
+            }
             if other.enumeration("locked") == "LS_LOCKED" && !move_locked {
                 return Err(invalid(format!("{} is locked", reference(other))));
             }
-            if other.enumeration("layer") != footprint.enumeration("layer") {
+            on_document(&format!("the place of {}", reference(other)), to)?;
+            // Looked at before anything is sent.
+            put_at(&mut other.clone(), to, Some(turned))?;
+            if turns {
                 flip.push(item_id(other));
             }
-            let to = motion.apply(place(footprint));
-            let turned = geometry::normalized(angle(footprint) + motion.angle);
             moved.push((other.clone(), to, turned));
         }
         // A net that other parts of the board share would get copper from every channel twice.
@@ -1207,29 +1486,50 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let area = if copper.is_empty() { [0.0; 4] } else { area? };
         let mut count = 0;
         for item in &copper {
-            let net = net_of(item);
-            let Some(to) = net_map.get(net).filter(|_| !mixed.contains(net)) else {
-                continue;
+            let is_zone = item.kind() == "Zone";
+            let kind = if is_zone {
+                item.enumeration("type")
+            } else {
+                String::new()
             };
-            if to == net && !inside_area(item, area) {
-                continue;
-            }
+            let to = match kind.as_str() {
+                // KiCad makes these itself.
+                "ZT_TEARDROP" => continue,
+                // It has no net to go by. The placement area of the source stays the source's.
+                "ZT_RULE_AREA" => {
+                    let placement = item.flag("rule_area_settings.placement_enabled");
+                    if placement || !inside_area(item, area) {
+                        continue;
+                    }
+                    None
+                }
+                _ => {
+                    let net = net_of(item);
+                    let Some(to) = net_map.get(net).filter(|_| !mixed.contains(net)) else {
+                        continue;
+                    };
+                    if to == net && !inside_area(item, area) {
+                        continue;
+                    }
+                    Some(to)
+                }
+            };
             let mut copy = item.clone();
             copy.clear("id").clear("parent");
-            geometry::transform(&mut copy, &motion);
-            let field = if copy.kind() == "Zone" {
-                "copper_settings.net"
-            } else {
-                "net"
-            };
-            copy.set(
-                field,
-                Message::new("board.types.Net").with("name", to.as_str()),
-            );
-            if copy.kind() == "Zone" {
+            geometry::try_transform(&mut copy, &motion)?;
+            if let Some(to) = to {
+                let field = if is_zone {
+                    "copper_settings.net"
+                } else {
+                    "net"
+                };
+                let net = Message::new("board.types.Net").with("name", to.as_str());
+                copy.set(field, net);
+            }
+            if is_zone {
                 copy.clear("filled_polygons").set("filled", false);
             }
-            if !copper.iter().any(|c| same_place(c, &copy)) {
+            if !copper.iter().chain(&copies).any(|c| same_place(c, &copy)) {
                 copies.push(copy);
                 count += 1;
             }
@@ -1239,7 +1539,10 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             "nets_left_out": mixed }),
         );
     }
-    step(&board, args, "Repeat layout", || {
+    if moved.is_empty() && copies.is_empty() {
+        return Ok(json!({ "applied": false, "channels": report, "moved": [] }));
+    }
+    edit_step(&board, args, "Repeat layout", || {
         let mut flipped = BTreeMap::new();
         if !flip.is_empty() {
             for footprint in flip_over(&board, args, &all, &flip)? {
@@ -1249,12 +1552,12 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let mut items = Vec::new();
         for (footprint, to, angle) in moved {
             let mut footprint = flipped.remove(item_id(&footprint)).unwrap_or(footprint);
-            geometry::place(&mut footprint, to, Some(angle));
+            put_at(&mut footprint, to, Some(angle))?;
             items.push(footprint);
         }
         // Before the change of footprints: see [`update`] on dropping one.
         if !copies.is_empty() {
-            board.create(&copies)?;
+            created(&board, args, &copies)?;
         }
         let moved = if items.is_empty() {
             Vec::new()
@@ -1279,19 +1582,31 @@ fn inside_area(item: &Message, area: [f64; 4]) -> bool {
     })
 }
 
-/// Whether two copper items lie on each other.
+/// Whether two copper items or rule areas lie on each other.
 fn same_place(a: &Message, b: &Message) -> bool {
+    let of = |i: &Message, f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
     let ends = |i: &Message| {
-        let of = |f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
-        let mut ends = [of("start").or(of("position")), of("end")];
+        let mut ends = [of(i, "start").or(of(i, "position")), of(i, "end")];
         ends.sort_unstable();
         ends
     };
-    let layer = |i: &Message| i.has_field("layer").then(|| i.enumeration("layer"));
-    a.kind() == b.kind()
-        && layer(a) == layer(b)
-        && ends(a) == ends(b)
-        && (a.kind() != "Zone" || a.message("outline") == b.message("outline"))
+    // The halves of a ring have the same ends. A micrometre is for places that KiCad worked out again.
+    let bend = || match (of(a, "mid"), of(b, "mid")) {
+        (Some(a), Some(b)) => distance(a, b) < 1000.0,
+        _ => true,
+    };
+    let layers = |i: &Message| {
+        let field = ["layer", "layers"].into_iter().find(|f| i.has_field(f));
+        let mut layers = field.map_or_else(Vec::new, |f| i.enums(f));
+        layers.sort_unstable();
+        layers
+    };
+    let zones = || {
+        a.kind() != "Zone"
+            || a.message("outline") == b.message("outline")
+                && a.enumeration("type") == b.enumeration("type")
+    };
+    a.kind() == b.kind() && layers(a) == layers(b) && ends(a) == ends(b) && bend() && zones()
 }
 
 fn update_from_schematic(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {

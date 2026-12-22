@@ -7,17 +7,19 @@
   relative to that folder, so the files can be in memory.
 - **1.2** A missing schematic gives `kicad.project.no-schematic`, a missing board `kicad.project.no-board`, both as
   information. When both are missing the result is an error.
-- **1.3** A root schematic or board that exists but cannot be parsed fails the whole project.
-- **1.4** A `.kicad_pro` that is not valid JSON, or is nested deeper than 256 levels, is ignored with
-  `kicad.project.invalid-project-file`. A missing one is not reported.
+- **1.3** A root schematic or board that exists but cannot be read or parsed fails the whole project.
+- **1.4** A `.kicad_pro` that cannot be read, is not valid JSON, or is nested deeper than 256 levels, is ignored with
+  `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
 - **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
 
 - **2.1** `schematic.top_level_sheets` (KiCad 10) lists the roots with file, UUID and name. Without it the root is
-  `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`.
+  `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`. When none of
+  them exists (a renamed project), the root is `<project>.kicad_sch` as well.
 - **2.2** `text_variables`, `schematic.variants`, `schematic.bus_aliases` (which replace the aliases of every sheet) and
-  `schematic.drawing.text_offset_ratio` are used. Other settings are ignored.
+  `schematic.drawing.text_offset_ratio` are used. Names and members of aliases lose their escapes, as labels do. A ratio
+  outside 0 to 10 is clamped with `kicad.project.unsupported`. Other settings are ignored.
 - **2.3** `net_settings` gives a net its class: the board's own class, then `netclass_assignments`, then the first matching
   pattern, then the member list of a KiCad 6 class. `Default` counts only when nothing else matches.
 - **2.4** Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
@@ -25,12 +27,14 @@
 
 ## KT-PROJECT-3 Hierarchy and instances
 
-- **3.1** A child sheet's file is resolved against the folder of the sheet that names it. Each file is read once, whatever
-  the case of its name. A missing file is never replaced by one of the same name elsewhere.
+- **3.1** A child sheet's file is resolved against the folder of the sheet that names it, or against the project's
+  folder when it starts with `${KIPRJMOD}/`. Each file is read once, whatever the case of its name; names that differ only in case
+  are two sheets when both files exist and their text differs. A missing file is never replaced by one of the same name elsewhere.
 - **3.2** A missing child gives the warning `kicad.sch.missing-sheet`, an unreadable one the error
-  `kicad.sch.unreadable-sheet`. Reading goes on.
+  `kicad.sch.unreadable-sheet`. A sheet placed inside itself is left out there, with one warning `kicad.sch.sheet-cycle` per sheet
+  symbol. Reading goes on.
 - **3.3** `Schematic::instances` lists every placement of every sheet. The first root has the path `/`, further roots
-  `/<name>`, and children add the UUIDs of their sheet symbols.
+  `/<name>`, and children add the UUIDs of their sheet symbols. A path that is taken gets the suffix ` #2`, ` #3` and so on.
 - **3.4** Designators and units are kept per instance path. Paths of other projects, and of placements that no longer
   exist, are ignored. The first instance also sets the symbol's own designator.
 - **3.5** KiCad 6 lists in the root sheet (`symbol_instances`, `sheet_instances`) are read too, with their values and
@@ -39,26 +43,35 @@
 - **3.7** `dnp`, `in_bom no` and `on_board no` of a sheet symbol apply to every part below it, per instance where they
   differ.
 - **3.8** More than 65,536 sheet instances, or 64 MiB of paths and names, give the error `kicad.sch.instance-limit`: each
-  sheet is then listed once.
+  sheet is then listed once. A sheet file nested in more than 64 folders, or past 65,536 files or 256 MiB of text,
+  is not read, with the same error once.
 
 ## KT-PROJECT-4 Length rules from `.kicad_dru`
 
 - **4.1** Constraints `length` and `skew` become length rules. Lengths are mm unless they carry `mm`, `um`, `mil` or `in`;
-  `ps`, `fs` and `ns` make a delay rule. `severity ignore` disables a rule.
+  `ps`, `fs` and `ns` make a delay rule. The unit may stand apart (`2000 mil`). A limit that cannot be read is left out
+  with `kicad.project.unsupported`. `severity ignore` disables a rule.
 - **4.2** The nets are found for a condition that is a single `A.NetClass == '…'`, `A.hasNetclass('…')`,
-  `A.NetName == '…'` or `A.inDiffPair('…')`. Any other condition gives a rule without nets; its text stays in `scope`.
-- **4.3** A file that is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
+  `A.NetName == '…'` or `A.inDiffPair('…')`. A rule without a condition, or with a blank one, has every net. Any other
+  condition gives a rule without nets; its text stays in `scope`.
+- **4.3** A file that cannot be read or is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
   before it count, with the same warning. Other constraints are ignored.
+- **4.4** A later rule overrides an earlier one. `priority` counts the rules from the end of the file, the last is 1: of the
+  rules of one kind that have a net, the one with the lowest number applies. The nets stay in every rule.
 
 ## KT-PROJECT-5 Text variables
 
 - **5.1** `${NAME}` is replaced, inner ones first, in at most eight rounds. Unknown names and `\${` stay as written.
 - **5.2** Boards know `TITLE`, `REVISION`, `ISSUE_DATE`, `COMPANY`, `COMMENT<n>`, `FILENAME`, `PROJECTNAME`, `LAYER`, the project's
-  variables, and in a footprint its own fields first.
+  variables, then the copies of them that the board stores as top-level `property` items, and in a footprint its own
+  fields first. A title block field that neither the file nor the project sets is blank; in a footprint file it stays as written.
 - **5.3** Sheets know the same except `LAYER`, and `##` (sheet count) and `#` (sheet number, on a sheet used once). Symbol
-  texts look in the symbol's own fields first, whatever their case.
+  texts look in the symbol's own fields first, whatever their case. The fields of a title block see each other. On a sheet, a title
+  block field that neither the file nor the project sets is blank. `REFERENCE` stays as written when the instances of the symbol
+  have different designators; the drawing of an instance fills it in.
 - **5.4** Labels are not expanded: their text is the net name.
-- **5.5** A result over 1 MiB leaves the text as written and gives `kicad.pcb.unsupported` or `kicad.sch.unsupported`.
+- **5.5** Past a limit of KT-LIMIT-3 (one text, the texts of a document together, or the work of expanding them) a text stays as written
+  and is counted in `kicad.pcb.unsupported` or `kicad.sch.unsupported`.
 
 ## KT-PROJECT-6 Variants
 

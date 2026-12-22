@@ -7,10 +7,11 @@ ending in `_with_report` also list what the text does not hold.
 
 - **1.1** Without a text, `put_symbol` makes a new library of version 20241209 (`SYMBOL_VERSION`, KiCad 9).
 - **1.2** With a text, the symbol is written in the version of that library, and every other byte of the file stays, apart from blanks
-  before the closing parenthesis. A library without a version counts as 20241209.
+  before the closing parenthesis. A library without a version, or with one that is no number, has the
+  newest rules, as for the reader (KT-SEXPR-4.3). New lines end like the first line of the file.
 - **1.3** The name is `lib_id` without its `library:` part. An empty name gives `LibraryError::NoName`.
 - **1.4** A name that is taken gives `LibraryError::Exists` unless `replace` is set. Of several entries of one name the last is replaced.
-- **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`.
+- **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`, and an angle that is not finite `Unsupported`.
 
 ## KT-WSYM-2 Spelling by version
 
@@ -30,21 +31,27 @@ KiCad refuses a library with a token it does not know, so each form is written f
 | 20260710 | Line endings | Left out and reported |
 | 20260826 | The thickness of bold stroke text is its base width | The drawn width |
 
-- **2.1** An arc over 180 degrees (up to version 20230121) or over 359 degrees (later) is written as two.
+- **2.1** An arc over 180 degrees (up to version 20230121) or over 359 degrees (later) is written as two, and one of 360 degrees or more as
+  a circle.
+- **2.2** Before version 20210606 the overbars of pin names, body texts and the value are written as `~CS~`, later as `~{CS}`. A text with a bar that
+  has no such form stays as it is and is reported.
 
 ## KT-WSYM-3 Content
 
 - **3.1** Reference, Value, Footprint, Datasheet and Description come first, then the symbol's other fields, then properties without
   a field, hidden. Reference and Value are shown when the symbol has no such field.
-- **3.2** Pins are written one by one, also those that were stacked. Their direction is rounded to a quarter turn.
+- **3.2** Pins are written one by one, also those that were stacked. Their direction is rounded to a quarter turn. A
+  name or number of text size 0 has no size of its own and gets 1.27 mm, unless the pin that is replaced or changed has 0 in the file.
 - **3.3** A simulation model becomes `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, replacing older `Sim.*` fields.
   The caller saves the model's text as the file that `Sim.Library` names.
 - **3.4** Left out and reported: images, hidden body texts, holes of polygons, the slant of a pin, the net a hidden pin joins, and a field
-  whose name KiCad takes for a standard one.
+  whose name KiCad takes for a standard one, also `description` and `datasheet` when they differ from the field written. Further the pads of a
+  pin, the colors of pins and the line width of their marks.
+- **3.5** An angle that is not finite is written as 0 and reported.
 
 ## KT-WSYM-4 Replacing
 
-- **4.1** The replaced symbol passes on what the model has no place for: alternate functions and settings of pins with the same number,
+- **4.1** The replaced symbol passes on what the model has no place for: alternate functions and settings of its pins (matched as in 5.2),
   body styles after the first, texts of units after the first, private items, pin maps, embedded files, and settings this
   library does not know.
 - **4.2** Further body styles stay only when the new symbol has the same pin numbers.
@@ -59,15 +66,20 @@ KiCad refuses a library with a token it does not know, so each form is written f
 - **5.1** Only what differs between the symbol that was read and the given one is written, in the version of the library. Everything else
   keeps its bytes: other symbols, comments, and inside the changed symbol the UUIDs, alternate functions, settings this library does not
   know, and the spelling of numbers. A symbol given back unchanged gives the same text.
-- **5.2** Pins are matched by number, then by place. A pin whose number changes at the same place keeps its other settings. New pins go
-  after the last pin of their unit.
-- **5.3** Fields are matched by name. A new one goes after the last; in a library before version 20220914 it gets a free `id`, and the
-  others keep theirs. A changed `description` or `datasheet` also changes the field it was read from.
+- **5.2** Pins are matched by number and name, then by place and name, then by number, and in place also by place alone. So a pin whose number
+  changes at the same place keeps its other settings, also when two pins exchange their numbers. New pins go after the last pin of their
+  unit; all new pins of a unit without a body share one.
+- **5.3** Fields are matched by name. A new one goes after the last; in a library before version 20220914 it gets a free `id` of its own, and the
+  others keep theirs. A fact held in several places is changed in all of them, by the first that changed: `value`, `designator` or
+  `footprint`, then the property, then `description` or `datasheet`, then the text of the field. A removed property takes its field along; a
+  field every symbol has becomes empty.
 - **5.4** Of the drawings only rectangles can change. Adding or removing drawings or units, changes of pins or drawings of a derived symbol,
   of a symbol with a second body style, and of stacked pins (`[1,2]`) give `LibraryError::Unsupported`.
 - **5.5** An item belongs to its unit: the same pin or rectangle in another unit is left alone. An item of all units (unit 0) has to
   change in each of them, else the result is `Unsupported`.
 - **5.6** The new text is read again before it is returned. If the symbol is not the one that was asked for, the result is `Unsupported`
   instead of a text. Values are compared to within 0.00001 mm.
-- **5.7** Not reported: what `write::symbol_with_report` would leave out, and values changed only in `properties` or in the text of a field
-  when `value`, `designator` or `footprint` say otherwise.
+- **5.7** A change that `write::symbol_with_report` would leave out gives `Unsupported`, and so do a place on a sheet, `do_not_populate` and an
+  angle that is not finite. What it leaves out of the unchanged symbol is no error. Not reported: changed ids and instances.
+- **5.8** In a library without a version the newest rules hold (KT-SEXPR-4.3). New lines end like the first line of the file. Renaming a symbol
+  that is defined more than once removes the earlier definitions, which the reader hides.

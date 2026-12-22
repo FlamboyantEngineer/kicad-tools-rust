@@ -119,6 +119,17 @@ impl<'a> Inner<'a> {
     }
 }
 
+/// The reference of a footprint. Before KiCad 8 it is a text.
+fn reference_of<'n>(footprint: &'n Node<'_>) -> &'n str {
+    property(footprint, "Reference")
+        .or_else(|| {
+            let mut texts = footprint.children("fp_text");
+            let text = texts.find(|t| t.arg_str(0) == Some("reference"))?;
+            text.arg_str(1)
+        })
+        .unwrap_or_default()
+}
+
 fn property<'n>(node: &'n Node<'_>, name: &str) -> Option<&'n str> {
     let mut all = node.children("property");
     all.find(|p| p.arg_str(0) == Some(name))?.arg_str(1)
@@ -131,13 +142,14 @@ fn each(text: &str, mut found: impl FnMut(Place<'_>)) -> Result<(), LibraryError
     }
     for (range, node) in &root_lists(text)?.lists {
         match (root, node.head()) {
-            ("kicad_pcb", Some("footprint")) => {
+            // `module` up to KiCad 5.
+            ("kicad_pcb", Some("footprint" | "module")) => {
                 let inner = Inner::read(text, range)?;
                 if let (Some(id), Some(range)) = (node.arg_str(0), inner.argument(0)) {
                     found(Place {
                         kind: LibraryKind::Footprint,
                         id,
-                        owner: property(node, "Reference").unwrap_or_default(),
+                        owner: reference_of(node),
                         range,
                         copy: false,
                         units: Vec::new(),
@@ -252,20 +264,17 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>) -> Result<String, LibraryError>
     if copy.new_name.is_empty() {
         return Err(LibraryError::NoName);
     }
-    let version = |lists: &RootLists<'_>| {
-        let mut all = lists.lists.iter();
-        all.find(|(_, n)| n.is("version"))
-            .and_then(|(_, n)| n.arg_f64(0))
-            .unwrap_or(0.0)
-    };
+    let version = crate::library::version;
     let empty;
     let into = if let Some(into) = copy.into {
         into
     } else {
-        empty = format!(
-            "(kicad_symbol_lib\n\t(version {})\n\t(generator \"kicad-tools\")\n)\n",
-            version(&source)
-        );
+        // One that states no version gives one that states none, which is read by the same rules.
+        let stated = match version(&source) {
+            crate::write::NEWEST => String::new(),
+            version => format!("\t(version {version})\n"),
+        };
+        empty = format!("(kicad_symbol_lib\n{stated}\t(generator \"kicad-tools\")\n)\n");
         &empty
     };
     let target = read(into)?;
@@ -308,7 +317,13 @@ pub(crate) fn rename_symbol(text: &str, name: &str, new: &str) -> Result<String,
         .ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
     let entry = patch::renamed(&text[range.clone()], name, new)?;
     let mut edits = vec![(range.clone(), with_value(&entry, name, new)?)];
-    for (range, _) in symbols().filter(|(_, n)| n.value("extends") == Some(name)) {
+    let own = |n: &Node<'_>| n.arg_str(0) == Some(name);
+    // The reader hides earlier symbols of the name; they would come forward under it.
+    for (earlier, _) in symbols().filter(|(r, n)| own(n) && r != range) {
+        edits.push((patch::with_line(text, earlier), String::new()));
+    }
+    // One that is derived from itself is done with its own entry.
+    for (range, _) in symbols().filter(|(_, n)| !own(n) && n.value("extends") == Some(name)) {
         for (range, _) in Inner::read(text, range)?
             .lists()
             .filter(|(_, n)| n.is("extends"))
@@ -476,5 +491,55 @@ mod tests {
             "(footprint \"B \\\"2\\\"\"\n\t(property \"Value\" \"B \\\"2\\\"\" (at 0 0))\n\t(property \"X\" \"A\"))\n"
         );
         assert_eq!(rename_footprint(text, ""), Err(LibraryError::NoName));
+    }
+
+    #[test]
+    fn renaming_leaves_no_earlier_symbol_of_the_name() {
+        let twice = "(kicad_symbol_lib (version 20241209)\n\t(symbol \"A\" (property \"X\" \"1\"))\n\t(symbol \"A\" (property \"X\" \"2\"))\n)";
+        assert_eq!(
+            rename_symbol(twice, "A", "B").unwrap(),
+            "(kicad_symbol_lib (version 20241209)\n\t(symbol \"B\" (property \"X\" \"2\"))\n)"
+        );
+        // A damaged library: derived from itself.
+        let own = "(kicad_symbol_lib (version 20241209) (symbol \"A\" (extends \"A\")))";
+        assert_eq!(
+            rename_symbol(own, "A", "B").unwrap(),
+            "(kicad_symbol_lib (version 20241209) (symbol \"B\" (extends \"B\")))"
+        );
+    }
+
+    /// KT-SEXPR-4.3
+    #[test]
+    fn a_library_without_a_version_is_the_newest() {
+        let bare = "(kicad_symbol_lib (symbol \"A\"))";
+        let old = "(kicad_symbol_lib (version 20211014) (symbol \"C\"))";
+        let copy = |from, name, into| {
+            copy_symbol(&SymbolCopy {
+                from,
+                name,
+                into,
+                new_name: name,
+            })
+        };
+        assert!(matches!(
+            copy(bare, "A", Some(old)),
+            Err(LibraryError::Unsupported(_))
+        ));
+        let both = copy(old, "C", Some(bare)).unwrap();
+        assert_eq!(symbol_names(&both).unwrap(), ["A", "C"]);
+        assert!(!copy(bare, "A", None).unwrap().contains("version"));
+        assert!(copy(old, "C", None).unwrap().contains("(version 20211014)"));
+    }
+
+    #[test]
+    fn a_board_of_kicad_5_names_its_modules() {
+        let old = "(kicad_pcb (version 20171130)\n (module fp:X (layer F.Cu) (fp_text reference R1 (at 0 0)))\n)";
+        let found = links(old).unwrap();
+        assert_eq!(
+            (found[0].id.as_str(), found[0].owner.as_str()),
+            ("fp:X", "R1")
+        );
+        let new = relink(old, |_, _| Some("fp:Z".into())).unwrap().unwrap();
+        assert_eq!(new, old.replace("fp:X", "\"fp:Z\""));
     }
 }

@@ -195,6 +195,10 @@ pub(crate) fn read_board_and_ids(
                 .to_owned()
         }),
         variables: project.variables.clone(),
+        stored: root
+            .children("property")
+            .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.arg_str(1)?.to_owned())))
+            .collect(),
     });
     reader.read_root(&root);
     let mut ids = std::mem::take(&mut reader.ids);
@@ -326,14 +330,22 @@ fn footprint_design<'n>(
 ) -> Design {
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
+    // One for all footprints of the file.
+    let mut budget = Budget::default();
     for footprint in footprints {
         let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
-        reader.version = file_version(root);
+        reader.budget = budget;
+        reader.version = if root.child("version").is_none() && !root.is("kicad_footprint_lib") {
+            UNVERSIONED_FOOTPRINT
+        } else {
+            file_version(root)
+        };
         // A footprint file has no layer table; every copper layer it names exists.
         let copper_count = max_inner_layer(footprint).saturating_add(2);
         reader.layers = LayerMap::new(copper_count);
         reader.board.copper_layer_count = copper_count;
         reader.read_footprint(footprint);
+        budget = reader.budget;
         design.footprints.push(reader.finish());
     }
     crate::embedded::resolve_footprints(
@@ -391,8 +403,66 @@ const UNKNOWN_PAD_SHAPE: &str = "kicad.pcb.unknown-pad-shape";
 /// Diagnostic code for details of read items that the model cannot carry.
 const UNSUPPORTED: &str = "kicad.pcb.unsupported";
 
+/// Most bytes that the texts of one file may have together after expanding their variables. Without
+/// a total, each further text of 40 bytes could ask for another [`common::MAX_EXPANDED_TEXT`].
+const MAX_EXPANDED_TOTAL: usize = 64 << 20;
+
+/// Most shapes that one file may give beyond those it writes out: hatch lines, strokes around
+/// flattened arcs, and copies of custom pads for inner layers. A few bytes give hundreds of them.
+const MAX_DERIVED_SHAPES: usize = 1 << 21;
+
+/// Most points that arcs may add to the outlines and fills of the zones of one file, counted on every
+/// layer that gets a copy. 45 bytes of an arc give up to 720 points, on up to 32 layers.
+const MAX_ZONE_ARC_POINTS: usize = 1 << 23;
+
+/// What a file may still ask for beyond its own size.
+#[derive(Clone, Copy)]
+struct Budget {
+    /// Bytes of [`MAX_EXPANDED_TOTAL`].
+    text: usize,
+    /// The work of expanding texts.
+    expansion: common::Expansion,
+    /// Shapes of [`MAX_DERIVED_SHAPES`].
+    shapes: usize,
+    /// Points of [`MAX_ZONE_ARC_POINTS`].
+    zone_points: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            text: MAX_EXPANDED_TOTAL,
+            expansion: common::Expansion::default(),
+            shapes: MAX_DERIVED_SHAPES,
+            zone_points: MAX_ZONE_ARC_POINTS,
+        }
+    }
+}
+
+impl Budget {
+    /// Takes `count` shapes, unless fewer are left.
+    fn take_shapes(&mut self, count: usize) -> bool {
+        let left = self.shapes.checked_sub(count);
+        self.shapes = left.unwrap_or(self.shapes);
+        left.is_some()
+    }
+}
+
+/// What a file loses past [`MAX_DERIVED_SHAPES`].
+const STROKE_LEFT_OUT: &str = "stroke of a fill or pad shape left out (too many shapes)";
+
+/// How many more points a flattened `(pts …)` of `node` has than the file writes.
+fn added_points(node: &Node, points: usize) -> usize {
+    let written = node.child("pts").map_or(0, |pts| pts.lists().count());
+    points.saturating_sub(written)
+}
+
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
 const FIRST_NEW_OVERBARS: u64 = 20_210_606;
+
+/// What a `module` or `footprint` file without a version is read as: KiCad 5, the last to write
+/// footprint files without one.
+const UNVERSIONED_FOOTPRINT: u64 = 20_171_130;
 
 /// The first file version that stores footprint zones in the footprint's own frame.
 const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
@@ -483,6 +553,15 @@ const FOOTPRINT_SETTINGS: &[&str] = &[
     "zone_connect",
 ];
 
+/// The via drills of a KiCad 5 net class, for vias that leave their own out.
+#[derive(Clone, Copy, Default)]
+struct ClassDrills {
+    /// `via_drill`.
+    via: Option<Coord>,
+    /// `uvia_drill`, for `micro` vias.
+    micro: Option<Coord>,
+}
+
 /// What board texts may refer to as `${NAME}`, besides the fields of their footprint.
 struct BoardVars {
     /// The board's title block, with the keys of [`common::title_block`].
@@ -493,6 +572,8 @@ struct BoardVars {
     project_name: String,
     /// The project's text variables.
     variables: BTreeMap<String, String>,
+    /// The copy of them that the board file keeps as `property` items.
+    stored: BTreeMap<String, String>,
 }
 
 struct BoardReader<'d> {
@@ -508,6 +589,8 @@ struct BoardReader<'d> {
     /// Net ids by the name as the file spells it (still escaped), so that repeated lookups
     /// neither unescape nor allocate.
     raw_nets: HashMap<String, Option<NetId>>,
+    /// The via drills of the file's `net_class` items by class name (KiCad 5 and older).
+    class_drills: HashMap<String, ClassDrills>,
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
     pad_margins: PadMargins,
@@ -517,6 +600,7 @@ struct BoardReader<'d> {
     board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
     unknown: BTreeMap<(&'static str, String), usize>,
+    budget: Budget,
 }
 
 impl<'d> BoardReader<'d> {
@@ -543,6 +627,7 @@ impl<'d> BoardReader<'d> {
             net_numbers: HashMap::new(),
             nets: NetInterner::default(),
             raw_nets: HashMap::new(),
+            class_drills: HashMap::new(),
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
@@ -550,6 +635,7 @@ impl<'d> BoardReader<'d> {
             board_mask_margin: None,
             diagnostics,
             unknown: BTreeMap::new(),
+            budget: Budget::default(),
         };
         if let Some(setup) = root.child("setup") {
             reader.read_setup(setup);
@@ -645,10 +731,15 @@ impl<'d> BoardReader<'d> {
 
     /// Expands the board's text variables in a text on `layer`, as KiCad shows it: the title
     /// block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT<N>}`),
-    /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables. Unknown names
-    /// stay as written. Footprint fields take priority, including in standalone libraries.
+    /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables, then the copies
+    /// of them in the board. Unknown names stay as written. Footprint fields take priority, including in standalone libraries.
     fn expand_vars(&mut self, text: &mut String, layer: Layer, component: Option<ComponentId>) {
+        const TOO_LARGE: &str = "text variable expansion too large";
         if !text.contains("${") {
+            return;
+        }
+        if self.budget.text == 0 {
+            self.note(UNSUPPORTED, TOO_LARGE);
             return;
         }
         let footprint = component.map(|id| &self.board.components[id]);
@@ -673,16 +764,31 @@ impl<'d> BoardReader<'d> {
                     .iter()
                     .find(|l| l.layer == layer)
                     .map(|l| l.name.as_str()),
-                _ => common::title_block_var(&vars.title_block, name)
-                    .or_else(|| vars.variables.get(name).map(String::as_str)),
+                _ => common::title_block_var(&vars.title_block, name).or_else(|| {
+                    let of_project = vars.variables.get(name);
+                    of_project
+                        .or_else(|| vars.stored.get(name))
+                        .map(String::as_str)
+                        // Files leave out the fields that are not set, so these are blank.
+                        .or_else(|| common::is_title_block_var(name).then_some(""))
+                }),
             }
         };
-        let mut too_large = 0;
-        if let Some(v) = common::expand_vars(text, &lookup, &mut too_large) {
-            *text = v;
+        let mut expansion = self.budget.expansion;
+        let expanded = common::expand_vars(text, &lookup, &mut expansion);
+        let mut too_large = std::mem::take(&mut expansion.too_large);
+        if let Some(expanded) = expanded {
+            let left = self.budget.text.checked_sub(expanded.len());
+            if left.is_some() {
+                *text = expanded;
+            } else {
+                too_large += 1;
+            }
+            self.budget.text = left.unwrap_or(0);
         }
+        self.budget.expansion = expansion;
         if too_large > 0 {
-            self.note_n(UNSUPPORTED, "text variable expansion too large", too_large);
+            self.note_n(UNSUPPORTED, TOO_LARGE, too_large);
         }
     }
 
@@ -700,6 +806,24 @@ impl<'d> BoardReader<'d> {
             } else if let Some(Node::Str(name)) = n.arg(0) {
                 self.intern_net(name);
             }
+        }
+        // KiCad 5 net classes, before the vias that take their drill from them; later versions
+        // keep the classes in the project file.
+        for n in root.children("net_class") {
+            let Some(class) = n.arg_str(0) else { continue };
+            for member in n.children("add_net").filter_map(|a| a.arg_str(0)) {
+                if let Some(id) = self.intern_net(member) {
+                    self.board.nets[id].class = Some(class.to_owned());
+                }
+            }
+            let drill = |name| common::length(n, name).filter(|&d| d > 0);
+            self.class_drills.insert(
+                class.to_owned(),
+                ClassDrills {
+                    via: drill("via_drill"),
+                    micro: drill("uvia_drill"),
+                },
+            );
         }
         for n in root.lists() {
             match n.head().unwrap_or("") {
@@ -723,17 +847,7 @@ impl<'d> BoardReader<'d> {
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
                 | "generator" | "generator_version" | "host" | "page" | "property"
-                | "embedded_fonts" | "embedded_files" | "generated" | "net" => {}
-                // KiCad 5 net classes; later versions keep them in the project file.
-                "net_class" => {
-                    if let Some(class) = n.arg_str(0) {
-                        for member in n.children("add_net").filter_map(|a| a.arg_str(0)) {
-                            if let Some(id) = self.intern_net(member) {
-                                self.board.nets[id].class = Some(class.to_owned());
-                            }
-                        }
-                    }
-                }
+                | "embedded_fonts" | "embedded_files" | "generated" | "net" | "net_class" => {}
                 other => self.note(SKIPPED, other),
             }
         }
@@ -888,6 +1002,16 @@ impl<'d> BoardReader<'d> {
         }
     }
 
+    /// The drill a via without its own takes from the file's net classes: that of its net's
+    /// class, else that of `Default`.
+    fn class_drill(&self, net: Option<NetId>, micro: bool) -> Option<Coord> {
+        let class = net.and_then(|id| self.board.nets.get(id)?.class.as_deref());
+        class.into_iter().chain(["Default"]).find_map(|name| {
+            let drills = self.class_drills.get(name)?;
+            if micro { drills.micro } else { drills.via }
+        })
+    }
+
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
         // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
@@ -915,13 +1039,16 @@ impl<'d> BoardReader<'d> {
             LayerSpan::THROUGH
         };
         let diameter = common::length(n, "size").unwrap_or(0);
-        let drill = common::length(n, "drill").unwrap_or_else(|| {
-            self.note(
-                UNSUPPORTED,
-                "via without a drill (net class default unknown, 0 used)",
-            );
-            0
-        });
+        let net = self.net(n);
+        let drill = common::length(n, "drill")
+            .or_else(|| self.class_drill(net, n.has_atom("micro")))
+            .unwrap_or_else(|| {
+                self.note(
+                    UNSUPPORTED,
+                    "via without a drill (net class default unknown, 0 used)",
+                );
+                0
+            });
         // A via padstack gives other copper layers their own land size; `"Inner"` stands for
         // every inner layer.
         let mut layer_diameters: Vec<(Layer, Coord)> = Vec::new();
@@ -938,7 +1065,6 @@ impl<'d> BoardReader<'d> {
                 }
             }
         }
-        let net = self.net(n);
         let mut via = Via {
             position,
             diameter,
@@ -973,6 +1099,22 @@ impl<'d> BoardReader<'d> {
         self.board.vias.push(via);
     }
 
+    /// The points of an outline or fill of a zone that `copies` layers get. Past
+    /// [`MAX_ZONE_ARC_POINTS`] its arcs become two straight lines each.
+    fn zone_points(&mut self, node: &Node, copies: usize) -> Vec<Point> {
+        let points = common::pts(node);
+        let added = added_points(node, points.len()).saturating_mul(copies);
+        if let Some(left) = self.budget.zone_points.checked_sub(added) {
+            self.budget.zone_points = left;
+            return points;
+        }
+        self.note(
+            UNSUPPORTED,
+            "arcs of a zone drawn as straight lines (too many points)",
+        );
+        common::coarse_pts(node)
+    }
+
     /// Reads a zone. `place` moves the outline of footprint zones of files that store it in
     /// the footprint's own frame (version 20260616 and later); older files store it in board
     /// coordinates. Fills are in board coordinates in every version.
@@ -1004,10 +1146,11 @@ impl<'d> BoardReader<'d> {
         }
         // The first `polygon` is the outline, later ones are holes in it.
         let mut polygons = n.children("polygon");
-        let outline_pts = polygons.next().map(common::pts).unwrap_or_default();
-        let mut outline = Contour::from_points(&placed(outline_pts));
+        let outline_pts = polygons.next();
+        let outline_pts = outline_pts.map(|p| self.zone_points(p, layers.len()));
+        let mut outline = Contour::from_points(&placed(outline_pts.unwrap_or_default()));
         let mut holes: Vec<Contour> = polygons
-            .map(|p| placed(common::pts(p)))
+            .map(|p| placed(self.zone_points(p, layers.len())))
             .filter(|pts| pts.len() >= 3)
             .map(|pts| Contour::from_points(&pts))
             .collect();
@@ -1039,10 +1182,12 @@ impl<'d> BoardReader<'d> {
                 layers[0]
             };
             // Fills are always in board coordinates: KiCad fills from the placed outline.
-            let pts = common::pts(f);
+            let pts = self.zone_points(f, 1);
             if pts.len() >= 3 {
                 let fill = fills.entry(layer).or_default();
-                if half_stroke > 0 {
+                if half_stroke > 0 && !self.budget.take_shapes(added_points(f, pts.len())) {
+                    self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                } else if half_stroke > 0 {
                     for (i, &a) in pts.iter().enumerate() {
                         let b = pts[(i + 1) % pts.len()];
                         fill.push(Polygon::simple(stadium(a, b, half_stroke)));
@@ -1152,7 +1297,14 @@ impl<'d> BoardReader<'d> {
         if let Some(slopes) = common::pcb_fill_token(n).and_then(hatch::slopes)
             && stroke.width > 0
         {
-            for (start, end) in hatch::lines(&shape, slopes, stroke.width) {
+            let lines = hatch::lines(&shape, slopes, stroke.width, self.budget.shapes);
+            if lines.is_none() {
+                self.note(UNSUPPORTED, "hatch lines left out (too many shapes)");
+            }
+            // The next ones need not be tried.
+            let used = lines.as_ref().map_or(self.budget.shapes, Vec::len);
+            self.budget.shapes -= used;
+            for (start, end) in lines.unwrap_or_default() {
                 self.board.graphics.push(Graphic {
                     layer,
                     shape: Shape::Line { start, end },
@@ -1205,18 +1357,16 @@ impl<'d> BoardReader<'d> {
         role: TextRole,
         content: Option<&str>,
     ) {
-        let Some(layer_node) = n.child("layer") else {
-            return;
-        };
         let Some(layer) = self.layer_or_note(n) else {
             return;
         };
-        let knockout = layer_node.has_atom("knockout");
+        let knockout = n.child("layer").is_some_and(|l| l.has_atom("knockout"));
         let raw = self.overbars(content.or_else(|| n.arg_str(0)).unwrap_or(""));
         let mut text = common::text(n, &raw, self.version);
         legacy_text_size(n, &mut text);
-        if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
-            // KiCad 5 spellings of the text variables.
+        if component.is_some() && n.is("fp_text") && text.text.contains('%') {
+            // KiCad 5 spellings of the text variables. Only a footprint has the two fields; in a
+            // board text "%RH" is an ordinary text.
             text.text = text
                 .text
                 .replace("%V", "${VALUE}")
@@ -1251,14 +1401,14 @@ impl<'d> BoardReader<'d> {
     /// A text box: the text is anchored inside the box by its justification, inset by the
     /// margins, and the border is drawn when enabled. A table cell (`cell` is the table's
     /// layer) takes the table's layer when it names none and never draws its own border.
-    /// Returns the drawn corners of the box.
+    /// Returns the drawn corners of the box and the angle of its text.
     fn read_text_box(
         &mut self,
         n: &Node,
         component: Option<ComponentId>,
         place: Placement,
         cell: Option<Layer>,
-    ) -> Option<Vec<Point>> {
+    ) -> Option<(Vec<Point>, f64)> {
         use ecad_model::geometry::{HAlign, VAlign};
         let layer = match cell {
             Some(table) => self.layer_of(n).unwrap_or(table),
@@ -1363,6 +1513,7 @@ impl<'d> BoardReader<'d> {
             }
         }
         self.expand_vars(&mut text.text, layer, component);
+        let angle = text.rotation;
         self.board.texts.push(BoardText {
             layer,
             text,
@@ -1371,7 +1522,7 @@ impl<'d> BoardReader<'d> {
             knockout: n.flag("knockout"),
             frame: None,
         });
-        Some(corners)
+        Some((corners, angle))
     }
 
     fn read_footprint(&mut self, n: &Node) {
@@ -1386,7 +1537,13 @@ impl<'d> BoardReader<'d> {
             None => (None, lib_id.to_owned()),
         };
         // KiCad 5 writes the board's own name for the layer, such as `Bottom`.
-        let side = match n.value("layer").and_then(|name| self.layers.layer(name)) {
+        let named = n.value("layer");
+        let layer = named.and_then(|name| self.layers.layer(name));
+        if let (Some(name), None) = (named, layer) {
+            let what = format!("footprint on unknown layer `{name}` (placed on the top)");
+            self.note(UNKNOWN_LAYER, &what);
+        }
+        let side = match layer {
             Some(Layer::BOTTOM_COPPER) => Side::Bottom,
             _ => Side::Top,
         };
@@ -1592,7 +1749,12 @@ impl<'d> BoardReader<'d> {
         let mut paste = [false; 2];
         if let Some(ls) = n.child("layers") {
             for name in (0..).map_while(|i| ls.arg_str(i)) {
-                for l in self.layers.expand(name) {
+                let expanded = self.layers.expand(name);
+                // A two-layer board has no inner layers for `*In.Cu`.
+                if expanded.is_empty() && name != "*In.Cu" {
+                    self.note(UNKNOWN_LAYER, &format!("unknown pad layer `{name}`"));
+                }
+                for l in expanded {
                     match l {
                         Layer::Copper(_) if !copper_layers.contains(&l) => copper_layers.push(l),
                         Layer::SolderMask(s) => mask[s as usize] = true,
@@ -1670,7 +1832,19 @@ impl<'d> BoardReader<'d> {
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
                 let shape = self.pad_shape(l, shape_name, size);
-                let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
+                let (mut shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
+                // Every further layer has a copy.
+                if let PadShape::Custom { polygons } = &mut shape
+                    && !self
+                        .budget
+                        .take_shapes(polygons.len().saturating_mul(targets.len() - 1))
+                {
+                    polygons.truncate(1);
+                    self.note(
+                        UNSUPPORTED,
+                        "custom pad of inner layers read as its anchor (too many shapes)",
+                    );
+                }
                 // Layer offsets are measured from the hole like the primary one.
                 let offset =
                     scale_point(common::point(l, "offset").unwrap_or_default()) - shape_offset;
@@ -1819,8 +1993,13 @@ impl<'d> BoardReader<'d> {
                         match p.head() {
                             // Number-box and spoke proxies carry no copper.
                             Some("gr_bbox" | "gr_vector") => {}
-                            _ => match primitive_polygons(p) {
-                                Some(more) => polygons.extend(more),
+                            _ => match primitive_polygons(p, &mut self.budget) {
+                                Some((more, whole)) => {
+                                    polygons.extend(more);
+                                    if !whole {
+                                        self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                                    }
+                                }
                                 None => self.note(SKIPPED, "pad primitive"),
                             },
                         }
@@ -1967,10 +2146,14 @@ impl<'d> BoardReader<'d> {
 
     fn finish(mut self) -> Board {
         self.remove_unused_layers();
-        let o = ecad_model::outline::assemble(
+        let (o, flat) = ecad_model::outline::assemble_counted(
             &self.edge_shapes,
             ecad_model::outline::DEFAULT_TOLERANCE,
         );
+        if flat > 0 {
+            let what = "Edge.Cuts shape without an area (not in the outline)";
+            self.note_n(UNSUPPORTED, what, flat);
+        }
         let (mut outlines, mut cutouts) = (o.outlines, o.cutouts);
         if o.open_segments > 0 {
             self.diagnostics.push(Diagnostic::warning(
@@ -1980,40 +2163,83 @@ impl<'d> BoardReader<'d> {
                     o.open_segments, o.open_chains
                 ),
             ));
-            // KiCad falls back to the bounding box of the edge drawings when they do not
-            // close. Closed shapes inside it (mounting holes) stay holes, not the board.
-            let mut bbox = ecad_model::geometry::BBox::default();
-            for shape in &self.edge_shapes {
-                bbox.union(&shape.bbox());
-            }
-            let tol = ecad_model::outline::DEFAULT_TOLERANCE;
-            let spans_all = |c: &Contour| {
-                let b = c.bbox();
-                b.min.x <= bbox.min.x + tol
-                    && b.min.y <= bbox.min.y + tol
-                    && b.max.x >= bbox.max.x - tol
-                    && b.max.y >= bbox.max.y - tol
-            };
-            if !bbox.is_empty() && !outlines.iter().any(spans_all) {
-                let islands = std::mem::take(&mut cutouts);
-                cutouts = std::mem::take(&mut outlines);
-                outlines = std::iter::once(Contour::rect(bbox.min, bbox.max))
-                    .chain(islands)
-                    .collect();
-            }
+            close_with_box(&self.edge_shapes, &mut outlines, &mut cutouts);
         }
         self.board.outlines = outlines;
         self.board.cutouts = cutouts;
-        for ((code, what), count) in std::mem::take(&mut self.unknown) {
-            let message = if code == SKIPPED {
-                format!("skipped {count} unsupported `{what}` item(s)")
-            } else {
-                format!("{what}: {count} item(s)")
-            };
-            self.diagnostics.push(Diagnostic::info(code, message));
-        }
+        let notes = std::mem::take(&mut self.unknown);
+        common::push_notes(notes, SKIPPED, self.diagnostics);
         self.board
     }
+}
+
+/// The board of edge drawings that do not close: their bounding box, as KiCad falls back to. Closed
+/// shapes inside it (mounting holes) are its cut-outs; those beside it stay boards of their own.
+/// Nothing changes when a closed outline is around the open drawings: they are stray lines.
+fn close_with_box(shapes: &[Shape], outlines: &mut Vec<Contour>, cutouts: &mut Vec<Contour>) {
+    use ecad_model::geometry::{BBox, PathSegment};
+    // Cells of twice the joining tolerance around the corners of the closed contours. A drawing
+    // with both ends there is part of one, or crosses it.
+    let side = 2 * ecad_model::outline::DEFAULT_TOLERANCE;
+    let corner = |p: Point| (p.x.div_euclid(side), p.y.div_euclid(side));
+    let mut corners: HashSet<(i64, i64)> = HashSet::new();
+    for contour in outlines.iter().chain(cutouts.iter()) {
+        let ends = contour.segments.iter().map(PathSegment::end);
+        corners.extend(ends.chain([contour.start]).map(corner));
+    }
+    let joined = |p: Point| {
+        let (x, y) = corner(p);
+        (x - 1..=x + 1).any(|x| (y - 1..=y + 1).any(|y| corners.contains(&(x, y))))
+    };
+    let mut open = BBox::default();
+    for shape in shapes {
+        let ends = match shape {
+            Shape::Line { start, end } => (*start, *end),
+            Shape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } if sweep.abs() < 359.999 => {
+                let at = |degrees: f64| {
+                    Point::new(center.x.saturating_add(*radius), center.y).rotated(*center, degrees)
+                };
+                (at(*start_angle), at(start_angle + sweep))
+            }
+            Shape::Polyline { points } => match (points.first(), points.last()) {
+                (Some(&a), Some(&b)) => (a, b),
+                _ => continue,
+            },
+            Shape::Bezier { points } => (points[0], points[3]),
+            _ => continue,
+        };
+        if !(joined(ends.0) && joined(ends.1)) {
+            open.union(&shape.bbox());
+        }
+    }
+    let area = |b: &BBox| b.width() as f64 * b.height() as f64;
+    let holds = |outer: &BBox, inner: &BBox| {
+        let c = inner.center();
+        area(outer) >= area(inner)
+            && (outer.min.x..=outer.max.x).contains(&c.x)
+            && (outer.min.y..=outer.max.y).contains(&c.y)
+    };
+    if open.is_empty() || outlines.iter().any(|c| holds(&c.bbox(), &open)) {
+        return;
+    }
+    // A single straight line beside a closed board is no board.
+    if area(&open) == 0.0 && !outlines.is_empty() {
+        return;
+    }
+    // Inside the box every closed shape is one level deeper than it was found.
+    let inside = |c: &Contour| holds(&open, &c.bbox());
+    let (holes, mut boards): (Vec<_>, Vec<_>) = outlines.drain(..).partition(inside);
+    let (islands, mut kept): (Vec<_>, Vec<_>) = cutouts.drain(..).partition(inside);
+    outlines.push(Contour::rect(open.min, open.max));
+    outlines.append(&mut boards);
+    outlines.extend(islands);
+    cutouts.extend(holes);
+    cutouts.append(&mut kept);
 }
 
 /// The rule-area restrictions of a zone: `(keepout …)` says per item kind whether it is
@@ -2499,6 +2725,51 @@ impl Land {
     }
 }
 
+/// Whether pads of this mode never keep the land of another such pad.
+fn removes(mode: Option<Unconnected>) -> bool {
+    matches!(mode, Some(Unconnected::RemoveAll | Unconnected::KeepEnds))
+}
+
+/// Some lands of one net, sorted by what they can keep, so that a pad passes over those that never
+/// keep it in one step each: any number of pads can lie on one spot.
+#[derive(Default)]
+struct LandList {
+    /// Pads that [`removes`] is true for: they keep vias, but no such pad.
+    removing: Vec<usize>,
+    /// The other pads in runs of one footprint, whose pads never keep each other, and the vias.
+    others: Vec<(Option<ComponentId>, Vec<usize>)>,
+}
+
+impl LandList {
+    /// Adds land `n`. The lands of a footprint come one after the other.
+    fn push(&mut self, land: &Land, n: usize) {
+        if matches!(land.item, LandOf::Pad(_)) && removes(land.mode) {
+            self.removing.push(n);
+        } else if let Some((footprint, run)) = self.others.last_mut()
+            && *footprint == land.footprint
+        {
+            run.push(n);
+        } else {
+            self.others.push((land.footprint, vec![n]));
+        }
+    }
+
+    /// Whether `test` holds for a land that can keep `this`.
+    fn any(&self, this: &Land, test: impl Fn(usize) -> bool) -> bool {
+        let pad = matches!(this.item, LandOf::Pad(_));
+        let own =
+            |footprint: &Option<_>| pad && footprint.is_some() && *footprint == this.footprint;
+        let mut others = self.others.iter().filter(|(footprint, _)| !own(footprint));
+        others.any(|(_, run)| run.iter().any(|&n| test(n)))
+            || (!(pad && removes(this.mode)) && self.removing.iter().any(|&n| test(n)))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.removing.len() + self.others.iter().map(|(_, run)| run.len()).sum::<usize>()
+    }
+}
+
 /// A grid cell of one net's lands.
 type NetCell = (Option<NetId>, (i64, i64));
 
@@ -2510,10 +2781,12 @@ struct Connections {
     traces: HashMap<SignalLayer, Traces>,
     lands: Vec<Land>,
     by_item: HashMap<LandOf, usize>,
-    grid: HashMap<NetCell, Vec<usize>>,
+    grid: HashMap<NetCell, LandList>,
     /// Lands too large for the grid, or past [`MAX_INDEX_CELLS`], by net; every query of that
     /// net scans them.
-    large: HashMap<Option<NetId>, Vec<usize>>,
+    large: HashMap<Option<NetId>, LandList>,
+    /// All lands by net, for queries that cover too many cells.
+    all: HashMap<Option<NetId>, LandList>,
     /// Flattened pad copper, shared across the layers with the same land.
     regions: Vec<Region>,
     zones: HashMap<(Layer, NetId), Vec<Region>>,
@@ -2628,16 +2901,17 @@ impl Connections {
         let mut used: i64 = 0;
         for (n, land) in lands.iter().enumerate() {
             index.by_item.insert(land.item, n);
+            index.all.entry(land.net).or_default().push(land, n);
             let (lo, hi) = (cell(land.lo), cell(land.hi));
             let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
             match cells(lo, hi, MAX_CELLS.min(MAX_INDEX_CELLS - used)) {
                 Some(covered) => {
                     used += count;
                     for c in covered {
-                        index.grid.entry((land.net, c)).or_default().push(n);
+                        index.grid.entry((land.net, c)).or_default().push(land, n);
                     }
                 }
-                None => index.large.entry(land.net).or_default().push(n),
+                None => index.large.entry(land.net).or_default().push(land, n),
             }
         }
         index.lands = lands;
@@ -2687,16 +2961,13 @@ impl Connections {
                 && lo.y <= other.hi.y
                 && self.touches_hole(board, this, other, layer, &hole)
         };
-        let large = self.large.get(&this.net).into_iter().flatten();
+        let among = |lands: Option<&LandList>| lands.is_some_and(|l| l.any(this, test));
         match cells(cell(lo), cell(hi), MAX_CELLS) {
             Some(mut covered) => {
-                covered.any(|c| {
-                    self.grid
-                        .get(&(this.net, c))
-                        .is_some_and(|ys| ys.iter().any(|&y| test(y)))
-                }) || large.into_iter().any(|&y| test(y))
+                covered.any(|c| among(self.grid.get(&(this.net, c))))
+                    || among(self.large.get(&this.net))
             }
-            None => (0..self.lands.len()).any(|y| self.lands[y].net == this.net && test(y)),
+            None => among(self.all.get(&this.net)),
         }
     }
 
@@ -2716,7 +2987,6 @@ impl Connections {
             if this.footprint.is_some() && this.footprint == other.footprint {
                 return false;
             }
-            let removes = |m| matches!(m, Some(Unconnected::RemoveAll | Unconnected::KeepEnds));
             if removes(this.mode) && removes(other.mode) {
                 return false;
             }
@@ -2841,10 +3111,10 @@ fn footprint_placement(node: &Node) -> Placement {
 /// Reads the `(layers …)` table: the layer map, with the names the file uses for its copper
 /// layers, and the layers to list on the board.
 ///
-/// Copper layers are the entries typed `signal`, `power`, `mixed` or `jumper`, in table order:
-/// the first is the top, the last the bottom, the others inner layers (by their canonical
-/// `In{n}.Cu` name, else by position). KiCad 5 let users rename copper layers and wrote the
-/// new name everywhere, so every copper entry's name resolves to its layer.
+/// Copper layers are the entries typed `signal`, `power`, `mixed` or `jumper`. An entry with a
+/// canonical name (`F.Cu`, `B.Cu`, `In{n}.Cu`) is that layer wherever it stands. KiCad 5 let users
+/// rename copper layers and wrote the new name everywhere; such entries take the layers still free
+/// by their place in the table: the first is the top, the last the bottom, the others go inwards.
 fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
     let entries: Vec<&Node> = root
         .child("layers")
@@ -2859,21 +3129,42 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
         .collect();
     let copper_count = u8::try_from(copper.len()).unwrap_or(u8::MAX).max(2);
     let mut map = LayerMap::new(copper_count);
-    let last = copper.len().saturating_sub(1);
-    let mut aliases = Vec::new();
-    for (i, &name) in copper.iter().enumerate() {
-        let layer = if i == 0 {
-            Layer::TOP_COPPER
-        } else if i == last {
-            Layer::BOTTOM_COPPER
-        } else {
-            match map.layer(name) {
-                Some(l @ Layer::Copper(_)) => l,
-                _ => Layer::Copper(u8::try_from(i).unwrap_or(u8::MAX - 1)),
-            }
-        };
-        aliases.push((name.to_owned(), layer));
+    let mut found: Vec<Option<Layer>> = Vec::with_capacity(copper.len());
+    let mut taken = HashSet::new();
+    for &name in &copper {
+        let layer = map.layer(name);
+        found.push(layer.filter(|&l| matches!(l, Layer::Copper(_)) && taken.insert(l)));
     }
+    let last = copper.len().saturating_sub(1);
+    // Every inner layer before this one is taken.
+    let mut inner = 1;
+    for (i, layer) in found.iter_mut().enumerate() {
+        if layer.is_some() {
+            continue;
+        }
+        let end = match i {
+            0 => Some(Layer::TOP_COPPER),
+            _ if i == last => Some(Layer::BOTTOM_COPPER),
+            _ => None,
+        };
+        *layer = end.filter(|l| !taken.contains(l)).or_else(|| {
+            while inner + 1 < copper_count && taken.contains(&Layer::Copper(inner)) {
+                inner += 1;
+            }
+            let ends = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
+            (inner + 1 < copper_count)
+                .then_some(Layer::Copper(inner))
+                .into_iter()
+                .chain(ends)
+                .find(|l| !taken.contains(l))
+        });
+        taken.extend(*layer);
+    }
+    let aliases = copper
+        .iter()
+        .zip(found)
+        .filter_map(|(&name, layer)| Some((name.to_owned(), layer?)))
+        .collect();
     map.aliases = aliases;
     let mut infos = Vec::new();
     for l in &entries {
@@ -3001,16 +3292,21 @@ fn chamfered(n: &Node, size: Size, radius_ratio: f64) -> PadShape {
 }
 
 /// The copper of one custom-pad primitive in the pad frame: its fill (when filled) plus its
-/// stroke of the given width, with round ends and joins as KiCad draws them.
-fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
+/// stroke of the given width, with round ends and joins as KiCad draws them. Also tells whether
+/// it is whole: the stroke of a closed shape or a curve is left out past the `budget`.
+fn primitive_polygons(p: &Node, budget: &mut Budget) -> Option<(Vec<Polygon>, bool)> {
     let shape = common::shape(p)?;
     let width = common::stroke(p).width.max(0);
     let filled = shape_filled(p, &shape, false, width);
     let hw = width / 2;
     let mut out = Vec::new();
+    let mut whole = true;
     // Strokes along a closed point loop.
-    let stroke_loop = |pts: &[Point], out: &mut Vec<Polygon>| {
+    let mut stroke_loop = |pts: &[Point], out: &mut Vec<Polygon>| {
         if hw > 0 {
+            whole = budget.take_shapes(added_points(p, pts.len()));
+        }
+        if hw > 0 && whole {
             for (i, &a) in pts.iter().enumerate() {
                 let b = pts[(i + 1) % pts.len()];
                 out.push(Polygon::simple(stadium(a, b, hw)));
@@ -3059,13 +3355,14 @@ fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
         }
         Shape::Bezier { points } => {
             let pts = ecad_model::outline::flatten_bezier(&points, 32);
-            for pair in pts.windows(2) {
+            whole = budget.take_shapes(pts.len());
+            for pair in pts.windows(2).filter(|_| whole) {
                 out.push(Polygon::simple(stadium(pair[0], pair[1], hw)));
             }
         }
         _ => return None,
     }
-    Some(out)
+    Some((out, whole))
 }
 
 /// The outline of a thick arc with round caps: the arc of `radius` around `center` from
@@ -3408,10 +3705,10 @@ mod tests {
         source.push_str("))");
         let board = read_board("c", &source).unwrap().board.unwrap();
         let index = Connections::new(&board, &HashSet::from([None]), &HashMap::new());
-        let entries: usize = index.grid.values().map(Vec::len).sum();
+        let entries: usize = index.grid.values().map(LandList::len).sum();
         assert!(entries as i64 <= MAX_INDEX_CELLS, "{entries}");
         assert!(entries > 200 * 3000, "{entries}");
-        let large = index.large.get(&None).map_or(0, Vec::len);
+        let large = index.large.get(&None).map_or(0, LandList::len);
         assert!((1..100).contains(&large), "{large}");
         // One shared outline per pad, not one per layer.
         assert_eq!(index.regions.len(), 300);

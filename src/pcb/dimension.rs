@@ -2,7 +2,7 @@
 //! their layer. What a dimension draws is specified in KT-BOARD-8.
 
 use ecad_model::board::{ComponentId, Graphic, TextRole};
-use ecad_model::geometry::{Coord, Point, Shape, Stroke, Text};
+use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Stroke, Text};
 use ecad_model::layer::Layer;
 
 use super::{BoardReader, DEFAULT_LINE_WIDTH, SKIPPED};
@@ -21,6 +21,10 @@ const TAIL_LENGTHS: f64 = 2.0;
 const RADIAL_LEADER_LENGTHS: f64 = 3.0;
 /// A point this close to the bar of its dimension lies on it: a tenth of the model's nanometre, mm.
 const ON_BAR: f64 = 1e-7;
+
+/// Edges of a table's cells closer than this are one line, nanometres: turning a cell and turning
+/// it back rounds its corners.
+const TABLE_TOLERANCE: Coord = 1000;
 
 /// A point or a direction in the file's frame: millimetres, Y down.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -551,7 +555,8 @@ impl BoardReader<'_> {
     }
 
     /// A table: each cell as a text box, then the outer border, the header line and the row
-    /// and column separators that the table enables (all by default).
+    /// and column separators that the table enables (all by default). They are laid out in the
+    /// table's own frame, which is turned by the angle of the first cell's text.
     pub(super) fn read_table(
         &mut self,
         n: &Node,
@@ -577,6 +582,7 @@ impl BoardReader<'_> {
         };
         let (border, separator) = (width_of("border"), width_of("separators"));
         let mut cells: Vec<(Point, Point)> = Vec::new();
+        let mut turn = None;
         let table_cells: Vec<&Node> = n
             .child("cells")
             .into_iter()
@@ -589,9 +595,14 @@ impl BoardReader<'_> {
             }) {
                 continue;
             }
-            if let Some(corners) = self.read_text_box(cell, component, place, Some(layer))
+            if let Some((corners, angle)) = self.read_text_box(cell, component, place, Some(layer))
                 && !corners.is_empty()
             {
+                let turn = *turn.get_or_insert(angle);
+                let corners: Vec<Point> = corners
+                    .into_iter()
+                    .map(|p| p.rotated(Point::ZERO, -turn))
+                    .collect();
                 let min = Point::new(
                     corners.iter().map(|p| p.x).min().unwrap_or_default(),
                     corners.iter().map(|p| p.y).min().unwrap_or_default(),
@@ -609,29 +620,33 @@ impl BoardReader<'_> {
         let top = cells.iter().map(|c| c.1.y).max().unwrap_or_default();
         let right = cells.iter().map(|c| c.1.x).max().unwrap_or_default();
         let bottom = cells.iter().map(|c| c.0.y).min().unwrap_or_default();
+        let turn = turn.unwrap_or(0.0);
+        let placed = |x: Coord, y: Coord| Point::new(x, y).rotated(Point::ZERO, turn);
+        let line = |x0: Coord, y0: Coord, x1: Coord, y1: Coord| Shape::Line {
+            start: placed(x0, y0),
+            end: placed(x1, y1),
+        };
         let mut separators = Vec::new();
         let mut borders = Vec::new();
         for &(min, max) in &cells {
             // Y up: a cell's top edge is `max.y`, the table's first row is at `top`.
-            if rows && max.y < top {
-                separators.push(Shape::Line {
-                    start: Point::new(min.x, max.y),
-                    end: max,
-                });
-            } else if header && !rows && max.y == top && min.y > bottom {
-                borders.push(Shape::Line {
-                    start: min,
-                    end: Point::new(max.x, min.y),
-                });
+            let first_row = max.y >= top - TABLE_TOLERANCE;
+            if rows && !first_row {
+                separators.push(line(min.x, max.y, max.x, max.y));
+            } else if header && !rows && first_row && min.y > bottom + TABLE_TOLERANCE {
+                borders.push(line(min.x, min.y, max.x, min.y));
             }
-            if cols && min.x > left {
-                separators.push(Shape::Line {
-                    start: min,
-                    end: Point::new(min.x, max.y),
-                });
+            if cols && min.x > left + TABLE_TOLERANCE {
+                separators.push(line(min.x, min.y, min.x, max.y));
             }
         }
-        if external {
+        if external && turn != 0.0 {
+            let corners = [(left, bottom), (right, bottom), (right, top), (left, top)];
+            let corners = corners.map(|(x, y)| placed(x, y));
+            borders.push(Shape::Polygon(Polygon::simple(Contour::from_points(
+                &corners,
+            ))));
+        } else if external {
             borders.push(Shape::Rect {
                 min: Point::new(left, bottom),
                 max: Point::new(right, top),

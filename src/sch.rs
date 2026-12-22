@@ -142,20 +142,31 @@ pub fn read_schematic_sheet(
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<SheetRead, Error> {
-    let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new())?;
+    let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new(), &mut 0)?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
     resolve_instances(&mut read.sheet, &read.links, &roots, |_| true);
+    let instance = SheetInstance {
+        path: "/".to_owned(),
+        ..SheetInstance::default()
+    };
+    apply_legacy_instances(
+        std::slice::from_mut(&mut read.sheet),
+        &[instance],
+        std::slice::from_ref(&read.links),
+    );
     flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
     Ok(read)
 }
 
 /// Reads one sheet file. `legacy_units` holds, by symbol uuid, the units that KiCad 6 root
-/// `symbol_instances` lists already read give its symbols.
+/// `symbol_instances` lists already read give its symbols. `placed` counts the body items of all
+/// sheets, against [`MAX_PLACED_ITEMS`].
 fn read_sheet_raw(
     file_name: &str,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
     legacy_units: &HashMap<String, BTreeSet<u32>>,
+    placed: &mut usize,
 ) -> Result<SheetRead, Error> {
     let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
@@ -184,6 +195,7 @@ fn read_sheet_raw(
         version: file_version(&root),
         legacy_units: units,
         expanded: 0,
+        placed,
         unit_one_overrides: unit_one_overrides(&root),
     };
     reader.sheet.file_name = file_name.to_owned();
@@ -212,6 +224,7 @@ fn read_sheet_raw(
 
 /// The KiCad 6 root `symbol_instances` list of a file.
 fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
+    let version = file_version(root);
     root.child("symbol_instances")
         .into_iter()
         .flat_map(|si| si.children("path"))
@@ -222,7 +235,11 @@ fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
                 unit: p.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
                 // These lists predate format 20250318: `~` means "empty" (KiCad applies only
                 // non-empty instance values).
-                value: legacy_empty(p.value("value")),
+                value: legacy_empty(
+                    p.value("value")
+                        .map(|v| new_overbars(v, version))
+                        .as_deref(),
+                ),
                 footprint: legacy_empty(p.value("footprint")),
             })
         })
@@ -269,17 +286,23 @@ pub(crate) fn read_schematic_dyn(
 ) -> Result<Design, Error> {
     let root = normalize_path(root_name);
     let mut serve = |name: &str| {
-        if name == root {
+        Ok(if name == root {
             Some(root_text.to_owned())
         } else {
             load(name)
-        }
+        })
     };
+    let mut files = crate::SheetLoader::new(&mut serve);
     let roots = [RootSheet {
         file: root_name.to_owned(),
         ..RootSheet::default()
     }];
-    read_hierarchy(root_name, &roots, &ProjectText::default(), true, &mut serve)
+    let project = ProjectText::default();
+    let mut design = read_hierarchy(root_name, &roots, &project, true, &mut |name| {
+        files.load(name)
+    })?;
+    files.correct(&mut design.diagnostics);
+    Ok(design)
 }
 
 /// Reads the sheets of `roots` and, when `follow` is set, every sheet below them, then builds
@@ -299,22 +322,31 @@ pub(crate) fn read_hierarchy(
     let mut root_ids: Vec<(Option<String>, String)> = Vec::new();
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut files = SheetFiles::default();
+    let folder = parent_dir(&normalize_path(design_name)).to_owned();
+    let mut placed = 0;
     // Units that KiCad 6 root instance lists give symbols in the sheets below them.
     let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
     for root in roots {
         let file = normalize_path(&root.file);
-        if !seen.insert(file.to_ascii_lowercase()) {
-            continue;
-        }
-        let Some(text) = load(&file) else {
-            design.diagnostics.push(Diagnostic::warning(
-                "kicad.project.missing-sheet",
-                format!("top-level sheet {file} not found"),
-            ));
-            continue;
+        let text = match files.open(&file, load) {
+            SheetFile::New(text) => text,
+            SheetFile::Known => continue,
+            SheetFile::Missing => {
+                design.diagnostics.push(Diagnostic::warning(
+                    "kicad.project.missing-sheet",
+                    format!("top-level sheet {file} not found"),
+                ));
+                continue;
+            }
         };
-        let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics, &legacy_units) {
+        let mut read = match read_sheet_raw(
+            &file,
+            &text,
+            &mut design.diagnostics,
+            &legacy_units,
+            &mut placed,
+        ) {
             Ok(read) => read,
             Err(e) if reads.is_empty() => return Err(e),
             Err(e) => {
@@ -354,7 +386,7 @@ pub(crate) fn read_hierarchy(
                 if ss.file_name.is_empty() {
                     continue;
                 }
-                ss.file_name = resolve_path(&dir, &ss.file_name);
+                ss.file_name = resolve_path(&folder, &dir, &ss.file_name);
                 children.push(ss.file_name.clone());
             }
             reads.push(read);
@@ -362,13 +394,16 @@ pub(crate) fn read_hierarchy(
                 continue;
             }
             for child in children {
-                if !seen.insert(child.to_ascii_lowercase()) {
-                    continue;
-                }
-                match load(&child) {
-                    Some(text) => {
-                        match read_sheet_raw(&child, &text, &mut design.diagnostics, &legacy_units)
-                        {
+                match files.open(&child, load) {
+                    SheetFile::Known => {}
+                    SheetFile::New(text) => {
+                        match read_sheet_raw(
+                            &child,
+                            &text,
+                            &mut design.diagnostics,
+                            &legacy_units,
+                            &mut placed,
+                        ) {
                             Ok(read) => queue.push(read),
                             Err(e) => design.diagnostics.push(Diagnostic::error(
                                 "kicad.sch.unreadable-sheet",
@@ -376,10 +411,7 @@ pub(crate) fn read_hierarchy(
                             )),
                         }
                     }
-                    None => design.diagnostics.push(Diagnostic::warning(
-                        "kicad.sch.missing-sheet",
-                        format!("child sheet {child} not found"),
-                    )),
+                    SheetFile::Missing => design.diagnostics.push(missing_sheet(&child)),
                 }
             }
         }
@@ -391,7 +423,6 @@ pub(crate) fn read_hierarchy(
             std::io::Error::from(std::io::ErrorKind::NotFound),
         ));
     }
-    let roots = root_map(&root_ids);
     let mut links = Vec::with_capacity(reads.len());
     let mut sheets = Vec::with_capacity(reads.len());
     let mut notes = BTreeMap::new();
@@ -402,6 +433,7 @@ pub(crate) fn read_hierarchy(
         sheets.push(read.sheet);
         links.push(read.links);
     }
+    files.settle(&mut sheets, &mut design.diagnostics);
     let mut schematic = Schematic {
         sheets,
         ..Schematic::default()
@@ -417,6 +449,23 @@ pub(crate) fn read_hierarchy(
             false
         }
     };
+    if complete {
+        report_cycles(&schematic, &mut design.diagnostics);
+    }
+    // The model keeps instance paths unique, so the path of a further root can differ from the
+    // prefix predicted by its name. A root that another sheet places has no root instance.
+    let mut root_paths: Vec<Option<&str>> = vec![None; schematic.sheets.len()];
+    for inst in schematic.instances.iter().filter(|i| i.parent.is_none()) {
+        root_paths[inst.sheet].get_or_insert(&inst.path);
+    }
+    for ((read, prefix), (_, known)) in root_reads.iter_mut().zip(&mut root_ids) {
+        if let Some(path) = root_paths[*read] {
+            path.clone_into(prefix);
+            path.clone_into(known);
+        }
+    }
+    root_reads.retain(|(read, _)| root_paths[*read].is_some());
+    let roots = root_map(&root_ids);
     // A sheet file may retain references for placements since removed from this project.
     // Only a fully expanded hierarchy can distinguish those from unseen placements.
     let placements: HashMap<_, _> = schematic
@@ -454,8 +503,132 @@ pub(crate) fn read_hierarchy(
     Ok(design)
 }
 
-/// Root UUID → model path prefix (`/` for the first root, `/<name>` for further top-level
-/// sheets, as [`Schematic::build_instances`] names them).
+/// The sheet files a hierarchy has asked for. Names that differ only in case are one file on
+/// some disks and two on others, so what the loader gives for each decides.
+#[derive(Default)]
+struct SheetFiles {
+    /// Every name asked for, exactly as resolved.
+    seen: HashSet<String>,
+    /// By lower-case name, the files read: a hash of the text and the name first used for it.
+    read: HashMap<String, Vec<(u64, String)>>,
+    /// Further spellings of files already read, each with the name first used.
+    aliases: HashMap<String, String>,
+    /// Names without a file of their own that match a file read but for case.
+    loose: Vec<String>,
+}
+
+/// What [`SheetFiles::open`] found.
+enum SheetFile {
+    /// The text of a file not read before.
+    New(String),
+    /// A file asked for before, perhaps in another spelling.
+    Known,
+    Missing,
+}
+
+impl SheetFiles {
+    fn open(&mut self, name: &str, load: &mut dyn FnMut(&str) -> Option<String>) -> SheetFile {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        if !self.seen.insert(name.to_owned()) {
+            return SheetFile::Known;
+        }
+        let read = self.read.entry(name.to_ascii_lowercase()).or_default();
+        let Some(text) = load(name) else {
+            if read.is_empty() {
+                return SheetFile::Missing;
+            }
+            self.loose.push(name.to_owned());
+            return SheetFile::Known;
+        };
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&text);
+        if let Some((_, first)) = read.iter().find(|(h, _)| *h == hash) {
+            self.aliases.insert(name.to_owned(), first.clone());
+            return SheetFile::Known;
+        }
+        read.push((hash, name.to_owned()));
+        SheetFile::New(text)
+    }
+
+    /// Once every file is read: where several sheets differ only in case, sheet symbols get the
+    /// name their file was read by, and names that match none exactly are missing. Elsewhere
+    /// the names stay as written, since the model matches them whatever their case.
+    fn settle(self, sheets: &mut [Sheet], diagnostics: &mut Vec<Diagnostic>) {
+        let several = |name: &str| {
+            let read = self.read.get(&name.to_ascii_lowercase());
+            read.is_some_and(|r| r.len() > 1)
+        };
+        for symbol in sheets.iter_mut().flat_map(|s| &mut s.sheet_symbols) {
+            if let Some(first) = self.aliases.get(&symbol.file_name)
+                && several(first)
+            {
+                symbol.file_name.clone_from(first);
+            }
+        }
+        for name in self.loose.iter().filter(|n| several(n)) {
+            diagnostics.push(missing_sheet(name));
+        }
+    }
+}
+
+/// Reports the sheet symbols that place a sheet inside itself: their file was read, but the
+/// expanded hierarchy has nothing below them.
+fn report_cycles(schematic: &Schematic, diagnostics: &mut Vec<Diagnostic>) {
+    let fold = |name: &str| name.to_ascii_lowercase();
+    let exact: HashSet<&str> = schematic
+        .sheets
+        .iter()
+        .map(|s| s.file_name.as_str())
+        .collect();
+    // Case does not matter where one sheet only fits, as in the model.
+    let mut folded: HashMap<String, usize> = HashMap::new();
+    for name in &exact {
+        *folded.entry(fold(name)).or_default() += 1;
+    }
+    let read = |name: &str| {
+        !name.is_empty() && (exact.contains(name) || folded.get(&fold(name)) == Some(&1))
+    };
+    let symbols: Vec<Vec<usize>> = schematic
+        .sheets
+        .iter()
+        .map(|s| {
+            let symbols = s.sheet_symbols.iter().enumerate();
+            let symbols = symbols.filter(|(_, symbol)| read(&symbol.file_name));
+            symbols.map(|(i, _)| i).collect()
+        })
+        .collect();
+    let placed: HashSet<(usize, usize)> = schematic
+        .instances
+        .iter()
+        .filter_map(|i| i.parent.zip(i.symbol))
+        .collect();
+    let mut reported = HashSet::new();
+    for (index, inst) in schematic.instances.iter().enumerate() {
+        for &symbol in &symbols[inst.sheet] {
+            if placed.contains(&(index, symbol)) || !reported.insert((inst.sheet, symbol)) {
+                continue;
+            }
+            let sheet = &schematic.sheets[inst.sheet];
+            let symbol = &sheet.sheet_symbols[symbol];
+            diagnostics.push(Diagnostic::warning(
+                "kicad.sch.sheet-cycle",
+                format!(
+                    "sheet {} in {} places {}, which contains it; left out there",
+                    symbol.name, sheet.file_name, symbol.file_name
+                ),
+            ));
+        }
+    }
+}
+
+fn missing_sheet(name: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "kicad.sch.missing-sheet",
+        format!("child sheet {name} not found"),
+    )
+}
+
+/// Root UUID → model path prefix (`/` for the first root, for further top-level sheets the path
+/// of their instance).
 fn root_map(roots: &[(Option<String>, String)]) -> HashMap<String, String> {
     roots
         .iter()
@@ -468,12 +641,17 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path.
-pub(crate) fn resolve_path(dir: &str, name: &str) -> String {
+/// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path. `project` is the
+/// folder that `${KIPRJMOD}` names.
+pub(crate) fn resolve_path(project: &str, dir: &str, name: &str) -> String {
     let name = name.replace('\\', "/");
+    let (dir, name) = match name.strip_prefix("${KIPRJMOD}/") {
+        Some(rest) => (project, rest),
+        None => (dir, name.as_str()),
+    };
     let absolute = name.starts_with('/') || name.as_bytes().get(1) == Some(&b':');
     if absolute || dir.is_empty() {
-        normalize_path(&name)
+        normalize_path(name)
     } else {
         normalize_path(&format!("{dir}/{name}"))
     }
@@ -518,9 +696,32 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    read_schematic_with(&name, &text, |rel| {
-        std::fs::read_to_string(dir.join(rel)).ok()
-    })
+    // The loader can only say that there is no text; remember the files that are there.
+    let mut unreadable: Vec<(String, std::io::Error)> = Vec::new();
+    let mut design = read_schematic_with(&name, &text, |rel| {
+        match std::fs::read_to_string(dir.join(rel)) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    unreadable.push((rel.to_owned(), e));
+                }
+                None
+            }
+        }
+    })?;
+    for (file, e) in unreadable {
+        let missing = missing_sheet(&file);
+        let found = Diagnostic::error("kicad.sch.unreadable-sheet", format!("{file}: {e}"));
+        let reported = design.diagnostics.iter_mut().find(|d| {
+            (d.code.as_str(), d.message.as_str())
+                == (missing.code.as_str(), missing.message.as_str())
+        });
+        match reported {
+            Some(d) => *d = found,
+            None => design.diagnostics.push(found),
+        }
+    }
+    Ok(design)
 }
 
 /// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1, its
@@ -554,6 +755,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut lib = SymbolLibrary::index(Some(&root), &mut design.diagnostics);
     let names = std::mem::take(&mut lib.names);
+    let mut placed = 0;
     let mut reader = SheetReader {
         lib,
         diagnostics: &mut design.diagnostics,
@@ -563,6 +765,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         version: file_version(&root),
         legacy_units: std::borrow::Cow::Owned(HashMap::new()),
         expanded: 0,
+        placed: &mut placed,
         unit_one_overrides: HashMap::new(),
     };
     let mut symbols = Vec::new();
@@ -620,7 +823,11 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         }
         symbols.push(sym);
     }
-    let notes = std::mem::take(&mut reader.links.notes);
+    let unmerged = reader.lib.unmerged;
+    let mut notes = std::mem::take(&mut reader.links.notes);
+    if unmerged > 0 {
+        notes.insert((UNSUPPORTED, INHERITANCE_BUDGET.to_owned()), unmerged);
+    }
     flush_notes(notes, &mut design.diagnostics);
     design.symbols = symbols;
     Ok(design)
@@ -736,6 +943,8 @@ struct SheetReader<'d, 's> {
     /// Pins and unit-body items made so far from this file, against
     /// [`MAX_EXPANDED_ITEMS`].
     expanded: usize,
+    /// Body items of the symbols placed so far in all sheets, against [`MAX_PLACED_ITEMS`].
+    placed: &'d mut usize,
     /// The `pin_map_override` of each unit-1 placement on this sheet, by reference, for the
     /// other units that delegate to it.
     unit_one_overrides: HashMap<&'s str, &'s Node<'s>>,
@@ -768,6 +977,12 @@ impl<'s> SheetReader<'_, 's> {
     fn read(&mut self, root: &Node) {
         if let Some(p) = root.child("paper") {
             self.sheet.paper = paper_size(p);
+            if self.sheet.paper.is_none() && p.arg_str(0) == Some("User") {
+                self.note(
+                    UNSUPPORTED,
+                    "page size that is missing or not positive (ignored)",
+                );
+            }
             if let Some(size) = self.sheet.paper {
                 self.sheet.paper_origin = Point::new(0, -size.height);
             }
@@ -896,11 +1111,12 @@ impl<'s> SheetReader<'_, 's> {
                                     .iter()
                                     .skip(1)
                                     .filter_map(Node::as_str)
-                                    .map(str::to_owned)
+                                    .map(|m| common::unescape_text(&new_overbars(m, self.version)))
                                     .collect()
                             })
                             .unwrap_or_default();
-                        self.sheet.bus_aliases.insert(name.to_owned(), members);
+                        let name = common::unescape_text(&new_overbars(name, self.version));
+                        self.sheet.bus_aliases.insert(name, members);
                     }
                 }
                 head if SHEET_METADATA.contains(&head) => {}
@@ -1004,13 +1220,13 @@ impl<'s> SheetReader<'_, 's> {
             let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
                 continue;
             };
-            if kind == LabelKind::Directive && k != "Intersheetrefs" {
+            if kind == LabelKind::Directive && !is_intersheet_refs(k) {
                 parameters.insert(k.to_owned(), common::unescape_text(v));
             }
-            if k == "Intersheetrefs" || v.is_empty() {
+            if is_intersheet_refs(k) || v.is_empty() {
                 continue;
             }
-            let t = sch_text(p, v, self.version);
+            let t = sch_text(p, &shown_value(p, k, v), self.version);
             if t.visible {
                 self.sheet.texts.push(t);
             }
@@ -1129,16 +1345,18 @@ impl<'s> SheetReader<'_, 's> {
             let t = sch_text(p, v, self.version);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
-                    name = v.to_owned();
-                    name_text = Some(t);
+                    let v = new_overbars(v, self.version);
+                    name = common::unescape_text(&v);
+                    name_text = Some(sch_text(p, &v, self.version));
                 }
                 Some("Sheetfile" | "Sheet file") => {
                     file_name = v.to_owned();
                     file_text = Some(t);
                 }
-                _ => {
+                key => {
                     if t.visible && !v.is_empty() {
-                        fields.push(t);
+                        let shown = shown_value(p, key.unwrap_or(""), v);
+                        fields.push(sch_text(p, &shown, self.version));
                     }
                 }
             }
@@ -1150,7 +1368,8 @@ impl<'s> SheetReader<'_, 's> {
                     .filter(|s| *s != LabelShape::PowerCircle)
                     .unwrap_or(LabelShape::Passive);
                 // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
-                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""), self.version);
+                let name = new_overbars(p.arg_str(0).unwrap_or(""), self.version);
+                let mut text = sch_text(p, &name, self.version);
                 text.rotation = normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
@@ -1233,6 +1452,12 @@ impl<'s> SheetReader<'_, 's> {
         let (center, _) = common::at(n);
         // KiCad replaces a zero or non-normal scale by 1.
         let scale = n.number("scale").filter(|s| s.is_normal()).unwrap_or(1.0);
+        let scale = if scale > 0.0 {
+            scale
+        } else {
+            self.note(UNSUPPORTED, "image with a negative scale (drawn unscaled)");
+            1.0
+        };
         // KiCad 11 `(rotate a)` turns the image clockwise on its Y-down sheet; the model
         // turns it counter-clockwise about its centre and keeps the unturned box.
         let rotation = n
@@ -1283,11 +1508,18 @@ impl<'s> SheetReader<'_, 's> {
     /// meant "empty".
     fn property<'n>(&self, p: &'n Node) -> Option<(bool, &'n str, String)> {
         let (private, key, value) = property_parts(p)?;
-        Some((private, key, self.tilde(value)))
+        // The value can name a net; other fields can hold a `~` of a path or address.
+        let value = if key == "Value" {
+            self.tilde(&new_overbars(value, self.version))
+        } else {
+            self.tilde(value)
+        };
+        Some((private, key, value))
     }
 
     /// The text KiCad reads for a name or value: `~` is empty in files older than 20250318.
     fn tilde(&self, s: &str) -> String {
+        // A lone `~` is no overbar.
         if self.version < LITERAL_TILDE && s == "~" {
             String::new()
         } else {
@@ -1346,13 +1578,28 @@ impl<'s> SheetReader<'_, 's> {
             ..SchSymbol::default()
         };
         let selection = self.pin_selection(&def, n);
-        self.instantiate(&def, &mut sym, xf, unit, style, &selection);
+        // Every placement copies its body, so a small file can describe a huge sheet. Past the
+        // budget a symbol keeps its own fields only.
+        let full = *self.placed < MAX_PLACED_ITEMS;
+        if full {
+            self.instantiate(&def, &mut sym, xf, unit, style, &selection);
+            let texts = sym.fields.iter().map(|f| &f.text);
+            let texts = texts.chain(sym.text_boxes.iter().map(|b| &b.text));
+            *self.placed += body_items(&sym.graphics, &sym.pins)
+                + pin_items(&sym.pins)
+                + texts.map(|t| 1 + text_items(&t.text)).sum::<usize>();
+        } else {
+            sym.unit_count = def.unit_count;
+            self.note(UNSUPPORTED, PLACED_BUDGET);
+        }
         // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
         // still renames the value of such an old symbol to that pin's name when loading it.
         let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
             sym.pins
                 .first()
-                .filter(|p| p.electrical == PinElectrical::PowerIn && p.hidden)
+                .filter(|p| {
+                    p.electrical == PinElectrical::PowerIn && p.hidden && !p.name.is_empty()
+                })
                 .map(|p| p.name.clone())
         } else {
             None
@@ -1412,7 +1659,9 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(units) = sym.uid.as_ref().and_then(|u| self.legacy_units.get(u)) {
             other_units.extend(units);
         }
-        self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
+        if full {
+            self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
+        }
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
         }
@@ -1573,12 +1822,7 @@ impl<'s> SheetReader<'_, 's> {
     /// Counts a body against [`MAX_EXPANDED_ITEMS`]: its graphics by their points, and long
     /// pin texts; [`Self::push_pin`] has counted the pins.
     fn charge(&mut self, graphics: &[SchGraphic], pins: &[Pin]) {
-        let points = |g: &SchGraphic| match &g.shape {
-            Shape::Polyline { points } => points.len().max(1),
-            _ => 1,
-        };
-        self.expanded += graphics.iter().map(points).sum::<usize>();
-        self.expanded += pins.iter().map(|p| text_items(&p.name)).sum::<usize>();
+        self.expanded += body_items(graphics, pins);
     }
 
     /// Adds the bodies of `units` to `sym`, placed like the symbol itself.
@@ -1595,13 +1839,14 @@ impl<'s> SheetReader<'_, 's> {
             if other == sym.unit || other > sym.unit_count {
                 continue;
             }
-            if self.expanded >= MAX_EXPANDED_ITEMS {
+            if self.expanded >= MAX_EXPANDED_ITEMS || *self.placed >= MAX_PLACED_ITEMS {
                 self.note(UNSUPPORTED, EXPANSION_BUDGET);
                 break;
             }
             let mut body = SchSymbol::default();
             self.instantiate(def, &mut body, xf, other, style, selection);
             self.charge(&body.graphics, &body.pins);
+            *self.placed += body_items(&body.graphics, &body.pins) + pin_items(&body.pins);
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -1644,7 +1889,7 @@ impl<'s> SheetReader<'_, 's> {
                                 show_names,
                                 show_numbers,
                                 name_offset,
-                                literal_tilde: self.version >= LITERAL_TILDE,
+                                version: self.version,
                             },
                             &selection.alternates,
                         );
@@ -1655,7 +1900,8 @@ impl<'s> SheetReader<'_, 's> {
                     // Private items are shown in the symbol editor only.
                     _ if private => {}
                     "text" => {
-                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""), self.version);
+                        let text = new_overbars(item.arg_str(0).unwrap_or(""), self.version);
+                        let mut t = sch_text(item, &text, self.version);
                         // Library text angles are tenths of a degree.
                         t.rotation /= 10.0;
                         t.position = xf.apply(t.position);
@@ -1860,8 +2106,8 @@ struct PinOptions {
     show_names: bool,
     show_numbers: bool,
     name_offset: Coord,
-    /// `~` is a literal name (format 20250318 and later), not "empty".
-    literal_tilde: bool,
+    /// The file's format: `~` is a literal name from [`LITERAL_TILDE`] on, not "empty".
+    version: u32,
 }
 
 fn pin_electrical(token: &str) -> PinElectrical {
@@ -1919,7 +2165,7 @@ fn read_pin(
     let body = xf.apply(Point::new(lib_end.x, -lib_end.y));
     let text = |node: Option<&Node>| {
         let s = node.and_then(|x| x.arg_str(0)).unwrap_or("");
-        if !options.literal_tilde && s == "~" {
+        if options.version < LITERAL_TILDE && s == "~" {
             String::new()
         } else {
             s.to_owned()
@@ -1940,6 +2186,9 @@ fn read_pin(
         name = chosen.to_owned();
         electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
         decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
+    }
+    if let std::borrow::Cow::Owned(new) = new_overbars(&name, options.version) {
+        name = new;
     }
     let pin_text = |node: Option<&Node>| {
         node.map_or((mm(1.27), true), |x| {
@@ -2404,12 +2653,54 @@ fn number_pages(
     }
 }
 
+/// The value of a text variable on a sheet with the title block `tb`, in the file `file`.
+fn sheet_var<'a, 'p: 'a>(
+    tb: &'a BTreeMap<String, String>,
+    file: &'a str,
+    project: &dyn Fn(&str) -> Option<&'p str>,
+    name: &str,
+) -> Option<&'a str> {
+    match name {
+        "#" => tb.get("sheet_number").map(String::as_str),
+        "##" => tb.get("sheet_count").map(String::as_str),
+        "FILENAME" => Some(file),
+        // Files leave out the title block fields that are not set, so these are known and blank.
+        _ => common::title_block_var(tb, name)
+            .filter(|value| !value.is_empty())
+            .or_else(|| project(name))
+            .or_else(|| common::is_title_block_var(name).then_some("")),
+    }
+}
+
+/// Expands the texts of a schematic within one budget.
+struct Expansion {
+    /// What texts may still grow by, in bytes.
+    left: usize,
+    /// The work of all texts, and the texts left as written because of a limit.
+    work: common::Expansion,
+}
+
+impl Expansion {
+    fn expand<'a>(&mut self, text: &mut String, lookup: &dyn Fn(&str) -> Option<&'a str>) {
+        if self.left == 0 {
+            self.work.too_large += usize::from(text.contains("${"));
+            return;
+        }
+        if let Some(new) = common::expand_vars(text, lookup, &mut self.work) {
+            let grown = new.len().saturating_sub(text.len());
+            self.left = self.left.saturating_sub(grown);
+            *text = new;
+        }
+    }
+}
+
 /// Resolves text variables where the answer does not depend on the sheet instance: project
-/// variables (`.kicad_pro` `text_variables`) and `${PROJECTNAME}` in title blocks; those plus
-/// the title block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`,
-/// `${COMMENT1}`…), `${FILENAME}`, `${##}` and, for a sheet used once, `${#}` in free text and
-/// text boxes; and in symbol fields, the symbol's own fields by name first. Unknown variables
-/// (`${SHEETNAME}`, `${INTERSHEET_REFS}`, …) stay as written for an instance-aware consumer.
+/// variables (`.kicad_pro` `text_variables`), `${PROJECTNAME}`, the title block (`${TITLE}`,
+/// `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT1}`…), `${FILENAME}`, `${##}` and,
+/// for a sheet used once, `${#}` in title blocks, free text and text boxes; and in symbol
+/// fields, the symbol's own fields by name first. Unknown variables (`${SHEETNAME}`,
+/// `${INTERSHEET_REFS}`, …) stay as written for an instance-aware consumer, and so does
+/// `${REFERENCE}` of a symbol whose instances have different designators.
 /// Labels are not changed: their text is the net name.
 fn expand_text_variables(
     schematic: &mut Schematic,
@@ -2417,7 +2708,10 @@ fn expand_text_variables(
     variables: &BTreeMap<String, String>,
     notes: &mut BTreeMap<(&'static str, String), usize>,
 ) {
-    let mut too_large = 0;
+    let mut texts = Expansion {
+        left: MAX_EXPANDED_TEXTS,
+        work: common::Expansion::default(),
+    };
     let project = |name: &str| -> Option<&str> {
         if name == "PROJECTNAME" {
             return Some(project_name);
@@ -2425,60 +2719,58 @@ fn expand_text_variables(
         variables.get(name).map(String::as_str)
     };
     for sheet in &mut schematic.sheets {
-        for value in sheet.title_block.values_mut() {
-            if let Some(v) = common::expand_vars(value, &project, &mut too_large) {
-                *value = v;
-            }
-        }
-        let tb = &sheet.title_block;
         let file = sheet
             .file_name
             .rsplit('/')
             .next()
             .unwrap_or(&sheet.file_name);
-        let sheet_vars = |name: &str| -> Option<&str> {
-            match name {
-                "#" => tb.get("sheet_number").map(String::as_str),
-                "##" => tb.get("sheet_count").map(String::as_str),
-                "FILENAME" => Some(file),
-                _ => common::title_block_var(tb, name).or_else(|| project(name)),
-            }
-        };
-        let texts = sheet
+        // Its fields see each other as written; a field that names itself ends after a few rounds.
+        let written = sheet.title_block.clone();
+        let tb = &written;
+        let written_vars = |name: &str| sheet_var(tb, file, &project, name);
+        for value in sheet.title_block.values_mut() {
+            texts.expand(value, &written_vars);
+        }
+        let tb = &sheet.title_block;
+        let sheet_vars = |name: &str| sheet_var(tb, file, &project, name);
+        let drawn = sheet
             .texts
             .iter_mut()
             .chain(sheet.hyperlinks.iter_mut().map(|h| &mut h.text))
             .chain(sheet.text_boxes.iter_mut().map(|b| &mut b.text));
-        for t in texts {
-            if let Some(v) = common::expand_vars(&t.text, &sheet_vars, &mut too_large) {
-                t.text = v;
-            }
+        for t in drawn {
+            texts.expand(&mut t.text, &sheet_vars);
         }
         for sym in &mut sheet.symbols {
             let properties = &sym.properties;
+            // The drawing knows the instance, and fills the designator in there.
+            let mut designators = sym.instance_designators.values();
+            let first = designators.next();
+            let several = designators.any(|d| Some(d) != first);
             let lookup = |name: &str| -> Option<&str> {
+                if several && name.eq_ignore_ascii_case("REFERENCE") {
+                    return None;
+                }
                 properties
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
                     .map(|(_, v)| v.as_str())
                     .or_else(|| sheet_vars(name))
             };
-            let texts = sym
+            let drawn = sym
                 .fields
                 .iter_mut()
                 .map(|f| &mut f.text)
                 .chain(sym.text_boxes.iter_mut().map(|b| &mut b.text));
-            for t in texts {
-                if let Some(v) = common::expand_vars(&t.text, &lookup, &mut too_large) {
-                    t.text = v;
-                }
+            for t in drawn {
+                texts.expand(&mut t.text, &lookup);
             }
         }
     }
-    if too_large > 0 {
+    if texts.work.too_large > 0 {
         *notes
             .entry((UNSUPPORTED, "text variable expansion too large".to_owned()))
-            .or_default() += too_large;
+            .or_default() += texts.work.too_large;
     }
 }
 
@@ -2691,15 +2983,29 @@ const MAX_STACKED_PINS: usize = 4096;
 /// are left out. In a symbol library every body and field counts, and past it a symbol is read
 /// without its body.
 const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+/// Most body items (points of drawings, pins and pads, texts) that the placed symbols of a
+/// schematic may have together, all its sheets counted. Several times what large real designs draw, and
+/// a few hundred megabytes.
+const MAX_PLACED_ITEMS: usize = 1 << 21;
+/// Most bytes that text variables may add to a schematic. Each text has its own limit
+/// ([`common::MAX_EXPANDED_TEXT`]), but many texts can name one long variable.
+const MAX_EXPANDED_TEXTS: usize = 16 << 20;
 /// Bytes of text that count as one item of [`MAX_EXPANDED_ITEMS`], about the size of a point or
 /// a short text; shorter texts count with their pin or field.
 const TEXT_ITEM: usize = 64;
 /// The note for symbols of a library past [`MAX_EXPANDED_ITEMS`].
 const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
+/// The note for derived symbols of a library past [`MAX_EXPANDED_ITEMS`] inherited fields.
+const INHERITANCE_BUDGET: &str = "inherited symbol fields over the file's budget omitted";
+/// The note for [`MAX_PLACED_ITEMS`].
+const PLACED_BUDGET: &str = "placed symbol bodies over the schematic's budget omitted";
 /// The note for [`MAX_EXPANDED_ITEMS`].
 const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
 pub(crate) const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
+/// Library arcs over this many degrees are redrawn; the degree above half a turn allows for a
+/// middle point rounded to 0.1 µm or 0.1 mil.
+const LEGACY_ARC_OVER: f64 = 181.0;
 /// Up to this format, sheet graphic lines of the default style were dashed.
 const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
 /// Up to this format, embedded images were sized at 300 pixels per inch.
@@ -2727,22 +3033,32 @@ fn text_items(text: &str) -> usize {
     text.len() / TEXT_ITEM
 }
 
+/// The items of a body without its pins: its graphics by their points, and long pin names.
+fn body_items(graphics: &[SchGraphic], pins: &[Pin]) -> usize {
+    let points = |g: &SchGraphic| match &g.shape {
+        Shape::Polyline { points } => points.len().max(1),
+        Shape::Polygon(p) => p.outline.segments.len().max(1),
+        _ => 1,
+    };
+    graphics.iter().map(points).sum::<usize>()
+        + pins.iter().map(|p| text_items(&p.name)).sum::<usize>()
+}
+
+/// The pins and the pads each is mapped to.
+fn pin_items(pins: &[Pin]) -> usize {
+    pins.iter().map(|p| 1 + p.pad_numbers.len()).sum()
+}
+
 /// Turns the counted notes into one diagnostic per kind.
 fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Diagnostic>) {
-    for ((code, what), count) in notes {
-        let message = if code == SKIPPED {
-            format!("skipped {count} unsupported `{what}` item(s)")
-        } else {
-            format!("{what}: {count} item(s)")
-        };
-        out.push(Diagnostic::info(code, message));
-    }
+    common::push_notes(notes, SKIPPED, out);
 }
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
 /// `mirror` justification are ignored).
 fn sheet_text(n: &Node, version: u32) -> Text {
-    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
+    let text = new_overbars(n.arg_str(0).unwrap_or(""), version);
+    let mut t = sch_text(n, &text, version);
     t.visible = true;
     t
 }
@@ -2770,6 +3086,34 @@ fn sch_text(n: &Node, content: &str, version: u32) -> Text {
     let mut t = common::text(n, content, u64::from(version));
     t.style.mirrored = false;
     t
+}
+
+/// Before this format, `~CS~` drew an overbar over `CS`; from it on, `~{CS}` does.
+const FIRST_NEW_OVERBARS: u32 = 20_210_606;
+
+/// `text` with the overbars of a file older than [`FIRST_NEW_OVERBARS`] in the later notation.
+fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
+    if version < FIRST_NEW_OVERBARS && text.contains('~') {
+        common::convert_overbars(text).into()
+    } else {
+        text.into()
+    }
+}
+
+/// Whether a label's field holds the pages the label appears on, which KiCad fills in itself.
+/// KiCad 6 spelled the name out.
+fn is_intersheet_refs(name: &str) -> bool {
+    matches!(name, "Intersheetrefs" | "Intersheet References")
+}
+
+/// What a field of a label or a sheet shows: its value, after its name when it says so. These
+/// fields become plain texts, which have no flag for it.
+fn shown_value<'a>(p: &Node, name: &str, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if p.flag("show_name") {
+        format!("{name}: {value}").into()
+    } else {
+        value.into()
+    }
 }
 
 /// The text of a symbol field: the value alone, already unescaped. A field that shows its
@@ -2893,7 +3237,8 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
     match n.head()? {
         // KiCad 6 libraries (up to 20230121) may carry the midpoint of an arc on the wrong
         // side: KiCad 7+ draws such an arc of more than 180° the short way between the same
-        // ends.
+        // ends. For half a turn neither way is shorter, and rounded coordinates give a little
+        // more than 180°, so the middle point decides there.
         "arc" if lib && version <= LEGACY_ARC_FIX_UNTIL && n.child("mid").is_some() => {
             match common::shape(n)? {
                 Shape::Arc {
@@ -2901,7 +3246,7 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
                     radius,
                     start_angle,
                     sweep,
-                } if sweep.abs() > 180.0 => Some(Shape::Arc {
+                } if sweep.abs() > LEGACY_ARC_OVER => Some(Shape::Arc {
                     center,
                     radius,
                     start_angle,
@@ -2989,7 +3334,8 @@ fn paper_size(p: &Node) -> Option<Size> {
     } else {
         (w, h)
     };
-    Some(Size::new(common::board_mm(w), common::board_mm(h)))
+    let size = Size::new(common::board_mm(w), common::board_mm(h));
+    (size.width > 0 && size.height > 0).then_some(size)
 }
 
 /// What the header of an embedded image says.

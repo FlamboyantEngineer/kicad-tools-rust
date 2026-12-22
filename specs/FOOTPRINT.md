@@ -8,6 +8,8 @@
   (at the origin when the file has no `at`).
 - **1.3** A footprint file has no layer table. Its copper layers are two plus the highest inner layer, up to 30,
   named in a `layer`, `layers` or `zone_layer_connections` list.
+- **1.4** KiCad 5 writes no version into a footprint file. A `module` or `footprint` file without one is read by the
+  rules of version 20171130, a `kicad_footprint_lib` without one by the newest.
 
 ## KT-FOOTPRINT-2 Component
 
@@ -29,7 +31,8 @@
 
 - **3.1** A property becomes a text when it has a place and a layer. Hidden texts are kept as hidden.
 - **3.2** A footprint text turns with its angle folded into (-90, 90] unless it is `unlocked`.
-- **3.3** `${REFERENCE}`, `${VALUE}`, any property name, and `%R` and `%V` of KiCad 5 are replaced.
+- **3.3** `${REFERENCE}`, `${VALUE}`, any property name, and `%R` and `%V` of KiCad 5 are replaced. The last two are
+  replaced in `fp_text` only: a text of the board keeps them as written.
 - **3.4** A scale stretches shapes and text sizes along the footprint's axes; pens take the mean of both factors.
   The text of a text box is not scaled.
 - **3.5** Zones of a footprint are in board coordinates before version 20260616 and in the footprint's frame from

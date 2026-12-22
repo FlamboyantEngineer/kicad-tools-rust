@@ -1,0 +1,1657 @@
+//! The board tools against a stand-in for KiCad that keeps items and undo steps (KT-TOOLS-1 to 3).
+//! No KiCad is needed.
+#![cfg(all(feature = "live", unix))]
+
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use kicad_tools::live::proto::Message;
+use kicad_tools::live::tools::Toolbox;
+use kicad_tools::live::{ApiError, Client, Options, geometry, item_id, vector};
+use serde_json::{Value as Json, json};
+
+// ---- The stand-in ----
+
+/// What the stand-in has open, and what it was told.
+#[derive(Default)]
+struct World {
+    items: Vec<Message>,
+    /// The items at the start of the open undo step.
+    before: Option<Vec<Message>>,
+    made: u32,
+    /// The commands that change something, or ask to.
+    log: Vec<String>,
+    /// Type and project of the open documents.
+    documents: Vec<(&'static str, &'static str)>,
+    /// Documents of this type are answered with this status.
+    refuse: Option<(&'static str, &'static str)>,
+    refuse_drop: bool,
+    closed: bool,
+}
+
+const TYPES: [(&str, &str); 9] = [
+    ("Track", "KOT_PCB_TRACE"),
+    ("Arc", "KOT_PCB_ARC"),
+    ("Via", "KOT_PCB_VIA"),
+    ("Zone", "KOT_PCB_ZONE"),
+    ("FootprintInstance", "KOT_PCB_FOOTPRINT"),
+    ("Group", "KOT_PCB_GROUP"),
+    ("BoardGraphicShape", "KOT_PCB_SHAPE"),
+    ("Field", "KOT_PCB_FIELD"),
+    ("Pad", "KOT_PCB_PAD"),
+];
+
+fn m(name: &str) -> Message {
+    Message::new(name)
+}
+
+impl World {
+    fn ids(command: &Message, field: &str) -> Vec<String> {
+        let ids = command.messages(field);
+        ids.map(|i| i.text("value").to_owned()).collect()
+    }
+
+    fn place(&self, id: &str) -> usize {
+        let found = self.items.iter().position(|i| item_id(i) == id);
+        found.unwrap_or_else(|| panic!("no item {id}"))
+    }
+
+    /// The items and what is in footprints.
+    fn all(&self) -> Vec<Message> {
+        let mut all = self.items.clone();
+        for item in self
+            .items
+            .iter()
+            .filter(|i| i.kind() == "FootprintInstance")
+        {
+            all.extend(item.message("reference_field").cloned());
+            all.extend(
+                item.messages("definition.items")
+                    .filter_map(Message::unpack),
+            );
+        }
+        all
+    }
+
+    fn answer(&mut self, command: &Message) -> Result<Message, &'static str> {
+        let items = |found: Vec<Message>| {
+            m("common.commands.GetItemsResponse")
+                .with("status", "IRS_OK")
+                .with_all("items", found.iter().map(Message::pack))
+        };
+        let accepted = |answer: &str, field: &str, result: &str, done: &[Message]| {
+            let one = |i: &Message| {
+                m(result)
+                    .with("status.code", "ISC_OK")
+                    .with("item", i.pack())
+            };
+            m(answer)
+                .with("status", "IRS_OK")
+                .with_all(field, done.iter().map(one))
+        };
+        let kind = command.kind();
+        if ["Commit", "Items", "Task", "Place", "Revert"]
+            .iter()
+            .any(|k| kind.contains(k))
+            && !kind.starts_with("Get")
+        {
+            self.log.push(match kind {
+                "EndCommit" => command.enumeration("action"),
+                "RevertDocument" => format!("revert {}", command.enumeration("document.type")),
+                _ => kind.to_owned(),
+            });
+        }
+        Ok(match kind {
+            "GetVersion" => m("common.commands.GetVersionResponse").with("version.major", 11),
+            "GetOpenDocuments" => {
+                let wanted = command.enumeration("type");
+                if let Some((_, status)) = self.refuse.filter(|r| r.0 == wanted) {
+                    return Err(status);
+                }
+                let open = self.documents.iter().filter(|d| d.0 == wanted);
+                let open = open.map(|(kind, project)| {
+                    m("common.types.DocumentSpecifier")
+                        .with("type", *kind)
+                        .with("project.name", *project)
+                        .with("project.path", "/nowhere")
+                        .with("board_filename", format!("{project}.kicad_pcb"))
+                });
+                m("common.commands.GetOpenDocumentsResponse").with_all("documents", open)
+            }
+            "BeginCommit" => {
+                self.before = Some(self.items.clone());
+                m("common.commands.BeginCommitResponse").with("id.value", "step")
+            }
+            "EndCommit" => {
+                if command.enumeration("action") == "CMA_DROP" {
+                    if self.refuse_drop {
+                        return Err("AS_BUSY");
+                    }
+                    self.items = self.before.take().unwrap();
+                }
+                self.before = None;
+                m("google.protobuf.Empty")
+            }
+            "GetItems" => {
+                let wanted = command.enums("types");
+                let fits = |i: &Message| {
+                    let of_kind = TYPES.iter().find(|t| t.0 == i.kind());
+                    of_kind.is_some_and(|t| wanted.iter().any(|w| w == t.1))
+                };
+                items(self.all().into_iter().filter(fits).collect())
+            }
+            "GetItemsById" => {
+                let ids = Self::ids(command, "items");
+                let found = |i: &Message| ids.iter().any(|id| id == item_id(i));
+                items(self.all().into_iter().filter(found).collect())
+            }
+            "CreateItems" => {
+                let mut done = Vec::new();
+                for item in command.messages("items") {
+                    self.made += 1;
+                    let id = format!("new-{}", self.made);
+                    let item = item.unpack().unwrap().with("id.value", id);
+                    self.items.push(item.clone());
+                    done.push(item);
+                }
+                accepted(
+                    "common.commands.CreateItemsResponse",
+                    "created_items",
+                    "common.commands.ItemCreationResult",
+                    &done,
+                )
+            }
+            "UpdateItems" => {
+                let done: Vec<_> = command
+                    .messages("items")
+                    .filter_map(Message::unpack)
+                    .collect();
+                for item in &done {
+                    let place = self.place(item_id(item));
+                    self.items[place] = item.clone();
+                }
+                accepted(
+                    "common.commands.UpdateItemsResponse",
+                    "updated_items",
+                    "common.commands.ItemUpdateResult",
+                    &done,
+                )
+            }
+            "FlipItems" => {
+                let mut done = Vec::new();
+                for id in Self::ids(command, "items") {
+                    let place = self.place(&id);
+                    let front = self.items[place].enumeration("layer") == "BL_F_Cu";
+                    let layer = if front { "BL_B_Cu" } else { "BL_F_Cu" };
+                    done.push(self.items[place].set("layer", layer).clone());
+                }
+                accepted(
+                    "board.commands.FlipItemsResponse",
+                    "flipped_items",
+                    "board.commands.ItemFlipResult",
+                    &done,
+                )
+            }
+            "DeleteItems" => {
+                let ids = Self::ids(command, "item_ids");
+                self.items
+                    .retain(|i| !ids.iter().any(|id| id == item_id(i)));
+                let done = ids.iter().map(|id| {
+                    m("common.commands.ItemDeletionResult")
+                        .with("status", "IDS_OK")
+                        .with("id.value", id.as_str())
+                });
+                m("common.commands.DeleteItemsResponse")
+                    .with("status", "IRS_OK")
+                    .with_all("deleted_items", done)
+            }
+            "GetNets" => {
+                let nets = ["", "GND", "VCC", "CH1_A", "CH1_B", "CH2_A", "CH2_B"];
+                let nets = nets.map(|n| m("board.types.Net").with("name", n));
+                m("board.commands.NetsResponse").with_all("nets", nets)
+            }
+            "GetNetClassForNets" => {
+                let class = m("common.project.NetClass")
+                    .with("name", "Default")
+                    .with("board.track_width.value_nm", 200_000)
+                    .with("board.via_stack", stack(0.6, 0.3));
+                let entry = "board.commands.NetClassForNetsResponse.ClassesEntry";
+                let classes = command.messages("net").map(|n| {
+                    m(entry)
+                        .with("key", n.text("name"))
+                        .with("value", class.clone())
+                });
+                m("board.commands.NetClassForNetsResponse").with_all("classes", classes)
+            }
+            "GetBoundingBox" => {
+                let mut reply = m("common.commands.GetBoundingBoxResponse");
+                let all = self.all();
+                for id in Self::ids(command, "items") {
+                    let item = all.iter().find(|i| item_id(i) == id);
+                    let Some([left, top, right, bottom]) = item.and_then(extent) else {
+                        continue;
+                    };
+                    reply.push("items", m("common.types.KIID").with("value", id));
+                    reply.push(
+                        "boxes",
+                        m("common.types.Box2")
+                            .with("position.x_nm", left)
+                            .with("position.y_nm", top)
+                            .with("size.x_nm", right - left)
+                            .with("size.y_nm", bottom - top),
+                    );
+                }
+                reply
+            }
+            "PlaceFootprintFromLibrary" => {
+                self.made += 1;
+                let pads = vec![
+                    pad("p-1", "1", "", [10.0, 10.0]),
+                    pad("p-3", "3", "", [14.0, 10.0]),
+                ];
+                let id = format!("placed-{}", self.made);
+                let mut placed = footprint(&id, "REF**", [10.0, 10.0], pads);
+                placed.push("definition.items", field("MPN", "FROM-LIBRARY").pack());
+                placed.push("definition.items", field("Series", "LIBRARY").pack());
+                self.items.push(placed.clone());
+                m("common.commands.ItemCreationResult").with("item", placed.pack())
+            }
+            "GetBoardOrigin" => vector(0.0, 0.0),
+            "RevertDocument" => m("google.protobuf.Empty"),
+            "StartRefillZonesTask" => {
+                m("common.tasks.StartTaskResponse").with("token.value", "task")
+            }
+            "GetTaskStatus" => m("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED"),
+            "GetDocumentModifiedState" => m("common.commands.GetDocumentModifiedStateResponse")
+                .with("state", "DMS_UNMODIFIED"),
+            "GetConnectedItems" => items(Vec::new()),
+            "GetBoardLayerByName" => return Err("AS_BAD_REQUEST"),
+            _ => return Err("AS_UNHANDLED"),
+        })
+    }
+}
+
+/// The box of an item in nanometres, without the width of lines.
+fn extent(item: &Message) -> Option<[i64; 4]> {
+    let around = |[x, y]: [i64; 2], half: i64| [x - half, y - half, x + half, y + half];
+    let points: Vec<_> = match item.kind() {
+        "FootprintInstance" => {
+            return Some(around(geometry::position(item)?, 2_000_000));
+        }
+        "Pad" => return Some(around(geometry::position(item)?, 500_000)),
+        "Zone" => item
+            .messages("outline.polygons.outline.nodes")
+            .filter_map(|n| n.message("point").map(geometry::point))
+            .collect(),
+        "BoardGraphicShape" => ["shape.segment.start", "shape.segment.end"]
+            .iter()
+            .filter_map(|f| item.message(f).map(geometry::point))
+            .collect(),
+        _ => return None,
+    };
+    let [x, y] = [0, 1].map(|i| points.iter().map(move |p| p[i]));
+    Some([x.clone().min()?, y.clone().min()?, x.max()?, y.max()?])
+}
+
+/// Answers what comes over one connection.
+fn serve(mut stream: UnixStream, world: &Mutex<World>) {
+    let mut hello = [0; 8];
+    if stream.read_exact(&mut hello).is_err() {
+        return;
+    }
+    let _ = stream.write_all(b"\0SP\0\0\x31\0\0");
+    let mut head = [0; 9];
+    while stream.read_exact(&mut head).is_ok() {
+        let mut body = vec![0; u64::from_be_bytes(head[1..].try_into().unwrap()) as usize];
+        stream.read_exact(&mut body).unwrap();
+        let mut world = world.lock().unwrap();
+        if world.closed {
+            return;
+        }
+        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
+        let command = request
+            .message("message")
+            .and_then(Message::unpack)
+            .unwrap();
+        let mut reply = m("common.ApiResponse").with("header.kicad_token", "token");
+        match world.answer(&command) {
+            Ok(m) => reply.set("status.status", "AS_OK").set("message", m.pack()),
+            Err(status) => reply.set("status.status", status),
+        };
+        let reply = reply.encode();
+        let mut out = vec![1];
+        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
+        out.extend_from_slice(&body[..4]);
+        out.extend_from_slice(&reply);
+        let _ = stream.write_all(&out);
+    }
+}
+
+/// A running stand-in.
+struct KiCad {
+    client: Client,
+    world: Arc<Mutex<World>>,
+    socket: PathBuf,
+}
+
+impl KiCad {
+    fn new(world: World) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ltb8-{}-{count}.sock", std::process::id());
+        let socket = std::env::temp_dir().join(name);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let world = Arc::new(Mutex::new(world));
+        let shared = Arc::clone(&world);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let world = Arc::clone(&shared);
+                std::thread::spawn(move || serve(stream.unwrap(), &world));
+            }
+        });
+        let options = Options {
+            timeout: Duration::from_secs(60),
+            busy_wait: Duration::from_millis(100),
+            ..Options::default()
+        };
+        let client = Client::open(&socket, options).unwrap();
+        Self {
+            client,
+            world,
+            socket,
+        }
+    }
+
+    fn world(&self) -> MutexGuard<'_, World> {
+        self.world.lock().unwrap()
+    }
+
+    fn tools(&self) -> Toolbox {
+        Toolbox::new(vec![self.client.clone()])
+    }
+
+    fn call(&self, name: &str, args: &Json) -> Result<Json, ApiError> {
+        let done = self.tools().call(name, args);
+        assert!(
+            self.world().before.is_none() || self.world().refuse_drop,
+            "{name}: open step"
+        );
+        done
+    }
+
+    /// Runs a tool that has to work.
+    fn run(&self, name: &str, args: impl Into<Json>) -> Json {
+        let args = args.into();
+        self.call(name, &args)
+            .unwrap_or_else(|e| panic!("{name} {args}: {e}"))
+    }
+
+    /// Runs a tool that has to refuse before it sends anything that changes the board, and gives its
+    /// text.
+    fn refusal(&self, name: &str, args: impl Into<Json>) -> String {
+        let args = args.into();
+        let before = self.world().log.len();
+        let done = self.call(name, &args);
+        let error = done.expect_err(&format!("{name} {args}")).to_string();
+        let sent = self.world().log[before..].to_vec();
+        assert!(sent.is_empty(), "{name} {args}: {sent:?}, {error}");
+        error
+    }
+
+    fn item(&self, id: &str) -> Message {
+        let world = self.world();
+        world.items[world.place(id)].clone()
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.world().items.iter().any(|i| item_id(i) == id)
+    }
+
+    fn count(&self, kind: &str) -> usize {
+        self.world()
+            .items
+            .iter()
+            .filter(|i| i.kind() == kind)
+            .count()
+    }
+}
+
+impl Drop for KiCad {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+// ---- Items ----
+
+fn stack(size: f64, drill: f64) -> Message {
+    let mut stack = m("board.types.PadStack")
+        .with("type", "PST_NORMAL")
+        .with("drill.diameter", vector(drill, drill));
+    let land = m("board.types.PadStackLayer").with("layer", "BL_F_Cu");
+    stack.push("copper_layers", land.with("size", vector(size, size)));
+    stack
+}
+
+fn pad(id: &str, number: &str, net: &str, [x, y]: [f64; 2]) -> Message {
+    let mut pad = m("board.types.Pad")
+        .with("id.value", id)
+        .with("number", number)
+        .with("position", vector(x, y))
+        .with("pad_stack", stack(1.0, 0.0));
+    if !net.is_empty() {
+        pad.set("net.name", net);
+    }
+    pad
+}
+
+fn field(name: &str, text: &str) -> Message {
+    m("board.types.Field")
+        .with("name", name)
+        .with("text.id.value", format!("{name}-id"))
+        .with("text.text.text", text)
+}
+
+fn footprint(id: &str, reference: &str, [x, y]: [f64; 2], pads: Vec<Message>) -> Message {
+    let own = field("Reference", reference)
+        .with("text.id.value", format!("{id}-ref"))
+        .with("text.text.position", vector(x, y - 2.0));
+    m("board.types.FootprintInstance")
+        .with("id.value", id)
+        .with("position", vector(x, y))
+        .with("layer", "BL_F_Cu")
+        .with("orientation.value_degrees", 0.0)
+        .with("reference_field", own)
+        .with_all("definition.items", pads.into_iter().map(|p| p.pack()))
+}
+
+fn track(id: &str, net: &str, a: [f64; 2], b: [f64; 2]) -> Message {
+    m("board.types.Track")
+        .with("id.value", id)
+        .with("start", vector(a[0], a[1]))
+        .with("end", vector(b[0], b[1]))
+        .with("width.value_nm", 200_000)
+        .with("layer", "BL_F_Cu")
+        .with("net.name", net)
+}
+
+fn via(id: &str, net: &str, at: [f64; 2], layers: [&str; 2]) -> Message {
+    m("board.types.Via")
+        .with("id.value", id)
+        .with("position", vector(at[0], at[1]))
+        .with("net.name", net)
+        .with("type", "VT_THROUGH")
+        .with("pad_stack", stack(0.6, 0.3))
+        .with_all("pad_stack.layers", layers)
+}
+
+/// Two parts, two mounting holes without a number, a corner of GND, a track of VCC and two vias.
+fn board() -> World {
+    let pads = vec![
+        pad("p1", "1", "CH1_A", [10.0, 10.0]),
+        pad("p2", "2", "GND", [12.0, 10.0]),
+    ];
+    World {
+        items: vec![
+            footprint("f1", "U1", [10.0, 10.0], pads),
+            footprint("f2", "H1", [50.0, 10.0], Vec::new()),
+            footprint("f3", "REF**", [60.0, 10.0], Vec::new()),
+            footprint("f4", "REF**", [70.0, 10.0], Vec::new()),
+            track("t1", "GND", [20.0, 20.0], [30.0, 20.0]),
+            track("t2", "GND", [30.0, 20.0], [30.0, 30.0]),
+            track("t3", "VCC", [40.0, 20.0], [50.0, 20.0]),
+            via("v1", "GND", [30.0, 30.0], ["BL_F_Cu", "BL_B_Cu"]),
+            via("v2", "GND", [5.0, 5.0], ["BL_In1_Cu", "BL_In2_Cu"]),
+        ],
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    }
+}
+
+// ---- Which document ----
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_board_that_cannot_be_told_is_not_no_board() {
+    let mut busy = board();
+    busy.documents.push(("DOCTYPE_SCHEMATIC", "a"));
+    busy.refuse = Some(("DOCTYPE_PCB", "AS_BUSY"));
+    let mut two = board();
+    two.documents.push(("DOCTYPE_PCB", "b"));
+    two.documents.push(("DOCTYPE_SCHEMATIC", "a"));
+    for (world, says) in [(busy, "busy"), (two, "a board and a schematic are open")] {
+        let kicad = KiCad::new(world);
+        for tool in ["revert_document", "save_document"] {
+            let error = kicad.refusal(tool, json!({}));
+            assert!(error.contains(says) || error.contains("AS_BUSY"), "{error}");
+        }
+    }
+    let mut two = board();
+    two.documents.push(("DOCTYPE_PCB", "b"));
+    let error = KiCad::new(two).refusal("revert_document", json!({}));
+    assert!(error.contains("more than one board"), "{error}");
+}
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_document_that_is_open_alone_needs_no_name() {
+    let mut world = board();
+    world.documents = vec![("DOCTYPE_SCHEMATIC", "a")];
+    let kicad = KiCad::new(world);
+    kicad.run("revert_document", json!({}));
+    assert_eq!(kicad.world().log, ["revert DOCTYPE_SCHEMATIC"]);
+    let kicad = KiCad::new(board());
+    kicad.run("revert_document", json!({}));
+    assert_eq!(kicad.world().log, ["revert DOCTYPE_PCB"]);
+}
+
+/// KT-TOOLS-1.5
+#[test]
+fn a_kicad_that_was_closed_does_not_stop_the_other() {
+    let (open, closed) = (KiCad::new(board()), KiCad::new(World::default()));
+    let both = Toolbox::new(vec![closed.client.clone(), open.client.clone()]);
+    both.call("list_nets", &json!({})).unwrap();
+    closed.world().closed = true;
+    std::fs::remove_file(&closed.socket).unwrap();
+    // The connection breaks in the first call.
+    let _ = both.call("list_nets", &json!({}));
+    for tool in ["list_nets", "get_session"] {
+        both.call(tool, &json!({})).unwrap();
+    }
+    let version = json!({"command": "GetVersion"});
+    both.call("send_command", &version).unwrap();
+
+    let none = Toolbox::new(vec![closed.client.clone()]);
+    let error = none.call("list_nets", &json!({})).unwrap_err();
+    assert!(matches!(error, ApiError::NotRunning(_)), "{error}");
+}
+
+// ---- Dry runs ----
+
+/// KT-TOOLS-2.2
+#[test]
+fn a_dry_run_sends_nothing() {
+    let mut world = board();
+    world.refuse_drop = true;
+    let kicad = KiCad::new(world);
+    let before = kicad.world().items.clone();
+    let corners = json!([[0, 0], [9, 0], [9, 9]]);
+    for (tool, args, says) in [
+        (
+            "edit_tracks",
+            json!({"nets": ["GND"], "delete": true}),
+            "deleted",
+        ),
+        ("edit_tracks", json!({"nets": ["GND"], "dx": 1}), "changed"),
+        (
+            "add_tracks",
+            json!({"net": "GND", "vias": [{"at": [1, 1]}]}),
+            "created",
+        ),
+        (
+            "add_zones",
+            json!({"zones": [{"net": "GND", "layers": ["F.Cu"], "outline": corners}]}),
+            "created",
+        ),
+        (
+            "create_groups",
+            json!({"groups": [{"name": "g", "ids": ["t1"]}]}),
+            "created",
+        ),
+        (
+            "create_placement_areas",
+            json!({"areas": [{"component_class": "c", "footprints": ["U1"]}]}),
+            "created",
+        ),
+        (
+            "edit_footprints",
+            json!({"changes": [{"reference": "U1", "side": "back"}]}),
+            "footprints",
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": ["GND"], "radius": 1}),
+            "arcs",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 7, "footprints": ["U1"]}),
+            "moved",
+        ),
+        (
+            "edit_items",
+            json!({"create": [{"@type": "board.types.Track"}], "delete": ["t1"], "update": [{"id": "t2", "locked": "LS_LOCKED"}]}),
+            "updated",
+        ),
+    ] {
+        let mut args = args;
+        args["dry_run"] = json!(true);
+        let done = kicad.run(tool, args);
+        assert_eq!(done["applied"], false, "{tool}: {done}");
+        assert!(!done[says].is_null(), "{tool}: {done}");
+        let world = kicad.world();
+        assert!(world.log.is_empty(), "{tool}: {:?}", world.log);
+        assert!(world.items == before, "{tool}");
+    }
+}
+
+/// KT-TOOLS-2.2
+#[test]
+fn a_look_that_is_not_taken_back_is_an_error() {
+    let mut world = board();
+    world.refuse_drop = true;
+    let kicad = KiCad::new(world);
+    for (tool, args) in [
+        (
+            "add_footprints",
+            json!({"footprints": [{"library_id": "a:b", "x": 1, "y": 1}], "dry_run": true}),
+        ),
+        ("refresh_footprints", json!({"footprints": ["U1"]})),
+    ] {
+        let error = kicad.call(tool, &args).unwrap_err();
+        assert!(error.is_uncertain(), "{error}");
+        assert!(
+            error.to_string().contains("could not be taken back"),
+            "{error}"
+        );
+    }
+}
+
+/// KT-TOOLS-2.5, KT-LIVE-5.2: the API has no form for a text box at 45 degrees, so it would be left behind
+/// or change its shape.
+#[test]
+fn a_footprint_that_cannot_turn_whole_is_refused() {
+    let mut world = board();
+    let text_box = m("board.types.BoardTextBox").with("textbox.top_left", vector(9.0, 9.0));
+    let text_box = text_box.with("textbox.bottom_right", vector(11.0, 10.0));
+    world.items[0].push("definition.items", text_box.pack());
+    let kicad = KiCad::new(world);
+    let turn = |angle: f64| json!({"changes": [{"reference": "U1", "angle": angle}]});
+    let error = kicad.refusal("edit_footprints", turn(45.0));
+    assert!(error.contains("U1: it cannot move with its"), "{error}");
+    assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
+    kicad.call("edit_footprints", &turn(90.0)).unwrap();
+}
+
+/// KT-TOOLS-2.5
+#[test]
+fn edit_items_looks_at_everything_first() {
+    let kicad = KiCad::new(board());
+    let new = json!([{"@type": "board.types.Track"}]);
+    let wrong = kicad.refusal(
+        "edit_items",
+        json!({"create": new, "update": [{"id": "t1", "widht": 1}]}),
+    );
+    assert!(wrong.contains("widht"), "{wrong}");
+    let gone = kicad.refusal(
+        "edit_items",
+        json!({"create": new, "delete": ["t1", "gone"]}),
+    );
+    assert!(gone.contains("there is no item gone"), "{gone}");
+    let both = json!({"update": [{"id": "t1"}], "delete": ["t1"]});
+    assert!(
+        kicad
+            .refusal("edit_items", both)
+            .contains("updated and deleted")
+    );
+    let done = kicad.run("edit_items", json!({"create": new, "delete": ["t1"]}));
+    assert_eq!(
+        (&done["applied"], &done["deleted"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(done["created"][0]["id"], "new-1");
+    assert!(!kicad.has("t1"));
+}
+
+// ---- Revisions ----
+
+fn zone(id: &str, kind: &str, [left, top, right, bottom]: [f64; 4]) -> Message {
+    let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+    let nodes = corners.map(|[x, y]| m("common.types.PolyLineNode").with("point", vector(x, y)));
+    let line = m("common.types.PolyLine").with_all("nodes", nodes);
+    m("board.types.Zone")
+        .with("id.value", id)
+        .with("type", kind)
+        .with_all("layers", ["BL_F_Cu"])
+        .with("outline.polygons.outline", line.with("closed", true))
+}
+
+/// KT-TOOLS-2.3
+#[test]
+fn a_refill_keeps_the_revision_and_heeds_it() {
+    let inside = zone("z", "ZT_COPPER", [0.0, 0.0, 1.0, 1.0]);
+    let mut world = board();
+    world.items[0].push("definition.items", inside.pack());
+    let kicad = KiCad::new(world);
+    let revision = || kicad.run("get_session", json!({}))["open"][0]["revision"].clone();
+    let before = revision();
+    {
+        let mut world = kicad.world();
+        let part = world.items[0]
+            .messages_mut("definition.items")
+            .last()
+            .unwrap();
+        *part = inside.clone().with("filled", true).pack();
+    }
+    assert_eq!(revision(), before);
+    kicad.run("refill_zones", json!({"expected_revision": before}));
+
+    let old = kicad.refusal("refill_zones", json!({"expected_revision": "0"}));
+    assert!(old.contains("has changed since"), "{old}");
+    let named = kicad.refusal("refill_zones", json!({"description": "x"}));
+    assert!(named.contains("no argument description"), "{named}");
+}
+
+/// KT-TOOLS-4.10
+#[test]
+fn changes_are_counted_within_one_document() {
+    let kicad = KiCad::new(board());
+    let tools = kicad.tools();
+    let ask = |args: Json| tools.call("get_design_changes", &args);
+    let first = ask(json!({})).unwrap()["revision"].clone();
+    kicad.world().items.remove(4);
+    let changed = ask(json!({"since": first})).unwrap();
+    assert_eq!(changed["changes"][0]["change"], "removed");
+    assert_eq!(
+        (&changed["total"], &changed["changes"][0]["id"]),
+        (&json!(1), &json!("t1"))
+    );
+
+    kicad.world().documents = vec![("DOCTYPE_PCB", "b")];
+    let error = ask(json!({"since": first})).unwrap_err().to_string();
+    assert!(error.contains("another document"), "{error}");
+}
+
+// ---- What is chosen ----
+
+/// KT-TOOLS-1.7
+#[test]
+fn an_empty_list_is_never_all() {
+    let kicad = KiCad::new(board());
+    for (tool, args) in [
+        ("edit_tracks", json!({"ids": [], "delete": true})),
+        ("edit_tracks", json!({"nets": [], "delete": true})),
+        ("edit_tracks", json!({"kinds": [], "delete": true})),
+        ("edit_tracks", json!({"layers": [], "width": 1})),
+        (
+            "edit_tracks",
+            json!({"ids": [], "nets": ["GND"], "delete": true}),
+        ),
+        (
+            "fillet_tracks",
+            json!({"ids": [], "nets": ["GND"], "radius": 1}),
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": [], "ids": ["t1", "t2"], "radius": 1}),
+        ),
+        (
+            "snap_to_grid",
+            json!({"ids": [], "footprints": ["U1"], "grid": 7}),
+        ),
+        ("refresh_footprints", json!({"footprints": []})),
+        ("list_items", json!({"kinds": []})),
+        ("check_connectivity", json!({"nets": []})),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains("is empty"), "{error}");
+    }
+    let error = kicad.refusal("snap_to_grid", json!({"grid": 1}));
+    assert!(error.contains("give footprints or ids"), "{error}");
+    assert_eq!((kicad.count("Track"), kicad.count("Via")), (3, 2));
+}
+
+/// KT-TOOLS-1.7
+#[test]
+fn names_and_ids_that_are_not_there_are_errors() {
+    let kicad = KiCad::new(board());
+    for (tool, args, says) in [
+        (
+            "check_connectivity",
+            json!({"nets": ["Gnd"]}),
+            "similar: GND",
+        ),
+        ("list_track_corners", json!({"nets": ["Gnd"]}), "no net Gnd"),
+        ("list_items", json!({"nets": ["Gnd"]}), "no net Gnd"),
+        (
+            "get_footprint_pads",
+            json!({"footprints": ["U1"], "nets": ["Gnd"]}),
+            "no net Gnd",
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": ["Gnd"], "radius": 1}),
+            "no net Gnd",
+        ),
+        (
+            "fillet_tracks",
+            json!({"ids": ["t1", "gone"], "radius": 1}),
+            "no track gone",
+        ),
+        (
+            "edit_tracks",
+            json!({"nets": ["Gnd"], "width": 0.3}),
+            "no net Gnd",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1", "gone"], "width": 0.3}),
+            "arc or via gone",
+        ),
+        (
+            "snap_to_grid",
+            json!({"ids": ["t1", "gone"], "grid": 7}),
+            "no item gone",
+        ),
+        (
+            "list_items",
+            json!({"sheet": "/"}),
+            "sheet is for a schematic",
+        ),
+        (
+            "edit_items",
+            json!({"sheet": "/", "delete": ["t1"]}),
+            "sheet is for a schematic",
+        ),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains(says), "{tool}: {error}");
+    }
+    let none = kicad.run("list_items", json!({"nets": ["X*"], "kinds": ["track"]}));
+    assert_eq!(none["total"], 0);
+    let gnd = kicad.run("list_items", json!({"nets": ["GN?"], "kinds": ["track"]}));
+    assert_eq!(gnd["total"], 2);
+
+    let mut world = board();
+    world.documents = vec![("DOCTYPE_SCHEMATIC", "a")];
+    let kicad = KiCad::new(world);
+    let error = kicad.refusal("list_items", json!({"layers": ["F.Cu"]}));
+    assert!(error.contains("layers is for a board"), "{error}");
+}
+
+// ---- Sizes, layers and vias ----
+
+/// KT-TOOLS-1.8 and KT-LIMIT-1.3
+#[test]
+fn sizes_and_places_that_make_no_sense_are_refused() {
+    let kicad = KiCad::new(board());
+    let square = json!([[0, 0], [10, 0], [10, 10]]);
+    let zone = |key: &str, value: Json| {
+        let mut zone = json!({"net": "GND", "layers": ["F.Cu"], "outline": square});
+        zone[key] = value;
+        json!({ "zones": [zone] })
+    };
+    let area = |key: &str, value: Json| {
+        let mut area = json!({"component_class": "c", "footprints": ["U1"]});
+        area[key] = value;
+        json!({ "areas": [area] })
+    };
+    let tracks = |track: Json| json!({"net": "GND", "tracks": [track]});
+    let vias = |via: Json| json!({"net": "GND", "vias": [via]});
+    for (tool, args, says) in [
+        ("add_zones", zone("priority", json!(-1)), "priority is -1"),
+        ("add_zones", zone("priority", json!(1e12)), "priority is"),
+        (
+            "add_zones",
+            zone("priority", json!(1.7)),
+            "priority is not a whole number",
+        ),
+        (
+            "add_zones",
+            zone("clearance", json!(-1)),
+            "clearance cannot be below 0",
+        ),
+        (
+            "add_zones",
+            zone("min_width", json!(0)),
+            "min_width is a length above 0",
+        ),
+        (
+            "add_zones",
+            zone("layers", json!(["F.SilkS"])),
+            "not a copper layer",
+        ),
+        ("add_zones", zone("layers", json!([])), "layers is empty"),
+        (
+            "add_zones",
+            zone("keep_out", json!(["tracks"])),
+            "net is for copper",
+        ),
+        (
+            "add_zones",
+            zone("outline", json!([[1, 1], [1, 1], [1, 1]])),
+            "three corners",
+        ),
+        (
+            "add_zones",
+            zone("outline", json!([[1, 1], [2, 2], [3, 3]])),
+            "no area",
+        ),
+        (
+            "create_placement_areas",
+            area("margin", json!(-50)),
+            "margin cannot be below 0",
+        ),
+        (
+            "create_placement_areas",
+            area("margin", json!(2147)),
+            "edge of the area",
+        ),
+        (
+            "create_placement_areas",
+            area("region", json!([1, 1, 1, 5])),
+            "three corners",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "ids": ["f1-ref"]}),
+            "a Field is not put on a grid",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "ids": ["p1"]}),
+            "a Pad is not put on a grid",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1e-9, "ids": ["t1"]}),
+            "grid is a length above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "dx": 40_000}),
+            "lengths are millimetres",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "dx": 2140}),
+            "at most 2147",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "layer": "F.SilkS"}),
+            "not a copper layer",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "layer": "UNKNOWN"}),
+            "UNKNOWN",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "width": 1e-9}),
+            "width is a length above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1", "v1"], "via_drill": 5}),
+            "the via v1",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["v1"], "via_diameter": -1}),
+            "above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"]}),
+            "give a change or delete",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "delete": true, "width": 1}),
+            "do not go together",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Cu", "points": [[1, 1], [1, 1]]})),
+            "twice in a row",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Cu", "points": [[1, 1], [4e4, 1]]})),
+            "lengths are millimetres",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Mask", "points": [[1, 1], [4, 1]]})),
+            "not a copper layer",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "layers": ["F.Cu", "F.Cu"]})),
+            "to another one",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "layers": ["F.SilkS", "B.Cu"]})),
+            "not a copper layer",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "micro": true})),
+            "needs its two layers",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "drill": 0.7})),
+            "larger diameter",
+        ),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains(says), "{tool}: {error}");
+    }
+}
+
+/// KT-TOOLS-3.8
+#[test]
+fn a_via_is_named_by_the_layers_it_joins() {
+    let kicad = KiCad::new(board());
+    let at = [0, 0];
+    for (layers, micro, kind, first) in [
+        (json!(null), false, "VT_THROUGH", "BL_F_Cu"),
+        (json!(["B.Cu", "F.Cu"]), false, "VT_THROUGH", "BL_F_Cu"),
+        (json!(["In2.Cu", "F.Cu"]), false, "VT_BLIND", "BL_F_Cu"),
+        (json!(["B.Cu", "In2.Cu"]), false, "VT_BLIND", "BL_In2_Cu"),
+        (
+            json!(["In10.Cu", "In2.Cu"]),
+            false,
+            "VT_BURIED",
+            "BL_In2_Cu",
+        ),
+        (json!(["B.Cu", "In2.Cu"]), true, "VT_MICRO", "BL_In2_Cu"),
+    ] {
+        let mut via = json!({"at": at, "layers": layers, "micro": micro});
+        if micro {
+            via["diameter"] = json!(0.3);
+            via["drill"] = json!(0.1);
+        }
+        let made = kicad.run("add_tracks", json!({"net": "GND", "vias": [via]}));
+        let via = kicad.item(made["created"][0]["id"].as_str().unwrap());
+        assert_eq!(via.enumeration("type"), kind, "{layers}");
+        assert_eq!(via.enums("pad_stack.layers")[0], first, "{layers}");
+        assert_eq!(via.enumeration("pad_stack.drill.start_layer"), first);
+    }
+}
+
+/// KT-TOOLS-3.2
+#[test]
+fn vias_are_on_the_layers_they_go_through() {
+    let kicad = KiCad::new(board());
+    let front =
+        json!({"layers": ["F.Cu"], "kinds": ["track", "via"], "nets": ["GND"], "delete": true});
+    let done = kicad.run("edit_tracks", front);
+    assert_eq!(
+        (&done["deleted"]["tracks"], &done["deleted"]["vias"]),
+        (&json!(2), &json!(1))
+    );
+    assert!(kicad.has("v2") && !kicad.has("v1"));
+
+    let kicad = KiCad::new(board());
+    let on = |layer: &str| {
+        let found = kicad.run("list_items", json!({"kinds": ["via"], "layers": [layer]}));
+        let found = found["items"].as_array().unwrap().clone();
+        found
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on("In1.Cu"), ["v1", "v2"]);
+    assert_eq!(on("B.Cu"), ["v1"]);
+    assert_eq!(on("F.SilkS"), [""; 0]);
+}
+
+/// KT-TOOLS-2.4 and 3.2
+#[test]
+fn locked_tracks_stay_unless_the_call_is_about_the_lock() {
+    let mut world = board();
+    world.items[4].set("locked", "LS_LOCKED");
+    let kicad = KiCad::new(world);
+    kicad.refusal(
+        "edit_tracks",
+        json!({"nets": ["GND"], "locked": true, "delete": true}),
+    );
+    let done = kicad.run(
+        "edit_tracks",
+        json!({"nets": ["GND"], "locked": false, "width": 1}),
+    );
+    assert_eq!(
+        done["changed"],
+        json!({"tracks": 1, "arcs": 0, "vias": 2, "locked_left": 1})
+    );
+    assert_eq!(kicad.item("t1").int("width.value_nm"), 200_000);
+    let done = kicad.run("edit_tracks", json!({"ids": ["t1"], "locked": false}));
+    assert_eq!(done["changed"]["tracks"], 1);
+    assert_eq!(kicad.item("t1").enumeration("locked"), "LS_UNLOCKED");
+    // What is as asked for is not sent again.
+    let done = kicad.run("edit_tracks", json!({"ids": ["t1"], "locked": false}));
+    assert_eq!(
+        (&done["applied"], &done["unchanged"]),
+        (&json!(false), &json!(1))
+    );
+    let done = kicad.run(
+        "edit_tracks",
+        json!({"ids": ["t1", "t3"], "via_drill": 0.2}),
+    );
+    assert_eq!(
+        (&done["applied"], &done["unchanged"]),
+        (&json!(false), &json!(2))
+    );
+}
+
+/// KT-TOOLS-3.9
+#[test]
+fn zones_and_rule_areas() {
+    let kicad = KiCad::new(board());
+    let corners = json!([[0, 0], [10, 0], [10, 10], [0, 0]]);
+    let zones = json!([
+        {"net": "GND", "layers": ["F.Cu", "In1.Cu"], "outline": corners, "priority": 3},
+        {"keep_out": ["tracks", "vias"], "layers": ["F.Cu"], "outline": corners},
+    ]);
+    kicad.run("add_zones", json!({ "zones": zones }));
+    let (copper, rule) = (kicad.item("new-1"), kicad.item("new-2"));
+    assert_eq!(
+        (copper.int("priority"), copper.enums("layers").len()),
+        (3, 2)
+    );
+    assert_eq!(copper.list("outline.polygons.outline.nodes").len(), 3);
+    assert!(rule.flag("rule_area_settings.keepout_vias"));
+}
+
+// ---- Footprints ----
+
+/// KT-TOOLS-3.1
+#[test]
+fn one_reference_moves_one_footprint() {
+    let kicad = KiCad::new(board());
+    let edit = |change: Json| json!({ "changes": [change] });
+    for (change, says) in [
+        (
+            json!({"reference": "REF**", "x": 5, "y": 5}),
+            "give an id: f3, f4",
+        ),
+        (json!({"reference": "REF*", "dx": 5}), "give an id: f3, f4"),
+        (
+            json!({"footprints": ["REF**"], "x": 5, "y": 5}),
+            "on one place: f3, f4",
+        ),
+        (
+            json!({"footprints": ["U1", "H*"], "x": 5, "y": 5}),
+            "on one place: f1, f2",
+        ),
+    ] {
+        let error = kicad.refusal("edit_footprints", edit(change));
+        assert!(error.contains(says), "{error}");
+    }
+    let places =
+        || ["f1", "f2", "f3", "f4"].map(|f| kicad.item(f).int("position.x_nm") / 1_000_000);
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"reference": "f4", "x": 5, "y": 5})),
+    );
+    assert_eq!(places(), [10, 50, 60, 5]);
+    // In a column is no heap.
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"footprints": ["REF**", "U?"], "x": 7})),
+    );
+    assert_eq!(places(), [7, 50, 7, 7]);
+    // A pattern whose footprints are named already.
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"footprints": ["U1", "U*"], "dx": 1})),
+    );
+    assert_eq!(places(), [8, 50, 7, 7]);
+}
+
+/// KT-TOOLS-2.5 and 3.1
+#[test]
+fn nothing_is_flipped_before_every_change_is_checked() {
+    let kicad = KiCad::new(board());
+    for (change, says) in [
+        (json!({"fields": {"Nmae": {"size": 1}}}), "no field Nmae"),
+        (
+            json!({"fields": {"Reference": {"size": 0}}}),
+            "size is a length above 0",
+        ),
+        (
+            json!({"fields": {"Reference": {"x": 1, "dx": 1}}}),
+            "both x and dx",
+        ),
+        (
+            json!({"fields": {"Reference": {"dx": 40_000}}}),
+            "lengths are millimetres",
+        ),
+        (
+            json!({"fields": {"Reference": {"layer": "UNKNOWN"}}}),
+            "UNKNOWN",
+        ),
+        (json!({"x": 40_000}), "lengths are millimetres"),
+        (json!({"dx": 2147}), "the place of U1"),
+        (
+            json!({"remove_models": ["none.step"]}),
+            "no model none.step",
+        ),
+    ] {
+        let mut change = change;
+        change["reference"] = json!("U1");
+        change["side"] = json!("back");
+        let changes = json!({"changes": [{"reference": "H1", "side": "back"}, change]});
+        let error = kicad.refusal("edit_footprints", changes);
+        assert!(error.contains(says), "{error}");
+    }
+    let empty = kicad.refusal("edit_footprints", json!({"changes": []}));
+    assert!(empty.contains("nothing to change"), "{empty}");
+    let none = kicad.refusal("edit_footprints", json!({"changes": [{"reference": "U1"}]}));
+    assert!(none.contains("changes[0] says no change"), "{none}");
+}
+
+/// KT-TOOLS-3.1
+#[test]
+fn a_flip_and_what_comes_with_it() {
+    let kicad = KiCad::new(board());
+    let changes = json!([
+        {"reference": "U1", "side": "back", "x": 1},
+        {"reference": "H1", "side": "front"},
+        {"footprints": ["f3", "f4"], "side": "back"},
+        // The last side counts.
+        {"reference": "f4", "side": "front", "dy": 1},
+    ]);
+    let done = kicad.run("edit_footprints", json!({ "changes": changes }));
+    assert_eq!(done["applied"], true);
+    assert_eq!(done["unchanged"], json!(["H1"]));
+    assert_eq!(done["footprints"].as_array().unwrap().len(), 3);
+    let sides = ["f1", "f2", "f3", "f4"].map(|f| kicad.item(f).enumeration("layer"));
+    assert_eq!(sides, ["BL_B_Cu", "BL_F_Cu", "BL_B_Cu", "BL_F_Cu"]);
+    assert_eq!(kicad.item("f1").int("position.x_nm"), 1_000_000);
+    let again = kicad.run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "U1", "side": "back"}]}),
+    );
+    assert_eq!(
+        (&again["applied"], &again["unchanged"]),
+        (&json!(false), &json!(["U1"]))
+    );
+}
+
+/// KT-TOOLS-3.1
+#[test]
+fn models_go_by_a_pattern_of_their_file_name() {
+    let model = |file: &str| {
+        let path = format!("${{MODELS}}/M.3dshapes/{file}");
+        m("board.types.Footprint3DModel")
+            .with("filename", path)
+            .pack()
+    };
+    for (name, left) in [
+        ("R_06*", 1),
+        ("R_0603.step", 1),
+        ("*3dshapes*", 0),
+        ("R_*", 0),
+    ] {
+        let mut world = board();
+        for file in ["R_0603.step", "R_0805.step"] {
+            world.items[1].push("definition.items", model(file));
+        }
+        let kicad = KiCad::new(world);
+        // U1 has no model; one of the two is enough.
+        let change = json!({"footprints": ["U1", "H1"], "remove_models": [name]});
+        kicad.run("edit_footprints", json!({ "changes": [change] }));
+        let count = kicad.item("f2").messages("definition.items").count();
+        assert_eq!(count, left, "{name}");
+    }
+}
+
+/// KT-TOOLS-1.4: a place that is read and written again stays.
+#[test]
+fn places_survive_the_round_trip() {
+    let kicad = KiCad::new(board());
+    for x in [0.1, 0.123_456, 100.000_001, -0.000_001, 2_147.483_637] {
+        let to = |x: &Json| json!({"changes": [{"reference": "H1", "x": x}]});
+        kicad.run("edit_footprints", to(&json!(x)));
+        let row = kicad.run("list_items", json!({"kinds": ["footprint"], "query": "H1"}));
+        assert_eq!(row["items"][0]["at"][0], json!(x));
+        let again = kicad.run("edit_footprints", to(&row["items"][0]["at"][0]));
+        assert_eq!(again["applied"], false);
+    }
+}
+
+/// KT-TOOLS-2.1
+#[test]
+fn groups_and_new_footprints_are_checked_first() {
+    let kicad = KiCad::new(board());
+    let group = json!({"groups": [{"name": "g", "ids": ["t1", "gone"]}]});
+    assert!(
+        kicad
+            .refusal("create_groups", group)
+            .contains("no item gone")
+    );
+    let two = json!({"footprints": [{"library_id": "a:b", "x": 1, "y": 1}, {"library_id": "b", "x": 1, "y": 1}]});
+    assert!(
+        kicad
+            .refusal("add_footprints", two)
+            .contains("names no library")
+    );
+}
+
+// ---- Fillets ----
+
+/// A corner at 30, 20 whose tracks go to 20, 20 and 30, 30, with these items.
+fn corner(items: Vec<Message>) -> KiCad {
+    let mut world = board();
+    world.items.extend(items);
+    KiCad::new(world)
+}
+
+const THROUGH: [&str; 2] = ["BL_F_Cu", "BL_B_Cu"];
+
+/// KT-TOOLS-3.5
+#[test]
+fn a_fillet_cuts_nothing_off() {
+    let arc = m("board.types.Arc")
+        .with("id.value", "x")
+        .with("start", vector(29.0, 19.0))
+        .with("mid", vector(28.95, 20.0))
+        .with("end", vector(29.0, 21.0))
+        .with("width.value_nm", 200_000)
+        .with("layer", "BL_F_Cu")
+        .with("net.name", "GND");
+    let with_pad = footprint(
+        "x",
+        "X1",
+        [30.4, 21.0],
+        vec![pad("xp", "1", "GND", [30.4, 21.0])],
+    );
+    for (what, item) in [
+        ("an end", track("x", "GND", [29.5, 20.0], [29.5, 10.0])),
+        (
+            "an end beside the line",
+            track("x", "GND", [29.5, 19.85], [29.5, 10.0]),
+        ),
+        ("a crossing", track("x", "GND", [29.0, 21.0], [29.0, 10.0])),
+        ("a via", via("x", "GND", [30.0, 20.5], THROUGH)),
+        ("an arc", arc),
+        ("a pad", with_pad),
+    ] {
+        let kicad = corner(vec![item]);
+        let before = kicad.world().items.clone();
+        let done = kicad.run("fillet_tracks", json!({"radius": 2, "ids": ["t1", "t2"]}));
+        assert_eq!(
+            (&done["applied"], &done["arcs"]),
+            (&json!(false), &json!(0)),
+            "{what}"
+        );
+        let why = done["skipped"][0]["why"].as_str().unwrap();
+        assert!(why.contains("something else joins"), "{what}: {why}");
+        assert!(kicad.world().items == before, "{what}");
+    }
+}
+
+/// KT-TOOLS-3.5
+#[test]
+fn a_fillet_is_made_where_nothing_is_lost() {
+    for (what, item) in [
+        (
+            "an end farther away",
+            track("x", "GND", [27.0, 20.0], [27.0, 10.0]),
+        ),
+        ("another net", track("x", "VCC", [29.5, 20.0], [29.5, 10.0])),
+        (
+            "another layer",
+            track("x", "GND", [29.5, 20.0], [29.5, 10.0]).with("layer", "BL_B_Cu"),
+        ),
+        (
+            "a buried via",
+            via("x", "GND", [30.0, 20.5], ["BL_In1_Cu", "BL_In2_Cu"]),
+        ),
+        // It goes on from what stays, and only passes the piece.
+        (
+            "the next track",
+            track("x", "GND", [20.0, 20.0], [29.0, 20.0]),
+        ),
+    ] {
+        let kicad = corner(vec![item]);
+        let done = kicad.run("fillet_tracks", json!({"radius": 2, "ids": ["t1", "t2"]}));
+        assert_eq!(
+            (&done["applied"], &done["arcs"]),
+            (&json!(true), &json!(1)),
+            "{what}: {done}"
+        );
+        assert_eq!(kicad.item("t1").int("end.x_nm"), 28_000_000, "{what}");
+        assert_eq!(kicad.item("t2").int("start.y_nm"), 22_000_000, "{what}");
+    }
+    // Both ends of one track, with the arc of the first corner near the second.
+    let kicad = corner(vec![track("x", "GND", [30.0, 30.0], [40.0, 30.0])]);
+    kicad.world().items.retain(|i| item_id(i) != "v1");
+    let done = kicad.run("fillet_tracks", json!({"radius": 4.9, "nets": ["GND"]}));
+    assert_eq!(done["arcs"], 2, "{done}");
+    let middle = kicad.item("t2");
+    assert_eq!(
+        (middle.int("start.y_nm"), middle.int("end.y_nm")),
+        (24_900_000, 25_100_000)
+    );
+}
+
+// ---- Channels ----
+
+/// Two channels, the first with copper. J1 and J2 have a pad without a net when `mounting` is set.
+fn channels(mounting: bool, copper: Vec<Message>) -> KiCad {
+    let one = |n: u32, x: f64| {
+        let net = |l: &str| format!("CH{n}_{l}");
+        let mut pads = vec![pad(&format!("j{n}a"), "1", &net("A"), [x, 10.0])];
+        if mounting {
+            pads.push(pad(&format!("j{n}m"), "MP", "", [x + 1.0, 10.0]));
+        }
+        let anchor = footprint(&format!("j{n}"), &format!("J{n}"), [x, 10.0], pads);
+        let pads = vec![pad(&format!("r{n}b"), "1", &net("B"), [x, 14.0])];
+        let other = footprint(
+            &format!("r{n}"),
+            &format!("R{n}"),
+            [x, 13.0 + f64::from(n)],
+            pads,
+        );
+        [(anchor, "j"), (other, "r")].map(|(footprint, symbol)| {
+            footprint
+                .with("symbol_sheet_name", format!("/Channel {n}/"))
+                .with("symbol_sheet_filename", "ch.kicad_sch")
+                .with_all(
+                    "symbol_path.path",
+                    [m("common.types.KIID").with("value", symbol)],
+                )
+        })
+    };
+    let mut items: Vec<_> = one(1, 10.0).into();
+    items.extend(one(2, 110.0));
+    items.extend(copper);
+    KiCad::new(World {
+        items,
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    })
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn a_repeated_keep_out_still_keeps_out() {
+    let area = |id: &str, by: f64| zone(id, "ZT_RULE_AREA", [9.0 + by, 9.0, 11.0 + by, 11.0]);
+    for mounting in [true, false] {
+        let copper = vec![
+            area("keep", 0.0).with("rule_area_settings.keepout_tracks", true),
+            area("place", 0.5).with("rule_area_settings.placement_enabled", true),
+            area("far", 40.0).with("rule_area_settings.keepout_vias", true),
+            zone("drop", "ZT_TEARDROP", [9.0, 9.0, 10.0, 10.0])
+                .with("copper_settings.net.name", "CH1_A"),
+            zone("fill", "ZT_COPPER", [9.0, 9.0, 11.0, 11.0])
+                .with("copper_settings.net.name", "CH1_A"),
+            track("none", "", [10.0, 10.0], [10.0, 11.0]),
+        ];
+        let kicad = channels(mounting, copper);
+        let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+        assert_eq!(done["channels"][0]["copied"], 2, "{done}");
+        let (keep, fill) = (kicad.item("new-1"), kicad.item("new-2"));
+        assert_eq!(keep.enumeration("type"), "ZT_RULE_AREA");
+        assert!(keep.flag("rule_area_settings.keepout_tracks"));
+        assert_eq!(fill.text("copper_settings.net.name"), "CH2_A");
+        let again = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+        assert_eq!(
+            (&again["applied"], &again["moved"]),
+            (&json!(false), &json!([]))
+        );
+        assert_eq!(kicad.count("Zone"), 7);
+    }
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn a_sheet_named_twice_is_laid_out_once() {
+    let kicad = channels(true, vec![track("t", "CH1_A", [10.0, 10.0], [10.0, 12.0])]);
+    let own = json!({"source": "Channel 1", "targets": ["/Channel 1/"]});
+    assert!(
+        kicad
+            .refusal("repeat_layout", own)
+            .contains("the source itself")
+    );
+    let twice = json!({"source": "Channel 1", "targets": ["Channel 2", "/Channel 2/"]});
+    let done = kicad.run("repeat_layout", twice);
+    assert_eq!(done["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(kicad.count("Track"), 2);
+    assert_eq!(done["moved"][0]["name"], "R2");
+    assert_eq!(kicad.item("r2").int("position.y_nm"), 14_000_000);
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn half_a_ring_is_not_the_whole() {
+    let arc = |id: &str, net: &str, x: f64, bend: f64| {
+        m("board.types.Arc")
+            .with("id.value", id)
+            .with("start", vector(x - 1.0, 10.0))
+            .with("mid", vector(x, 10.0 + bend))
+            .with("end", vector(x + 1.0, 10.0))
+            .with("width.value_nm", 200_000)
+            .with("layer", "BL_F_Cu")
+            .with("net.name", net)
+    };
+    let kicad = channels(
+        true,
+        vec![
+            arc("up", "CH1_A", 10.0, -1.0),
+            arc("down", "CH1_A", 10.0, 1.0),
+            arc("there", "CH2_A", 110.0, 1.0),
+        ],
+    );
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(
+        (&done["channels"][0]["copied"], kicad.count("Arc")),
+        (&json!(1), 4)
+    );
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn copper_does_not_lose_its_net_in_another_channel() {
+    let kicad = channels(true, vec![track("t", "CH1_B", [10.0, 14.0], [12.0, 14.0])]);
+    {
+        let mut world = kicad.world();
+        let place = world.place("r2");
+        world.items[place].clear("definition.items");
+        let bare = pad("r2b", "1", "", [110.0, 15.0]).pack();
+        world.items[place].push("definition.items", bare);
+    }
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(done["channels"][0]["nets_left_out"], json!(["CH1_B"]));
+    assert_eq!(kicad.count("Track"), 1);
+}
+
+/// KT-TOOLS-3.7
+#[test]
+fn a_refresh_keeps_the_fields() {
+    let mut world = board();
+    let own = field("MPN", "CHOSEN").with("text.text.position", vector(1.0, 2.0));
+    for item in [field("Note", "mine"), own] {
+        world.items[0].push("definition.items", item.pack());
+    }
+    let kicad = KiCad::new(world);
+    let done = kicad.run("refresh_footprints", json!({"footprints": ["U1"]}));
+    assert_eq!(done["footprints"][0]["lost_nets"], json!(["2"]));
+    let footprint = kicad.item("f1");
+    let parts = footprint
+        .messages("definition.items")
+        .filter_map(Message::unpack);
+    let fields: Vec<_> = parts.filter(|p| p.kind() == "Field").collect();
+    let texts: Vec<_> = fields
+        .iter()
+        .map(|f| (f.text("name"), f.text("text.text.text")))
+        .collect();
+    assert_eq!(
+        texts,
+        [("MPN", "CHOSEN"), ("Series", "LIBRARY"), ("Note", "mine")]
+    );
+    assert_eq!(fields[0].int("text.text.position.y_nm"), 2_000_000);
+    // The one that was looked at is gone.
+    assert_eq!(kicad.count("FootprintInstance"), 4);
+}
+
+// ---- Reading ----
+
+/// KT-TOOLS-1.9
+#[test]
+fn what_is_in_a_region() {
+    let mut world = board();
+    let shape = |id: &str, by: f64| {
+        m("board.types.BoardGraphicShape")
+            .with("id.value", id)
+            .with("shape.segment.start", vector(1.0 + by, 1.0))
+            .with("shape.segment.end", vector(2.0 + by, 2.0))
+    };
+    let group = m("board.types.Group").with("id.value", "group");
+    let bow = m("board.types.Arc")
+        .with("id.value", "bow")
+        .with("start", vector(1.0, 9.0))
+        .with("mid", vector(5.0, 12.0))
+        .with("end", vector(9.0, 9.0));
+    world.items.extend([
+        zone("around", "ZT_COPPER", [-9.0, -9.0, 99.0, 99.0]),
+        zone("far", "ZT_COPPER", [20.0, 20.0, 99.0, 99.0]),
+        shape("line", 0.0),
+        shape("off", 30.0),
+        group,
+        bow,
+    ]);
+    let kicad = KiCad::new(world);
+    let found = kicad.run("list_items", json!({"region": [0, 0, 10, 10]}));
+    let items = found["items"].as_array().unwrap();
+    let mut ids: Vec<_> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["around", "f1", "line", "v2"]);
+    let line = items.iter().find(|i| i["id"] == "line").unwrap();
+    assert_eq!(line["box"], json!([1.0, 1.0, 2.0, 2.0]));
+    assert_eq!(
+        (&found["total"], &found["without_place"]),
+        (&json!(4), &json!(1))
+    );
+}
+
+/// KT-TOOLS-1.1
+#[test]
+fn a_pad_without_copper_is_listed_as_the_others() {
+    let mut world = board();
+    let mut bare = pad("p3", "3", "", [11.0, 10.0]);
+    bare.clear("pad_stack.copper_layers");
+    world.items[0].push("definition.items", bare.pack());
+    let kicad = KiCad::new(world);
+    let found = kicad.run("get_footprint_pads", json!({"footprints": ["U1"]}));
+    let pads = found["footprints"][0]["pads"].as_array().unwrap();
+    assert_eq!(
+        (&pads[2]["number"], &pads[2]["kind"]),
+        (&json!("3"), &Json::Null)
+    );
+    assert_eq!(
+        (&pads[0]["size"], &pads[2]["size"]),
+        (&json!([1.0, 1.0]), &Json::Null)
+    );
+}

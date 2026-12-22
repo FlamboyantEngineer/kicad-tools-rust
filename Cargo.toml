@@ -21,7 +21,8 @@ ecad-edit = { path = "../pcb-viewer-rust/crates/ecad-edit", version = "0.1.0", d
 # Embedded model records are base64-encoded Zstandard frames, including on WebAssembly.
 base64 = "0.22"
 # Without `hash`, a frame's optional checksum is not computed; KiCad writes none.
-ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+# Not older than 0.9.1: before it a block could expand far past the format's 128 KiB.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json = { version = "1", optional = true }
 
 [features]

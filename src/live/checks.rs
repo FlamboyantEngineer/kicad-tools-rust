@@ -61,7 +61,7 @@ impl Board {
         let start = Message::new("board.tasks.StartDrcTask");
         let token = self.task(start)?;
         let ask = Message::new("board.tasks.GetDrcTaskResult").with("token", token);
-        let reply = self.client().call_within(&ask, super::document::LONG)?;
+        let reply = self.client().call_long_for(&ask, MARKERS)?;
         Ok(from_markers(&reply, "DRCET_"))
     }
 }
@@ -75,10 +75,21 @@ impl Schematic {
         let start = Message::new("schematic.tasks.StartErcTask");
         let token = self.task(start)?;
         let ask = Message::new("schematic.tasks.GetErcTaskResult").with("token", token);
-        let reply = self.client().call_within(&ask, super::document::LONG)?;
+        let reply = self.client().call_long_for(&ask, MARKERS)?;
         Ok(from_markers(&reply, "ERCET_"))
     }
 }
+
+/// What [`from_markers`] reads.
+const MARKERS: &[&str] = &[
+    "excluded_count",
+    "violations.excluded",
+    "violations.error_type",
+    "violations.severity",
+    "violations.description",
+    "violations.items.value",
+    "violations.position.x_nm",
+];
 
 /// Reads the answer of a check KiCad ran itself.
 fn from_markers(reply: &Message, prefix: &str) -> Check {

@@ -32,18 +32,19 @@ mod unmodelled;
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
+pub(crate) use symbol::{NEWEST, base_name, not_finite as symbol_not_finite, symbol_keeping};
 pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
-pub(crate) use symbol::{base_name, symbol_keeping};
 pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
 
 use ecad_model::board::{
-    Board, BoardText, Graphic, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape, TextRole,
+    Board, BoardText, Component, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadCopper,
+    PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Polygon, Shape, Size, Stroke, Text,
     TextStyle, VAlign, normalize_degrees,
 };
-use ecad_model::layer::{Layer, Side};
+use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::pcb;
 
@@ -64,6 +65,8 @@ pub enum WriteError {
     },
     /// The embedded 3D model of this name could not be compressed.
     Model(String),
+    /// An angle, scale or ratio is not a finite number; holds what it belongs to.
+    NotFinite(String),
 }
 
 impl std::fmt::Display for WriteError {
@@ -74,6 +77,12 @@ impl std::fmt::Display for WriteError {
                 write!(f, "pad \"{number}\" cannot be written for KiCad: {why}")
             }
             WriteError::Model(name) => write!(f, "the 3D model {name} could not be embedded"),
+            WriteError::NotFinite(what) => {
+                write!(
+                    f,
+                    "a number of {what} is not finite, so it cannot be written"
+                )
+            }
         }
     }
 }
@@ -89,8 +98,10 @@ fn num(v: f64) -> String {
     decimal(v, 6)
 }
 
-/// `v` with at most `places` decimals, without trailing zeros.
+/// `v` with at most `places` decimals, without trailing zeros. What is not finite has no form in
+/// a file and counts as zero.
 fn decimal(v: f64, places: usize) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
     let s = format!("{v:.places$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" {
@@ -145,7 +156,8 @@ pub struct Written {
 /// [`footprint_with_report`] to learn what the file does not hold.
 ///
 /// # Errors
-/// When the board has no component, or a pad has a hole or copper that KiCad cannot express.
+/// When the board has no component, a pad has a hole or copper that KiCad cannot express, or an
+/// angle, scale or ratio is not finite.
 pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, WriteError> {
     footprint_with_report(board, options).map(|w| w.text)
 }
@@ -157,16 +169,70 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
 /// `${REFERENCE}`, embedded files that are not 3D models, pad functions, text boxes and
 /// dimensions as such) is not listed.
 ///
+/// A plain text that equals the designator is written as `${REFERENCE}`, because that is what the
+/// reader made it from. A caller that gives the component another designator changes such a text
+/// too; [`crate::library::update_footprint`] does it alone.
+///
 /// # Errors
 /// The same as [`footprint`].
 pub fn footprint_with_report(
     board: &Board,
     options: &FootprintOptions,
 ) -> Result<Written, WriteError> {
+    let form = Form {
+        version: FOOTPRINT_VERSION,
+        in_place: false,
+    };
+    footprint_as(board, options, form)
+}
+
+/// How a footprint is written.
+#[derive(Clone, Copy)]
+pub(crate) struct Form {
+    /// The format whose rules for pens and margins hold.
+    pub version: u32,
+    /// The text is compared with a file and not kept: it states what only that file can say, and
+    /// has no field the file lacks.
+    pub in_place: bool,
+}
+
+impl Form {
+    /// Up to this version a margin of zero stands for the board's setting.
+    const ZERO_INHERITS_UNTIL: u32 = 20_240_201;
+
+    /// Whether a margin of zero is written.
+    fn zero_margins(self) -> bool {
+        self.in_place && self.version > Self::ZERO_INHERITS_UNTIL
+    }
+}
+
+/// [`footprint_with_report`] in the given form.
+pub(crate) fn footprint_as(
+    board: &Board,
+    options: &FootprintOptions,
+    form: Form,
+) -> Result<Written, WriteError> {
     let comp = board.components.first().ok_or(WriteError::NoComponent)?;
+    if let Some(what) = not_finite(board, comp) {
+        return Err(WriteError::NotFinite(what));
+    }
     let mut o = String::new();
     let mut lost = Vec::new();
-    let _ = writeln!(o, "(footprint {}", quote(&comp.footprint));
+    if comp.position != Point::ZERO || normalize_degrees(comp.rotation) != 0.0 {
+        lost.push(
+            "the place of the component, which is not at the origin (its items stay where they \
+             are)"
+                .to_owned(),
+        );
+    }
+    if comp.side == Side::Bottom {
+        lost.push(
+            "that the component is a top part of its library (its items stay on the bottom side, \
+             mirrored)"
+                .to_owned(),
+        );
+    }
+    let _ = writeln!(o, "(footprint {}", quote(&footprint_name(comp, &mut lost)));
     let _ = writeln!(o, "\t(version {FOOTPRINT_VERSION})");
     o.push_str("\t(generator \"kicad-tools\")\n\t(generator_version \"0.1\")\n");
     let _ = writeln!(
@@ -194,6 +260,7 @@ pub fn footprint_with_report(
     if comp.height.is_some() {
         lost.push("the component height".to_owned());
     }
+    let mut used = vec![false; board.texts.len()];
     // Fields: Reference and Value from their texts, the rest hidden on the fab layer.
     for (key, role, value, default_layer) in [
         (
@@ -209,26 +276,21 @@ pub fn footprint_with_report(
             Layer::Fabrication(Side::Top),
         ),
     ] {
-        let text = board
-            .texts
-            .iter()
-            .find(|t| t.role == role && t.component == Some(0));
-        match text {
-            Some(t) => write_property(&mut o, key, value, t, &mut lost),
-            None => write_property(
-                &mut o,
-                key,
-                value,
-                &unplaced(default_layer, true),
-                &mut lost,
-            ),
-        }
+        let of = |owner| {
+            let mut texts = board.texts.iter();
+            texts.position(|t| t.role == role && t.component == owner)
+        };
+        let default = unplaced(default_layer, true);
+        let text = of(Some(0)).or_else(|| of(None)).map_or(&default, |i| {
+            used[i] = true;
+            &board.texts[i]
+        });
+        write_property(&mut o, key, value, text, form, &mut lost);
     }
     // Other properties: one that the reader turned into a text (it had a place and a layer)
     // goes back with that text's place. KiCad has no property without a text since format
     // 20230620, so the rest are hidden texts, as KiCad writes them.
     let hidden = unplaced(Layer::Fabrication(comp.side), false);
-    let mut used = vec![false; board.texts.len()];
     for (key, value) in &comp.properties {
         if matches!(
             key.as_str(),
@@ -245,19 +307,23 @@ pub fn footprint_with_report(
         match text {
             Some((i, t)) => {
                 used[i] = true;
-                write_property(&mut o, key, value, t, &mut lost);
+                write_property(&mut o, key, value, t, form, &mut lost);
             }
             // Settings of the symbol, not fields: KiCad writes these without a place.
             None if key.starts_with("ki_") => {
                 let _ = writeln!(o, "\t(property {} {})", quote(key), quote(value));
             }
-            None => write_property(&mut o, key, value, &hidden, &mut lost),
+            None => write_property(&mut o, key, value, &hidden, form, &mut lost),
         }
     }
     for key in ["Datasheet", "Description"] {
+        // The footprint has its description in `descr` already.
+        if form.in_place && key == "Description" {
+            continue;
+        }
         let lower = key.to_ascii_lowercase();
         if let (None, Some(v)) = (comp.properties.get(key), comp.properties.get(&lower)) {
-            write_property(&mut o, key, v, &hidden, &mut lost);
+            write_property(&mut o, key, v, &hidden, form, &mut lost);
         }
     }
     // Through-hole when a plated hole is a pin of its own; holes that share an SMD pad's
@@ -292,31 +358,56 @@ pub fn footprint_with_report(
     {
         write_graphic(&mut o, g, &mut lost);
     }
-    for (_, t) in board
-        .texts
-        .iter()
-        .enumerate()
-        .filter(|(i, t)| t.role == TextRole::Plain && !used[*i])
-    {
-        // The reader puts the designator in place of the variable; written as a variable it
-        // follows the designator again.
-        let text = if t.component == Some(0)
-            && !comp.designator.is_empty()
-            && t.text.text == comp.designator
-        {
-            "${REFERENCE}"
-        } else {
-            &t.text.text
+    for (_, t) in board.texts.iter().enumerate().filter(|(i, _)| !used[*i]) {
+        let own = t.component.is_none_or(|c| c == 0);
+        let text = match t.role {
+            // The place of the field is taken by another text.
+            TextRole::Designator if own => "${REFERENCE}",
+            TextRole::Value if own => "${VALUE}",
+            // The reader puts the designator in place of the variable; written as a variable it
+            // follows the designator again.
+            TextRole::Plain
+                if t.component == Some(0)
+                    && !comp.designator.is_empty()
+                    && t.text.text == comp.designator =>
+            {
+                "${REFERENCE}"
+            }
+            _ => &t.text.text,
         };
         let _ = writeln!(
             o,
             "\t(fp_text user {} {})",
             quote(text),
-            placed(t, &mut lost)
+            placed(t, form, &mut lost)
         );
     }
     for p in &board.pads {
-        write_pad(&mut o, p, board, &mut lost)?;
+        if p.copper.is_none() {
+            for p in apertures(p, &mut lost) {
+                write_pad(&mut o, &p, board, form, &mut lost)?;
+            }
+        } else {
+            write_pad(&mut o, p, board, form, &mut lost)?;
+        }
+    }
+    if !form.zero_margins() {
+        let mask = |p: &Pad| p.mask != [false; 2] && p.mask_margin == Some(0);
+        let paste = |p: &Pad| {
+            p.paste != [false; 2]
+                && (p.paste_margin == Some(0) || p.paste_margin_ratio == Some(0.0))
+        };
+        let count = |zero: &dyn Fn(&Pad) -> bool| {
+            let pads = board.pads.iter().filter(|p| p.copper.is_some());
+            pads.filter(|p| zero(p)).count()
+        };
+        for (count, what) in [(count(&mask), "mask"), (count(&paste), "paste")] {
+            if count > 0 {
+                lost.push(format!(
+                    "that the solder {what} margin of {count} pads is zero whatever the board says"
+                ));
+            }
+        }
     }
     write_models(&mut o, &comp.models, options, &mut lost)?;
     for (count, what) in [
@@ -334,6 +425,74 @@ pub fn footprint_with_report(
         text: o,
         left_out: lost,
     })
+}
+
+/// The name of the footprint in its library. A colon ends the name of a library in KiCad.
+fn footprint_name(comp: &Component, lost: &mut Vec<String>) -> String {
+    let name = &comp.footprint;
+    let library = comp.library.as_ref();
+    let own = library.and_then(|l| name.strip_prefix(l.as_str())?.strip_prefix(':'));
+    let name = own.unwrap_or(name);
+    if name.contains(':') {
+        lost.push(format!("the colon in the name {name:?}"));
+    }
+    name.replace(':', "_")
+}
+
+/// Whether every angle of a shape is a number.
+fn is_finite(shape: &Shape) -> bool {
+    let contour = |c: &Contour| {
+        c.segments.iter().all(|s| match s {
+            PathSegment::Line { .. } => true,
+            PathSegment::Arc { sweep, .. } => sweep.is_finite(),
+        })
+    };
+    match shape {
+        Shape::Arc {
+            start_angle, sweep, ..
+        } => start_angle.is_finite() && sweep.is_finite(),
+        Shape::Ellipse { rotation, .. } => rotation.is_finite(),
+        Shape::Polygon(p) => contour(&p.outline) && p.holes.iter().all(contour),
+        _ => true,
+    }
+}
+
+/// The first item of the footprint with a number that is not finite.
+fn not_finite(board: &Board, comp: &Component) -> Option<String> {
+    if !comp.rotation.is_finite() {
+        return Some("the component's rotation".to_owned());
+    }
+    let shape = |g: &&Graphic| g.component.is_none_or(|c| c == 0) && !is_finite(&g.shape);
+    if let Some(g) = board.graphics.iter().find(shape) {
+        return Some(format!("a shape on {}", layer_name(g.layer)));
+    }
+    if let Some(t) = board.texts.iter().find(|t| !t.text.rotation.is_finite()) {
+        return Some(format!("the text {:?}", t.text.text));
+    }
+    let pad = |p: &&Pad| {
+        let slot = p.drill.as_ref().map_or(0.0, |d| d.slot_rotation);
+        let ratio = p.paste_margin_ratio.unwrap_or(0.0);
+        let shape = match &p.shape {
+            PadShape::Custom { polygons } => {
+                let mut shapes = polygons.iter().map(|p| Shape::Polygon(p.clone()));
+                shapes.all(|s| is_finite(&s))
+            }
+            _ => true,
+        };
+        !(p.rotation.is_finite() && slot.is_finite() && ratio.is_finite() && shape)
+    };
+    if let Some(p) = board.pads.iter().find(pad) {
+        return Some(format!("pad {:?}", p.number));
+    }
+    let numbers = |m: &Model3d| {
+        let [a, b, c] = m.rotation;
+        let [x, y, z] = m.scale;
+        [a, b, c, x, y, z, m.opacity]
+    };
+    let mut models = comp.models.iter();
+    models
+        .any(|m| !numbers(m).iter().all(|v| v.is_finite()))
+        .then(|| "a 3D model".to_owned())
 }
 
 /// Where a field without a text of its own goes: at the origin in KiCad's default size.
@@ -361,22 +520,32 @@ fn unplaced(layer: Layer, visible: bool) -> BoardText {
     }
 }
 
-fn write_property(o: &mut String, key: &str, value: &str, t: &BoardText, lost: &mut Vec<String>) {
+fn write_property(
+    o: &mut String,
+    key: &str,
+    value: &str,
+    t: &BoardText,
+    form: Form,
+    lost: &mut Vec<String>,
+) {
     let _ = writeln!(
         o,
         "\t(property {} {} {})",
         quote(key),
         quote(value),
-        placed(t, lost)
+        placed(t, form, lost)
     );
 }
 
 /// The place, layer and style of a text: `(at …) (layer …) (hide yes) (effects …)`.
-fn placed(t: &BoardText, lost: &mut Vec<String>) -> String {
+fn placed(t: &BoardText, form: Form, lost: &mut Vec<String>) -> String {
     let rotation = normalize_degrees(t.text.rotation);
     // KiCad turns a text upright unless it is `unlocked`.
     let unlocked = rotation > 90.0 && rotation <= 270.0;
-    let mut style = t.text.style.clone();
+    let mut style = TextStyle {
+        thickness: crate::common::stored_pen(&t.text.style, form.version),
+        ..t.text.style.clone()
+    };
     if style.color.take().is_some() {
         lost.push(format!("the color of the text {:?}", t.text.text));
     }
@@ -479,6 +648,20 @@ fn on_circle(center: Point, radius: Coord, angle: f64) -> Point {
     )
 }
 
+/// The arcs KiCad needs for one of `sweep` degrees, by start and sweep: one for up to `most`,
+/// else two halves, because three points do not tell an arc whose ends nearly meet. `None` for a
+/// full turn, which is a circle.
+fn arc_parts(start: f64, sweep: f64, most: f64) -> Option<Vec<(f64, f64)>> {
+    if sweep.abs() >= 360.0 {
+        None
+    } else if sweep.abs() > most {
+        let half = sweep / 2.0;
+        Some(vec![(start, half), (start + half, half)])
+    } else {
+        Some(vec![(start, sweep)])
+    }
+}
+
 /// `(pts …)` of straight edges.
 fn pts(points: &[Point]) -> String {
     let list: Vec<String> = points.iter().map(|p| format!("(xy {})", xy(*p))).collect();
@@ -523,14 +706,27 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
             start_angle,
             sweep,
         } => {
-            let at = |a: f64| on_circle(*center, *radius, a);
-            writeln!(
-                o,
-                "\t(fp_arc (start {}) (mid {}) (end {}) {stroke} (layer {layer}))",
-                xy(at(*start_angle)),
-                xy(at(start_angle + sweep / 2.0)),
-                xy(at(start_angle + sweep))
-            )
+            let at = |a: f64| xy(on_circle(*center, *radius, a));
+            if let Some(parts) = arc_parts(*start_angle, *sweep, 359.0) {
+                for (start, sweep) in parts {
+                    let _ = writeln!(
+                        o,
+                        "\t(fp_arc (start {}) (mid {}) (end {}) {stroke} (layer {layer}))",
+                        at(start),
+                        at(start + sweep / 2.0),
+                        at(start + sweep)
+                    );
+                }
+                Ok(())
+            } else {
+                // An arc is not filled, also when it closes.
+                writeln!(
+                    o,
+                    "\t(fp_circle (center {}) (end {}) {stroke} (fill no) (layer {layer}))",
+                    xy(*center),
+                    xy(Point::new(center.x.saturating_add(*radius), center.y))
+                )
+            }
         }
         Shape::Rect {
             min,
@@ -734,34 +930,54 @@ fn reach(poly: &Polygon) -> Coord {
     nearest as Coord
 }
 
-/// The layers of a pad, as KiCad names them.
-fn pad_layers(p: &Pad, board: &Board) -> Vec<String> {
+/// The copper layers of a pad with copper from one layer of `span` to the other.
+fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Vec<String>) -> Vec<String> {
     let through = matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated);
-    let mut layers: Vec<String> = match p.copper {
-        // An unplated hole with copper around it only as an aperture.
-        None if p.kind == PadKind::NonPlated
-            && p.drill
-                .is_some_and(|d| d.diameter < p.size.width.min(p.size.height)) =>
-        {
-            Vec::new()
+    if !through && span.from == span.to {
+        return vec![layer_name(span.from)];
+    }
+    let mut all = board.copper_layers();
+    let whole = span.contains(Layer::TOP_COPPER) && span.contains(Layer::BOTTOM_COPPER);
+    if !whole {
+        // The board need not list the inner layers.
+        if let (Layer::Copper(a), Layer::Copper(b)) = (span.from, span.to) {
+            let (low, high) = (a.min(b), a.max(b));
+            let last = if high == u8::MAX { low } else { high };
+            all.extend((low..=last).map(Layer::Copper));
+            all.sort_unstable();
+            all.dedup();
         }
-        None if !through => Vec::new(),
-        Some(span) if !through && span.from == span.to => vec![layer_name(span.from)],
-        _ => {
-            let bare = pcb::bare_land(p.drill.as_ref());
-            let all = board.copper_layers();
-            let listed: Vec<Layer> = all
-                .iter()
-                .copied()
-                .filter(|l| !p.layer_overrides.iter().any(|(o, c)| o == l && *c == bare))
-                .collect();
-            if listed.is_empty() || listed.len() == all.len() {
-                vec!["*.Cu".to_owned()]
-            } else {
-                listed.into_iter().map(layer_name).collect()
-            }
+        all.retain(|l| span.contains(*l));
+        if p.drill.is_some() {
+            lost.push(format!(
+                "that the hole of pad {:?} does not go through the board",
+                p.number
+            ));
         }
-    };
+    }
+    let bare = pcb::bare_land(p.drill.as_ref());
+    let is_bare = |l: &Layer| p.layer_overrides.iter().any(|(o, c)| o == l && *c == bare);
+    let count = all.len();
+    all.retain(|l| !is_bare(l));
+    if all.is_empty() && p.drill.is_some() {
+        lost.push(format!(
+            "the copper of pad {:?}, which is only as wide as its hole",
+            p.number
+        ));
+    }
+    if whole && count > 0 && all.len() == count {
+        vec!["*.Cu".to_owned()]
+    } else {
+        all.into_iter().map(layer_name).collect()
+    }
+}
+
+/// The layers of a pad, as KiCad names them.
+fn pad_layers(p: &Pad, board: &Board, lost: &mut Vec<String>) -> Vec<String> {
+    let through = matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated);
+    let mut layers = p
+        .copper
+        .map_or_else(Vec::new, |span| copper_layers(p, span, board, lost));
     if through && p.mask == [true, true] {
         layers.push("*.Mask".to_owned());
     } else {
@@ -794,10 +1010,112 @@ fn hole_size(d: &ecad_model::board::Drill) -> Result<String, &'static str> {
     }
 }
 
+/// A pad without copper with its mask and paste margins taken into its size, because KiCad opens
+/// exactly the size of such a pad. Where the mask and the paste differ they are a pad each.
+fn apertures(p: &Pad, lost: &mut Vec<String>) -> Vec<Pad> {
+    let copper = PadCopper {
+        shape: p.shape.clone(),
+        size: p.size,
+        offset: Point::ZERO,
+    };
+    let any = |sides: [bool; 2]| sides != [false; 2];
+    let mask = p.mask_margin.filter(|_| any(p.mask)).unwrap_or(0);
+    let paste = if any(p.paste) {
+        p.paste_margins(&copper)
+    } else {
+        (0, 0)
+    };
+    if mask == 0 && paste == (0, 0) {
+        return vec![p.clone()];
+    }
+    let opening = |open: bool, margins: (Coord, Coord)| open.then(|| grown(p, &copper, margins));
+    let (Ok(mask), Ok(paste)) = (
+        opening(any(p.mask), (mask, mask)).transpose(),
+        opening(any(p.paste), paste).transpose(),
+    ) else {
+        lost.push(format!("the margins of pad {:?}", p.number));
+        return vec![p.clone()];
+    };
+    let (mask, paste) = (mask.flatten(), paste.flatten());
+    let of = |(shape, size): (PadShape, Size), mask: bool, paste: bool| Pad {
+        shape,
+        size,
+        mask: if mask { p.mask } else { [false; 2] },
+        paste: if paste { p.paste } else { [false; 2] },
+        ..p.clone()
+    };
+    match (mask, paste) {
+        (Some(mask), Some(paste)) if mask == paste => vec![of(mask, true, true)],
+        // Two pads would be two holes.
+        (Some(mask), Some(_)) if p.drill.is_some() => {
+            lost.push(format!("the paste margin of pad {:?}", p.number));
+            vec![of(mask, true, true)]
+        }
+        (Some(mask), Some(paste)) => vec![of(mask, true, false), of(paste, false, true)],
+        (Some(mask), None) => vec![of(mask, true, false)],
+        (None, Some(paste)) => vec![of(paste, false, true)],
+        (None, None) if p.drill.is_some() => {
+            vec![of((p.shape.clone(), p.size), false, false)]
+        }
+        (None, None) => {
+            lost.push(format!(
+                "pad {:?}, whose margins leave no opening",
+                p.number
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// The shape and size of an opening of the size of `copper` with `margins` along its axes;
+/// `None` when they close it.
+fn grown(
+    p: &Pad,
+    copper: &PadCopper,
+    margins: (Coord, Coord),
+) -> Result<Option<(PadShape, Size)>, &'static str> {
+    let (x, y) = margins;
+    if (x, y) == (0, 0) {
+        return Ok(Some((p.shape.clone(), p.size)));
+    }
+    let wider = |v: Coord, m: Coord| v.saturating_add(m.saturating_mul(2));
+    let size = Size::new(wider(p.size.width, x), wider(p.size.height, y));
+    let shape = match &p.shape {
+        PadShape::Circle | PadShape::Rect | PadShape::Oval => p.shape.clone(),
+        PadShape::RoundRect { corner_radius } => PadShape::RoundRect {
+            corner_radius: corner_radius.saturating_add(x.min(y)).max(0),
+        },
+        _ => {
+            let upright = Pad {
+                position: Point::ZERO,
+                rotation: 0.0,
+                ..p.clone()
+            };
+            let polygons = upright.placed_polygons_per_axis(copper, x, y);
+            if polygons.is_empty() {
+                return Ok(None);
+            }
+            custom_pad(size, &polygons)?;
+            return Ok(Some((PadShape::Custom { polygons }, size)));
+        }
+    };
+    if size.width <= 0 || size.height <= 0 {
+        return Ok(None);
+    }
+    let size = if shape == PadShape::Circle {
+        let diameter = size.width.max(size.height);
+        Size::new(diameter, diameter)
+    } else {
+        size
+    };
+    Ok(Some((shape, size)))
+}
+
 fn write_pad(
     o: &mut String,
     p: &Pad,
     board: &Board,
+    form: Form,
     lost: &mut Vec<String>,
 ) -> Result<(), WriteError> {
     let fail = |why| WriteError::Pad {
@@ -881,7 +1199,10 @@ fn write_pad(
             p.number
         ));
     }
-    let layers: Vec<String> = pad_layers(p, board).iter().map(|l| quote(l)).collect();
+    let layers: Vec<String> = pad_layers(p, board, lost)
+        .iter()
+        .map(|l| quote(l))
+        .collect();
     let rot = if p.rotation == 0.0 {
         String::new()
     } else {
@@ -900,14 +1221,17 @@ fn write_pad(
         drill = format!(" (drill {}{offset})", hole_size(d).map_err(fail)?);
     }
     let mut margins = String::new();
-    if let Some(m) = p.mask_margin.filter(|&m| m != 0) {
-        let _ = write!(margins, " (solder_mask_margin {})", mm(m));
-    }
-    if let Some(m) = p.paste_margin.filter(|&m| m != 0) {
-        let _ = write!(margins, " (solder_paste_margin {})", mm(m));
-    }
-    if let Some(r) = p.paste_margin_ratio.filter(|&r| r != 0.0) {
-        let _ = write!(margins, " (solder_paste_margin_ratio {})", num(r));
+    if p.copper.is_some() {
+        let zero = form.zero_margins();
+        if let Some(m) = p.mask_margin.filter(|&m| zero || m != 0) {
+            let _ = write!(margins, " (solder_mask_margin {})", mm(m));
+        }
+        if let Some(m) = p.paste_margin.filter(|&m| zero || m != 0) {
+            let _ = write!(margins, " (solder_paste_margin {})", mm(m));
+        }
+        if let Some(r) = p.paste_margin_ratio.filter(|&r| zero || r != 0.0) {
+            let _ = write!(margins, " (solder_paste_margin_ratio {})", num(r));
+        }
     }
     if let Some(die) = &p.die {
         if die.length != 0 {
@@ -951,7 +1275,15 @@ fn write_models(
             }
             ModelSource::Path { path } => Some(path.clone()),
             ModelSource::Embedded { name, data } if options.embed_models => {
-                Some(format!("{EMBEDDED}{}", embed_as(&mut embedded, name, data)))
+                if data.is_empty() {
+                    lost.push(format!("the embedded 3D model {name} (it holds no data)"));
+                    continue;
+                }
+                let name = with_extension(name, m.format, data);
+                Some(format!(
+                    "{EMBEDDED}{}",
+                    embed_as(&mut embedded, &name, data)
+                ))
             }
             _ => paths.next().cloned(),
         };
@@ -987,6 +1319,26 @@ fn write_models(
     embed::write_models(o, &embedded)
 }
 
+/// `name`, with the extension of `format` when its own does not stand for that: KiCad and the
+/// reader tell the format of a stored model by its name.
+fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
+    let extension = match format {
+        ModelFormat::Step => "step",
+        ModelFormat::Wrl => "wrl",
+        ModelFormat::Gltf if data.starts_with(b"glTF") => "glb",
+        ModelFormat::Gltf => "gltf",
+        ModelFormat::Stl => "stl",
+        ModelFormat::Obj => "obj",
+        ModelFormat::Extruded | ModelFormat::Unknown => return name.to_owned(),
+    };
+    // A name that is only an extension has none.
+    if name.contains('.') && ModelFormat::from_path(name) == format {
+        name.to_owned()
+    } else {
+        format!("{name}.{extension}")
+    }
+}
+
 /// Adds a model to the table and returns its name there: another one when `name` already
 /// holds other data.
 fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8]) -> String {
@@ -1010,13 +1362,8 @@ fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8])
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ecad_model::board::Component;
-    use ecad_model::geometry::Size;
-    use ecad_model::layer::LayerSpan;
-
     #[test]
     fn embeds_models_the_reader_finds() {
-        use ecad_model::board::{Model3d, ModelFormat};
         let data: std::sync::Arc<[u8]> = b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec().into();
         let mut b = Board::default();
         b.components.push(Component {

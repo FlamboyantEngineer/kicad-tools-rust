@@ -1133,7 +1133,7 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
             addsublayer (thickness 0.2) (material "FR4"))
           (layer "B.Cu" (type "copper") (thickness 0.035))))
         (net 0 "") (net 1 "GND") (net 2 "VCC")
-        (net_class Power "power nets" (clearance 0.3) (add_net GND) (add_net VCC))
+        (net_class Power "power nets" (clearance 0.3) (via_drill 0.35) (add_net GND) (add_net VCC))
         (gr_text "T" (at 0 0) (layer F.SilkS) (effects (font (thickness 0.15))))
         (gr_text "U" (at 0 0) (layer F.SilkS))
         (gr_text_box "V" (start 0 0) (end 5 5) (layer F.SilkS) (effects (justify left)))
@@ -1152,12 +1152,9 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
     assert_eq!(board.texts[0].text.style.height, mm(1.524));
     assert_eq!(board.texts[1].text.style.height, mm(1.27));
     assert_eq!(board.texts[2].text.style.height, mm(1.524));
-    assert!(
-        design
-            .diagnostics
-            .iter()
-            .any(|d| d.message.contains("via without a drill"))
-    );
+    // The via leaves its drill out: its net class has it.
+    assert_eq!(board.vias[0].drill, mm(0.35));
+    assert_eq!(design.diagnostics, []);
 }
 
 /// Whether each side of a via is tented, top first.

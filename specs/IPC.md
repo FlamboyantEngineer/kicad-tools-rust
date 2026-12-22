@@ -10,8 +10,8 @@ a private `live::Server`. The unsaved-edit and reload tests use a stand-in for t
 
 ## KT-IPC-2 Finding KiCad
 
-- **2.1** Use the socket named by `KICAD_API_SOCKET` when set. Otherwise look for `api*.sock` directly in the temporary folder's
-  `kicad` directory (`/tmp/kicad` on macOS), on Linux also in the Flatpak's. On Windows, open the named pipe
+- **2.1** Use the socket named by `KICAD_API_SOCKET` when set and not empty. Otherwise look for `api*.sock` directly in the temporary
+  folder's `kicad` directory (`/tmp/kicad` on macOS), on Linux also in `/tmp/kicad` and in the Flatpak's. On Windows, open the named pipe
   `\\.\pipe\<socket path>`. Skip subdirectories such as `kicad\kicad-tools`, where `live::Server` runs private instances.
 - **2.2** A socket that is missing, refuses, or belongs to another user is skipped.
 - **2.3** Running programs named `kicad`, `eeschema` or `pcbnew` are counted. When more run than answer, the result is `IpcError::NoApi`.
@@ -37,5 +37,6 @@ a private `live::Server`. The unsaved-edit and reload tests use a stand-in for t
 ## KT-IPC-5 Connection
 
 - **5.1** Messages are Protocol Buffers over NNG's request and reply protocol. An answer may take 5 seconds and have 64 MiB. After a failure
-  the connection is not used again.
+  the connection is closed and not used again. A named pipe on Windows cannot be closed while it waits; after 8 of them a command
+  fails until KiCad answers. An answer over the limit is an error that names its size.
 - **5.2** Any refusal or broken connection gives `Failed` with the reason.

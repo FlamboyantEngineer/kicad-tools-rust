@@ -17,6 +17,7 @@
 //! # Ok::<(), kicad_tools::live::ApiError>(())
 //! ```
 
+mod arguments;
 mod board;
 mod files;
 mod items;
@@ -35,7 +36,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value as Json, json};
 
 use super::proto::Message;
-use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet};
+use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
 
 /// One tool.
 #[derive(Debug, Clone)]
@@ -99,24 +100,31 @@ const EDIT: &str = r#"
 pub fn tools() -> Vec<Tool> {
     let entries = GROUPS.iter().copied().flatten();
     entries
-        .map(|e| {
-            let mut properties = object(e.properties);
-            if e.effect == Effect::Edits {
-                properties.extend(object(EDIT));
-            }
-            Tool {
-                name: e.name,
-                description: e.description,
-                effect: e.effect,
-                schema: json!({
-                    "type": "object",
-                    "properties": properties,
-                    "required": e.required,
-                    "additionalProperties": false,
-                }),
-            }
+        .map(|e| Tool {
+            name: e.name,
+            description: e.description,
+            effect: e.effect,
+            schema: schema(e),
         })
         .collect()
+}
+
+/// The schema of a tool's arguments, in which every object with named members allows no others.
+fn schema(tool: &Entry) -> Json {
+    let mut properties = Map::new();
+    if tool.effect == Effect::Edits {
+        properties.extend(object(EDIT));
+    }
+    properties.extend(object(tool.properties));
+    // A tool that has no use for one of them says null.
+    properties.retain(|_, p| !p.is_null());
+    let mut schema = json!({
+        "type": "object",
+        "properties": properties,
+        "required": tool.required,
+    });
+    arguments::close(&mut schema);
+    schema
 }
 
 fn object(inside: &str) -> Map<String, Json> {
@@ -169,44 +177,39 @@ impl Toolbox {
             Json::Object(map) => map,
             _ => return Err(invalid("the arguments are not an object")),
         };
-        let known = object(tool.properties);
-        for key in map.keys() {
-            let of_edits = tool.effect == Effect::Edits && object(EDIT).contains_key(key);
-            if !known.contains_key(key) && !of_edits {
-                return Err(invalid(format!("{name} takes no argument {key}")));
-            }
-        }
-        if let Some(missing) = tool.required.iter().find(|r| !map.contains_key(**r)) {
-            return Err(invalid(format!("{name} needs the argument {missing}")));
-        }
+        arguments::check(name, &schema(tool), map)?;
         (tool.run)(self, &Args(map))
     }
 
-    fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
-        let mut found = Vec::new();
+    /// Asks every KiCad that still runs. One that was closed takes its documents with it, so it does not
+    /// get in the way of the others; one that is busy or gives no answer may have the document.
+    ///
+    /// # Errors
+    /// The one of `ask`, or when no KiCad runs any more.
+    fn each<T>(&self, ask: impl Fn(&Client) -> Result<T, ApiError>) -> Result<Vec<T>, ApiError> {
+        let (mut answers, mut closed) = (Vec::new(), None);
         for client in &self.clients {
-            found.extend(client.documents(kind)?);
+            match ask(client) {
+                Ok(answer) => answers.push(answer),
+                Err(e @ ApiError::NotRunning(_)) => closed = Some(e),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(found)
+        closed
+            .filter(|_| answers.is_empty())
+            .map_or(Ok(answers), Err)
+    }
+
+    fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        Ok(self.each(|c| c.documents(kind))?.concat())
     }
 
     fn board(&self) -> Result<Board, ApiError> {
-        let mut found = self.find("DOCTYPE_PCB")?;
-        match found.len() {
-            1 => Ok(Board::new(found.remove(0))),
-            0 => Err(ApiError::NotRunning("no board is open".into())),
-            _ => Err(invalid("more than one board is open; close the others")),
-        }
+        only_board(self.find("DOCTYPE_PCB")?)
     }
 
     fn schematic(&self) -> Result<Schematic, ApiError> {
-        let mut found = self.find("DOCTYPE_SCHEMATIC")?;
-        found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
-        match found.len() {
-            1 => Ok(Schematic::new(&found[0])),
-            0 => Err(ApiError::NotRunning("no schematic is open".into())),
-            _ => Err(invalid("more than one schematic is open; close the others")),
-        }
+        only_schematic(self.find("DOCTYPE_SCHEMATIC")?)
     }
 
     /// The document an argument `document` names: `pcb` or `schematic`; without it, the only open
@@ -216,15 +219,39 @@ impl Toolbox {
             Some("pcb") => Ok((*self.board()?).clone()),
             Some("schematic") => Ok((*self.schematic()?).clone()),
             Some(_) => Err(invalid("document is pcb or schematic")),
-            None => match (self.board(), self.schematic()) {
-                (Ok(_), Ok(_)) => Err(invalid(
-                    "a board and a schematic are open: name one with document",
-                )),
-                (Ok(board), Err(_)) => Ok((*board).clone()),
-                (Err(_), Ok(schematic)) => Ok((*schematic).clone()),
-                (Err(e), Err(_)) => Err(e),
-            },
+            None => {
+                // An error of one is no sign that the other is meant.
+                let boards = self.find("DOCTYPE_PCB")?;
+                let schematics = self.find("DOCTYPE_SCHEMATIC")?;
+                match (boards.is_empty(), schematics.is_empty()) {
+                    (true, true) => {
+                        Err(ApiError::NotRunning("no board or schematic is open".into()))
+                    }
+                    (false, true) => Ok((*only_board(boards)?).clone()),
+                    (true, false) => Ok((*only_schematic(schematics)?).clone()),
+                    (false, false) => Err(invalid(
+                        "a board and a schematic are open: name one with document",
+                    )),
+                }
+            }
         }
+    }
+}
+
+fn only_board(mut found: Vec<Document>) -> Result<Board, ApiError> {
+    match found.len() {
+        1 => Ok(Board::new(found.remove(0))),
+        0 => Err(ApiError::NotRunning("no board is open".into())),
+        _ => Err(invalid("more than one board is open; close the others")),
+    }
+}
+
+fn only_schematic(mut found: Vec<Document>) -> Result<Schematic, ApiError> {
+    found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
+    match found.len() {
+        1 => Ok(Schematic::new(&found[0])),
+        0 => Err(ApiError::NotRunning("no schematic is open".into())),
+        _ => Err(invalid("more than one schematic is open; close the others")),
     }
 }
 
@@ -249,13 +276,8 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
 }
 
-/// Makes the changes of `change` one undo step, or drops them in a dry run, and says which.
-fn step(
-    document: &Document,
-    args: &Args,
-    title: &str,
-    change: impl FnOnce() -> Result<Json, ApiError>,
-) -> Result<Json, ApiError> {
+/// Refuses when the document is not the one `expected_revision` names.
+fn expect_revision(document: &Document, args: &Args) -> Result<(), ApiError> {
     if let Some(expected) = args.text("expected_revision")? {
         let now = revision(document)?;
         if now != expected {
@@ -264,34 +286,116 @@ fn step(
             )));
         }
     }
-    let title = args.text("description")?.unwrap_or(title);
-    let dry_run = args.flag("dry_run")?.unwrap_or(false);
-    let mut result = None;
-    let done = document.commit(title, |_| {
-        result = Some(change()?);
-        if dry_run {
-            Err(invalid("dry run"))
-        } else {
-            Ok(())
-        }
-    });
-    let result = match (result, done) {
-        (Some(result), Ok(())) => result,
-        (Some(result), Err(_)) if dry_run => result,
-        (_, Err(e)) => return Err(e),
-        (None, Ok(())) => Json::Null,
-    };
-    let mut out = json!({ "applied": !dry_run });
+    Ok(())
+}
+
+fn is_dry(args: &Args) -> Result<bool, ApiError> {
+    Ok(args.flag("dry_run")?.unwrap_or(false))
+}
+
+/// The result of a tool with `applied` in front.
+fn done(applied: bool, result: Json) -> Json {
+    let mut out = json!({ "applied": applied });
     if let (Some(out), Json::Object(result)) = (out.as_object_mut(), result) {
         out.extend(result);
     }
-    Ok(out)
+    out
+}
+
+/// Makes the changes of `change` one undo step, or takes them back in a dry run, and says which.
+fn step(
+    document: &Document,
+    args: &Args,
+    title: &str,
+    change: impl FnOnce() -> Result<Json, ApiError>,
+) -> Result<Json, ApiError> {
+    expect_revision(document, args)?;
+    if is_dry(args)? {
+        return Ok(done(false, tried(document, change)?));
+    }
+    let title = args.text("description")?.unwrap_or(title);
+    Ok(done(true, document.commit(title, |_| change())?))
+}
+
+/// [`step`] for a change that sends all it changes through [`created`], [`delete`] and [`update`]. They
+/// send nothing in a dry run, so that there is no step to take back.
+fn edit_step(
+    document: &Document,
+    args: &Args,
+    title: &str,
+    change: impl FnOnce() -> Result<Json, ApiError>,
+) -> Result<Json, ApiError> {
+    if is_dry(args)? {
+        expect_revision(document, args)?;
+        return Ok(done(false, change()?));
+    }
+    step(document, args, title, change)
+}
+
+/// Makes changes to see what KiCad makes of them, and takes them back. When KiCad refuses that, they are
+/// on the document, and the error says so.
+fn tried<T>(
+    document: &Document,
+    change: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let mut seen = None;
+    let dropped = document.commit("Look", |_| {
+        seen = Some(change()?);
+        // An error is what makes `commit` take the changes back.
+        Err::<(), _>(invalid(
+            "changes made only to look at them could not be taken back",
+        ))
+    });
+    match (seen, dropped) {
+        (_, Err(open @ ApiError::StepOpen { .. })) | (None, Err(open)) => Err(open),
+        (Some(seen), _) => Ok(seen),
+        (None, Ok(())) => Err(invalid("KiCad made nothing to look at")),
+    }
+}
+
+/// Adds items inside an [`edit_step`] and gives a row about each. In a dry run they have no id.
+fn created(document: &Document, args: &Args, items: &[Message]) -> Result<Json, ApiError> {
+    if !is_dry(args)? {
+        return Ok(items::rows(&document.create(items)?));
+    }
+    let mut rows = items::rows(items);
+    for row in rows.as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("id");
+        }
+    }
+    Ok(rows)
+}
+
+/// Deletes items inside an [`edit_step`].
+fn delete(document: &Document, args: &Args, ids: &[&str]) -> Result<(), ApiError> {
+    if is_dry(args)? {
+        return Ok(());
+    }
+    document.delete(ids)
+}
+
+/// The items with these ids. One that is not there is an error.
+fn existing(document: &Document, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = document.items_by_id(&ids)?;
+    if found.len() < ids.len() {
+        let known: Vec<_> = found.iter().map(super::item_id).collect();
+        ids.retain(|i| !known.contains(i));
+        return Err(invalid(format!("there is no item {}", ids.join(", "))));
+    }
+    Ok(found)
 }
 
 /// Changes items inside a [`step`]. A dry run sends nothing: when a change of a footprint in a group
 /// is dropped, KiCad 11.0.0-rc1 crashes at the next save.
 fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<Message>, ApiError> {
-    if args.flag("dry_run")? == Some(true) {
+    if is_dry(args)? {
         return Ok(items);
     }
     document.update(&items)
@@ -357,6 +461,35 @@ fn fits(pattern: &str, text: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
+/// The farthest a place can be from the origin and the longest a length can be, in nanometres (KT-LIMIT-3).
+const FARTHEST: i64 = 2_147_483_637;
+
+/// Millimetres as nanometres, when `what` can be that long.
+fn nanometres(what: &str, mm: f64) -> Result<i64, ApiError> {
+    let length = nm(mm);
+    if mm.is_finite() && length.unsigned_abs() <= FARTHEST.unsigned_abs() {
+        return Ok(length);
+    }
+    Err(invalid(format!(
+        "{what} is {mm}: lengths are millimetres, at most 2147"
+    )))
+}
+
+/// A place that was worked out, when a document reaches that far.
+fn on_document(what: &str, place: [i64; 2]) -> Result<[i64; 2], ApiError> {
+    for value in place {
+        nanometres(what, to_mm(value))?;
+    }
+    Ok(place)
+}
+
+/// A place or size in nanometres as KiCad's message.
+fn vector_nm([x, y]: [i64; 2]) -> Message {
+    Message::new("common.types.Vector2")
+        .with("x_nm", x)
+        .with("y_nm", y)
+}
+
 /// The arguments of a call, or one object in them.
 struct Args<'a>(&'a Map<String, Json>);
 
@@ -389,6 +522,40 @@ impl<'a> Args<'a> {
         self.typed(key, "a number", Json::as_f64)
     }
 
+    /// A length in millimetres as nanometres.
+    fn length(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        let given = self.number(key)?;
+        given.map(|mm| nanometres(key, mm)).transpose()
+    }
+
+    /// A length that is not below 0, such as a clearance.
+    fn distance(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        match self.length(key)? {
+            Some(length) if length < 0 => Err(invalid(format!("{key} cannot be below 0"))),
+            length => Ok(length),
+        }
+    }
+
+    /// A length above 0, such as a width.
+    fn size(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        match self.length(key)? {
+            Some(length) if length <= 0 => Err(invalid(format!("{key} is a length above 0"))),
+            length => Ok(length),
+        }
+    }
+
+    /// A point in nanometres.
+    fn place(&self, key: &str) -> Result<Option<[i64; 2]>, ApiError> {
+        let point = self.point(key)?;
+        point.map(|p| nanometres_of(key, p)).transpose()
+    }
+
+    /// Points in nanometres.
+    fn places(&self, key: &str) -> Result<Vec<[i64; 2]>, ApiError> {
+        let points = self.points(key)?.into_iter();
+        points.map(|p| nanometres_of(key, p)).collect()
+    }
+
     fn flag(&self, key: &str) -> Result<Option<bool>, ApiError> {
         self.typed(key, "true or false", Json::as_bool)
     }
@@ -402,6 +569,16 @@ impl<'a> Args<'a> {
         Ok(self
             .typed(key, "a list of texts", read)?
             .unwrap_or_default())
+    }
+
+    /// A list that limits what a tool takes; empty when it is not given. One that is given and empty
+    /// fits nothing, so it must not pass for one that is left out, which means all.
+    fn filter(&self, key: &str) -> Result<Vec<&'a str>, ApiError> {
+        let list = self.texts(key)?;
+        if list.is_empty() && self.get(key).is_some() {
+            return Err(invalid(format!("{key} is empty, so it fits nothing")));
+        }
+        Ok(list)
     }
 
     fn objects(&self, key: &str) -> Result<Vec<Args<'a>>, ApiError> {
@@ -441,6 +618,10 @@ impl<'a> Args<'a> {
             Some([a.min(c), b.min(d), a.max(c), b.max(d)])
         })
     }
+}
+
+fn nanometres_of(what: &str, [x, y]: [f64; 2]) -> Result<[i64; 2], ApiError> {
+    Ok([nanometres(what, x)?, nanometres(what, y)?])
 }
 
 fn point(v: &Json) -> Option<[f64; 2]> {
@@ -516,6 +697,147 @@ mod tests {
         assert!(error("get_items", json!({})).contains("needs the argument ids"));
         assert!(error("get_session", json!({"x": 1})).contains("no argument x"));
         assert!(error("get_session", json!([])).contains("not an object"));
+    }
+
+    /// KT-TOOLS-1.1
+    #[test]
+    fn objects_in_lists_allow_no_other_members_either() {
+        fn all_closed(schema: &Json) -> bool {
+            match schema {
+                Json::Object(map) => {
+                    let named = map.get("properties").is_some_and(Json::is_object);
+                    (!named || map.get("additionalProperties") == Some(&json!(false)))
+                        && map.values().all(all_closed)
+                }
+                Json::Array(list) => list.iter().all(all_closed),
+                _ => true,
+            }
+        }
+        for tool in tools() {
+            assert!(all_closed(&tool.schema), "{}", tool.name);
+        }
+    }
+
+    /// KT-TOOLS-1.2: what is inside lists and objects, for the tools of every group.
+    #[test]
+    fn members_and_values_inside_lists_are_checked() {
+        let kicad = Toolbox::new(Vec::new());
+        for (name, args, says) in [
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1"}, {"reference": "U2", "side": "bottom"}]}),
+                "changes[1].side cannot be \"bottom\"; it is one of front, back",
+            ),
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1", "fields": {"Value": {"siz": 2}}}]}),
+                "changes[0].fields.Value has no member siz",
+            ),
+            (
+                "edit_footprints",
+                json!({"changes": [{"reference": "U1", "add_models": [{"file": "a", "scal": 1}]}]}),
+                "changes[0].add_models[0] has no member scal",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "tracks": [{"layer": "F.Cu", "points": [[0, "1"]]}]}),
+                "tracks[0].points[0][1] is not a number",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "vias": [{"at": null}]}),
+                "vias[0] needs the member at",
+            ),
+            (
+                "add_tracks",
+                json!({"net": null}),
+                "add_tracks needs the argument net",
+            ),
+            (
+                "add_tracks",
+                json!({"net": "A", "tracks": [{"layer": "F.Cu", "width": 1e300, "points": []}]}),
+                "tracks[0].width is 1e+300: out of range",
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": ["tracks"]}),
+                "kinds[0] cannot be \"tracks\"",
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": "tracks"}),
+                "kinds cannot be \"tracks\"",
+            ),
+            (
+                "run_design_checks",
+                json!({"severity": "errors"}),
+                "severity cannot be \"errors\"",
+            ),
+            (
+                "connect_pins",
+                json!({"connections": [{"reference": "R1", "pin": "1", "net": "A", "kind": "Global"}]}),
+                "connections[0].kind cannot be \"Global\"",
+            ),
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "Value": "4k7"}]}),
+                "changes[0] has no member Value",
+            ),
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "angle": -90}]}),
+                "changes[0].angle cannot be -90",
+            ),
+            (
+                "place_symbols",
+                json!({"symbols": [{"library_id": "a:b", "x": 0, "y": 0, "unit": 1.9}]}),
+                "symbols[0].unit is not a whole number",
+            ),
+            (
+                "add_sheets",
+                json!({"sheets": [{"name": "a", "file": "b", "x": 0, "y": 0, "pins": [{"name": "p", "side": "Right"}]}]}),
+                "sheets[0].pins[0].side cannot be \"Right\"",
+            ),
+            (
+                "update_net_classes",
+                json!({"classes": [{"name": "A", "clearence": 1}]}),
+                "classes[0] has no member clearence",
+            ),
+            (
+                "manage_library_items",
+                json!({"action": "copy", "kind": "symbol", "items": [{"id": "a:b", "too": "c:d"}]}),
+                "items[0] has no member too",
+            ),
+        ] {
+            let error = kicad.call(name, &args).unwrap_err().to_string();
+            assert!(error.contains(says), "{name} {args}: {error}");
+        }
+    }
+
+    /// KT-TOOLS-1.2: what the check leaves to the tools.
+    #[test]
+    fn what_fits_the_schema_goes_through() {
+        let kicad = Toolbox::new(Vec::new());
+        for (name, args) in [
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "R1", "angle": 90.0, "fields": {"MPN": null}, "x": null}]}),
+            ),
+            (
+                "edit_tracks",
+                json!({"kinds": "track", "delete": true, "net": null}),
+            ),
+            (
+                "edit_items",
+                json!({"document": "pcb", "create": [{"@type": "board.types.Track", "width": {"valueNm": "1"}}]}),
+            ),
+        ] {
+            let error = kicad.call(name, &args).unwrap_err();
+            assert!(
+                matches!(error, ApiError::NotRunning(_)),
+                "{name} {args}: {error}"
+            );
+        }
     }
 
     #[test]

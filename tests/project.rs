@@ -146,7 +146,7 @@ const GOLDEN_SCH: &str = r#"(kicad_sch (version 20231120) (generator "eeschema")
 #[test]
 fn board_model_is_unchanged() {
     let text = include_str!("samples/connector-demo.kicad_pcb");
-    assert_model("connector-demo.kicad_pcb", text, 0x65ea_3ac9_d1f2_dda1);
+    assert_model("connector-demo.kicad_pcb", text, 0xf2c2_29c2_4981_ea11);
 }
 
 #[test]

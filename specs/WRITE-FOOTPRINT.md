@@ -6,10 +6,14 @@ what the file does not hold. `write::footprint` returns the text alone.
 ## KT-WFOOT-1 File
 
 - **1.1** The version is always 20241229 (`FOOTPRINT_VERSION`, KiCad 9). There is no output for older versions.
-- **1.2** The component is taken to be at the origin. Its position and rotation are not applied to its items.
+- **1.2** The component is taken to be at the origin. Its position, rotation and side are not applied to its items: a component that is not at
+  the origin, turned or on the bottom is written with its items where they are, and reported.
 - **1.3** Lengths have at most six decimals, which is one nanometre, and no trailing zeros.
 - **1.4** All pads and all plain texts of the board are written, whatever component they belong to, and the graphics of the first
-  component or of none. So the board should hold one component, as `read_footprint` gives it.
+  component or of none. So the board should hold one component, as `read_footprint` gives it. A second text of the designator or the
+  value is written as the text `${REFERENCE}` or `${VALUE}`.
+- **1.5** A colon in the footprint's name ends a library's name in KiCad. A prefix that is the component's `library` is dropped; any other
+  colon becomes `_` and is reported.
 
 ## KT-WFOOT-2 Fields
 
@@ -18,12 +22,14 @@ what the file does not hold. `write::footprint` returns the text alone.
 - **2.2** `FootprintOptions::tags` replaces the component's `tags`.
 - **2.3** The attribute is `through_hole` when a plated pad has a number no surface pad has, else `smd` when there is a surface
   pad with copper. `board_only`, `exclude_from_bom` and `dnp` follow.
-- **2.4** A free text equal to the designator is written as `${REFERENCE}`.
+- **2.4** A free text equal to the designator is written as `${REFERENCE}`. So a caller that gives the component another designator has to
+  change such a text too.
 
 ## KT-WFOOT-3 Drawings
 
 - **3.1** Lines, arcs, circles, plain rectangles and curves are written as such. Polylines become lines. Rounded rectangles, polygons
-  and ellipses become polygons with straight edges; arcs take steps of at most 10 degrees.
+  and ellipses become polygons with straight edges; arcs take steps of at most 10 degrees. An arc of 360 degrees or more is written as an
+  unfilled circle, and one of more than 359 degrees as two arcs.
 - **3.2** Left out and reported: holes of polygons, line endings, text colors and frames, erasing shapes, and keep-out shapes on
   copper. On other layers a keep-out shape is written and only its restrictions are reported.
 
@@ -34,16 +40,22 @@ what the file does not hold. `write::footprint` returns the text alone.
   the copper around the origin.
 - **4.3** A pad is refused with `WriteError::Pad` when its slot is not parallel to a side, when its free-form copper does not cover its
   origin, or when that copper has a hole other than a concentric one in a circle.
-- **4.4** Lands removed on single layers are written through the layer list. Other shapes on single layers are left out and reported, as
+- **4.4** A pad lists the copper layers its span holds, `*.Cu` when that is all of them, and none when it has no copper, also around a hole.
+  A plated or unplated hole that does not go through the board is reported. Lands removed on single layers are written through the layer list. Other shapes on single layers are left out and reported, as
   is the pad-to-die delay. The die length is written.
 - **4.5** Nonzero mask margin, paste margin and paste ratio are written. A zero that overrides the board's setting is not written, and
-  not reported.
+  reported with the number of pads.
+- **4.6** The margins of a pad without copper are taken into its size, because the reader opens exactly the size of such a pad
+  (KT-FOOTPRINT-4.7). When the mask and the paste differ they become a pad each; with a hole the paste gets the size of the mask, which is
+  reported. An opening that its margin closes is left out.
 
 ## KT-WFOOT-5 Models
 
 - **5.1** Models with a path are written with it. Embedded models are stored in the file with `embed_models`
   ([EMBEDDED.md](EMBEDDED.md)).
 - **5.2** Models without a path take the next one of `FootprintOptions::model_paths`; without one they are left out and reported.
+- **5.3** An embedded model whose name does not have the extension of its format gets it (`SOT23.step`). One without data is left out and
+  reported.
 
 ## KT-WFOOT-6 Reports and errors
 
@@ -51,22 +63,27 @@ what the file does not hold. `write::footprint` returns the text alone.
 - **6.2** Not reported, because the reader does not keep them: variables other than `${REFERENCE}`, embedded files that are not models,
   pad functions, and text boxes and dimensions as such (their lines and texts are written).
 - **6.3** A board without a component gives `WriteError::NoComponent`.
+- **6.4** An angle, scale, opacity or ratio that is not finite gives `WriteError::NotFinite`.
 
 ## KT-WFOOT-7 Changing in place
 
 `library::update_footprint` takes the board as `read_footprint` gave it, with changes, and applies the difference to the file.
 
 - **7.1** Only what differs is written; the rest keeps its bytes, whether the reader knows it or not. A board given back unchanged gives
-  the same text. A library header around the one footprint, and comments before it, stay.
+  the same text. A library header around the one footprint, and comments before it, stay. New lines end like the first line of the file.
 - **7.2** Pads are matched by number, then by place; drawings and other items by order. A changed item keeps its UUID, thermal
   settings and entries this library does not know. A new corner of a polygon keeps its place in the outline.
 - **7.3** Kept beside a change: words of `attr` the reader does not take (such as `exclude_from_pos_files`), drawing layers of a pad,
-  `locked` and `unlocked`, and embedded files that are not 3D models.
+  `locked` and `unlocked`, and embedded files that are not 3D models. A new embedded file goes into the table the file has.
 - **7.4** A changed or removed property takes its text along. A changed `description` or `datasheet` also changes the field it was read
-  from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there.
-- **7.5** The file keeps its version, but new entries are spelled as in version 20241229 (KiCad 9). A changed older file may not open in the
+  from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there. A text that shows the designator or the value through a variable keeps the variable and follows
+  the change; one that holds the same letters keeps them. A changed `description` adds no `Description` field.
+- **7.5** The file keeps its version, but new entries are spelled as in version 20241229 (KiCad 9), with the pen of bold text and
+  zero margins by the rules of the file's version. A changed older file may not open in the
   KiCad version it came from.
 - **7.6** `LibraryError::Unsupported` is returned when the file holds the items of a changed kind in another number than the reader gives
   (the lines of text boxes and tables, for example), when a pad has no form in KiCad, and when the new text, read again, is not the
   footprint that was asked for. Values are compared to within 0.00001 mm.
-- **7.7** Not reported: what `write::footprint_with_report` would leave out. Tracks, zones and keep-out areas of the file stay as they are.
+  A pad the caller left alone has to read as before, so one of two pads at one place is not taken for the other.
+- **7.7** A change that `write::footprint_with_report` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
+  is no error. Not reported: a changed `library` or `uid`. Tracks, zones and keep-out areas of the file stay as they are.

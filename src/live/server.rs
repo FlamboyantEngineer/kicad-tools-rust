@@ -23,7 +23,8 @@ impl Server {
     /// `kicad-cli` of version 11 or later; see [`find_cli`].
     ///
     /// # Errors
-    /// When it does not start or does not answer within a minute.
+    /// [`ApiError::TooOld`] when `cli` is older than KiCad 11. [`ApiError::NotRunning`] when it does not
+    /// start or does not answer within a minute.
     pub fn start(cli: &Path, file: Option<&Path>) -> Result<Self, ApiError> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let failed = |why: String| ApiError::NotRunning(why);
@@ -36,6 +37,10 @@ impl Server {
             COUNT.fetch_add(1, Ordering::Relaxed)
         );
         let socket = folder.join(name);
+        // The system limits a socket's path to some hundred bytes. No waiting helps then.
+        #[cfg(unix)]
+        std::os::unix::net::SocketAddr::from_pathname(&socket)
+            .map_err(|e| failed(format!("{}: {e}", socket.display())))?;
         let mut command = Command::new(cli);
         command.arg("api-server").arg("--socket").arg(&socket);
         if let Some(file) = file {
@@ -63,11 +68,15 @@ impl Server {
                     });
                 }
                 Err(e) => {
+                    let too_old = matches!(e, ApiError::TooOld(_));
                     let ended = process.try_wait().ok().flatten();
-                    if ended.is_some() || Instant::now() >= end {
+                    if too_old || ended.is_some() || Instant::now() >= end {
                         let _ = process.kill();
                         let _ = process.wait();
                         let _ = std::fs::remove_file(&socket);
+                        if too_old {
+                            return Err(e);
+                        }
                         return Err(failed(match ended {
                             Some(status) => format!("kicad-cli api-server ended with {status}"),
                             None => format!("kicad-cli api-server: {e}"),

@@ -6,6 +6,7 @@ use ecad_model::board::{LengthRule, LengthRuleKind, NetId};
 use ecad_model::geometry::Coord;
 use ecad_model::{Board, Diagnostic};
 
+use crate::common;
 use crate::json::Json;
 use crate::sexpr;
 
@@ -24,9 +25,12 @@ pub(crate) fn finish_board(
     board.diff_pairs = ecad_model::length::infer_diff_pairs(board);
     if let Some(dru) = dru {
         match read_dru(dru, board, &extra) {
-            Ok((rules, complete)) => {
-                board.length_rules = rules;
-                if !complete {
+            Ok(read) => {
+                board.length_rules = read.rules;
+                if !read.unreadable.is_empty() {
+                    diagnostics.push(unreadable_values(&read.unreadable));
+                }
+                if !read.complete {
                     diagnostics.push(Diagnostic::warning(
                         INVALID_RULES,
                         "the custom rules file has a `)` too many; the rules after it are not used",
@@ -47,6 +51,44 @@ pub(crate) fn finish_board(
 
 /// Diagnostic code for a `.kicad_dru` file that is not well-formed.
 const INVALID_RULES: &str = "kicad.project.invalid-rules-file";
+
+/// Diagnostic code for settings of a project that are not applied.
+const UNSUPPORTED: &str = "kicad.project.unsupported";
+
+/// Most rules that the diagnostic about unreadable values names.
+const MAX_NAMED_RULES: usize = 5;
+
+/// Reports the length and skew limits that could not be read, by the names of their rules.
+fn unreadable_values(rules: &[String]) -> Diagnostic {
+    let mut names: Vec<String> = Vec::new();
+    for rule in rules {
+        let name = format!("`{rule}`");
+        if names.len() <= MAX_NAMED_RULES && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.len() > MAX_NAMED_RULES {
+        names.truncate(MAX_NAMED_RULES);
+        names.push("others".to_owned());
+    }
+    Diagnostic::warning(
+        UNSUPPORTED,
+        format!(
+            "{} length or skew limit(s) of the custom rules cannot be read and are not used (rules {})",
+            rules.len(),
+            names.join(", ")
+        ),
+    )
+}
+
+/// What a `.kicad_dru` file gives.
+struct Dru {
+    rules: Vec<LengthRule>,
+    /// Whether the whole text was read.
+    complete: bool,
+    /// The rule of every limit that could not be read.
+    unreadable: Vec<String>,
+}
 
 type ExtraClasses<'a> = HashMap<NetId, Vec<&'a str>>;
 
@@ -134,7 +176,7 @@ fn apply_net_classes<'a>(
         .count();
     if regex_like > 0 {
         diagnostics.push(Diagnostic::warning(
-            "kicad.project.unsupported",
+            UNSUPPORTED,
             format!("{regex_like} net class pattern(s) look like regular expressions; only wildcard patterns are applied"),
         ));
     }
@@ -142,15 +184,15 @@ fn apply_net_classes<'a>(
 
 /// Reads the `length` and `skew` constraints of a `.kicad_dru` file. Lengths are millimetres
 /// unless they carry `mm`, `mil`, `in` or `um`; a value in `ps` makes the rule a delay rule.
-/// Also tells whether the whole text was read.
-fn read_dru(
-    text: &str,
-    board: &Board,
-    extra: &ExtraClasses,
-) -> Result<(Vec<LengthRule>, bool), sexpr::ParseError> {
+/// A later rule overrides an earlier one, so the last has priority 1.
+fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Result<Dru, sexpr::ParseError> {
+    // The parser takes a byte order mark at the start only, where it is not after wrapping.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let wrapped = format!("(dru\n{text}\n)");
     let (root, rest) = sexpr::parse_with_rest(&wrapped)?;
     let mut out: Vec<LengthRule> = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut read_rules = 0;
     for rule in root.children("rule") {
         let name = rule.arg_str(0).unwrap_or("");
         let condition = rule.value("condition").unwrap_or("");
@@ -161,7 +203,14 @@ fn read_dru(
             if kind != "length" && kind != "skew" {
                 continue;
             }
-            let field = |k: &str| c.child(k).and_then(|v| v.arg(0)).and_then(value);
+            let mut field = |k: &str| {
+                let node = c.child(k)?;
+                let value = value(node);
+                if value.is_none() {
+                    unreadable.push(name.to_owned());
+                }
+                value
+            };
             let (min, opt, max) = (field("min"), field("opt"), field("max"));
             let is_time = [min, opt, max]
                 .iter()
@@ -181,6 +230,8 @@ fn read_dru(
                     .get(first)
                     .map_or_else(|| resolve(condition, board, extra), |r| r.nets.clone()),
                 enabled: rule.value("severity") != Some("ignore"),
+                // The place in the file, turned round below.
+                priority: Some(read_rules),
                 ..LengthRule::default()
             };
             match (kind, is_time) {
@@ -203,8 +254,18 @@ fn read_dru(
             }
             out.push(r);
         }
+        if out.len() > first {
+            read_rules += 1;
+        }
     }
-    Ok((out, rest.is_none()))
+    for r in &mut out {
+        r.priority = r.priority.map(|place| read_rules - place);
+    }
+    Ok(Dru {
+        rules: out,
+        complete: rest.is_none(),
+        unreadable,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -213,15 +274,33 @@ enum Value {
     Time(f64),
 }
 
-fn value(n: &sexpr::Node) -> Option<Value> {
-    let s = n.as_str()?.trim();
+/// The value of `(max 2000mil)` or `(max 2000 mil)`: one item, or a number and its unit.
+fn value(node: &sexpr::Node) -> Option<Value> {
+    let number = node.arg(0)?.as_str()?.trim();
+    let text = match (node.arg(1), node.arg(2)) {
+        (None, _) => std::borrow::Cow::Borrowed(number),
+        (Some(unit), None) if number.parse::<f64>().is_ok() => {
+            let unit = unit.as_str()?.trim();
+            // A second number is no unit.
+            if !unit.starts_with(|c: char| c.is_alphabetic() || c == '"') {
+                return None;
+            }
+            std::borrow::Cow::Owned(format!("{number}{unit}"))
+        }
+        _ => return None,
+    };
+    let s = text.as_ref();
     let split = s
         .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
         .unwrap_or(s.len());
     // `e` may start a unit (none of KiCad's do); keep it simple.
     let (num, unit) = s.split_at(split);
     let v: f64 = num.parse().ok().filter(|v: &f64| v.is_finite())?;
-    let nm = |scale: f64| Some(Value::Length((v * scale).round() as Coord));
+    let nm = |scale: f64| {
+        Some(Value::Length(common::board_coord(
+            (v * scale).round() as Coord
+        )))
+    };
     match unit.trim().to_ascii_lowercase().as_str() {
         "" | "mm" => nm(1e6),
         "um" | "µm" => nm(1e3),
@@ -234,10 +313,13 @@ fn value(n: &sexpr::Node) -> Option<Value> {
     }
 }
 
-/// The nets a simple condition selects: `A.NetClass == 'X'`, `A.hasNetclass('X')`,
+/// The nets a simple condition selects, all of them without one: `A.NetClass == 'X'`, `A.hasNetclass('X')`,
 /// `A.NetName == 'X'` (wildcards allowed) or `A.inDiffPair('X')`. Anything more complex
 /// (`&&`, `||`, other properties) resolves to nothing; the expression stays in `scope`.
 fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
+    if condition.trim().is_empty() {
+        return (0..board.nets.len()).collect();
+    }
     // Require exactly one complete comparison or call. Operators in a quoted net
     // name are ordinary characters, while trailing expressions must remain unresolved.
     let Some(c) = condition
@@ -354,7 +436,7 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap()
-        .0;
+        .rules;
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[0].nets, vec![0]);
         assert_eq!(
@@ -387,7 +469,7 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap()
-        .0;
+        .rules;
         assert_eq!(rules.len(), 6);
         assert!(rules[..3].iter().all(|r| r.nets == [0]));
         assert!(

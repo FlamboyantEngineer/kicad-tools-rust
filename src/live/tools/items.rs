@@ -6,9 +6,11 @@ use serde_json::{Value as Json, json};
 
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
+use super::board::wanted_nets;
 use super::pictures::Copy;
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, is_board, mm, page, revision, sheet, step,
+    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
+    page, revision, sheet,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -29,9 +31,9 @@ pub(super) const TOOLS: &[Entry] = &[
             "kinds": {"type": "array", "items": {"type": "string"}, "description": "pcb: footprint pad track arc via zone text textbox shape dimension group table image barcode field marker point. schematic: symbol wire junction no_connect label global_label hierarchical_label directive_label sheet text textbox shape image table bus_entry group rule_area. All when left out."},
             "query": {"type": "string", "description": "Part of a reference, value, name or text, or a pattern with * and ?."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Board only: names or patterns."},
-            "layers": {"type": "array", "items": {"type": "string"}, "description": "Board only, such as F.Cu."},
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "Board only, such as F.Cu. A via is on every layer it goes through."},
             "sheet": {"type": "string", "description": "Schematic only: a sheet's name or path, / for the root."},
-            "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items placed in it."},
+            "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items placed in it, and zones, shapes, groups and dimensions whose box is partly in it. without_place counts those KiCad gives no box for."},
             "offset": {"type": "integer"},
             "limit": {"type": "integer", "description": "Default 100."}"#,
         required: &[],
@@ -225,14 +227,54 @@ pub(super) fn layer_name(layer: &str) -> String {
 pub(super) fn layer(board: &Board, name: &str) -> Result<String, ApiError> {
     let canonical = format!("BL_{}", name.replacen('.', "_", 1));
     let known = json!({ "layer": canonical });
-    if Message::from_json("board.types.Track", &known).is_ok() {
+    // KiCad's names for no layer.
+    let none = |l: &str| ["", "BL_UNKNOWN", "BL_UNDEFINED", "BL_UNSELECTED"].contains(&l);
+    if !none(&canonical) && Message::from_json("board.types.Track", &known).is_ok() {
         return Ok(canonical);
     }
-    let found = board.layer_by_name(name)?;
-    if found.is_empty() || found == "BL_UNKNOWN" || found == "BL_UNDEFINED" {
+    let found = match board.layer_by_name(name) {
+        Err(ApiError::Refused { status, .. }) if status == "AS_BAD_REQUEST" => String::new(),
+        found => found?,
+    };
+    if none(&found) {
         return Err(invalid(format!("there is no layer {name}")));
     }
     Ok(found)
+}
+
+/// [`layer`], for what has to be copper.
+pub(super) fn copper_layer(board: &Board, name: &str) -> Result<String, ApiError> {
+    let layer = layer(board, name)?;
+    if depth(&layer).is_none() {
+        return Err(invalid(format!("{name} is not a copper layer")));
+    }
+    Ok(layer)
+}
+
+/// Where a copper layer lies between the front, 0, and the back; `None` for another layer.
+pub(super) fn depth(layer: &str) -> Option<u32> {
+    match layer {
+        "BL_F_Cu" => Some(0),
+        "BL_B_Cu" => Some(u32::MAX),
+        _ => layer
+            .strip_prefix("BL_In")?
+            .strip_suffix("_Cu")?
+            .parse()
+            .ok(),
+    }
+}
+
+/// Whether an item is on one of these layers. A via is on every copper layer it goes through.
+pub(super) fn is_on(item: &Message, layers: &[String]) -> bool {
+    let own = layer_codes(item);
+    if item.kind() == "Via" {
+        let ends = own.iter().filter_map(|l| depth(l));
+        let (first, last) = (ends.clone().min(), ends.max());
+        let through = first.unwrap_or(0)..=last.unwrap_or(u32::MAX);
+        let mut wanted = layers.iter().filter_map(|l| depth(l));
+        return wanted.any(|d| through.contains(&d));
+    }
+    own.iter().any(|l| layers.contains(l))
 }
 
 pub(super) fn layers(board: &Board, names: &[&str]) -> Result<Vec<String>, ApiError> {
@@ -252,17 +294,14 @@ pub(super) fn field_text<'a>(item: &'a Message, field: &str) -> &'a str {
     item.message(field).map_or("", |f| f.text(inner))
 }
 
-/// The layers an item is on, as KiCad names them.
-fn on_layers(item: &Message) -> Vec<String> {
-    let field = ["layer", "layers", "pad_stack.layers"]
-        .into_iter()
-        .find(|f| item.has_field(f));
+/// The layers an item names, such as `BL_F_Cu`: for a via the first and the last.
+fn layer_codes(item: &Message) -> Vec<String> {
     if item.kind().starts_with("Schematic") {
         return Vec::new();
     }
-    field.map_or_else(Vec::new, |f| {
-        item.enums(f).iter().map(|l| layer_name(l)).collect()
-    })
+    let fields = ["layer", "layers", "pad_stack.layers"];
+    let field = fields.into_iter().find(|f| item.has_field(f));
+    field.map_or_else(Vec::new, |f| item.enums(f))
 }
 
 /// What an item is called: its reference, name or text.
@@ -340,7 +379,7 @@ pub(super) fn row(item: &Message) -> Json {
                 .map_or(Json::Null, |e| at(geometry::point(e))),
         );
     }
-    let layers = on_layers(item);
+    let layers: Vec<_> = layer_codes(item).iter().map(|l| layer_name(l)).collect();
     match layers.as_slice() {
         [] => {}
         [one] => put("layer", json!(one)),
@@ -421,31 +460,47 @@ fn session(kicad: &Toolbox, _: &Args) -> Result<Json, ApiError> {
             documents.push(out);
         }
     }
-    let versions: Result<Vec<_>, _> = kicad
-        .clients
-        .iter()
-        .map(super::super::Client::version)
-        .collect();
-    let versions: Vec<_> = versions?.into_iter().map(|v| v.full).collect();
+    let versions = kicad.each(super::super::Client::version)?;
+    let versions: Vec<_> = versions.into_iter().map(|v| v.full).collect();
     Ok(json!({ "kicad": versions, "open": documents }))
 }
 
 fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
     let board = is_board(&document);
-    let types = types(&args.texts("kinds")?, board)?;
-    let nets = args.texts("nets")?;
-    let layers: Vec<String> = args
-        .texts("layers")?
-        .iter()
-        .map(|l| Ok(layer_name(&layer(&Board::new(document.clone()), l)?)))
-        .collect::<Result<_, ApiError>>()?;
+    let others: &[&str] = if board {
+        &["sheet"]
+    } else {
+        &["nets", "layers"]
+    };
+    if let Some(wrong) = others.iter().find(|k| args.get(k).is_some()) {
+        let (this, other) = if board {
+            ("board", "schematic")
+        } else {
+            ("schematic", "board")
+        };
+        return Err(invalid(format!(
+            "{wrong} is for a {other}, and this is a {this}"
+        )));
+    }
+    let types = types(&args.filter("kinds")?, board)?;
+    let nets = if board {
+        wanted_nets(&Board::new(document.clone()), args)?
+    } else {
+        Vec::new()
+    };
+    let names = args.filter("layers")?;
+    let layers = if board {
+        layers(&Board::new(document.clone()), &names)?
+    } else {
+        Vec::new()
+    };
     let items = match args.text("sheet")? {
-        Some(name) if !board => {
+        Some(name) => {
             let schematic = Schematic::new(&document);
             schematic.on(&sheet(&schematic, name)?).items(&types)?
         }
-        _ => document.items(&types)?,
+        None => document.items(&types)?,
     };
     let (query, region) = (args.text("query")?, args.region("region")?);
     let fitting = items.iter().filter(|item| {
@@ -458,10 +513,45 @@ fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         };
         query.is_none_or(|q| texts().iter().any(|t| fits(q, t)))
             && (nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(item))))
-            && (layers.is_empty() || on_layers(item).iter().any(|l| layers.contains(l)))
-            && region.is_none_or(|r| within(item, r))
+            && (layers.is_empty() || is_on(item, &layers))
     });
-    page(args, "items", fitting.map(row).collect(), 100)
+    let Some(region) = region else {
+        return page(args, "items", fitting.map(row).collect(), 100);
+    };
+    // Zones, shapes, groups and dimensions have no place of their own.
+    let fitting: Vec<_> = fitting.collect();
+    let placeless = fitting.iter().filter(|i| geometry::position(i).is_none());
+    let placeless: Vec<_> = placeless.map(|i| item_id(i)).collect();
+    let boxes = if placeless.is_empty() {
+        Vec::new()
+    } else {
+        match document.bounds(&placeless, false) {
+            Err(e) if e.is_unsupported() => Vec::new(),
+            boxes => boxes?,
+        }
+    };
+    let boxes: std::collections::BTreeMap<_, _> = boxes.into_iter().collect();
+    let (mut rows, mut unknown) = (Vec::new(), 0);
+    for item in fitting {
+        if geometry::position(item).is_some() {
+            if within(item, region) {
+                rows.push(row(item));
+            }
+        } else if let Some(area) = boxes.get(item_id(item)) {
+            if (0..2).all(|i| area[i] <= region[i + 2] && region[i] <= area[i + 2]) {
+                let mut out = row(item);
+                out["box"] = json!(area);
+                rows.push(out);
+            }
+        } else {
+            unknown += 1;
+        }
+    }
+    let mut out = page(args, "items", rows, 100)?;
+    if unknown > 0 {
+        out["without_place"] = json!(unknown);
+    }
+    Ok(out)
 }
 
 /// Whether a net has this name or fits this pattern.
@@ -473,19 +563,25 @@ pub(super) fn same_net(wanted: &str, net: &str) -> bool {
     }
 }
 
-/// Whether an item is placed in a region of millimetres, with both ends when it has two.
+/// Whether an item is placed in a region of millimetres: a track or an arc with its ends and its middle.
 pub(super) fn within(item: &Message, [left, top, right, bottom]: [f64; 4]) -> bool {
     let inside = |p: [i64; 2]| {
         let [x, y] = p.map(super::super::to_mm);
         (left..=right).contains(&x) && (top..=bottom).contains(&y)
     };
-    let end = item.has_field("end").then(|| item.message("end")).flatten();
-    geometry::position(item).is_some_and(inside) && end.is_none_or(|e| inside(geometry::point(e)))
+    let others = ["mid", "end"].into_iter().filter(|f| item.has_field(f));
+    let mut others = others.filter_map(|f| item.message(f)).map(geometry::point);
+    geometry::position(item).is_some_and(inside) && others.all(inside)
 }
 
 fn get(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let ids = args.texts("ids")?;
-    let items = kicad.document(args)?.items_by_id(&ids)?;
+    let document = kicad.document(args)?;
+    let items = if ids.is_empty() {
+        Vec::new()
+    } else {
+        document.items_by_id(&ids)?
+    };
     let missing: Vec<_> = ids
         .iter()
         .filter(|i| !items.iter().any(|item| item_id(item) == **i))
@@ -518,6 +614,9 @@ fn schema(_: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 
 fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
+    if is_board(&document) && args.get("sheet").is_some() {
+        return Err(invalid("sheet is for a schematic, and this is a board"));
+    }
     let mut create = Vec::new();
     for item in args.objects("create")? {
         let name = item.needs_text("@type")?;
@@ -544,19 +643,29 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if create.is_empty() && update.is_empty() && delete.is_empty() {
         return Err(invalid("nothing to create, update or delete"));
     }
+    if let Some((id, _)) = update.iter().find(|(id, _)| delete.contains(id)) {
+        return Err(invalid(format!("{id} is to be updated and deleted")));
+    }
+    // Everything is looked at before anything is sent.
+    existing(&document, &delete)?;
+    let updated = if update.is_empty() {
+        Vec::new()
+    } else {
+        document.patched(&update)?
+    };
     let target = target(&document, args)?;
-    step(&document, args, "Edit items", || {
+    edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
         if !create.is_empty() {
-            out["created"] = rows(&target.create(&create)?);
+            out["created"] = created(&target, args, &create)?;
         }
         if !delete.is_empty() {
-            document.delete(&delete)?;
+            super::delete(&document, args, &delete)?;
             out["deleted"] = json!(delete.len());
         }
         // Last: see [`super::update`] on dropping one.
-        if !update.is_empty() {
-            out["updated"] = rows(&super::update(&document, args, document.patched(&update)?)?);
+        if !updated.is_empty() {
+            out["updated"] = rows(&super::update(&document, args, updated)?);
         }
         Ok(out)
     })
@@ -614,7 +723,7 @@ fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let count = counts.entry(f.code.clone()).or_insert(json!(0));
         *count = json!(count.as_u64().unwrap_or(0) + 1);
     }
-    let (severity, codes) = (args.text("severity")?, args.texts("codes")?);
+    let (severity, codes) = (args.text("severity")?, args.filter("codes")?);
     let findings: Vec<_> = check
         .findings
         .iter()
@@ -778,7 +887,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let mut job = Message::from_json(name, &preset).map_err(bad)?;
     if job.has_field("plot_settings.layers") {
         let board = Board::new(document.clone());
-        let mut layers = layers(&board, &args.texts("layers")?)?;
+        let mut layers = layers(&board, &args.filter("layers")?)?;
         if layers.is_empty() && kind != "gerbers" {
             layers = ["BL_F_Cu", "BL_F_SilkS", "BL_Edge_Cuts"]
                 .map(String::from)
@@ -818,9 +927,15 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let reply = if of_a_document {
         kicad.document(args)?.call(command)?
     } else {
-        let client = kicad.clients.first();
-        let client = client.ok_or_else(|| ApiError::NotRunning("nothing is open".into()))?;
-        client.call(&command)?
+        // To the first that still runs. A closed one was sent nothing.
+        let mut reply = Err(ApiError::NotRunning("nothing is open".into()));
+        for client in &kicad.clients {
+            reply = client.call(&command);
+            if !matches!(reply, Err(ApiError::NotRunning(_))) {
+                break;
+            }
+        }
+        reply?
     };
     Ok(reply.to_json())
 }

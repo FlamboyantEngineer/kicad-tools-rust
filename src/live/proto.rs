@@ -40,6 +40,12 @@ impl fmt::Display for ProtoError {
 
 impl std::error::Error for ProtoError {}
 
+impl From<ProtoError> for super::ApiError {
+    fn from(e: ProtoError) -> Self {
+        Self::Invalid(e.to_string())
+    }
+}
+
 /// The type of one field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -52,6 +58,8 @@ enum Kind {
     Uint32,
     /// Zigzag-encoded.
     Sint,
+    /// A 32-bit number, zigzag-encoded.
+    Sint32,
     Bool,
     Text,
     Bytes,
@@ -176,7 +184,8 @@ impl Schema {
                         "int32" => Kind::Int32,
                         "uint64" => Kind::Uint,
                         "uint32" => Kind::Uint32,
-                        "sint32" | "sint64" => Kind::Sint,
+                        "sint64" => Kind::Sint,
+                        "sint32" => Kind::Sint32,
                         "bool" => Kind::Bool,
                         "string" => Kind::Text,
                         "bytes" => Kind::Bytes,
@@ -305,6 +314,16 @@ impl Value {
         }
     }
 
+    /// The value in a few words for an error.
+    fn shown(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Message(m) => m.name().to_owned(),
+            Self::Bytes(b) => format!("{} bytes", b.len()),
+            value => format!("{value:?}"),
+        }
+    }
+
     /// Whether it is what Protocol Buffers leaves out.
     fn is_default(&self) -> bool {
         match self {
@@ -324,7 +343,7 @@ impl Value {
         Some(match (kind, self) {
             (Kind::Int | Kind::Sint, Self::Int(v)) => Self::Int(v),
             (Kind::Int | Kind::Sint, Self::Uint(v)) => Self::Int(i64::try_from(v).ok()?),
-            (Kind::Int32, Self::Int(v)) => Self::Int(i32::try_from(v).ok()?.into()),
+            (Kind::Int32 | Kind::Sint32, Self::Int(v)) => Self::Int(i32::try_from(v).ok()?.into()),
             (Kind::Uint, Self::Int(v)) => Self::Uint(u64::try_from(v).ok()?),
             (Kind::Uint, Self::Uint(v)) => Self::Uint(v),
             (Kind::Uint32, Self::Int(v)) => Self::Uint(u32::try_from(v).ok()?.into()),
@@ -338,7 +357,9 @@ impl Value {
             (Kind::Enum(_), Self::Int(v)) => Self::Enum(i32::try_from(v).ok()?),
             (Kind::Enum(e), Self::Text(v)) => {
                 let values = &schema().enums[e].values;
-                Self::Enum(values.iter().find(|(_, n)| *n == v)?.0)
+                let named = values.iter().find(|(_, n)| *n == v).map(|(n, _)| *n);
+                // A value without a name here is given as its number, so that it goes back too.
+                Self::Enum(named.or_else(|| v.parse().ok())?)
             }
             (Kind::Message(t), Self::Message(m)) if m.ty == t => Self::Message(m),
             (Kind::Message(t), Self::Message(m))
@@ -542,7 +563,7 @@ impl Message {
     pub fn set(&mut self, path: &str, value: impl Into<Value>) -> &mut Self {
         let (parent, field) = self.enter(path);
         let value = value.into();
-        let shown = format!("{value:?}");
+        let shown = value.shown();
         let value = value
             .fit(field.kind)
             .unwrap_or_else(|| panic!("{} cannot hold {shown} in {path}", parent.name()));
@@ -555,6 +576,50 @@ impl Message {
     pub fn with(mut self, path: &str, value: impl Into<Value>) -> Self {
         self.set(path, value);
         self
+    }
+
+    /// [`Message::set`] in a chain for a value from outside, such as the name of a layer the user
+    /// typed.
+    ///
+    /// # Errors
+    /// When there is no such field or the value does not fit it.
+    pub fn try_with(mut self, path: &str, value: impl Into<Value>) -> Result<Self, ProtoError> {
+        let value = self.fitting(path, value.into())?;
+        self.set(path, value);
+        Ok(self)
+    }
+
+    /// [`Message::with_all`] for values from outside.
+    ///
+    /// # Errors
+    /// As [`Message::try_with`].
+    pub fn try_with_all<V: Into<Value>>(
+        mut self,
+        path: &str,
+        values: impl IntoIterator<Item = V>,
+    ) -> Result<Self, ProtoError> {
+        for value in values {
+            let value = self.fitting(path, value.into())?;
+            self.push(path, value);
+        }
+        Ok(self)
+    }
+
+    /// The value as the field at `path` stores it.
+    fn fitting(&self, path: &str, value: Value) -> Result<Value, ProtoError> {
+        if !self.has_field(path) {
+            return Err(self.wrong(format!("has no field {path}")));
+        }
+        let kind = self.kind_at(path);
+        let shown = value.shown();
+        value.fit(kind).ok_or_else(|| {
+            let wanted = match kind {
+                Kind::Enum(e) => schema().enums[e].name,
+                Kind::Message(t) => schema().types[t].name,
+                _ => path,
+            };
+            self.wrong(format!("{shown} is no {wanted}"))
+        })
     }
 
     /// Adds a value to the repeated field at `path`.
@@ -835,12 +900,16 @@ impl Message {
             .with("value", self.encode())
     }
 
-    /// The message an `Any` holds. `None` when this is no `Any` or its type is not known.
+    /// The message an `Any` holds. `None` when this is no `Any`, its type is not known, or it is an
+    /// `Any` itself, which KiCad never sends.
     pub fn unpack(&self) -> Option<Self> {
         if self.name() != "google.protobuf.Any" {
             return None;
         }
         let name = self.text("type_url").rsplit('/').next()?;
+        if name == "google.protobuf.Any" {
+            return None;
+        }
         let body = match self.list("value").last() {
             Some(Value::Bytes(b)) => b.as_slice(),
             _ => &[],
@@ -851,14 +920,19 @@ impl Message {
     // ---- JSON ----
 
     /// The message as Protocol Buffers' JSON: names like `xNm`, 64-bit numbers as text,
-    /// enumerations by name, unset fields left out. An `Any` whose type is not known keeps its
-    /// bytes in `value`.
+    /// enumerations by name, unset fields left out. An `Any` whose type is not known, or that is
+    /// nested deeper than KiCad's are, keeps its bytes in `value`.
     pub fn to_json(&self) -> Json {
+        self.to_json_at(0)
+    }
+
+    /// Each `Any` is decoded on its own, so `depth` counts the levels through all of them.
+    fn to_json_at(&self, depth: usize) -> Json {
         match self.name() {
             "google.protobuf.Any" => {
-                let mut out = match self.unpack() {
-                    Some(m) => m.to_json(),
-                    None => self.members_to_json(),
+                let mut out = match self.unpack().filter(|_| depth < MAX_DEPTH) {
+                    Some(m) => m.to_json_at(depth + 1),
+                    None => self.members_to_json(depth),
                 };
                 if let Json::Object(members) = &mut out {
                     members.remove("typeUrl");
@@ -872,11 +946,11 @@ impl Message {
                 let paths: Vec<_> = self.texts("paths").into_iter().map(camel).collect();
                 json!(paths.join(","))
             }
-            _ => self.members_to_json(),
+            _ => self.members_to_json(depth),
         }
     }
 
-    fn members_to_json(&self) -> Json {
+    fn members_to_json(&self, depth: usize) -> Json {
         let mut out = Map::new();
         for (&number, values) in &self.fields {
             let Some(field) = self.schema().by_number(number) else {
@@ -885,10 +959,15 @@ impl Message {
             let value = match field.kind {
                 Kind::Message(t) if schema().types[t].map => {
                     let entries = values.iter().filter_map(Value::as_message);
-                    Json::Object(entries.map(Self::entry_to_json).collect())
+                    Json::Object(entries.map(|e| e.entry_to_json(depth)).collect())
                 }
-                kind if field.repeated => values.iter().map(|v| value_to_json(kind, v)).collect(),
-                kind => values.last().map_or(Json::Null, |v| value_to_json(kind, v)),
+                kind if field.repeated => values
+                    .iter()
+                    .map(|v| value_to_json(kind, v, depth))
+                    .collect(),
+                kind => values
+                    .last()
+                    .map_or(Json::Null, |v| value_to_json(kind, v, depth)),
             };
             out.insert(camel(field.name), value);
         }
@@ -896,17 +975,17 @@ impl Message {
     }
 
     /// A map's entry as a member of an object.
-    fn entry_to_json(&self) -> (String, Json) {
+    fn entry_to_json(&self, depth: usize) -> (String, Json) {
         let field = self.field("key");
         let key = match self.list("key").last() {
-            Some(v) => value_to_json(field.kind, v),
+            Some(v) => value_to_json(field.kind, v, depth),
             None if field.kind == Kind::Text => json!(""),
             None => json!(0),
         };
         let key = key.as_str().map_or_else(|| key.to_string(), str::to_owned);
         let field = self.field("value");
         let value = match (self.list("value").last(), field.kind) {
-            (Some(v), kind) => value_to_json(kind, v),
+            (Some(v), kind) => value_to_json(kind, v, depth),
             (None, Kind::Text) => json!(""),
             (None, Kind::Message(_)) => json!({}),
             (None, _) => json!(0),
@@ -953,12 +1032,17 @@ impl Message {
             .as_object()
             .ok_or_else(|| self.wrong(format!("expects an object, not {json}")))?;
         if self.name() == "google.protobuf.Any" {
+            if members.is_empty() {
+                // What an empty `Any` is written as.
+                return Ok(());
+            }
             let url = members.get("@type").and_then(Json::as_str);
             let url = url.ok_or_else(|| self.wrong("needs the member @type"))?;
             let name = url.rsplit('/').next().unwrap_or_default();
             let mut rest = members.clone();
             rest.remove("@type");
-            if let Some(m) = Self::find(name) {
+            // An `Any` in an `Any` stays packed, as in `unpack`.
+            if let Some(m) = Self::find(name).filter(|m| m.ty != self.ty) {
                 // The same type is changed, another one replaces it.
                 let mut m = self.unpack().filter(|old| old.ty == m.ty).unwrap_or(m);
                 m.merge_json(&Json::Object(rest))?;
@@ -1078,7 +1162,7 @@ impl Message {
             Kind::Uint | Kind::Uint32 => whole()
                 .and_then(|v| u64::try_from(v).ok())
                 .and_then(|v| Value::Uint(v).fit(kind)),
-            Kind::Int | Kind::Int32 | Kind::Sint => whole()
+            Kind::Int | Kind::Int32 | Kind::Sint | Kind::Sint32 => whole()
                 .and_then(|v| i64::try_from(v).ok())
                 .and_then(|v| Value::Int(v).fit(kind)),
         };
@@ -1104,9 +1188,9 @@ fn enum_text(e: usize, number: i32) -> String {
     name.map_or_else(|| number.to_string(), |(_, name)| (*name).to_owned())
 }
 
-fn value_to_json(kind: Kind, value: &Value) -> Json {
+fn value_to_json(kind: Kind, value: &Value, depth: usize) -> Json {
     match value {
-        Value::Int(v) if kind == Kind::Int32 => json!(v),
+        Value::Int(v) if matches!(kind, Kind::Int32 | Kind::Sint32) => json!(v),
         Value::Uint(v) if kind == Kind::Uint32 => json!(v),
         Value::Int(v) => json!(v.to_string()),
         Value::Uint(v) => json!(v.to_string()),
@@ -1124,7 +1208,7 @@ fn value_to_json(kind: Kind, value: &Value) -> Json {
             }
             _ => json!(v),
         },
-        Value::Message(m) => m.to_json(),
+        Value::Message(m) => m.to_json_at(depth + 1),
     }
 }
 
@@ -1143,7 +1227,7 @@ pub fn describe(name: &str, depth: usize) -> Option<Json> {
         for f in &ty.fields {
             let kind = match f.kind {
                 Kind::Double | Kind::Float => "number",
-                Kind::Int32 | Kind::Uint32 => "integer",
+                Kind::Int32 | Kind::Uint32 | Kind::Sint32 => "integer",
                 Kind::Int | Kind::Uint | Kind::Sint => "integer as text",
                 Kind::Bool => "boolean",
                 Kind::Text => "text",
@@ -1215,6 +1299,10 @@ fn scalar(kind: Kind, mut body: &[u8]) -> Option<Value> {
                 Kind::Uint32 => Value::Uint((v as u32).into()),
                 Kind::Int32 => Value::Int((v as i32).into()),
                 Kind::Sint => Value::Int((v >> 1) as i64 ^ -((v & 1) as i64)),
+                Kind::Sint32 => {
+                    let v = v as u32;
+                    Value::Int(((v >> 1) as i32 ^ -((v & 1) as i32)).into())
+                }
                 _ => Value::Int(v as i64),
             }
         }
@@ -1227,7 +1315,9 @@ fn write_scalar(kind: Kind, value: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(&(v as f32).to_le_bytes());
         }
         Value::Number(v) => out.extend_from_slice(&v.to_le_bytes()),
-        Value::Int(v) if kind == Kind::Sint => write_varint(((v << 1) ^ (v >> 63)) as u64, out),
+        Value::Int(v) if matches!(kind, Kind::Sint | Kind::Sint32) => {
+            write_varint(((v << 1) ^ (v >> 63)) as u64, out);
+        }
         Value::Int(v) => write_varint(v as u64, out),
         Value::Uint(v) => write_varint(v, out),
         Value::Bool(v) => write_varint(v.into(), out),

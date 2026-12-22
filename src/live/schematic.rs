@@ -1,14 +1,16 @@
 //! The commands of an open schematic.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ecad_model::Design;
 
+use super::document::checked_vector;
 use super::proto::Message;
-use super::{ApiError, Document, vector};
+use super::{ApiError, Document};
+use crate::sch::resolve_path;
 
 /// An open schematic: all its sheets, or one after [`Schematic::on`]. Its items, undo steps, selection
 /// and exports are those of [`Document`].
@@ -88,7 +90,8 @@ impl Schematic {
                 add(child, depth + 1, out);
             }
         }
-        let reply = self.call(Message::new("schematic.commands.GetSchematicHierarchy"))?;
+        let command = Message::new("schematic.commands.GetSchematicHierarchy");
+        let reply = self.call_for(command, &["top_level_sheets.children.path.path"])?;
         let mut out = Vec::new();
         for sheet in reply.messages("top_level_sheets") {
             add(sheet, 0, &mut out);
@@ -103,7 +106,13 @@ impl Schematic {
     /// As [`Client::call`](super::Client::call).
     pub fn nets(&self, types: &[&str]) -> Result<Vec<Net>, ApiError> {
         let command = Message::new("schematic.commands.GetSchematicNetlist");
-        let reply = self.call_long(command.with_all("types", types.to_vec()))?;
+        let command = command.try_with_all("types", types)?;
+        let fields = [
+            "nets.name",
+            "nets.sheets.path.path",
+            "nets.sheets.items.value",
+        ];
+        let reply = self.call_long_for(command, &fields)?;
         Ok(reply
             .messages("nets")
             .map(|net| Net {
@@ -126,24 +135,32 @@ impl Schematic {
     /// # Errors
     /// As [`Client::call`](super::Client::call).
     pub fn files(&self) -> Result<BTreeMap<PathBuf, String>, ApiError> {
+        Ok(self.named_files()?.0)
+    }
+
+    /// [`Schematic::files`], and for the name under which this library's reader asks for each sheet
+    /// its path there. The reader does not know the project's folder, so the two can differ.
+    fn named_files(&self) -> Result<Files, ApiError> {
+        let project = self.folder();
         let mut out = BTreeMap::new();
-        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut names = HashMap::new();
+        // The folders of the sheets above, for us and for the reader.
+        let mut above: Vec<(PathBuf, String)> = Vec::new();
         for sheet in self.sheets()? {
-            // A sheet's file is named from its parent's folder.
-            folders.truncate(sheet.depth);
-            let base = folders.last().cloned().unwrap_or_default();
-            let file = sheet.file.replace('\\', "/").replace("${KIPRJMOD}/", "");
-            let file = PathBuf::from(file);
-            let file = match file.strip_prefix(self.folder()) {
-                Ok(inside) => inside.to_owned(),
-                Err(_) => plain(&base.join(file)),
-            };
-            folders.push(file.parent().map(PathBuf::from).unwrap_or_default());
+            above.truncate(sheet.depth);
+            let (folder, asked) = above.last().cloned().unwrap_or_default();
+            let file = sheet_file(&project, &folder, &sheet.file);
+            let asked = resolve_path("", &asked, &sheet.file);
+            above.push((
+                file.parent().map(PathBuf::from).unwrap_or_default(),
+                asked.rsplit_once('/').map_or("", |(f, _)| f).to_owned(),
+            ));
+            names.insert(asked, file.clone());
             if let Entry::Vacant(entry) = out.entry(file) {
                 entry.insert(self.on(&sheet).to_text()?);
             }
         }
-        Ok(out)
+        Ok((out, names))
     }
 
     /// The schematic with its unsaved changes as this library reads it from files.
@@ -151,17 +168,21 @@ impl Schematic {
     /// # Errors
     /// As [`Client::call`](super::Client::call).
     pub fn design(&self) -> Result<Design, ApiError> {
-        let files = self.files()?;
+        let (files, names) = self.named_files()?;
         let folder = self.folder();
         let name = format!("{}.kicad_sch", self.project_name());
         let read = |path: &str| {
-            let path = path.replace('\\', "/");
-            files.get(&plain(path.as_ref())).cloned().or_else(|| {
-                // The project's settings are not part of the schematic. The board is left out.
-                let wanted = !path.to_ascii_lowercase().ends_with(".kicad_pcb");
-                let text = std::fs::read_to_string(folder.join(&path));
-                text.ok().filter(|_| wanted)
-            })
+            let is = |extension: &str| path.to_ascii_lowercase().ends_with(extension);
+            if is(".kicad_sch") {
+                // Never from disk: the file there lacks the unsaved changes, and nobody would know. The
+                // reader reports a sheet that is not found.
+                let sheet = names.get(path).and_then(|file| files.get(file));
+                let sheet = sheet.or_else(|| files.get(&sheet_file(&folder, "".as_ref(), path)));
+                return sheet.cloned();
+            }
+            // The project's settings are not part of the schematic. The board is left out.
+            let text = std::fs::read_to_string(folder.join(path.replace('\\', "/")));
+            text.ok().filter(|_| !is(".kicad_pcb"))
         };
         crate::read_project_with(&name, read).map_err(|e| ApiError::Invalid(e.to_string()))
     }
@@ -170,7 +191,7 @@ impl Schematic {
     /// The library has to be loaded.
     ///
     /// # Errors
-    /// For another angle, or as [`Client::call`](super::Client::call).
+    /// For another angle or a place that is none, or as [`Client::call`](super::Client::call).
     pub fn place(
         &self,
         library: &str,
@@ -183,13 +204,13 @@ impl Schematic {
         let mut command = Message::new("schematic.commands.PlaceSymbolFromLibrary")
             .with("lib_id.library_nickname", library)
             .with("lib_id.entry_name", name)
-            .with("position", vector(at[0], at[1]))
+            .with("position", checked_vector(at)?)
             .with("orientation", orientation(angle)?)
             .with("unit.unit", i64::from(unit));
         if let Some(reference) = reference {
             command.set("reference", reference);
         }
-        let reply = self.call(command)?;
+        let reply = self.call_for(command, &["item"])?;
         let item = reply.message("item").and_then(Message::unpack);
         item.ok_or_else(|| ApiError::Invalid("KiCad placed no symbol".into()))
     }
@@ -208,8 +229,9 @@ impl Schematic {
         let command = Message::new("common.commands.UpdateSchematicFromBoard")
             .with("board", board.spec().clone())
             .with("schematic", self.spec().clone())
-            .with("settings", settings.clone());
-        self.client().call_within(&command, super::document::LONG)
+            .try_with("settings", settings.clone())?;
+        let fields = ["error_count", "warning_count", "change_count", "report"];
+        self.client().call_long_for(&command, &fields)
     }
 }
 
@@ -235,8 +257,23 @@ pub(super) fn orientation(angle: u16) -> Result<&'static str, ApiError> {
     }
 }
 
+/// The text of each sheet file, and the file for each name the reader asks for.
+type Files = (BTreeMap<PathBuf, String>, HashMap<String, PathBuf>);
+
+/// Where the file is that a sheet in `folder` names `name`: a path from the project's folder, unless
+/// it is elsewhere. `${KIPRJMOD}` is the project's folder, wherever it is used.
+fn sheet_file(project: &Path, folder: &Path, name: &str) -> PathBuf {
+    let name = name.replace('\\', "/");
+    let file = match name.rsplit_once("${KIPRJMOD}/") {
+        Some((_, rest)) => plain(rest.as_ref()),
+        None => plain(&folder.join(&name)),
+    };
+    let inside = file.strip_prefix(plain(project)).map(Path::to_owned);
+    inside.unwrap_or(file)
+}
+
 /// A path without `.` and `..`, as far as it can be told without the disk.
-fn plain(path: &std::path::Path) -> PathBuf {
+fn plain(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for part in path.components() {

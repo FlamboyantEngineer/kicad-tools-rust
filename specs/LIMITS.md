@@ -10,7 +10,7 @@
 ## KT-LIMIT-2 Diagnostics
 
 - **2.1** A code has the form `kicad.<document>.<name>`. Skipped and unsupported items are counted: one diagnostic per kind, with the count
-  in its message.
+  in its message. Of more than 8 kinds of one code the rest share one diagnostic that counts them.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
@@ -21,22 +21,23 @@
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
-| `kicad.project.invalid-project-file` | warning | `.kicad_pro` is not valid JSON |
-| `kicad.project.invalid-rules-file` | warning | `.kicad_dru` is not well-formed |
+| `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
+| `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
-| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, limits of custom rules that cannot be read, or a setting out of range |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
-| `kicad.sch.instance-limit` | error | The hierarchy is too large to expand |
+| `kicad.sch.instance-limit` | error | The hierarchy is too large to read or expand |
 | `kicad.sch.invalid-image` | warning | An image is not valid base64 |
 | `kicad.sch.missing-lib-symbol` | warning | A placed symbol has no library symbol in the file |
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
 | `kicad.sch.missing-sheet` | warning | A child sheet was not found |
+| `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
 | `kicad.sch.skipped` | info | Items the reader does not know |
 | `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
-| `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be parsed |
+| `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be read or parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
 
 ## KT-LIMIT-3 Limits
@@ -47,13 +48,31 @@
 | JSON nesting | 256 (`json::MAX_DEPTH`) | Project file ignored |
 | Coordinates and lengths | ±2,147.483637 mm | Clamped |
 | Footprint scale | 0.001 to 1000 (`common::SCALE_RANGE`) | Clamped |
-| Expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written |
+| One expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written, `kicad.pcb.unsupported` or `kicad.sch.unsupported` |
+| Expanded texts of one schematic | 16 MiB added (`MAX_EXPANDED_TEXTS`) | Further texts stay as written, `kicad.sch.unsupported` |
+| Expanded texts of one board or footprint file | 64 MiB in all (`MAX_EXPANDED_TOTAL`) | Further texts stay as written, `kicad.pcb.unsupported` |
+| Work of expanding the texts of one document | 512 MiB written, 64 bytes counted for a variable (`MAX_EXPANSION_WORK`) | Further texts stay as written, `kicad.pcb.unsupported` or `kicad.sch.unsupported` |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
 | Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
+| Fields of the derived symbols of a library, inherited ones included | 524,288 (`MAX_EXPANDED_ITEMS`) | Further derived symbols keep their own fields only, `kicad.sch.unsupported` |
+| Bodies of placed symbols, all sheets of a schematic | 2,097,152 points, pins, pads and texts (`MAX_PLACED_ITEMS`) | Further symbols have fields only, `kicad.sch.unsupported` |
 | Embedded file | 32 MiB, 128 MiB in all | Model path stays, `kicad.pcb.embedded-model` |
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
 | Sheet names in page paths | 16 MiB | Further display paths are empty |
-| Answer of a running KiCad | 5 s, 64 MiB | `IpcError` |
+| Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
+| Points that arcs add to the outlines and fills of the zones of one board or footprint file, on every layer | 8,388,608 (`MAX_ZONE_ARC_POINTS`) | Further arcs become two straight lines, `kicad.pcb.unsupported` |
+| Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
+| Sheet files of one project or schematic | 64 nested folders, 65,536 files, 256 MiB of text (`MAX_SHEET_FOLDERS`, `MAX_SHEET_FILES`, `MAX_SHEET_BYTES`) | Sheet not read, `kicad.sch.instance-limit` |
+| Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live` (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
+| Connections given up that cannot be closed (Windows) | 8 (`ipc::MAX_ABANDONED`) | `IpcError::NoApi`, `AS_BUSY` |
+| Messages inside packed messages | 64 levels as JSON (`proto::MAX_DEPTH`), 16 when moved (`geometry::MAX_NESTED`) | Stays packed; not moved, an error |
+| Numbers in the arguments of a tool | ±1,000,000; whole numbers ±2^53 | Error that names the argument |
+| Places and lengths in a tool's arguments | ±2,147.483637 mm | Error that names the argument |
+| `unit`, `reference_offset` of a tool | 10,000 and 1,000,000,000 | Error that names the argument |
+| Library tables that name each other, for `live::tools` | 8 deep | The table counts as unread, which the tools say |
+| 3D models exported one by one for one footprint | 16 | Listed in `not_measured` |
+| Region and margin of a picture | 2,147 mm | Error |
+| Zoom of a 3D view | 100 | Error |
 
 ## KT-LIMIT-4 Not supported
 

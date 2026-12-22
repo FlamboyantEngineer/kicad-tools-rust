@@ -26,12 +26,12 @@
 - **2.5** Changes inside a symbol follow [WRITE-SYMBOL.md](WRITE-SYMBOL.md) (KT-WSYM-5), inside a footprint
   [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) (KT-WFOOT-7).
 - **2.6** `copy_symbol` puts a symbol into another library, or the same one under another name. The library has to have the symbol it is
-  derived from, and must not be of an older format. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
-  repeats the name.
+  derived from, and must not be of an older format; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
+  repeats the name. Earlier symbols of the name, which the reader hides, go.
 
 ## KT-TABLE-3 Uses
 
 - **3.1** `links` lists the library ids in a sheet, board or symbol library: the symbols placed, the copies of symbols a sheet
-  keeps, footprint fields, and the footprints on a board.
+  keeps, footprint fields, and the footprints on a board (`module` up to KiCad 5).
 - **3.2** `relink` changes them by a function from the old id to the new one and leaves the rest of the text. A sheet's copy of a symbol
   gets the new name in its units and its Value too, so that KiCad's check finds no mismatch.

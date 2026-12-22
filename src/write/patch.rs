@@ -7,11 +7,12 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ecad_model::board::{Board, TextRole};
+use ecad_model::board::{Board, Component, Pad, TextRole};
 use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
-use super::{FootprintOptions, SYMBOL_VERSION, quote};
+use super::symbol::NEWEST;
+use super::{FootprintOptions, Form, quote};
 use crate::library::{LibraryError, wrong_file};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
@@ -67,7 +68,7 @@ impl Edits {
 }
 
 /// `range` with the blanks before it, up to the end of the line above.
-fn with_line(text: &str, range: &Range<usize>) -> Range<usize> {
+pub(crate) fn with_line(text: &str, range: &Range<usize>) -> Range<usize> {
     let head = text[..range.start].trim_end_matches([' ', '\t']);
     let Some(above) = head.strip_suffix('\n') else {
         return range.clone();
@@ -87,6 +88,21 @@ pub(crate) fn without(text: &str, range: &Range<usize>) -> String {
     format!("{}{}", &text[..range.start], &text[range.end..])
 }
 
+/// How the lines of `text` end.
+pub(crate) fn line_end(text: &str) -> &'static str {
+    let first = text.split_once('\n').map_or("", |(first, _)| first);
+    if first.ends_with('\r') { "\r\n" } else { "\n" }
+}
+
+/// Text of this crate with the line ends of a file. Strings in it hold no line ends.
+pub(crate) fn with_line_ends(written: String, line_end: &str) -> String {
+    if line_end == "\n" {
+        written
+    } else {
+        written.replace("\r\n", "\n").replace('\n', line_end)
+    }
+}
+
 /// `new` on a line of its own after `at`, indented like the line of `at`.
 fn line_after(text: &str, at: usize, new: &str) -> String {
     let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -94,7 +110,7 @@ fn line_after(text: &str, at: usize, new: &str) -> String {
         .chars()
         .take_while(|c| matches!(c, ' ' | '\t'))
         .collect();
-    format!("\n{indent}{}", new.trim())
+    format!("{}{indent}{}", line_end(text), new.trim())
 }
 
 /// Tells whether two items have something in common.
@@ -253,8 +269,13 @@ fn as_old_field(property: &str) -> String {
     property.to_owned()
 }
 
-/// A new field of an old library with a number that no other field has.
-fn with_free_id(property: &str, others: &[&Item<'_>]) -> Result<String, ParseError> {
+/// A new field of an old library with a number that no other field has; `next` is the first free
+/// one once it is known.
+fn with_free_id(
+    property: &str,
+    others: &[&Item<'_>],
+    next: &mut Option<u32>,
+) -> Result<String, ParseError> {
     let lists = root_lists(property)?.lists;
     let Some((r, _)) = lists.iter().find(|(_, n)| n.is("id")) else {
         return Ok(property.to_owned());
@@ -262,12 +283,80 @@ fn with_free_id(property: &str, others: &[&Item<'_>]) -> Result<String, ParseErr
     let ids = others
         .iter()
         .filter_map(|(_, n)| n.value("id")?.parse::<u32>().ok());
-    let id = ids.max().map_or(0, |id| id.saturating_add(1));
+    let id = next.unwrap_or_else(|| ids.max().map_or(0, |id| id.saturating_add(1)));
+    *next = Some(id.saturating_add(1));
     Ok(format!(
         "{}(id {id}){}",
         &property[..r.start],
         &property[r.end..]
     ))
+}
+
+/// Changes the files stored in the tables `tables` of `original` from those of the list `before` to
+/// those of `after`. A table can also hold files the reader leaves out, such as fonts, and a file
+/// can have several tables: a new file goes into the last one.
+fn patch_embedded(
+    original: &str,
+    tables: &[&Item<'_>],
+    before: Option<&str>,
+    after: Option<&str>,
+    edits: &mut Edits,
+) -> Result<(), LibraryError> {
+    /// The files of a written table: their names and texts.
+    fn files(table: Option<&str>) -> Result<Vec<(String, &str)>, ParseError> {
+        let Some(table) = table else {
+            return Ok(Vec::new());
+        };
+        let lists = root_lists(table)?.lists;
+        let named = lists.into_iter().filter(|(_, n)| n.is("file"));
+        Ok(named
+            .map(|(r, n)| (name_of(&n).unwrap_or("").to_owned(), &table[r]))
+            .collect())
+    }
+    let (before, after) = (files(before)?, files(after)?);
+    let holds = |table: &Node<'_>, name: &str| table.lists().any(|f| name_of(f) == Some(name));
+    let table_of = |files: &[(String, &str)], wanted: &dyn Fn(&str) -> bool| {
+        let kept = files.iter().filter(|(name, _)| wanted(name));
+        kept.fold("(embedded_files".to_owned(), |text, (_, file)| {
+            text + "\n" + file
+        }) + ")"
+    };
+    for (i, (r, table)) in tables.iter().enumerate() {
+        let is_new = |name: &str| !tables.iter().any(|(_, t)| holds(t, name));
+        let here = |name: &str| holds(table, name) || i + 1 == tables.len() && is_new(name);
+        let (old, new) = (table_of(&before, &here), table_of(&after, &here));
+        if old == new {
+            continue;
+        }
+        let left = patch(&original[r.clone()], &old, &new)?;
+        if crate::sexpr::parse(&left)?.items().len() > 1 {
+            edits.put(r, left)?;
+        } else {
+            edits.put(&with_line(original, r), String::new())?;
+        }
+    }
+    Ok(())
+}
+
+/// Tells whether an arc of a file is a full circle, which this crate writes as one.
+fn full_turn(arc: &Node<'_>) -> bool {
+    if let Some(angle) = arc.number("angle") {
+        return angle.abs() >= 360.0;
+    }
+    let at = |key| point(arc, key);
+    at("start").is_some() && at("start") == at("end") && at("mid") != at("start")
+}
+
+/// The id of an arc of a file as part of `circle`, which takes its place.
+fn in_place_of(arc: &str, circle: &str) -> Result<String, ParseError> {
+    let lists = root_lists(arc)?.lists;
+    let ids = lists.iter().filter(|(_, n)| n.is("uuid") || n.is("tstamp"));
+    let circle = circle.trim();
+    let mut out = circle.strip_suffix(')').unwrap_or(circle).to_owned();
+    for (r, _) in ids {
+        out = out + " " + &arc[r.clone()];
+    }
+    Ok(out + ")")
 }
 
 /// Applies to the list `original` what changed from `before` to `after`.
@@ -304,13 +393,25 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
             heads.push(h);
         }
     }
+    let mut free_id = None;
     for h in heads {
         fn of<'l, 'a>(l: &'l RootLists<'a>, h: &str) -> Vec<&'l Item<'a>> {
+            let head = |n: &Node<'a>| match n.head() {
+                Some("fp_arc") if full_turn(n) => "fp_circle",
+                head => head.unwrap_or(""),
+            }
+            == h;
             let lists = l.lists.iter();
-            let lists = lists.filter(|(_, n)| n.head().unwrap_or("") == h && !old_field(n));
-            lists.collect()
+            lists.filter(|(_, n)| head(n) && !old_field(n)).collect()
         }
         let (os, bs, as_) = (of(&ol, h), of(&bl, h), of(&al, h));
+        if h == "embedded_files" && !os.is_empty() {
+            let one = |lists: &[&Item<'_>]| lists.first().map(|(r, _)| r.clone());
+            let old = one(&bs).map(|r| &before[r]);
+            let new = one(&as_).map(|r| &after[r]);
+            patch_embedded(original, &os, old, new, &mut edits)?;
+            continue;
+        }
         // Named items are found by name; the rest have to be the same number of them.
         let named = matches!(h, "property" | "file");
         let place = |n: &Node<'_>| {
@@ -318,14 +419,16 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
             Some((at.arg_f64(0)?, at.arg_f64(1)?))
         };
         // A pad with another number at the same place is that pad renumbered.
-        let numbered = matches!(h, "pad" | "pin");
+        let numbered = h == "pad";
         let changes = align(
             &bs,
             &as_,
             |x, y| x.1 == y.1,
-            &[&|x, y| name_of(&x.1) == name_of(&y.1), &|x, y| {
-                !named && (!numbered || place(&x.1) == place(&y.1))
-            }],
+            &[
+                &|x, y| name_of(&x.1) == name_of(&y.1) && (!numbered || place(&x.1) == place(&y.1)),
+                &|x, y| name_of(&x.1) == name_of(&y.1),
+                &|x, y| !named && (!numbered || place(&x.1) == place(&y.1)),
+            ],
         );
         for (i, j) in changes {
             let new = j.map(|j| &after[as_[j].0.clone()]);
@@ -367,8 +470,11 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
                 continue;
             }
             match (at_original, new) {
-                (Some((r, _)), Some(new)) => {
+                (Some((r, n)), Some(new)) => {
                     let new = match old {
+                        Some(_) if n.is("fp_arc") && h == "fp_circle" => {
+                            in_place_of(&original[r.clone()], new)?
+                        }
                         Some(old) => patch(&original[r.clone()], old, new)?,
                         None => new.to_owned(),
                     };
@@ -376,10 +482,9 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
                 }
                 (Some((r, _)), None) => {
                     let old = old.unwrap_or_default();
-                    // Only the 3D models of the embedded files, and the read part of the
-                    // attributes, are known to be gone.
-                    if matches!(h, "embedded_files" | "attr") {
-                        let left = patch(&original[r.clone()], old, &format!("({h})"))?;
+                    // Only the read part of the attributes is known to be gone.
+                    if h == "attr" {
+                        let left = patch(&original[r.clone()], old, "(attr)")?;
                         if crate::sexpr::parse(&left)?.items().len() > 1 {
                             edits.put(r, left)?;
                             continue;
@@ -389,7 +494,7 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
                 }
                 (None, Some(new)) => {
                     let new = match h {
-                        "property" => with_free_id(new, &os)?,
+                        "property" => with_free_id(new, &os, &mut free_id)?,
                         _ => new.to_owned(),
                     };
                     let last = os.last().map(|(r, _)| r);
@@ -479,6 +584,143 @@ fn follow(before: &BTreeMap<String, String>, after: &mut BTreeMap<String, String
     }
 }
 
+/// Brings together what a symbol says of a field in several places: the value, designator or
+/// footprint itself, the property, the reader's own key for it and the text of the field. The one
+/// that was changed, in this order, gives the others its text. A removed property takes its field
+/// along; one that every symbol has becomes empty.
+fn reconcile(before: &SchSymbol, after: &mut SchSymbol) {
+    let text_of = |s: &SchSymbol, name: &str| {
+        let field = s.fields.iter().find(|f| f.name == name);
+        field.map(|f| f.text.text.clone())
+    };
+    let set_text = |s: &mut SchSymbol, name: &str, text: &str| {
+        if let Some(f) = s.fields.iter_mut().find(|f| f.name == name) {
+            text.clone_into(&mut f.text.text);
+        }
+    };
+    let main = |s: &SchSymbol| {
+        [
+            ("Reference", s.designator.clone()),
+            ("Value", s.value.clone()),
+            ("Footprint", s.footprint.clone().unwrap_or_default()),
+        ]
+    };
+    for ((name, old), (_, own)) in main(before).into_iter().zip(main(after)) {
+        let property = after.properties.get(name);
+        let property = property.filter(|p| before.properties.get(name) != Some(p));
+        let text = text_of(after, name).filter(|t| text_of(before, name).as_ref() != Some(t));
+        let new = if own == old {
+            property.cloned().or(text).unwrap_or(own)
+        } else {
+            own
+        };
+        match name {
+            "Reference" => after.designator.clone_from(&new),
+            "Value" => after.value.clone_from(&new),
+            _ if new.is_empty() => after.footprint = None,
+            _ => after.footprint = Some(new.clone()),
+        }
+        if let Some(p) = after.properties.get_mut(name) {
+            p.clone_from(&new);
+        }
+        set_text(after, name, &new);
+    }
+
+    // The keys the reader adds beside the name of the field.
+    for (key, name) in [
+        ("description", "Description"),
+        ("description", "ki_description"),
+        ("datasheet", "Datasheet"),
+    ] {
+        let (old, old_key) = (before.properties.get(name), before.properties.get(key));
+        let tied = match (old, old_key) {
+            (Some(old), Some(key)) => old == key,
+            (Some(old), None) => old.is_empty() || old == "~",
+            (None, _) => false,
+        };
+        if !tied {
+            // A new field can come with its text alone.
+            if old.is_none()
+                && !after.properties.contains_key(name)
+                && let Some(text) = text_of(after, name)
+            {
+                after.properties.insert(name.to_owned(), text);
+            }
+            continue;
+        }
+        let (new, new_key) = (after.properties.get(name), after.properties.get(key));
+        let text = text_of(after, name).filter(|t| text_of(before, name).as_ref() != Some(t));
+        let new = if new != old {
+            new.cloned().unwrap_or_default()
+        } else if new_key != old_key {
+            new_key.cloned().unwrap_or_default()
+        } else if let Some(text) = text {
+            text
+        } else {
+            continue;
+        };
+        if new.is_empty() {
+            after.properties.remove(key);
+        } else {
+            after.properties.insert(key.to_owned(), new.clone());
+        }
+        set_text(after, name, &new);
+        after.properties.insert(name.to_owned(), new);
+    }
+
+    let special = |name: &str| {
+        matches!(
+            name,
+            "" | "Reference"
+                | "Value"
+                | "Footprint"
+                | "Description"
+                | "ki_description"
+                | "Datasheet"
+                | "description"
+                | "datasheet"
+        )
+    };
+    for (name, old) in before.properties.iter().filter(|(name, _)| !special(name)) {
+        let text = text_of(after, name).filter(|t| text_of(before, name).as_ref() != Some(t));
+        match (after.properties.get(name), text) {
+            (Some(new), Some(text)) if new == old => {
+                after.properties.insert(name.clone(), text);
+            }
+            (Some(new), _) => {
+                let new = new.clone();
+                set_text(after, name, &new);
+            }
+            // A field with a text of its own is a new one of this name.
+            (None, Some(_)) => {}
+            (None, None) => after.fields.retain(|f| f.name != *name),
+        }
+    }
+}
+
+/// What the writer leaves out of an item after the change and not before it: the file could not
+/// hold the change. A note about another pad, text or count is the same note.
+fn newly_lost(before: &[String], after: &[String]) -> Result<(), LibraryError> {
+    let kind = |line: &String| -> String {
+        let outside = line.split('"').step_by(2);
+        let words = outside.flat_map(|part| part.split(' '));
+        words
+            .filter(|w| !w.contains(|c: char| c.is_ascii_digit()))
+            .collect()
+    };
+    let mut known: Vec<String> = before.iter().map(kind).collect();
+    for line in after {
+        let kind = kind(line);
+        let Some(i) = known.iter().position(|k| *k == kind) else {
+            return Err(LibraryError::Unsupported(format!(
+                "the file cannot hold {line}"
+            )));
+        };
+        known.swap_remove(i);
+    }
+    Ok(())
+}
+
 /// `after` with the texts of the fields whose property alone was changed or removed.
 fn with_field_texts(before: &Board, after: &Board) -> Board {
     let mut after = after.clone();
@@ -517,6 +759,65 @@ fn with_field_texts(before: &Board, after: &Board) -> Board {
     after
 }
 
+/// The footprint in `text` with only the designator and value of `after`.
+fn with_names(
+    text: &str,
+    before: &Board,
+    after: &Board,
+    write: &dyn Fn(&Board) -> Result<String, LibraryError>,
+) -> Result<String, LibraryError> {
+    let bare = |names: &Board| {
+        let mut bare = Board::default();
+        let (Some(old), Some(new)) = (before.components.first(), names.components.first()) else {
+            return bare;
+        };
+        bare.components.push(Component {
+            designator: new.designator.clone(),
+            value: new.value.clone(),
+            footprint: old.footprint.clone(),
+            ..Component::default()
+        });
+        let texts = before.texts.iter().filter(|t| t.role != TextRole::Plain);
+        bare.texts.extend(texts.cloned());
+        bare
+    };
+    patch(text, &write(&bare(before))?, &write(&bare(after))?)
+}
+
+/// `after` with the texts that the caller left alone as they are in `renamed`, which is `before`
+/// with another designator or value: a text can hold them as variables.
+fn follow_names(before: &Board, renamed: &Board, after: &mut Board) {
+    if before.texts.len() != renamed.texts.len() {
+        return;
+    }
+    let same_count = before.texts.len() == after.texts.len();
+    let mut done = vec![false; after.texts.len()];
+    let mut left = Vec::new();
+    for (i, (old, new)) in before.texts.iter().zip(&renamed.texts).enumerate() {
+        let mut texts = after.texts.iter().zip(&done);
+        match texts.position(|(t, done)| !done && t == old) {
+            Some(k) => {
+                done[k] = true;
+                if old.role == TextRole::Plain {
+                    after.texts[k].clone_from(new);
+                }
+            }
+            None => left.push((i, old, new)),
+        }
+    }
+    // One that moved or looks different still says the same.
+    for (i, old, new) in left {
+        if same_count
+            && !done[i]
+            && old.role == TextRole::Plain
+            && after.texts[i].role == TextRole::Plain
+            && after.texts[i].text.text == old.text.text
+        {
+            after.texts[i].text.text.clone_from(&new.text.text);
+        }
+    }
+}
+
 /// See [`crate::library::update_footprint`].
 pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
     let design = crate::read_footprint("", text).map_err(|e| match e {
@@ -527,12 +828,23 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
         embed_models: true,
         ..FootprintOptions::default()
     };
-    let write = |b: &Board| {
-        super::footprint(b, &options).map_err(|e| LibraryError::Unsupported(e.to_string()))
+    let version = design.source.version.as_ref();
+    let version = version.and_then(|v| v.parse::<u32>().ok());
+    let form = Form {
+        version: version.unwrap_or(NEWEST),
+        in_place: true,
     };
+    let line_end = line_end(text);
+    let written = |b: &Board| {
+        let written = super::footprint_as(b, &options, form);
+        let mut written = written.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
+        written.text = with_line_ends(written.text, line_end);
+        Ok::<_, LibraryError>(written)
+    };
+    let write = |b: &Board| written(b).map(|w| w.text);
     let read = |t: &str| crate::read_footprint("", t).ok()?.footprints.pop();
-    let before = &design.footprints[0];
-    let (b, a) = (write(before)?, write(&with_field_texts(before, after))?);
+    let before = design.footprints.into_iter().next();
+    let mut before = before.ok_or_else(|| Unmatched("footprint".to_owned()))?;
     let whole = root_lists(text)?;
     let library = whole
         .atoms
@@ -548,13 +860,67 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
     } else {
         crate::sexpr::root_start(text)..whole.end + 1
     };
-    let new = patch(&text[range.clone()], &b, &a)?;
-    let new = format!("{}{new}{}", &text[..range.start], &text[range.end..]);
+    let (head, tail) = (&text[..range.start], &text[range.end..]);
+    let mut entry = std::borrow::Cow::Borrowed(&text[range]);
+    let mut after = after.clone();
+    let names = |b: &Board| {
+        let c = b.components.first();
+        c.map(|c| (c.designator.clone(), c.value.clone()))
+    };
+    if !after.components.is_empty() && names(&before) != names(&after) {
+        let renamed = with_names(&entry, &before, &after, &write)?;
+        let new = read(&format!("{head}{renamed}{tail}"));
+        let new = new.ok_or_else(|| Unmatched("footprint".to_owned()))?;
+        follow_names(&before, &new, &mut after);
+        (before, entry) = (new, renamed.into());
+    }
+    let (b, a) = (
+        written(&before)?,
+        written(&with_field_texts(&before, &after))?,
+    );
+    newly_lost(&b.left_out, &a.left_out)?;
+    let (b, a) = (b.text, a.text);
+    let new = patch(&entry, &b, &a)?;
+    let new = format!("{head}{new}{tail}");
     if a != b {
         let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
         check(&write(&result)?, &a, || write(&read(&a)?).ok())?;
+        same_pads_stay(&before, &after, &result)?;
+    } else if !same_pads(&before, &after) {
+        return Err(LibraryError::Unsupported(
+            "the file cannot hold what changed in a pad".to_owned(),
+        ));
     }
     Ok(new)
+}
+
+/// Fails unless the pads that `after` has from `before` are in `result` as they were. Two pads at
+/// one place can be written alike and differ in what this crate does not write.
+fn same_pads_stay(before: &Board, after: &Board, result: &Board) -> Result<(), LibraryError> {
+    let mut old: Vec<&Pad> = before.pads.iter().collect();
+    let mut new: Vec<&Pad> = result.pads.iter().collect();
+    for pad in &after.pads {
+        let Some(i) = old.iter().position(|p| *p == pad) else {
+            continue;
+        };
+        old.remove(i);
+        let Some(i) = new.iter().position(|p| *p == pad) else {
+            return Err(LibraryError::Unsupported(format!(
+                "pad {} cannot be told from another one at its place",
+                pad.number
+            )));
+        };
+        new.remove(i);
+    }
+    Ok(())
+}
+
+/// Tells whether two boards have pads that differ in nothing but rounding or a net.
+fn same_pads(before: &Board, after: &Board) -> bool {
+    before.pads.len() == after.pads.len()
+        && before.pads.iter().zip(&after.pads).all(|(b, a)| {
+            b.layer_overrides == a.layer_overrides && b.die == a.die && b.copper == a.copper
+        })
 }
 
 /// The unit and body style in the name of a unit, `NAME_1_1`.
@@ -590,17 +956,30 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         .rfind(|(_, n)| n.arg_str(0) == Some(name))
         .ok_or_else(missing)?;
     let version = design.source.version.as_ref();
-    let version = version
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(SYMBOL_VERSION);
+    let version = version.and_then(|v| v.parse().ok()).unwrap_or(NEWEST);
+    let line_end = line_end(text);
     let entry = &text[range.clone()];
     let new_name = super::base_name(after);
     if new_name.is_empty() {
         return Err(LibraryError::NoName);
     }
+    if let Some(what) = super::symbol::not_finite(after).first() {
+        return unsupported(format!("the file cannot hold {what}"));
+    }
+    let placed = |s: &SchSymbol| {
+        let turned = (s.rotation, s.mirror_x, s.mirror_y);
+        (s.position, turned, s.do_not_populate)
+    };
+    if placed(before) != placed(after) {
+        return unsupported(
+            "a library symbol has no place, and its parts are always populated".to_owned(),
+        );
+    }
     let mut after = after.clone();
-    follow(&before.properties, &mut after.properties);
+    reconcile(before, &mut after);
     let after = &after;
+    let lost = |s: &SchSymbol| super::symbol_with_report(s, version).left_out;
+    newly_lost(&lost(before), &lost(after))?;
 
     // The pins and drawings, in the units they are in.
     let lists = root_lists(entry)?;
@@ -641,28 +1020,33 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         }
         // What the unit shows: its own items and those of all units.
         let shown = || inside.iter().filter(|(_, _, u)| *u == 0 || *u == old.0);
-        let write = |p: &Pin| super::symbol::pin(p, version);
+        let write =
+            |p: &Pin, exact: bool| with_line_ends(super::symbol::pin(p, version, exact), line_end);
         let number = |a: &Pin, b: &Pin| a.number == b.number;
         let place = |a: &Pin, b: &Pin| a.position == b.position;
-        for (i, j) in align(old.1, new.1, |a, b| a == b, &[&number, &place]) {
+        // Two pins that exchange their numbers stay the pins they are.
+        let tests: [Same<'_, Pin>; 4] = [
+            &|a, b| a.number == b.number && a.name == b.name,
+            &|a, b| a.position == b.position && a.name == b.name,
+            &number,
+            &place,
+        ];
+        let mut new_unit = String::new();
+        for (i, j) in align(old.1, new.1, |a, b| a == b, &tests) {
             let Some(i) = i else {
-                let new_pin = write(&new.1[j.unwrap_or_default()]);
+                let pin = &new.1[j.unwrap_or_default()];
+                // One that moved and changed its number is still not one without text sizes.
+                let zero = |p: &Pin| p.name == pin.name && p.name_size.min(p.number_size) == 0;
+                let new_pin = write(pin, old.1.iter().any(zero));
                 let body = bodies.iter().find(|(_, _, u)| *u == (old.0, 1));
-                let (at, new_pin) = match body {
-                    Some((r, _, _)) => {
-                        let pins = inside.iter().filter(|(p, ..)| r.contains(&p.start));
-                        match pins.max_by_key(|(p, ..)| p.start) {
-                            Some((p, ..)) => (p.end, line_after(entry, p.start, &new_pin)),
-                            None => (r.end - 1, format!("\n{new_pin}\t\t")),
-                        }
-                    }
-                    None => (
-                        lists.end,
-                        format!(
-                            "\t(symbol {}\n{new_pin}\t\t)\n\t",
-                            quote(&format!("{name}_{}_1", old.0))
-                        ),
-                    ),
+                let Some((r, _, _)) = body else {
+                    new_unit += &new_pin;
+                    continue;
+                };
+                let pins = inside.iter().filter(|(p, ..)| r.contains(&p.start));
+                let (at, new_pin) = match pins.max_by_key(|(p, ..)| p.start) {
+                    Some((p, ..)) => (p.end, line_after(entry, p.start, &new_pin)),
+                    None => (r.end - 1, format!("{line_end}{new_pin}\t\t")),
                 };
                 edits.0.push((at..at, new_pin));
                 continue;
@@ -677,7 +1061,8 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                 found = true;
                 match j {
                     Some(j) => {
-                        let new = patch(&entry[r.clone()], &write(pin), &write(&new.1[j]))?;
+                        let (old, new) = (write(pin, true), write(&new.1[j], true));
+                        let new = patch(&entry[r.clone()], &old, &new)?;
                         edits.put(r, new)?;
                     }
                     None => edits.put(&with_line(entry, r), String::new())?,
@@ -686,6 +1071,11 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
             if !found {
                 return unsupported(format!("pin {} was not found in the file", pin.number));
             }
+        }
+        if !new_unit.is_empty() {
+            let name = quote(&format!("{name}_{}_1", old.0));
+            let new_unit = format!("\t(symbol {name}{line_end}{new_unit}\t\t){line_end}\t");
+            edits.0.push((lists.end..lists.end, new_unit));
         }
         if old.2.len() != new.2.len() {
             return unsupported("drawings cannot be added or removed in place".to_owned());
@@ -715,7 +1105,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                     },
                     ..g.clone()
                 };
-                super::symbol::graphic(&g, version)
+                with_line_ends(super::symbol::graphic(&g, version), line_end)
             };
             // The file can start a rectangle at any corner.
             let moved = |p: Point| {
@@ -751,7 +1141,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
             other_units: Vec::new(),
             ..s.clone()
         };
-        super::symbol(&bare, version)
+        with_line_ends(super::symbol(&bare, version), line_end)
     };
     let mut entry = patch(&changed, &bare(before), &bare(after))?;
 
@@ -762,20 +1152,39 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         entry = renamed(&entry, name, new_name)?;
     }
     let mut out = Edits::default();
-    out.0.push((range.clone(), entry));
+    out.put(range, entry)?;
     if new_name != name {
-        for (r, _) in symbols().filter(|(_, n)| n.value("extends") == Some(name)) {
+        // Earlier ones of the name would come to light.
+        for (r, n) in symbols() {
+            if n.arg_str(0) == Some(name) && r != range {
+                out.put(&with_line(text, r), String::new())?;
+            }
+        }
+        let derived = |n: &Node<'_>| n.value("extends") == Some(name) && n.arg_str(0) != Some(name);
+        for (r, _) in symbols().filter(|(_, n)| derived(n)) {
             let derived = &text[r.clone()];
             let lists = root_lists(derived)?;
             if let Some((e, _)) = lists.lists.iter().find(|(_, n)| n.is("extends")) {
                 let new = format!("(extends {})", quote(new_name));
-                out.0.push((r.start + e.start..r.start + e.end, new));
+                out.put(&(r.start + e.start..r.start + e.end), new)?;
             }
         }
     }
     let new = out.apply(text);
     let wanted = super::symbol(after, version);
-    if wanted != super::symbol(before, version) {
+    if wanted == super::symbol(before, version) {
+        let pins = |s: &SchSymbol| -> Vec<[Coord; 2]> {
+            let pins = units(s).into_iter().flat_map(|(_, pins, _)| pins);
+            pins.map(|p| [p.name_size, p.number_size]).collect()
+        };
+        let read = || {
+            let design = crate::read_symbol_library("", &new).ok()?;
+            design.symbols.into_iter().find(|s| s.lib_id == new_name)
+        };
+        if pins(before) != pins(after) && read().is_none_or(|s| pins(&s) != pins(after)) {
+            return unsupported("the file cannot hold the text size of a pin".to_owned());
+        }
+    } else {
         let write = |t: &str| {
             let design = crate::read_symbol_library("", t).ok()?;
             let symbol = design.symbols.iter().find(|s| s.lib_id == new_name)?;
@@ -813,11 +1222,13 @@ pub(crate) fn renamed(entry: &str, old: &str, new: &str) -> Result<String, Libra
     }
     let mut edits = Edits::default();
     edits.0.push((argument(entry), quote(new)));
-    for (r, n) in root_lists(entry)?
-        .lists
-        .iter()
-        .filter(|(_, n)| n.is("symbol"))
-    {
+    let lists = root_lists(entry)?.lists;
+    // A damaged library can derive a symbol from itself.
+    let own = |n: &Node<'_>| n.is("extends") && n.arg_str(0) == Some(old);
+    for (r, _) in lists.iter().filter(|(_, n)| own(n)) {
+        edits.put(r, format!("(extends {})", quote(new)))?;
+    }
+    for (r, n) in lists.iter().filter(|(_, n)| n.is("symbol")) {
         let suffix = n.arg_str(0).and_then(|n| n.strip_prefix(old));
         if let Some(suffix) = suffix {
             let a = argument(&entry[r.clone()]);
@@ -1313,7 +1724,7 @@ mod tests {
                 .unwrap()
                 .matches("BUF2")
                 .count(),
-            1
+            0
         );
     }
 }

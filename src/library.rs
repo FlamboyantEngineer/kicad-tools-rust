@@ -131,8 +131,8 @@ impl From<Unmatched> for LibraryError {
 /// learn of it.
 ///
 /// # Errors
-/// When `text` is not a symbol library, the symbol has no name, or the name is taken and
-/// `replace` is not set.
+/// When `text` is not a symbol library, the symbol has no name or an angle that is not finite, or
+/// the name is taken and `replace` is not set.
 pub fn put_symbol(
     text: Option<&str>,
     symbol: &SchSymbol,
@@ -156,6 +156,11 @@ pub fn put_symbol_with_report(
     if name.is_empty() {
         return Err(LibraryError::NoName);
     }
+    if let Some(what) = write::symbol_not_finite(symbol).first() {
+        return Err(LibraryError::Unsupported(format!(
+            "a library cannot hold {what}"
+        )));
+    }
     let Some(text) = text else {
         let mut w = write::symbol_with_report(symbol, SYMBOL_VERSION);
         w.text = format!(
@@ -166,13 +171,7 @@ pub fn put_symbol_with_report(
         return Ok(w);
     };
     let root = read_root(text, "kicad_symbol_lib")?;
-    let version = root
-        .lists
-        .iter()
-        .find(|(_, n)| n.is("version"))
-        .and_then(|(_, n)| n.arg_str(0))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(SYMBOL_VERSION);
+    let version = version(&root);
     let Some((range, _)) = write::find_symbol(&root, name) else {
         let mut w = write::symbol_with_report(symbol, version);
         w.text = insert(text, root.end, &w.text);
@@ -184,6 +183,7 @@ pub fn put_symbol_with_report(
     let mut lost = Vec::new();
     let kept = Unmodelled::of(text, &root, symbol, &mut lost)?;
     let mut w = write::symbol_keeping(symbol, version, &kept, lost);
+    w.text = write::patch::with_line_ends(w.text, write::patch::line_end(text));
     w.text = format!(
         "{}{}{}",
         &text[..range.start],
@@ -211,23 +211,31 @@ pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
     write::patch::symbol(text, name, after)
 }
 
-/// Removes the symbol `name` from the `.kicad_sym` library `text`.
+/// Removes the symbol `name` from the `.kicad_sym` library `text`, with every definition of it
+/// when there are several.
 ///
 /// # Errors
 /// When there is no such symbol, or another one is derived from it.
 pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
     let root = read_root(text, "kicad_symbol_lib")?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
-    let (range, _) = symbols()
-        .rfind(|(_, n)| n.arg_str(0) == Some(name))
-        .ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
-    if let Some((_, n)) = symbols().find(|(_, n)| n.value("extends") == Some(name)) {
+    let named = |n: &crate::sexpr::Node<'_>| n.arg_str(0) == Some(name);
+    if !symbols().any(|(_, n)| named(n)) {
+        return Err(LibraryError::Missing(name.to_owned()));
+    }
+    let derived = |n: &crate::sexpr::Node<'_>| n.value("extends") == Some(name);
+    if let Some((_, n)) = symbols().find(|(_, n)| derived(n) && !named(n)) {
         return Err(LibraryError::Unsupported(format!(
             "{} is derived from {name}",
             n.arg_str(0).unwrap_or_default()
         )));
     }
-    Ok(write::patch::without(text, range))
+    // From the end, so that the places before stay as they are.
+    let mut out = text.to_owned();
+    for (range, _) in symbols().rev().filter(|(_, n)| named(n)) {
+        out = write::patch::without(&out, range);
+    }
+    Ok(out)
 }
 
 /// Changes the footprint in the `.kicad_mod` file `text` into the one `after` holds, a changed
@@ -422,7 +430,9 @@ pub fn change_table_row(
 pub(crate) fn insert(text: &str, end: usize, entry: &str) -> String {
     let head = text[..end].trim_end_matches([' ', '\t']);
     let gap = if head.ends_with('\n') { "" } else { "\n" };
-    format!("{head}{gap}{entry}{}", &text[end..])
+    let new = format!("{gap}{entry}");
+    let new = write::patch::with_line_ends(new, write::patch::line_end(text));
+    format!("{head}{new}{}", &text[end..])
 }
 
 /// Says that `text` should have been a file whose root is `expected`.
@@ -431,6 +441,15 @@ pub(crate) fn wrong_file(text: &str, expected: &'static str) -> LibraryError {
         expected,
         found: root_keyword(text).to_owned(),
     }
+}
+
+/// The version of a library. One without a version, or with one that is no number, has the newest rules,
+/// as for the reader.
+pub(crate) fn version(root: &RootLists<'_>) -> u32 {
+    let stated = root.lists.iter().find(|(_, n)| n.is("version"));
+    stated
+        .and_then(|(_, n)| n.arg_str(0)?.parse().ok())
+        .unwrap_or(write::NEWEST)
 }
 
 /// The lists of a file whose root is `expected`.
