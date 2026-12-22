@@ -470,6 +470,18 @@ fn uuid() -> String {
     )
 }
 
+/// Match the line endings of the file saved by KiCad.
+fn newline(text: &str) -> &'static str {
+    if text
+        .split_once('\n')
+        .is_some_and(|(first, _)| first.ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 /// Gives every symbol and sheet below `old` a second place below `new`.
 fn second_place(
     text: &str,
@@ -481,6 +493,7 @@ fn second_place(
     let mut out = String::with_capacity(text.len() * 5 / 4);
     let mut done = 0;
     let head = format!("(path \"{old}");
+    let eol = newline(text);
     while let Some(found) = text[done..].find(&head) {
         let range = list(text, done + found);
         let entry = &text[range.clone()];
@@ -499,7 +512,7 @@ fn second_place(
             copy.replace_range(range, &page.to_string());
         }
         let line = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
-        out.push('\n');
+        out.push_str(eol);
         out.push_str(&text[line..range.start]);
         out.push_str(&copy);
     }
@@ -537,6 +550,14 @@ fn second_sheet(sheet: &str, id: &str, name: &str, shift: [f64; 2], page: u32) -
     let range = value(&out, "(page \"")?;
     out.replace_range(range, &page.to_string());
     Some(out)
+}
+
+fn sheet_range(text: &str, own: &str) -> Option<Range<usize>> {
+    let header = format!("\n\t(sheet{}", newline(text));
+    let uuid = format!("(uuid \"{own}\")");
+    text.match_indices(&header)
+        .map(|(start, _)| list(text, start + 2))
+        .find(|range| text[range.clone()].contains(&uuid))
 }
 
 fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -640,14 +661,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     };
     let mut writes = Vec::new();
     let text = read(&main)?;
-    let mut found = None;
-    for (start, _) in text.match_indices("\n\t(sheet\n") {
-        let range = list(&text, start + 2);
-        if text[range.clone()].contains(&format!("(uuid \"{own}\")")) {
-            found = Some(range);
-        }
-    }
-    let range = found.ok_or_else(|| {
+    let range = sheet_range(&text, own).ok_or_else(|| {
         invalid(format!(
             "{} does not hold the sheet as KiCad writes it",
             main.display()
@@ -663,7 +677,12 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let copy = copy.ok_or_else(|| invalid("the sheet in the file is not as KiCad writes it"))?;
     writes.push((
         main,
-        format!("{}\n\t{copy}{}", &text[..range.end], &text[range.end..]),
+        format!(
+            "{}{}\t{copy}{}",
+            &text[..range.end],
+            newline(&text),
+            &text[range.end..]
+        ),
         text.clone(),
     ));
     for file in files {
@@ -711,6 +730,21 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_and_unix_sheet_line_endings() {
+        for newline in ["\n", "\r\n"] {
+            let sheet = format!("(sheet{newline}\t\t(uuid \"a\"){newline}\t)");
+            let text = format!("(kicad_sch{newline}\t{sheet}{newline})");
+            assert_eq!(&text[sheet_range(&text, "a").unwrap()], sheet);
+            let placed = format!("\t(path \"/a\" (page \"1\")){newline}");
+            let copy = second_place(&placed, "/a", "/b", str::to_owned, &mut 1);
+            assert_eq!(
+                copy,
+                format!("{placed}\t(path \"/b\" (page \"2\")){newline}")
+            );
+        }
+    }
 
     /// KT-TOOLS-4.9
     #[test]

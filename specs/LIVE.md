@@ -2,7 +2,8 @@
 
 The module `live` needs the feature `live` and a native target. It adds `serde_json`. It has been tested with KiCad 11.0.0-rc1 on
 Linux, with the board editor open and with boards and schematics in `kicad-cli api-server`.
-On Windows 11, the same release candidate served board edits through named pipes.
+On Windows 11, all seven tests in `tests/live.rs` passed over named pipes with the same release
+candidate running without a window.
 
 ## KT-LIVE-1 Connecting
 

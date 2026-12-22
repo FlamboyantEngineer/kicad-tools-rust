@@ -541,7 +541,7 @@ fn editor_pipe(dir: &str, name: &str) -> bool {
                 && same(Path::new(parent), Path::new(dir))))
 }
 
-/// NNG names the pipe after the full socket path. Path::join would discard
+/// NNG names the pipe after the full socket path. `Path::join` would discard
 /// the pipe prefix when the socket starts with a drive letter.
 #[cfg(any(windows, test))]
 fn pipe_path(socket: &Path) -> PathBuf {

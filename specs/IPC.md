@@ -1,7 +1,8 @@
 # A running KiCad
 
-The module `ipc` needs the feature `ipc` and a native target. It adds no dependency. It has been tested against a stand-in for
-KiCad, not against KiCad itself.
+The module `ipc` needs the feature `ipc` and a native target. It adds no dependency.
+On Windows 11, `prepare` found two KiCad 11.0.0-rc1 API servers on editor-style pipes and ignored
+a private `live::Server`. The unsaved-edit and reload tests use a stand-in for the library editor.
 
 ## KT-IPC-1 Order
 
