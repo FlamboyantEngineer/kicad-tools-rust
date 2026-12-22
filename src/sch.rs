@@ -299,20 +299,21 @@ pub(crate) fn read_hierarchy(
     let mut root_ids: Vec<(Option<String>, String)> = Vec::new();
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut files = SheetFiles::default();
     // Units that KiCad 6 root instance lists give symbols in the sheets below them.
     let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
     for root in roots {
         let file = normalize_path(&root.file);
-        if !seen.insert(file.to_ascii_lowercase()) {
-            continue;
-        }
-        let Some(text) = load(&file) else {
-            design.diagnostics.push(Diagnostic::warning(
-                "kicad.project.missing-sheet",
-                format!("top-level sheet {file} not found"),
-            ));
-            continue;
+        let text = match files.open(&file, load) {
+            SheetFile::New(text) => text,
+            SheetFile::Known => continue,
+            SheetFile::Missing => {
+                design.diagnostics.push(Diagnostic::warning(
+                    "kicad.project.missing-sheet",
+                    format!("top-level sheet {file} not found"),
+                ));
+                continue;
+            }
         };
         let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics, &legacy_units) {
             Ok(read) => read,
@@ -362,11 +363,9 @@ pub(crate) fn read_hierarchy(
                 continue;
             }
             for child in children {
-                if !seen.insert(child.to_ascii_lowercase()) {
-                    continue;
-                }
-                match load(&child) {
-                    Some(text) => {
+                match files.open(&child, load) {
+                    SheetFile::Known => {}
+                    SheetFile::New(text) => {
                         match read_sheet_raw(&child, &text, &mut design.diagnostics, &legacy_units)
                         {
                             Ok(read) => queue.push(read),
@@ -376,10 +375,7 @@ pub(crate) fn read_hierarchy(
                             )),
                         }
                     }
-                    None => design.diagnostics.push(Diagnostic::warning(
-                        "kicad.sch.missing-sheet",
-                        format!("child sheet {child} not found"),
-                    )),
+                    SheetFile::Missing => design.diagnostics.push(missing_sheet(&child)),
                 }
             }
         }
@@ -401,6 +397,7 @@ pub(crate) fn read_hierarchy(
         sheets.push(read.sheet);
         links.push(read.links);
     }
+    files.settle(&mut sheets, &mut design.diagnostics);
     let mut schematic = Schematic {
         sheets,
         ..Schematic::default()
@@ -465,6 +462,80 @@ pub(crate) fn read_hierarchy(
     design.schematic = Some(schematic);
     flush_notes(notes, &mut design.diagnostics);
     Ok(design)
+}
+
+/// The sheet files a hierarchy has asked for. Names that differ only in case are one file on
+/// some disks and two on others, so what the loader gives for each decides.
+#[derive(Default)]
+struct SheetFiles {
+    /// Every name asked for, exactly as resolved.
+    seen: HashSet<String>,
+    /// By lower-case name, the files read: a hash of the text and the name first used for it.
+    read: HashMap<String, Vec<(u64, String)>>,
+    /// Further spellings of files already read, each with the name first used.
+    aliases: HashMap<String, String>,
+    /// Names without a file of their own that match a file read but for case.
+    loose: Vec<String>,
+}
+
+/// What [`SheetFiles::open`] found.
+enum SheetFile {
+    /// The text of a file not read before.
+    New(String),
+    /// A file asked for before, perhaps in another spelling.
+    Known,
+    Missing,
+}
+
+impl SheetFiles {
+    fn open(&mut self, name: &str, load: &mut dyn FnMut(&str) -> Option<String>) -> SheetFile {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        if !self.seen.insert(name.to_owned()) {
+            return SheetFile::Known;
+        }
+        let read = self.read.entry(name.to_ascii_lowercase()).or_default();
+        let Some(text) = load(name) else {
+            if read.is_empty() {
+                return SheetFile::Missing;
+            }
+            self.loose.push(name.to_owned());
+            return SheetFile::Known;
+        };
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(&text);
+        if let Some((_, first)) = read.iter().find(|(h, _)| *h == hash) {
+            self.aliases.insert(name.to_owned(), first.clone());
+            return SheetFile::Known;
+        }
+        read.push((hash, name.to_owned()));
+        SheetFile::New(text)
+    }
+
+    /// Once every file is read: where several sheets differ only in case, sheet symbols get the
+    /// name their file was read by, and names that match none exactly are missing. Elsewhere
+    /// the names stay as written, since the model matches them whatever their case.
+    fn settle(self, sheets: &mut [Sheet], diagnostics: &mut Vec<Diagnostic>) {
+        let several = |name: &str| {
+            let read = self.read.get(&name.to_ascii_lowercase());
+            read.is_some_and(|r| r.len() > 1)
+        };
+        for symbol in sheets.iter_mut().flat_map(|s| &mut s.sheet_symbols) {
+            if let Some(first) = self.aliases.get(&symbol.file_name)
+                && several(first)
+            {
+                symbol.file_name.clone_from(first);
+            }
+        }
+        for name in self.loose.iter().filter(|n| several(n)) {
+            diagnostics.push(missing_sheet(name));
+        }
+    }
+}
+
+fn missing_sheet(name: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "kicad.sch.missing-sheet",
+        format!("child sheet {name} not found"),
+    )
 }
 
 /// Root UUID → model path prefix (`/` for the first root, for further top-level sheets the path

@@ -11,10 +11,22 @@ fn doc(version: u32, uuid: &str, lib: &str, body: &str) -> String {
     )
 }
 
+fn sheet(uid: &str, name: &str, file: &str) -> String {
+    format!(
+        r#"(sheet (at 1 1) (size 5 5) (uuid "{uid}") (property "Sheetname" "{name}" (at 0 0 0))
+           (property "Sheetfile" "{file}" (at 0 0 0)))"#
+    )
+}
+
 /// Reads the project `p` from files in memory.
 fn project(files: &[(&str, String)]) -> Design {
     let files: HashMap<_, _> = files.iter().cloned().collect();
     kicad_tools::read_project_with("p.kicad_pro", |n| files.get(n).cloned()).unwrap()
+}
+
+fn codes(design: &Design) -> Vec<&str> {
+    let codes = design.diagnostics.iter().map(|d| d.code.as_str());
+    codes.filter(|c| c.starts_with("kicad.sch.")).collect()
 }
 
 const RESISTOR: &str =
@@ -64,4 +76,59 @@ fn further_roots_of_one_name_have_their_own_path_page_and_designators() {
             ("/IO #2", Some("3"), Some("R3")),
         ]
     );
+}
+
+/// The first text of the sheet of each instance, with its path.
+fn texts_by_path(design: &Design) -> Vec<(&str, &str)> {
+    let sch = design.schematic.as_ref().unwrap();
+    let text = |i: usize| sch.sheets[i].texts.first().map_or("", |t| t.text.as_str());
+    sch.instances
+        .iter()
+        .map(|i| (i.path.as_str(), text(i.sheet)))
+        .collect()
+}
+
+/// MD8-5: on a case-sensitive disk, `Power` and `power` are two sheets.
+#[test]
+fn sheet_files_that_differ_only_in_case_are_two_sheets() {
+    let text = |t: &str| doc(20_250_114, t, "", &format!("(text \"{t}\" (at 1 1 0))"));
+    let root = sheet("UA", "A", "Power.kicad_sch")
+        + &sheet("UB", "B", "power.kicad_sch")
+        + &sheet("UC", "C", "POWER.kicad_sch");
+    let design = project(&[
+        ("p.kicad_sch", doc(20_250_114, "ROOT", "", &root)),
+        ("Power.kicad_sch", text("first")),
+        ("power.kicad_sch", text("second")),
+    ]);
+    assert_eq!(
+        texts_by_path(&design),
+        [("/", ""), ("/UA", "first"), ("/UB", "second")]
+    );
+    // The third spelling fits both files and neither exactly.
+    assert_eq!(codes(&design), ["kicad.sch.missing-sheet"]);
+}
+
+/// MD8-5: where the disk ignores case, every spelling gives the same text and is one sheet.
+#[test]
+fn another_spelling_of_one_file_is_still_one_sheet() {
+    let root = sheet("UA", "A", "Power.kicad_sch") + &sheet("UB", "B", "power.kicad_sch");
+    let root = doc(20_250_114, "ROOT", "", &root);
+    let child = doc(20_250_114, "C", "", "(text \"one\" (at 1 1 0))");
+    for folded in [true, false] {
+        let design = kicad_tools::read_schematic_with("p.kicad_sch", &root, |name| {
+            let same = if folded {
+                name.eq_ignore_ascii_case("Power.kicad_sch")
+            } else {
+                name == "Power.kicad_sch"
+            };
+            same.then(|| child.clone())
+        })
+        .unwrap();
+        assert_eq!(design.schematic.as_ref().unwrap().sheets.len(), 2);
+        assert_eq!(
+            texts_by_path(&design),
+            [("/", ""), ("/UA", "one"), ("/UB", "one")]
+        );
+        assert_eq!(codes(&design), [""; 0]);
+    }
 }
