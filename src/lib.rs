@@ -74,7 +74,7 @@ pub enum Error {
     Syntax(sexpr::ParseError),
     /// The file is an S-expression but not the expected KiCad document.
     NotKicad {
-        /// The expected root keyword.
+        /// The expected root keyword; from [`read_any`] the list of them.
         expected: &'static str,
         /// The root keyword found.
         found: String,
@@ -138,7 +138,7 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
         other => Err(Error::NotKicad {
-            expected: "kicad_pcb",
+            expected: "kicad_pcb, footprint, kicad_sch or kicad_symbol_lib",
             found: other.to_owned(),
         }),
     }

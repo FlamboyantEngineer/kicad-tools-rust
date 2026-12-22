@@ -23,10 +23,30 @@ pub(crate) fn finish_board(
     }
     board.diff_pairs = ecad_model::length::infer_diff_pairs(board);
     if let Some(dru) = dru {
-        board.length_rules = read_dru(dru, board, &extra);
+        match read_dru(dru, board, &extra) {
+            Ok((rules, complete)) => {
+                board.length_rules = rules;
+                if !complete {
+                    diagnostics.push(Diagnostic::warning(
+                        INVALID_RULES,
+                        "the custom rules file has a `)` too many; the rules after it are not used",
+                    ));
+                }
+            }
+            Err(e) => diagnostics.push(Diagnostic::warning(
+                INVALID_RULES,
+                format!(
+                    "the custom rules file cannot be read and is not used ({})",
+                    e.message
+                ),
+            )),
+        }
     }
     board.update_lengths();
 }
+
+/// Diagnostic code for a `.kicad_dru` file that is not well-formed.
+const INVALID_RULES: &str = "kicad.project.invalid-rules-file";
 
 type ExtraClasses<'a> = HashMap<NetId, Vec<&'a str>>;
 
@@ -122,11 +142,14 @@ fn apply_net_classes<'a>(
 
 /// Reads the `length` and `skew` constraints of a `.kicad_dru` file. Lengths are millimetres
 /// unless they carry `mm`, `mil`, `in` or `um`; a value in `ps` makes the rule a delay rule.
-fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Vec<LengthRule> {
+/// Also tells whether the whole text was read.
+fn read_dru(
+    text: &str,
+    board: &Board,
+    extra: &ExtraClasses,
+) -> Result<(Vec<LengthRule>, bool), sexpr::ParseError> {
     let wrapped = format!("(dru\n{text}\n)");
-    let Ok(root) = sexpr::parse(&wrapped) else {
-        return Vec::new();
-    };
+    let (root, rest) = sexpr::parse_with_rest(&wrapped)?;
     let mut out: Vec<LengthRule> = Vec::new();
     for rule in root.children("rule") {
         let name = rule.arg_str(0).unwrap_or("");
@@ -181,7 +204,7 @@ fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Vec<LengthRule> 
             out.push(r);
         }
     }
-    out
+    Ok((out, rest.is_none()))
 }
 
 #[derive(Clone, Copy)]
@@ -329,7 +352,9 @@ mod tests {
             "(version 1)\n(rule HS (condition \"A.NetClass == 'HS'\")\n  (constraint length (min 10mm) (max 400mil)))\n(rule DP (condition \"A.inDiffPair('/D')\") (constraint skew (max 0.1)))\n(rule T (condition \"A.hasNetclass('HS')\") (constraint length (min 29.83ps) (max 29.85ps)))",
             &board,
             &HashMap::new(),
-        );
+        )
+        .unwrap()
+        .0;
         assert_eq!(rules.len(), 3);
         assert_eq!(rules[0].nets, vec![0]);
         assert_eq!(
@@ -360,7 +385,9 @@ mod tests {
             (rule invalid (condition "A.hasNetclass('High speed'") (constraint length (max 1mm)))"#,
             &board,
             &HashMap::new(),
-        );
+        )
+        .unwrap()
+        .0;
         assert_eq!(rules.len(), 6);
         assert!(rules[..3].iter().all(|r| r.nets == [0]));
         assert!(

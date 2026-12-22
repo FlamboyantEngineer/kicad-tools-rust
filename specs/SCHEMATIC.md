@@ -33,7 +33,7 @@ sheets ([PROJECT.md](PROJECT.md)).
   with `href` is a hyperlink.
 - **3.3** Text boxes place their text by justification and margins. Without margins they are half the border width plus
   0.75 of the text height on a sheet, and 0.8 of the text height in a symbol.
-- **3.4** Tables become text boxes, separators and borders.
+- **3.4** Tables become text boxes, separators and borders. A border or separator is off with `no` or `false`.
 - **3.5** Images are base64 PNG, JPEG, BMP or GIF, sized by their pixels. The density is 300 ppi up to version 20230121,
   later the image's own, else 300. An image of unknown size is drawn 10 mm square with
   `kicad.sch.unsupported`; invalid base64 gives `kicad.sch.invalid-image`.

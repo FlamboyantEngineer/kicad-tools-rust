@@ -157,7 +157,7 @@ fn read_sheet_raw(
     diagnostics: &mut Vec<Diagnostic>,
     legacy_units: &HashMap<String, BTreeSet<u32>>,
 ) -> Result<SheetRead, Error> {
-    let root = sexpr::parse(text)?;
+    let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
         return Err(Error::NotKicad {
             expected: "kicad_sch",
@@ -542,14 +542,14 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error> {
-    let root = sexpr::parse(text)?;
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     if !root.is("kicad_symbol_lib") {
         return Err(Error::NotKicad {
             expected: "kicad_symbol_lib",
             found: root.head().unwrap_or("").to_owned(),
         });
     }
-    let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut lib = SymbolLibrary::index(Some(&root), &mut design.diagnostics);
@@ -1048,7 +1048,7 @@ impl<'s> SheetReader<'_, 's> {
         let setting = |group: &str, key: &str| {
             n.child(group)
                 .and_then(|g| g.child(key))
-                .is_none_or(|c| c.arg_str(0) != Some("no"))
+                .is_none_or(|c| !matches!(c.arg_str(0), Some("no" | "false")))
         };
         let (external, header) = (setting("border", "external"), setting("border", "header"));
         let (rows, cols) = (setting("separators", "rows"), setting("separators", "cols"));
@@ -2671,6 +2671,8 @@ fn anchored_text_box(
 const SKIPPED: &str = "kicad.sch.skipped";
 /// Diagnostic code for details of read items the model cannot carry.
 const UNSUPPORTED: &str = "kicad.sch.unsupported";
+/// Diagnostic code for text after the end of the document.
+const TRAILING: &str = "kicad.sch.trailing-text";
 /// The version assumed for a file that names none: the newest rules apply.
 const LATEST: u32 = u32::MAX;
 /// From this format on, a variant's `in_bom` means "in the BOM" (before, it held the

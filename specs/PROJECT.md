@@ -47,7 +47,8 @@
   `ps`, `fs` and `ns` make a delay rule. `severity ignore` disables a rule.
 - **4.2** The nets are found for a condition that is a single `A.NetClass == '…'`, `A.hasNetclass('…')`,
   `A.NetName == '…'` or `A.inDiffPair('…')`. Any other condition gives a rule without nets; its text stays in `scope`.
-- **4.3** A file that is not well-formed gives no rules and no diagnostic. Other constraints are ignored.
+- **4.3** A file that is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
+  before it count, with the same warning. Other constraints are ignored.
 
 ## KT-PROJECT-5 Text variables
 

@@ -14,12 +14,15 @@
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `kicad.pcb.embedded-model` | warning | A 3D model stored in the file is missing, damaged or over a limit |
 | `kicad.pcb.open-outline` | warning | `Edge.Cuts` does not close |
 | `kicad.pcb.skipped` | info | Items the reader does not know or the model cannot hold |
+| `kicad.pcb.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
 | `kicad.project.invalid-project-file` | warning | `.kicad_pro` is not valid JSON |
+| `kicad.project.invalid-rules-file` | warning | `.kicad_dru` is not well-formed |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
@@ -32,6 +35,7 @@
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
 | `kicad.sch.missing-sheet` | warning | A child sheet was not found |
 | `kicad.sch.skipped` | info | Items the reader does not know |
+| `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
 
@@ -46,7 +50,7 @@
 | Expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
 | Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
-| Embedded file | 32 MiB, 128 MiB in all | Model path stays |
+| Embedded file | 32 MiB, 128 MiB in all | Model path stays, `kicad.pcb.embedded-model` |
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
 | Sheet names in page paths | 16 MiB | Further display paths are empty |
 | Answer of a running KiCad | 5 s, 64 MiB | `IpcError` |

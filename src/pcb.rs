@@ -115,14 +115,14 @@ pub(crate) fn read_board_with(
     settings: Option<&crate::json::Json>,
     dru: Option<&str>,
 ) -> Result<Design, Error> {
-    let root = sexpr::parse(text)?;
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     if !root.is("kicad_pcb") {
         return Err(Error::NotKicad {
             expected: "kicad_pcb",
             found: root.head().unwrap_or("").to_owned(),
         });
     }
-    let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut reader = BoardReader::new(&root, &mut design.diagnostics);
@@ -142,7 +142,7 @@ pub(crate) fn read_board_with(
     });
     reader.read_root(&root);
     let mut board = reader.finish();
-    crate::embedded::resolve(&root, &mut board);
+    crate::embedded::resolve(&root, &mut board, &mut design.diagnostics);
     crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
     design.board = Some(board);
     Ok(design)
@@ -208,7 +208,8 @@ fn weighted(layer: &Node, key: &str) -> Option<f64> {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
-    let root = sexpr::parse(text)?;
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     // Nightly .kicad_mod files wrap the one definition in a library header.
     let footprint = match root.head() {
         Some("footprint" | "module") => Some(&root),
@@ -222,7 +223,7 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
         _ => None,
     }
     .ok_or_else(|| not_a_footprint(&root))?;
-    Ok(footprint_design(file_name, &root, &[footprint]))
+    Ok(footprint_design(design, &root, &[footprint]))
 }
 
 /// Reads every footprint of a `.kicad_mod` file: a single `footprint` (or `module`), or each
@@ -234,7 +235,8 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
 /// Fails when the text is not an S-expression, not a KiCad footprint, or a library without
 /// footprints.
 pub fn read_footprints(file_name: &str, text: &str) -> Result<Design, Error> {
-    let root = sexpr::parse(text)?;
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     let footprints: Vec<&Node> = match root.head() {
         Some("footprint" | "module") => vec![&root],
         Some("kicad_footprint_lib") => root.children("footprint").collect(),
@@ -243,7 +245,7 @@ pub fn read_footprints(file_name: &str, text: &str) -> Result<Design, Error> {
     if footprints.is_empty() {
         return Err(not_a_footprint(&root));
     }
-    Ok(footprint_design(file_name, &root, &footprints))
+    Ok(footprint_design(design, &root, &footprints))
 }
 
 fn not_a_footprint(root: &Node) -> Error {
@@ -253,14 +255,15 @@ fn not_a_footprint(root: &Node) -> Error {
     }
 }
 
-/// One design with a board per footprint; `root` carries the version and embedded files.
+/// Fills `design` with a board per footprint; `root` carries the version, the generator and
+/// embedded files.
 fn footprint_design<'n>(
-    file_name: &str,
+    mut design: Design,
     root: &'n Node<'n>,
     footprints: &[&'n Node<'n>],
 ) -> Design {
-    let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.version = root.value("version").map(str::to_owned);
+    design.source.generator = root.value("generator").map(str::to_owned);
     for footprint in footprints {
         let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
         reader.version = file_version(root);
@@ -271,7 +274,12 @@ fn footprint_design<'n>(
         reader.read_footprint(footprint);
         design.footprints.push(reader.finish());
     }
-    crate::embedded::resolve_footprints(root, footprints, &mut design.footprints);
+    crate::embedded::resolve_footprints(
+        root,
+        footprints,
+        &mut design.footprints,
+        &mut design.diagnostics,
+    );
     design
 }
 
@@ -312,6 +320,8 @@ const LEGACY_TEXT_SIZE: Coord = 1_524_000;
 
 /// Diagnostic code for item kinds the reader skips.
 const SKIPPED: &str = "kicad.pcb.skipped";
+/// Diagnostic code for text after the end of the document.
+const TRAILING: &str = "kicad.pcb.trailing-text";
 /// Diagnostic code for items dropped because their layer is unknown.
 const UNKNOWN_LAYER: &str = "kicad.pcb.unknown-layer";
 /// Diagnostic code for pad shapes the reader does not know.
@@ -358,6 +368,58 @@ struct UnusedLayers {
     /// the file does not record them (KiCad works them out when filling zones).
     flashed: Option<Vec<Layer>>,
 }
+
+/// What a footprint can hold besides things to draw. The reader takes some of these from the
+/// footprint itself; the others have no place in the model and change nothing that is drawn.
+const FOOTPRINT_SETTINGS: &[&str] = &[
+    "allow_missing_courtyard",
+    "allow_soldermask_bridges",
+    "at",
+    "attr",
+    "autoplace_cost180",
+    "autoplace_cost90",
+    "clearance",
+    "component_classes",
+    "custom_property",
+    "descr",
+    "dnp",
+    "duplicate_pad_numbers_are_jumpers",
+    "embedded_files",
+    "embedded_fonts",
+    "exclude_from_bom",
+    "exclude_from_pos_files",
+    "exclude_from_sim",
+    "generator",
+    "generator_version",
+    "group",
+    "height",
+    "jumper_pad_groups",
+    "layer",
+    "locked",
+    "model",
+    "net_tie_pad_groups",
+    "path",
+    "placed",
+    "private_layers",
+    "sheetfile",
+    "sheetname",
+    "solder_mask_margin",
+    "solder_paste_margin",
+    "solder_paste_margin_ratio",
+    "solder_paste_ratio",
+    "stackup",
+    "tags",
+    "tedit",
+    "thermal_gap",
+    "thermal_width",
+    "transform",
+    "tstamp",
+    "units",
+    "uuid",
+    "variant",
+    "version",
+    "zone_connect",
+];
 
 /// What board texts may refer to as `${NAME}`, besides the fields of their footprint.
 struct BoardVars {
@@ -1403,10 +1465,8 @@ impl<'d> BoardReader<'d> {
                 "zone" => self.read_zone(c, Some(id), Some(place)),
                 "dimension" => self.read_dimension(c, Some(id)),
                 "table" => self.read_table(c, Some(id), place),
-                "barcode" | "image" | "point" => {
-                    self.note(SKIPPED, c.head().unwrap_or(""));
-                }
-                _ => {}
+                other if FOOTPRINT_SETTINGS.contains(&other) => {}
+                other => self.note(SKIPPED, other),
             }
         }
     }

@@ -77,7 +77,7 @@
 ## KT-BOARD-7 Not read
 
 - **7.1** `image`, `point` and `barcode`, on the board or in a footprint, are skipped with `kicad.pcb.skipped`. So is
-  every unknown item of the board. An unknown item of a footprint is ignored without a diagnostic.
+  every unknown item of the board or of a footprint.
 - **7.2** An item on an unknown layer is dropped with `kicad.pcb.unknown-layer`.
 - **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and plot settings other
   than `viasonmask` are ignored without a diagnostic.
