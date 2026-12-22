@@ -330,8 +330,11 @@ fn footprint_design<'n>(
 ) -> Design {
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
+    // One for all footprints of the file.
+    let mut budget = Budget::default();
     for footprint in footprints {
         let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
+        reader.budget = budget;
         reader.version = if root.child("version").is_none() && !root.is("kicad_footprint_lib") {
             UNVERSIONED_FOOTPRINT
         } else {
@@ -342,6 +345,7 @@ fn footprint_design<'n>(
         reader.layers = LayerMap::new(copper_count);
         reader.board.copper_layer_count = copper_count;
         reader.read_footprint(footprint);
+        budget = reader.budget;
         design.footprints.push(reader.finish());
     }
     crate::embedded::resolve_footprints(
@@ -398,6 +402,50 @@ const UNKNOWN_LAYER: &str = "kicad.pcb.unknown-layer";
 const UNKNOWN_PAD_SHAPE: &str = "kicad.pcb.unknown-pad-shape";
 /// Diagnostic code for details of read items that the model cannot carry.
 const UNSUPPORTED: &str = "kicad.pcb.unsupported";
+
+/// Most bytes that the texts of one file may have together after expanding their variables. Without
+/// a total, each further text of 40 bytes could ask for another [`common::MAX_EXPANDED_TEXT`].
+const MAX_EXPANDED_TOTAL: usize = 64 << 20;
+
+/// Most shapes that one file may give beyond those it writes out: hatch lines, strokes around
+/// flattened arcs, and copies of custom pads for inner layers. A few bytes give hundreds of them.
+const MAX_DERIVED_SHAPES: usize = 1 << 21;
+
+/// What a file may still ask for beyond its own size.
+#[derive(Clone, Copy)]
+struct Budget {
+    /// Bytes of [`MAX_EXPANDED_TOTAL`].
+    text: usize,
+    /// Shapes of [`MAX_DERIVED_SHAPES`].
+    shapes: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            text: MAX_EXPANDED_TOTAL,
+            shapes: MAX_DERIVED_SHAPES,
+        }
+    }
+}
+
+impl Budget {
+    /// Takes `count` shapes, unless fewer are left.
+    fn take_shapes(&mut self, count: usize) -> bool {
+        let left = self.shapes.checked_sub(count);
+        self.shapes = left.unwrap_or(self.shapes);
+        left.is_some()
+    }
+}
+
+/// What a file loses past [`MAX_DERIVED_SHAPES`].
+const STROKE_LEFT_OUT: &str = "stroke of a fill or pad shape left out (too many shapes)";
+
+/// How many more points a flattened `(pts …)` of `node` has than the file writes.
+fn added_points(node: &Node, points: usize) -> usize {
+    let written = node.child("pts").map_or(0, |pts| pts.lists().count());
+    points.saturating_sub(written)
+}
 
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
 const FIRST_NEW_OVERBARS: u64 = 20_210_606;
@@ -542,6 +590,7 @@ struct BoardReader<'d> {
     board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
     unknown: BTreeMap<(&'static str, String), usize>,
+    budget: Budget,
 }
 
 impl<'d> BoardReader<'d> {
@@ -576,6 +625,7 @@ impl<'d> BoardReader<'d> {
             board_mask_margin: None,
             diagnostics,
             unknown: BTreeMap::new(),
+            budget: Budget::default(),
         };
         if let Some(setup) = root.child("setup") {
             reader.read_setup(setup);
@@ -674,7 +724,12 @@ impl<'d> BoardReader<'d> {
     /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables, then the copies
     /// of them in the board. Unknown names stay as written. Footprint fields take priority, including in standalone libraries.
     fn expand_vars(&mut self, text: &mut String, layer: Layer, component: Option<ComponentId>) {
+        const TOO_LARGE: &str = "text variable expansion too large";
         if !text.contains("${") {
+            return;
+        }
+        if self.budget.text == 0 {
+            self.note(UNSUPPORTED, TOO_LARGE);
             return;
         }
         let footprint = component.map(|id| &self.board.components[id]);
@@ -708,11 +763,23 @@ impl<'d> BoardReader<'d> {
             }
         };
         let mut too_large = 0;
-        if let Some(v) = common::expand_vars(text, &lookup, &mut too_large) {
-            *text = v;
+        let expanded = common::expand_vars(text, &lookup, &mut too_large);
+        // A text that was given up took as much work as the largest one.
+        let used = match &expanded {
+            _ if too_large > 0 => common::MAX_EXPANDED_TEXT,
+            Some(expanded) => expanded.len(),
+            None => 0,
+        };
+        if let Some(expanded) = expanded {
+            if used <= self.budget.text {
+                *text = expanded;
+            } else {
+                too_large += 1;
+            }
         }
+        self.budget.text = self.budget.text.saturating_sub(used);
         if too_large > 0 {
-            self.note_n(UNSUPPORTED, "text variable expansion too large", too_large);
+            self.note_n(UNSUPPORTED, TOO_LARGE, too_large);
         }
     }
 
@@ -1092,7 +1159,9 @@ impl<'d> BoardReader<'d> {
             let pts = common::pts(f);
             if pts.len() >= 3 {
                 let fill = fills.entry(layer).or_default();
-                if half_stroke > 0 {
+                if half_stroke > 0 && !self.budget.take_shapes(added_points(f, pts.len())) {
+                    self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                } else if half_stroke > 0 {
                     for (i, &a) in pts.iter().enumerate() {
                         let b = pts[(i + 1) % pts.len()];
                         fill.push(Polygon::simple(stadium(a, b, half_stroke)));
@@ -1202,7 +1271,14 @@ impl<'d> BoardReader<'d> {
         if let Some(slopes) = common::pcb_fill_token(n).and_then(hatch::slopes)
             && stroke.width > 0
         {
-            for (start, end) in hatch::lines(&shape, slopes, stroke.width) {
+            let lines = hatch::lines(&shape, slopes, stroke.width, self.budget.shapes);
+            if lines.is_none() {
+                self.note(UNSUPPORTED, "hatch lines left out (too many shapes)");
+            }
+            // The next ones need not be tried.
+            let used = lines.as_ref().map_or(self.budget.shapes, Vec::len);
+            self.budget.shapes -= used;
+            for (start, end) in lines.unwrap_or_default() {
                 self.board.graphics.push(Graphic {
                     layer,
                     shape: Shape::Line { start, end },
@@ -1729,7 +1805,19 @@ impl<'d> BoardReader<'d> {
                 });
                 let shape_name = l.value("shape").unwrap_or("circle");
                 let shape = self.pad_shape(l, shape_name, size);
-                let (shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
+                let (mut shape, size) = scale_pad(shape, size, (lsx, lsy), mean);
+                // Every further layer has a copy.
+                if let PadShape::Custom { polygons } = &mut shape
+                    && !self
+                        .budget
+                        .take_shapes(polygons.len().saturating_mul(targets.len() - 1))
+                {
+                    polygons.truncate(1);
+                    self.note(
+                        UNSUPPORTED,
+                        "custom pad of inner layers read as its anchor (too many shapes)",
+                    );
+                }
                 // Layer offsets are measured from the hole like the primary one.
                 let offset =
                     scale_point(common::point(l, "offset").unwrap_or_default()) - shape_offset;
@@ -1878,8 +1966,13 @@ impl<'d> BoardReader<'d> {
                         match p.head() {
                             // Number-box and spoke proxies carry no copper.
                             Some("gr_bbox" | "gr_vector") => {}
-                            _ => match primitive_polygons(p) {
-                                Some(more) => polygons.extend(more),
+                            _ => match primitive_polygons(p, &mut self.budget) {
+                                Some((more, whole)) => {
+                                    polygons.extend(more);
+                                    if !whole {
+                                        self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                                    }
+                                }
                                 None => self.note(SKIPPED, "pad primitive"),
                             },
                         }
@@ -3178,16 +3271,21 @@ fn chamfered(n: &Node, size: Size, radius_ratio: f64) -> PadShape {
 }
 
 /// The copper of one custom-pad primitive in the pad frame: its fill (when filled) plus its
-/// stroke of the given width, with round ends and joins as KiCad draws them.
-fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
+/// stroke of the given width, with round ends and joins as KiCad draws them. Also tells whether
+/// it is whole: the stroke of a closed shape or a curve is left out past the `budget`.
+fn primitive_polygons(p: &Node, budget: &mut Budget) -> Option<(Vec<Polygon>, bool)> {
     let shape = common::shape(p)?;
     let width = common::stroke(p).width.max(0);
     let filled = shape_filled(p, &shape, false, width);
     let hw = width / 2;
     let mut out = Vec::new();
+    let mut whole = true;
     // Strokes along a closed point loop.
-    let stroke_loop = |pts: &[Point], out: &mut Vec<Polygon>| {
+    let mut stroke_loop = |pts: &[Point], out: &mut Vec<Polygon>| {
         if hw > 0 {
+            whole = budget.take_shapes(added_points(p, pts.len()));
+        }
+        if hw > 0 && whole {
             for (i, &a) in pts.iter().enumerate() {
                 let b = pts[(i + 1) % pts.len()];
                 out.push(Polygon::simple(stadium(a, b, hw)));
@@ -3236,13 +3334,14 @@ fn primitive_polygons(p: &Node) -> Option<Vec<Polygon>> {
         }
         Shape::Bezier { points } => {
             let pts = ecad_model::outline::flatten_bezier(&points, 32);
-            for pair in pts.windows(2) {
+            whole = budget.take_shapes(pts.len());
+            for pair in pts.windows(2).filter(|_| whole) {
                 out.push(Polygon::simple(stadium(pair[0], pair[1], hw)));
             }
         }
         _ => return None,
     }
-    Some(out)
+    Some((out, whole))
 }
 
 /// The outline of a thick arc with round caps: the arc of `radius` around `center` from

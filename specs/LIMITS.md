@@ -54,6 +54,8 @@
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
 | Sheet names in page paths | 16 MiB | Further display paths are empty |
 | Answer of a running KiCad | 5 s, 64 MiB | `IpcError` |
+| Expanded texts of one board or footprint file | 64 MiB in all (`MAX_EXPANDED_TOTAL`) | Further texts stay as written, `kicad.pcb.unsupported` |
+| Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
 
 ## KT-LIMIT-4 Not supported
 

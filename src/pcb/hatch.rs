@@ -64,12 +64,18 @@ fn rings(shape: &Shape) -> Vec<Vec<Point>> {
     }
 }
 
-/// The hatch segments of `shape` for the given slopes and line `width`.
-pub(super) fn lines(shape: &Shape, slopes: &[f64], width: Coord) -> Vec<(Point, Point)> {
+/// The hatch segments of `shape` for the given slopes and line `width`; `None` when they are
+/// more than `most`.
+pub(super) fn lines(
+    shape: &Shape,
+    slopes: &[f64],
+    width: Coord,
+    most: usize,
+) -> Option<Vec<(Point, Point)>> {
     let rings: Vec<Vec<Point>> = rings(shape).into_iter().filter(|r| r.len() >= 3).collect();
     let mut spacing = width as f64 * 10.0;
     if spacing <= 0.0 || rings.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let all = || rings.iter().flatten();
     let min_x = all().map(|p| p.x).min().unwrap_or_default() as f64;
@@ -110,13 +116,16 @@ pub(super) fn lines(shape: &Shape, slopes: &[f64], width: Coord) -> Vec<(Point, 
             for &[x0, x1] in xs.as_chunks::<2>().0 {
                 let p = |x: f64| Point::from_f64(x, slope * x + a);
                 if x1 > x0 {
+                    if out.len() >= most {
+                        return None;
+                    }
                     out.push((p(x0), p(x1)));
                 }
             }
             a += spacing;
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -130,8 +139,9 @@ mod tests {
             max: Point::from_mm(10.0, 10.0),
             corner_radius: 0,
         };
-        let segs = lines(&shape, &[1.0], 100_000);
+        let segs = lines(&shape, &[1.0], 100_000, 100).unwrap();
         assert!(segs.len() >= 18, "{}", segs.len());
+        assert_eq!(lines(&shape, &[1.0], 100_000, segs.len() - 1), None);
         for (a, b) in segs {
             for p in [a, b] {
                 assert!((-2..=10_000_002).contains(&p.x) && (-2..=10_000_002).contains(&p.y));
