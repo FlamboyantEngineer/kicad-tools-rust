@@ -30,7 +30,7 @@
 - **3.2** A missing child gives the warning `kicad.sch.missing-sheet`, an unreadable one the error
   `kicad.sch.unreadable-sheet`. Reading goes on.
 - **3.3** `Schematic::instances` lists every placement of every sheet. The first root has the path `/`, further roots
-  `/<name>`, and children add the UUIDs of their sheet symbols.
+  `/<name>`, and children add the UUIDs of their sheet symbols. A path that is taken gets the suffix ` #2`, ` #3` and so on.
 - **3.4** Designators and units are kept per instance path. Paths of other projects, and of placements that no longer
   exist, are ignored. The first instance also sets the symbol's own designator.
 - **3.5** KiCad 6 lists in the root sheet (`symbol_instances`, `sheet_instances`) are read too, with their values and

@@ -391,7 +391,6 @@ pub(crate) fn read_hierarchy(
             std::io::Error::from(std::io::ErrorKind::NotFound),
         ));
     }
-    let roots = root_map(&root_ids);
     let mut links = Vec::with_capacity(reads.len());
     let mut sheets = Vec::with_capacity(reads.len());
     let mut notes = BTreeMap::new();
@@ -417,6 +416,20 @@ pub(crate) fn read_hierarchy(
             false
         }
     };
+    // The model keeps instance paths unique, so the path of a further root can differ from the
+    // prefix predicted by its name. A root that another sheet places has no root instance.
+    let mut root_paths: Vec<Option<&str>> = vec![None; schematic.sheets.len()];
+    for inst in schematic.instances.iter().filter(|i| i.parent.is_none()) {
+        root_paths[inst.sheet].get_or_insert(&inst.path);
+    }
+    for ((read, prefix), (_, known)) in root_reads.iter_mut().zip(&mut root_ids) {
+        if let Some(path) = root_paths[*read] {
+            path.clone_into(prefix);
+            path.clone_into(known);
+        }
+    }
+    root_reads.retain(|(read, _)| root_paths[*read].is_some());
+    let roots = root_map(&root_ids);
     // A sheet file may retain references for placements since removed from this project.
     // Only a fully expanded hierarchy can distinguish those from unseen placements.
     let placements: HashMap<_, _> = schematic
@@ -454,8 +467,8 @@ pub(crate) fn read_hierarchy(
     Ok(design)
 }
 
-/// Root UUID → model path prefix (`/` for the first root, `/<name>` for further top-level
-/// sheets, as [`Schematic::build_instances`] names them).
+/// Root UUID → model path prefix (`/` for the first root, for further top-level sheets the path
+/// of their instance).
 fn root_map(roots: &[(Option<String>, String)]) -> HashMap<String, String> {
     roots
         .iter()
