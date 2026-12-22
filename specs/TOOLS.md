@@ -50,7 +50,11 @@ without a window.
 
 ## KT-TOOLS-3 Board
 
-- **3.1** `edit_footprints` finds footprints by reference, by a pattern with `*` and `?`, or by id. A name that fits nothing is an error.
+- **3.1** `edit_footprints` finds footprints by reference or id, and only when none has that name by a pattern with `*` and `?`: `REF**` is
+  the reference of parts without a number. A name that fits nothing is an error, and so are a `reference` that several have and an `x`
+  with a `y` for several. Every change is made on copies before a footprint is flipped or changed. A model to remove is named by its file
+  name, its path or a pattern of either; one that no footprint of the change has is an error. Footprints that are as asked for already are
+  listed as `unchanged`.
 - **3.2** `edit_tracks` changes or deletes what fits all its filters, and needs one. A via fits `layers` when it goes through one of them
   and `kinds` names vias. Only locked items stay (2.4); what is as asked for already is not sent, and is counted as `unchanged`.
 - **3.3** `repeat_layout` gives the footprints of other channels the place, angle and side their counterparts in the source sheet have from

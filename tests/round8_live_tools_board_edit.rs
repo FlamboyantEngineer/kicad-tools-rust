@@ -1145,3 +1145,179 @@ fn zones_and_rule_areas() {
     assert_eq!(copper.list("outline.polygons.outline.nodes").len(), 3);
     assert!(rule.flag("rule_area_settings.keepout_vias"));
 }
+
+// ---- Footprints ----
+
+/// KT-TOOLS-3.1
+#[test]
+fn one_reference_moves_one_footprint() {
+    let kicad = KiCad::new(board());
+    let edit = |change: Json| json!({ "changes": [change] });
+    for (change, says) in [
+        (
+            json!({"reference": "REF**", "x": 5, "y": 5}),
+            "give an id: f3, f4",
+        ),
+        (json!({"reference": "REF*", "dx": 5}), "give an id: f3, f4"),
+        (
+            json!({"footprints": ["REF**"], "x": 5, "y": 5}),
+            "on one place: f3, f4",
+        ),
+        (
+            json!({"footprints": ["U1", "H*"], "x": 5, "y": 5}),
+            "on one place: f1, f2",
+        ),
+    ] {
+        let error = kicad.refusal("edit_footprints", edit(change));
+        assert!(error.contains(says), "{error}");
+    }
+    let places =
+        || ["f1", "f2", "f3", "f4"].map(|f| kicad.item(f).int("position.x_nm") / 1_000_000);
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"reference": "f4", "x": 5, "y": 5})),
+    );
+    assert_eq!(places(), [10, 50, 60, 5]);
+    // In a column is no heap.
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"footprints": ["REF**", "U?"], "x": 7})),
+    );
+    assert_eq!(places(), [7, 50, 7, 7]);
+    // A pattern whose footprints are named already.
+    kicad.run(
+        "edit_footprints",
+        edit(json!({"footprints": ["U1", "U*"], "dx": 1})),
+    );
+    assert_eq!(places(), [8, 50, 7, 7]);
+}
+
+/// KT-TOOLS-2.5 and 3.1
+#[test]
+fn nothing_is_flipped_before_every_change_is_checked() {
+    let kicad = KiCad::new(board());
+    for (change, says) in [
+        (json!({"fields": {"Nmae": {"size": 1}}}), "no field Nmae"),
+        (
+            json!({"fields": {"Reference": {"size": 0}}}),
+            "size is a length above 0",
+        ),
+        (
+            json!({"fields": {"Reference": {"x": 1, "dx": 1}}}),
+            "both x and dx",
+        ),
+        (
+            json!({"fields": {"Reference": {"dx": 40_000}}}),
+            "lengths are millimetres",
+        ),
+        (
+            json!({"fields": {"Reference": {"layer": "UNKNOWN"}}}),
+            "UNKNOWN",
+        ),
+        (json!({"x": 40_000}), "lengths are millimetres"),
+        (json!({"dx": 2147}), "the place of U1"),
+        (
+            json!({"remove_models": ["none.step"]}),
+            "no model none.step",
+        ),
+    ] {
+        let mut change = change;
+        change["reference"] = json!("U1");
+        change["side"] = json!("back");
+        let changes = json!({"changes": [{"reference": "H1", "side": "back"}, change]});
+        let error = kicad.refusal("edit_footprints", changes);
+        assert!(error.contains(says), "{error}");
+    }
+    let empty = kicad.refusal("edit_footprints", json!({"changes": []}));
+    assert!(empty.contains("nothing to change"), "{empty}");
+    let none = kicad.refusal("edit_footprints", json!({"changes": [{"reference": "U1"}]}));
+    assert!(none.contains("changes[0] says no change"), "{none}");
+}
+
+/// KT-TOOLS-3.1
+#[test]
+fn a_flip_and_what_comes_with_it() {
+    let kicad = KiCad::new(board());
+    let changes = json!([
+        {"reference": "U1", "side": "back", "x": 1},
+        {"reference": "H1", "side": "front"},
+        {"footprints": ["f3", "f4"], "side": "back"},
+        // The last side counts.
+        {"reference": "f4", "side": "front", "dy": 1},
+    ]);
+    let done = kicad.run("edit_footprints", json!({ "changes": changes }));
+    assert_eq!(done["applied"], true);
+    assert_eq!(done["unchanged"], json!(["H1"]));
+    assert_eq!(done["footprints"].as_array().unwrap().len(), 3);
+    let sides = ["f1", "f2", "f3", "f4"].map(|f| kicad.item(f).enumeration("layer"));
+    assert_eq!(sides, ["BL_B_Cu", "BL_F_Cu", "BL_B_Cu", "BL_F_Cu"]);
+    assert_eq!(kicad.item("f1").int("position.x_nm"), 1_000_000);
+    let again = kicad.run(
+        "edit_footprints",
+        json!({"changes": [{"reference": "U1", "side": "back"}]}),
+    );
+    assert_eq!(
+        (&again["applied"], &again["unchanged"]),
+        (&json!(false), &json!(["U1"]))
+    );
+}
+
+/// KT-TOOLS-3.1
+#[test]
+fn models_go_by_a_pattern_of_their_file_name() {
+    let model = |file: &str| {
+        let path = format!("${{MODELS}}/M.3dshapes/{file}");
+        m("board.types.Footprint3DModel")
+            .with("filename", path)
+            .pack()
+    };
+    for (name, left) in [
+        ("R_06*", 1),
+        ("R_0603.step", 1),
+        ("*3dshapes*", 0),
+        ("R_*", 0),
+    ] {
+        let mut world = board();
+        for file in ["R_0603.step", "R_0805.step"] {
+            world.items[1].push("definition.items", model(file));
+        }
+        let kicad = KiCad::new(world);
+        // U1 has no model; one of the two is enough.
+        let change = json!({"footprints": ["U1", "H1"], "remove_models": [name]});
+        kicad.run("edit_footprints", json!({ "changes": [change] }));
+        let count = kicad.item("f2").messages("definition.items").count();
+        assert_eq!(count, left, "{name}");
+    }
+}
+
+/// KT-TOOLS-1.4: a place that is read and written again stays.
+#[test]
+fn places_survive_the_round_trip() {
+    let kicad = KiCad::new(board());
+    for x in [0.1, 0.123_456, 100.000_001, -0.000_001, 2_147.483_637] {
+        let to = |x: &Json| json!({"changes": [{"reference": "H1", "x": x}]});
+        kicad.run("edit_footprints", to(&json!(x)));
+        let row = kicad.run("list_items", json!({"kinds": ["footprint"], "query": "H1"}));
+        assert_eq!(row["items"][0]["at"][0], json!(x));
+        let again = kicad.run("edit_footprints", to(&row["items"][0]["at"][0]));
+        assert_eq!(again["applied"], false);
+    }
+}
+
+/// KT-TOOLS-2.1
+#[test]
+fn groups_and_new_footprints_are_checked_first() {
+    let kicad = KiCad::new(board());
+    let group = json!({"groups": [{"name": "g", "ids": ["t1", "gone"]}]});
+    assert!(
+        kicad
+            .refusal("create_groups", group)
+            .contains("no item gone")
+    );
+    let two = json!({"footprints": [{"library_id": "a:b", "x": 1, "y": 1}, {"library_id": "b", "x": 1, "y": 1}]});
+    assert!(
+        kicad
+            .refusal("add_footprints", two)
+            .contains("names no library")
+    );
+}

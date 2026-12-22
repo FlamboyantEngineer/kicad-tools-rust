@@ -12,8 +12,9 @@ use super::items::{
     within,
 };
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, expect_revision, fits, invalid,
-    is_dry, library_id, load_libraries, nanometres, on_document, page, step, update, vector_nm,
+    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
+    invalid, is_dry, library_id, load_libraries, nanometres, on_document, page, step, update,
+    vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -45,8 +46,8 @@ pub(super) const TOOLS: &[Entry] = &[
         properties: r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
-                "reference": {"type": "string", "description": "One reference or id."},
-                "x": {"type": "number"}, "y": {"type": "number"},
+                "reference": {"type": "string", "description": "One reference or id; when several footprints have it, an error."},
+                "x": {"type": "number"}, "y": {"type": "number", "description": "x and y together are for one footprint."},
                 "dx": {"type": "number"}, "dy": {"type": "number"},
                 "angle": {"type": "number", "description": "The new angle, counterclockwise."},
                 "turn": {"type": "number", "description": "Added to the angle."},
@@ -65,7 +66,7 @@ pub(super) const TOOLS: &[Entry] = &[
                     "offset": {"type": "array", "items": {"type": "number"}, "description": "[x, y, z]."},
                     "rotation": {"type": "array", "items": {"type": "number"}},
                     "scale": {"type": "array", "items": {"type": "number"}}}, "required": ["file"]}},
-                "remove_models": {"type": "array", "items": {"type": "string"}, "description": "File names or patterns."}}}},
+                "remove_models": {"type": "array", "items": {"type": "string"}, "description": "File names, paths or patterns of either."}}}},
             "move_locked": {"type": "boolean", "description": "Default false: moving a locked footprint is an error."}"#,
         required: &["changes"],
         run: footprints,
@@ -307,27 +308,28 @@ pub(super) fn reference(footprint: &Message) -> &str {
     field_text(footprint, "reference_field")
 }
 
-/// The footprints that references, patterns and ids name. A name that fits none is an error.
+/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
+/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
 pub(super) fn named<'a>(
     all: &'a [(String, Message)],
     names: &[&str],
 ) -> Result<Vec<&'a Message>, ApiError> {
     let mut out: Vec<&Message> = Vec::new();
     for name in names {
-        let before = out.len();
-        for (reference, footprint) in all {
-            let fit = if name.contains(['*', '?']) {
-                fits(name, reference)
-            } else {
-                reference == name || item_id(footprint) == *name
-            };
-            if fit && !out.iter().any(|f| item_id(f) == item_id(footprint)) {
+        let same = |(reference, footprint): &&(String, Message)| {
+            reference == name || item_id(footprint) == *name
+        };
+        let mut found: Vec<_> = all.iter().filter(same).collect();
+        if found.is_empty() && name.contains(['*', '?']) {
+            found.extend(all.iter().filter(|(reference, _)| fits(name, reference)));
+        }
+        if found.is_empty() {
+            return Err(invalid(format!("there is no footprint {name}")));
+        }
+        for (_, footprint) in found {
+            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
                 out.push(footprint);
             }
-        }
-        let known = || all.iter().any(|(r, f)| r == name || item_id(f) == *name);
-        if out.len() == before && !known() {
-            return Err(invalid(format!("there is no footprint {name}")));
         }
     }
     Ok(out)
@@ -360,53 +362,161 @@ fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(json!({ "footprints": rows.collect::<Vec<_>>() }))
 }
 
+/// A change of [`footprints`] with the ids of those it is for.
+type Plan<'a> = (Args<'a>, Vec<String>);
+
+fn is_back(footprint: &Message) -> bool {
+    footprint.enumeration("layer") == "BL_B_Cu"
+}
+
 fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let changes = args.objects("changes")?;
+    if changes.is_empty() {
+        return Err(invalid("changes is empty: there is nothing to change"));
+    }
     let board = kicad.board()?;
     let all = board.footprints()?;
     let move_locked = args.flag("move_locked")?.unwrap_or(false);
     // By id, so that a footprint two changes name gets both.
-    let mut changed: BTreeMap<String, Message> = BTreeMap::new();
-    let mut flip = BTreeSet::new();
-    let changes = args.objects("changes")?;
-    let mut plans = Vec::new();
-    for change in &changes {
-        let mut names = change.texts("footprints")?;
-        names.extend(change.text("reference")?);
-        if names.is_empty() {
-            return Err(invalid("a change names no footprint"));
+    let mut old: BTreeMap<String, &Message> = BTreeMap::new();
+    let mut sides: BTreeMap<String, bool> = BTreeMap::new();
+    let mut plans: Vec<Plan> = Vec::new();
+    for (index, change) in changes.into_iter().enumerate() {
+        let which = format!("changes[{index}]");
+        let chosen = chosen(&all, &change, &which)?;
+        let names = ["footprints", "reference"];
+        if !change
+            .0
+            .keys()
+            .any(|k| change.get(k).is_some() && !names.contains(&k.as_str()))
+        {
+            return Err(invalid(format!("{which} says no change")));
         }
-        for footprint in named(&all, &names)? {
-            let moves = ["x", "y", "dx", "dy", "angle", "turn", "side"];
-            let moves = moves.iter().any(|k| change.get(k).is_some());
+        let moves = ["x", "y", "dx", "dy", "angle", "turn", "side"];
+        let moves = moves.iter().any(|k| change.get(k).is_some());
+        for footprint in &chosen {
             if moves && !move_locked && footprint.enumeration("locked") == "LS_LOCKED" {
                 return Err(invalid(format!("{} is locked", reference(footprint))));
             }
             let id = item_id(footprint).to_owned();
             if let Some(side) = change.text("side")? {
-                let is_back = footprint.enumeration("layer") == "BL_B_Cu";
-                if is_back != (side == "back") {
-                    flip.insert(id.clone());
-                }
+                sides.insert(id.clone(), side == "back");
             }
-            changed.insert(id.clone(), footprint.clone());
-            plans.push((id, change));
+            old.insert(id, footprint);
         }
+        let ids = chosen.into_iter().map(|f| item_id(f).to_owned()).collect();
+        plans.push((change, ids));
+    }
+    let flip = sides
+        .iter()
+        .filter(|(id, back)| is_back(old[*id]) != **back);
+    let flip: Vec<&str> = flip.map(|(id, _)| id.as_str()).collect();
+
+    // All changes are made on copies first: a flip that has to be dropped can crash KiCad later.
+    let mut new: BTreeMap<String, Message> = BTreeMap::new();
+    for (id, footprint) in &old {
+        let turned = flip.contains(&id.as_str());
+        let footprint = if turned {
+            flipped(footprint)
+        } else {
+            (*footprint).clone()
+        };
+        new.insert(id.clone(), footprint);
+    }
+    change_footprints(&board, &plans, &mut new)?;
+    let same: Vec<_> = old
+        .iter()
+        .filter(|(id, footprint)| new.get(*id) == Some(**footprint))
+        .map(|(_, footprint)| reference(footprint))
+        .collect();
+    if same.len() == old.len() {
+        return Ok(json!({ "applied": false, "footprints": [], "unchanged": same }));
     }
     edit_step(&board, args, "Edit footprints", || {
-        if !flip.is_empty() {
-            let ids: Vec<_> = flip.iter().map(String::as_str).collect();
-            for footprint in flip_over(&board, args, &all, &ids)? {
-                changed.insert(item_id(&footprint).to_owned(), footprint);
+        if !flip.is_empty() && !is_dry(args)? {
+            // KiCad's own flip moves more than the side, so the changes start again from there.
+            for (id, footprint) in &old {
+                new.insert(id.clone(), (*footprint).clone());
             }
-        }
-        for (id, change) in &plans {
-            if let Some(footprint) = changed.get_mut(id) {
-                change_footprint(&board, footprint, change)?;
+            for footprint in board.flip(&flip, false)? {
+                new.insert(item_id(&footprint).to_owned(), footprint);
             }
+            change_footprints(&board, &plans, &mut new)?;
         }
-        let items: Vec<_> = changed.into_values().collect();
-        Ok(json!({ "footprints": rows(&update(&board, args, items)?) }))
+        new.retain(|id, footprint| flip.contains(&id.as_str()) || *old[id] != *footprint);
+        let changed = update(&board, args, new.into_values().collect())?;
+        let mut out = json!({ "footprints": rows(&changed) });
+        if !same.is_empty() {
+            out["unchanged"] = json!(same);
+        }
+        Ok(out)
     })
+}
+
+/// The footprints a change names. What only one can have is refused for several.
+fn chosen<'a>(
+    all: &'a [(String, Message)],
+    change: &Args,
+    which: &str,
+) -> Result<Vec<&'a Message>, ApiError> {
+    let ids = |found: &[&Message]| {
+        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
+        ids.join(", ")
+    };
+    let mut names = change.filter("footprints")?;
+    if let Some(name) = change.text("reference")? {
+        let found = named(all, &[name])?;
+        if found.len() > 1 {
+            return Err(invalid(format!(
+                "{which}.reference: {} footprints are called {name}; give an id: {}",
+                found.len(),
+                ids(&found)
+            )));
+        }
+        names.push(name);
+    }
+    if names.is_empty() {
+        return Err(invalid(format!("{which} names no footprint")));
+    }
+    let found = named(all, &names)?;
+    if found.len() > 1 && change.get("x").is_some() && change.get("y").is_some() {
+        return Err(invalid(format!(
+            "{which} puts {} footprints on one place: {}",
+            found.len(),
+            ids(&found)
+        )));
+    }
+    Ok(found)
+}
+
+/// Makes the changes on `footprints`, which are by id.
+fn change_footprints(
+    board: &Board,
+    plans: &[Plan],
+    footprints: &mut BTreeMap<String, Message>,
+) -> Result<(), ApiError> {
+    for (change, ids) in plans {
+        let mut left = change.texts("remove_models")?;
+        for id in ids {
+            if let Some(footprint) = footprints.get_mut(id) {
+                change_footprint(board, footprint, change, &mut left)?;
+            }
+        }
+        if let Some(name) = left.first() {
+            return Err(invalid(format!("there is no model {name} to remove")));
+        }
+    }
+    Ok(())
+}
+
+/// How a footprint is shown in a dry run that turns it over. KiCad moves what is in it as well.
+fn flipped(footprint: &Message) -> Message {
+    let layer = if is_back(footprint) {
+        "BL_F_Cu"
+    } else {
+        "BL_B_Cu"
+    };
+    footprint.clone().with("layer", layer)
 }
 
 /// Flips footprints. A dry run only says so, as [`update`] does.
@@ -420,21 +530,27 @@ fn flip_over(
         return board.flip(ids, false);
     }
     let footprints = all.iter().filter(|(_, f)| ids.contains(&item_id(f)));
-    let flipped = footprints.map(|(_, footprint)| {
-        let front = footprint.enumeration("layer") == "BL_B_Cu";
-        let layer = if front { "BL_F_Cu" } else { "BL_B_Cu" };
-        footprint.clone().with("layer", layer)
-    });
-    Ok(flipped.collect())
+    Ok(footprints
+        .map(|(_, footprint)| flipped(footprint))
+        .collect())
 }
 
-fn change_footprint(board: &Board, footprint: &mut Message, change: &Args) -> Result<(), ApiError> {
+/// Makes one change on a footprint. The models it removes are taken out of `left`.
+fn change_footprint(
+    board: &Board,
+    footprint: &mut Message,
+    change: &Args,
+    left: &mut Vec<&str>,
+) -> Result<(), ApiError> {
     let [x, y] = footprint.message("position").map(point).unwrap_or_default();
-    let to = |now: i64, set: Option<f64>, add: Option<f64>| set.map_or(now, nm) + add.map_or(0, nm);
-    let place = [
-        to(x, change.number("x")?, change.number("dx")?),
-        to(y, change.number("y")?, change.number("dy")?),
-    ];
+    let to = |now: i64, set: &str, add: &str| {
+        let set = change.length(set)?.unwrap_or(now);
+        Ok::<_, ApiError>(set + change.length(add)?.unwrap_or(0))
+    };
+    let place = on_document(
+        &format!("the place of {}", reference(footprint)),
+        [to(x, "x", "dx")?, to(y, "y", "dy")?],
+    )?;
     let now = footprint.number("orientation.value_degrees");
     let angle = change.number("angle")?.unwrap_or(now) + change.number("turn")?.unwrap_or(0.0);
     if place != [x, y] || (angle - now).abs() > 1e-9 {
@@ -472,9 +588,14 @@ fn change_footprint(board: &Board, footprint: &mut Message, change: &Args) -> Re
             model.is_none_or(|m| {
                 let path = m.text("filename");
                 let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                !remove
-                    .iter()
-                    .any(|r| *r == path || *r == file || r.contains(['*', '?']) && fits(r, path))
+                let is = |name: &str| {
+                    let pattern = name.contains(['*', '?']);
+                    name == path
+                        || name == file
+                        || pattern && (fits(name, path) || fits(name, file))
+                };
+                left.retain(|name| !is(name));
+                !remove.iter().any(|name| is(name))
             })
         });
         for model in &add {
@@ -525,31 +646,30 @@ fn change_field(
         if let Some(text) = values.text("text")? {
             field.set("text.text.text", text);
         }
-        let [x, y] = field
-            .message("text.text.position")
-            .map(point)
-            .unwrap_or_default();
-        let coordinate = |now: i64, origin: i64, on_board: &str, from: &str| {
-            let on_board = values.number(on_board)?.map(nm);
-            let from = values.number(from)?.map(|d| origin + nm(d));
-            Ok::<_, ApiError>(on_board.or(from).unwrap_or(now))
-        };
-        field.set(
-            "text.text.position.x_nm",
-            coordinate(x, place[0], "x", "dx")?,
-        );
-        field.set(
-            "text.text.position.y_nm",
-            coordinate(y, place[1], "y", "dy")?,
-        );
+        for (at, from, axis, origin) in
+            [("x", "dx", "x_nm", place[0]), ("y", "dy", "y_nm", place[1])]
+        {
+            let to = match (values.length(at)?, values.length(from)?) {
+                (Some(_), Some(_)) => {
+                    return Err(invalid(format!(
+                        "the field {name} has both {at} and {from}"
+                    )));
+                }
+                (Some(to), None) => to,
+                (None, Some(by)) => origin + by,
+                (None, None) => continue,
+            };
+            nanometres(at, to_mm(to))?;
+            field.set(&format!("text.text.position.{axis}"), to);
+        }
         if let Some(angle) = values.number("angle")? {
             field.set("text.text.attributes.angle.value_degrees", angle);
         }
-        if let Some(size) = values.number("size")? {
-            field.set("text.text.attributes.size", vector(size, size));
+        if let Some(size) = values.size("size")? {
+            field.set("text.text.attributes.size", vector_nm([size, size]));
         }
-        if let Some(thickness) = values.number("thickness")? {
-            field.set("text.text.attributes.stroke_width.value_nm", nm(thickness));
+        if let Some(thickness) = values.distance("thickness")? {
+            field.set("text.text.attributes.stroke_width.value_nm", thickness);
         }
         if let Some(visible) = values.flag("visible")? {
             field.set("visible", visible);
@@ -579,24 +699,25 @@ fn change_field(
 }
 
 fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let mut wanted = Vec::new();
+    for one in args.objects("footprints")? {
+        let (Some(x), Some(y)) = (one.length("x")?, one.length("y")?) else {
+            return Err(invalid("a footprint has no x and y"));
+        };
+        let (library, name) = library_id(one.needs_text("library_id")?)?;
+        let back = one.text("side")? == Some("back");
+        let angle = one.number("angle")?.unwrap_or(0.0);
+        wanted.push((library, name, [x, y].map(to_mm), angle, back));
+    }
+    if wanted.is_empty() {
+        return Err(invalid("there are no footprints to add"));
+    }
     let board = kicad.board()?;
-    let wanted = args.objects("footprints")?;
     load_libraries(board.client(), LibraryType::Footprint);
     step(&board, args, "Add footprints", || {
         let mut placed = Vec::new();
-        for one in &wanted {
-            let (x, y) = (one.number("x")?, one.number("y")?);
-            let (Some(x), Some(y)) = (x, y) else {
-                return Err(invalid("a footprint has no x and y"));
-            };
-            let (library, name) = library_id(one.needs_text("library_id")?)?;
-            placed.push(board.place(
-                library,
-                name,
-                [x, y],
-                one.number("angle")?.unwrap_or(0.0),
-                one.text("side")? == Some("back"),
-            )?);
+        for (library, name, at, angle, back) in &wanted {
+            placed.push(board.place(library, name, *at, *angle, *back)?);
         }
         Ok(json!({ "footprints": rows(&placed) }))
     })
@@ -1067,7 +1188,9 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         for footprint in named(&all, &group.texts("footprints")?)? {
             ids.push(item_id(footprint).to_owned());
         }
-        ids.extend(group.texts("ids")?.into_iter().map(str::to_owned));
+        let items = group.texts("ids")?;
+        existing(&board, &items)?;
+        ids.extend(items.into_iter().map(str::to_owned));
         groups.push((group.needs_text("name")?.to_owned(), ids));
     }
     if args.flag("per_sheet")? == Some(true) {
