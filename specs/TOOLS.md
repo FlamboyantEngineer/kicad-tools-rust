@@ -134,14 +134,20 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
 `projects` names others that follow.
 
 - **7.1** `find_library_uses` lists where a library or an item is used: symbols on sheets and their copies in the file, footprint fields of
-  symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are.
+  symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are. The
+  search takes the designs in a project's folder and every sheet they name, wherever it is, and the global symbol libraries that are not
+  KiCad's own. `not_searched` names sheets and libraries that could not be found or read. Not followed: links to folders (their sheets are,
+  when a sheet names them), and folders with a project of their own.
 - **7.2** `manage_library` creates, adds, renames, moves, removes and deletes libraries and points a table row elsewhere.
   `manage_library_items` copies, moves, renames and deletes symbols and footprints. A derived symbol only goes
-  where the one it is derived from is.
-- **7.3** What moves or is renamed takes its uses along: table rows, sheets, boards and footprint fields (KT-TABLE-3).
+  where the one it is derived from is; another symbol by that name is an error. When the same call takes the parent along under a new name,
+  the derived symbol follows it. A folder with a file for each symbol, as KiCad 10 has them, can be copied from and not changed.
+- **7.3** What moves or is renamed takes its uses along: table rows, sheets, boards and footprint fields (KT-TABLE-3). `notes` names what
+  keeps the old name: sheets that were not found, boards of KiCad 5, and global symbols when the global table does not list the library.
 - **7.4** Refused, before anything is written: a name that is taken, KiCad's own libraries, a design with unsaved changes that has to
-  change, one that another program has open, deleting what is used without `ignore_uses`, and files outside the folder that holds the
-  project's folder without `outside`.
+  change or that uses what is moved or renamed, one that another program has open, a read-only file, files and folders outside the folder
+  that holds the project's folder without `outside`, and without `ignore_uses` removing or deleting what is used in the files or in the open
+  design, or when a sheet that could not be searched leaves that open. Places are compared without links.
 - **7.5** `dry_run` makes the same checks and reports the files that would change.
 - **7.6** All files change or none: when one cannot be written, those before it are put back. The old files are first copied to
   `library-backups` in the project's folder. Each file is written beside the old one under a free name and then takes its place. A link stays a
@@ -152,7 +158,18 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
 - **7.8** Afterwards KiCad reads the changed designs and libraries again, which ends their undo history. 11.0.0-rc1 reads a changed
   table only when the project is opened again; the answer says so.
 - **7.9** `compare_footprints` compares footprints of the same names in two libraries. Ids, the program's version, the order of items and
-  the spelling of numbers do not count.
+  the spelling of numbers do not count. A damaged footprint is `unreadable`, with the reason.
+- **7.10** A table row of the type `Table` names another table, as KiCad 10 lists its own libraries. Those count as listed where the row is.
+  Tables may name each other up to the limit in KT-LIMIT-3, and each is read once. Such a row can only be removed, and the uses of all its
+  libraries count.
+- **7.11** Addresses may use `KIPRJMOD`, the variables in KiCad's settings and those of the system, which come first. The latter are
+  those of this program, which may differ from KiCad's. `KICAD<n>_SYMBOL_DIR`, `_FOOTPRINT_DIR` and `_TEMPLATE_DIR` come from KiCad;
+  `KICAD<n>_3RD_PARTY` is the folder `3rdparty` beside its folder for the user's templates, when there is one.
+- **7.12** A design without a project is refused: it has no folder for tables and backups.
+- **7.13** The global table is only changed with `scope: "global"`. A note says that other projects were not searched, or that a new library
+  hides a global one of its name. A restore needs no `scope`.
+- **7.14** Links stay links: the file one leads to is changed, and its place has to be allowed (7.4). To delete a library that is a link to
+  a file takes away the link alone.
 
 ## KT-TOOLS-8 Pictures and 3D models
 

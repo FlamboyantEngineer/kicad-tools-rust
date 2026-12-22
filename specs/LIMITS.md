@@ -69,6 +69,7 @@
 | Numbers in the arguments of a tool | ±1,000,000; whole numbers ±2^53 | Error that names the argument |
 | Places and lengths in a tool's arguments | ±2,147.483647 mm | Error that names the argument |
 | `unit`, `reference_offset` of a tool | 10,000 and 1,000,000,000 | Error that names the argument |
+| Library tables that name each other, for `live::tools` | 8 deep | The table counts as unread, which the tools say |
 
 ## KT-LIMIT-4 Not supported
 
