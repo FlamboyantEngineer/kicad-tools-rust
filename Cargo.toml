@@ -14,7 +14,8 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0",
 
 # Embedded model records are base64-encoded Zstandard frames, including on WebAssembly.
 base64 = "0.22"
-ruzstd = "0.8"
+# Without `hash`, a frame's optional checksum is not computed; KiCad writes none.
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 [features]
 # Talks to a running KiCad through its API socket. Native only; adds no dependency.
