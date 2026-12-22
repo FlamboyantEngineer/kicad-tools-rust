@@ -1,0 +1,628 @@
+//! The commands of an open board.
+
+use std::ops::Deref;
+use std::path::Path;
+
+use ecad_model::Design;
+
+use super::proto::Message;
+use super::{ApiError, Document, id, item_id, nm, vector};
+
+/// An open board. Its items, undo steps, selection and exports are those of [`Document`].
+#[derive(Debug, Clone)]
+pub struct Board(Document);
+
+impl Deref for Board {
+    type Target = Document;
+
+    fn deref(&self) -> &Document {
+        &self.0
+    }
+}
+
+/// How [`Board::import_netlist`] and [`Board::update_from_schematic`] change the board.
+#[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ImportOptions {
+    /// Report what would change and change nothing.
+    pub dry_run: bool,
+    /// Match footprints by reference instead of by their link to the symbol.
+    pub by_reference: bool,
+    /// Delete footprints the schematic does not have.
+    pub delete_extra: bool,
+    /// Replace footprints whose symbol names another one.
+    pub update_footprints: bool,
+    /// Make the schematic's groups on the board.
+    pub transfer_groups: bool,
+    /// Change locked footprints too.
+    pub override_locks: bool,
+}
+
+/// What KiCad reports about an import.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Problems that kept parts from being imported.
+    pub errors: u32,
+    /// Lesser problems.
+    pub warnings: u32,
+    /// Footprints added.
+    pub new_footprints: u32,
+    /// KiCad's text, one line per change.
+    pub text: String,
+}
+
+impl ImportReport {
+    fn read(reply: &Message) -> Self {
+        let count = |name: &str| u32::try_from(reply.int(name)).unwrap_or_default();
+        Self {
+            errors: count("error_count"),
+            warnings: count("warning_count"),
+            new_footprints: count("new_footprint_count"),
+            text: reply.text("report").into(),
+        }
+    }
+}
+
+impl Board {
+    /// Treats a document as a board.
+    pub fn new(document: Document) -> Self {
+        Self(document)
+    }
+
+    fn command(name: &str) -> Message {
+        Message::new(&format!("board.commands.{name}"))
+    }
+
+    fn part(&self, command: &str, field: &str) -> Result<Message, ApiError> {
+        let reply = self.call(Self::command(command))?;
+        let part = reply.message(field).cloned();
+        part.ok_or_else(|| ApiError::Invalid(format!("KiCad's answer to {command} is empty")))
+    }
+
+    /// The board with its unsaved changes as this library reads it from a file.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn design(&self) -> Result<Design, ApiError> {
+        let name = self.path().unwrap_or_default();
+        let name = name.file_name().unwrap_or_default().to_string_lossy();
+        crate::read_board(&name, &self.to_text()?).map_err(|e| ApiError::Invalid(e.to_string()))
+    }
+
+    // ---- Nets ----
+
+    /// The nets, as `board.types.Net`, of the given net classes if any are named.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn nets(&self, classes: &[&str]) -> Result<Vec<Message>, ApiError> {
+        let command = Self::command("GetNets").with_all("netclass_filter", classes.to_vec());
+        Ok(self.call(command)?.messages("nets").cloned().collect())
+    }
+
+    /// The items on nets, of the given types if any are named.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn items_by_net(&self, nets: &[&str], types: &[&str]) -> Result<Vec<Message>, ApiError> {
+        let command = Self::command("GetItemsByNet")
+            .with_all("types", types.to_vec())
+            .with_all(
+                "nets",
+                nets.iter()
+                    .map(|n| Message::new("board.types.Net").with("name", *n)),
+            );
+        Document::found(&self.call(command)?)
+    }
+
+    /// The items on the nets of net classes.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn items_by_class(
+        &self,
+        classes: &[&str],
+        types: &[&str],
+    ) -> Result<Vec<Message>, ApiError> {
+        let command = Self::command("GetItemsByNetClass")
+            .with_all("types", types.to_vec())
+            .with_all("net_classes", classes.to_vec());
+        Document::found(&self.call(command)?)
+    }
+
+    /// The items whose copper touches the given ones.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn connected(&self, ids: &[&str], types: &[&str]) -> Result<Vec<Message>, ApiError> {
+        let command = Self::command("GetConnectedItems")
+            .with_all("items", ids.iter().map(|i| id(i)))
+            .with_all("types", types.to_vec());
+        Document::found(&self.call(command)?)
+    }
+
+    /// The net class in force for each net: the net's name with a `common.project.NetClass`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn classes_of(&self, nets: &[Message]) -> Result<Vec<(String, Message)>, ApiError> {
+        let command = Self::command("GetNetClassForNets").with_all("net", nets.to_vec());
+        let reply = self.client().call(&command)?;
+        Ok(reply
+            .messages("classes")
+            .filter_map(|e| Some((e.text("key").to_owned(), e.message("value")?.clone())))
+            .collect())
+    }
+
+    // ---- Zones and pads ----
+
+    /// Fills zones again: those given, or all.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn refill_zones(&self, zones: &[&str]) -> Result<(), ApiError> {
+        let start = Message::new("board.tasks.StartRefillZonesTask");
+        let start = start.with_all("zones", zones.iter().map(|z| id(z)));
+        self.task(start).map(drop)
+    }
+
+    /// The outline of pads on a layer such as `BL_F_Cu`, as `common.types.PolygonWithHoles` by
+    /// identifier.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn pad_outlines(
+        &self,
+        pads: &[&str],
+        layer: &str,
+    ) -> Result<Vec<(String, Message)>, ApiError> {
+        let command = Self::command("GetPadShapeAsPolygon")
+            .with_all("pads", pads.iter().map(|p| id(p)))
+            .with("layer", layer);
+        let reply = self.call(command)?;
+        Ok(reply
+            .messages("pads")
+            .zip(reply.messages("polygons"))
+            .map(|(pad, outline)| (pad.text("value").to_owned(), outline.clone()))
+            .collect())
+    }
+
+    /// Which of the pads and vias have copper on which of the layers.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn pads_on_layers(
+        &self,
+        items: &[&str],
+        layers: &[&str],
+    ) -> Result<Vec<(String, String, bool)>, ApiError> {
+        let command = Self::command("CheckPadstackPresenceOnLayers")
+            .with_all("items", items.iter().map(|p| id(p)))
+            .with_all("layers", layers.to_vec());
+        let reply = self.call(command)?;
+        Ok(reply
+            .messages("entries")
+            .map(|e| {
+                let present = e.enumeration("presence") == "PSP_PRESENT";
+                (
+                    e.text("item.value").to_owned(),
+                    e.enumeration("layer"),
+                    present,
+                )
+            })
+            .collect())
+    }
+
+    // ---- Setup ----
+
+    /// The stack-up, a `board.BoardStackup`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn stackup(&self) -> Result<Message, ApiError> {
+        self.part("GetBoardStackup", "stackup")
+    }
+
+    /// Changes the stack-up and returns it.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call); no KiCad tested so far has this command.
+    pub fn set_stackup(&self, stackup: &Message) -> Result<Message, ApiError> {
+        let command = Self::command("UpdateBoardStackup").with("stackup", stackup.clone());
+        let reply = self.call(command)?;
+        Ok(reply.message("stackup").unwrap_or(stackup).clone())
+    }
+
+    /// The number of copper layers and all enabled layers.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn layers(&self) -> Result<(u32, Vec<String>), ApiError> {
+        Ok(Self::layer_list(
+            &self.call(Self::command("GetBoardEnabledLayers"))?,
+        ))
+    }
+
+    fn layer_list(reply: &Message) -> (u32, Vec<String>) {
+        let count = u32::try_from(reply.int("copper_layer_count")).unwrap_or_default();
+        (count, reply.enums("layers"))
+    }
+
+    /// Sets the number of copper layers and the other layers. What is on a layer that goes is deleted,
+    /// without undo.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_layers(&self, copper: u32, others: &[&str]) -> Result<(u32, Vec<String>), ApiError> {
+        let command = Self::command("SetBoardEnabledLayers")
+            .with("copper_layer_count", i64::from(copper))
+            .with_all("layers", others.to_vec());
+        Ok(Self::layer_list(&self.call(command)?))
+    }
+
+    /// The name the board gives a layer.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn layer_name(&self, layer: &str) -> Result<String, ApiError> {
+        let reply = self.call(Self::command("GetBoardLayerName").with("layer", layer))?;
+        Ok(reply.text("name").to_owned())
+    }
+
+    /// The layer with this name on the board.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn layer_by_name(&self, name: &str) -> Result<String, ApiError> {
+        let reply = self.call(Self::command("GetBoardLayerByName").with("name", name))?;
+        Ok(reply.enumeration("layer"))
+    }
+
+    /// The rules of the board setup, a `board.BoardDesignRules`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn rules(&self) -> Result<Message, ApiError> {
+        self.part("GetBoardDesignRules", "rules")
+    }
+
+    /// Changes the rules and returns them as KiCad stored them.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_rules(&self, rules: &Message) -> Result<Message, ApiError> {
+        let command = Self::command("SetBoardDesignRules").with("rules", rules.clone());
+        let reply = self.call(command)?;
+        Ok(reply.message("rules").unwrap_or(rules).clone())
+    }
+
+    /// The custom rules, each a `board.CustomRule`.
+    ///
+    /// # Errors
+    /// When the rule file has an error, with KiCad's text, or as [`Client::call`](super::Client::call).
+    pub fn custom_rules(&self) -> Result<Vec<Message>, ApiError> {
+        Self::rule_list(&self.call(Self::command("GetCustomDesignRules"))?)
+    }
+
+    /// Replaces the custom rules and returns them.
+    ///
+    /// # Errors
+    /// As [`Board::custom_rules`].
+    pub fn set_custom_rules(&self, rules: &[Message]) -> Result<Vec<Message>, ApiError> {
+        let command = Self::command("SetCustomDesignRules").with_all("rules", rules.to_vec());
+        Self::rule_list(&self.call(command)?)
+    }
+
+    fn rule_list(reply: &Message) -> Result<Vec<Message>, ApiError> {
+        let status = reply.enumeration("status");
+        if status == "CRS_INVALID" {
+            return Err(ApiError::Refused {
+                status,
+                message: reply.text("error_text").into(),
+            });
+        }
+        Ok(reply.messages("rules").cloned().collect())
+    }
+
+    /// Text and line defaults by class of layer, each a `board.BoardLayerGraphicsDefaults`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn graphics_defaults(&self) -> Result<Vec<Message>, ApiError> {
+        let reply = self.call(Self::command("GetGraphicsDefaults"))?;
+        Ok(reply.messages("defaults.layers").cloned().collect())
+    }
+
+    /// The settings of the plot dialog, a `board.jobs.BoardPlotSettings`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn plot_settings(&self) -> Result<Message, ApiError> {
+        self.part("GetBoardPlotSettings", "plot_settings")
+    }
+
+    /// Changes the settings of the plot dialog.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_plot_settings(&self, settings: &Message) -> Result<(), ApiError> {
+        let command = Self::command("SetBoardPlotSettings");
+        self.call(command.with("plot_settings", settings.clone()))
+            .map(drop)
+    }
+
+    /// The grid origin, or the drill and place origin, in millimetres.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn origin(&self, drill: bool) -> Result<[f64; 2], ApiError> {
+        let command = Self::command("GetBoardOrigin").with("type", origin(drill));
+        let reply = self.call(command)?;
+        Ok([reply.int("x_nm"), reply.int("y_nm")].map(super::to_mm))
+    }
+
+    /// Moves the grid origin, or the drill and place origin.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_origin(&self, drill: bool, x: f64, y: f64) -> Result<(), ApiError> {
+        let command = Self::command("SetBoardOrigin").with("type", origin(drill));
+        self.call(command.with("origin", vector(x, y))).map(drop)
+    }
+
+    /// The files stored in the board, each a `common.types.EmbeddedFile`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn embedded_files(&self) -> Result<Vec<Message>, ApiError> {
+        let reply = self.call(Self::command("GetEmbeddedFiles"))?;
+        Ok(reply.messages("files").cloned().collect())
+    }
+
+    /// Stores files in the board: beside those there, or instead of them.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn embed(&self, files: &[Message], replace: bool) -> Result<(), ApiError> {
+        let name = if replace {
+            "SetEmbeddedFiles"
+        } else {
+            "AddEmbeddedFiles"
+        };
+        let list = Message::new("common.types.EmbeddedFiles").with_all("files", files.to_vec());
+        self.call(Self::command(name).with("files", list)).map(drop)
+    }
+
+    // ---- Footprints ----
+
+    /// Turns items over to the other side, as KiCad's Flip does, and returns them.
+    ///
+    /// # Errors
+    /// As [`Document::create`].
+    pub fn flip(&self, ids: &[&str], top_to_bottom: bool) -> Result<Vec<Message>, ApiError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let direction = if top_to_bottom {
+            "BFD_TOP_BOTTOM"
+        } else {
+            "BFD_LEFT_RIGHT"
+        };
+        let command = Self::command("FlipItems")
+            .with_all("items", ids.iter().map(|i| id(i)))
+            .with("direction", direction);
+        Document::accepted(&self.call(command)?, "flipped_items", ids.len())
+    }
+
+    /// Places a footprint of a library, at millimetres and degrees, and returns it. Needs KiCad 11 with
+    /// the library loaded.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn place(
+        &self,
+        library: &str,
+        name: &str,
+        at: [f64; 2],
+        angle: f64,
+        back: bool,
+    ) -> Result<Message, ApiError> {
+        let command = Self::command("PlaceFootprintFromLibrary")
+            .with("lib_id.library_nickname", library)
+            .with("lib_id.entry_name", name)
+            .with("position", vector(at[0], at[1]))
+            .with("orientation.value_degrees", angle)
+            .with("layer", if back { "BL_B_Cu" } else { "BL_F_Cu" });
+        let reply = self.call(command)?;
+        let item = reply.message("item").and_then(Message::unpack);
+        item.ok_or_else(|| ApiError::Invalid("KiCad placed no footprint".into()))
+    }
+
+    /// Changes the board to match a netlist file, as KiCad's import does.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call). Problems with single parts are in the report.
+    pub fn import_netlist(
+        &self,
+        netlist: &Path,
+        options: &ImportOptions,
+    ) -> Result<ImportReport, ApiError> {
+        let command = Self::command("ImportNetlist")
+            .with("netlist_path", netlist.to_string_lossy().into_owned())
+            .with("dry_run", options.dry_run)
+            .with(
+                "match_mode",
+                if options.by_reference {
+                    "NMM_REFERENCE"
+                } else {
+                    "NMM_UUID"
+                },
+            )
+            .with("delete_extra_footprints", options.delete_extra)
+            .with("update_footprints", options.update_footprints)
+            .with("transfer_groups", options.transfer_groups)
+            .with("override_locks", options.override_locks);
+        Ok(ImportReport::read(&self.call_long(command)?))
+    }
+
+    /// Changes the board to match the open schematic, as Update PCB from Schematic does.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call). Problems with single parts are in the report.
+    pub fn update_from_schematic(
+        &self,
+        schematic: &super::Schematic,
+        options: &ImportOptions,
+    ) -> Result<ImportReport, ApiError> {
+        let command = Message::new("common.commands.UpdateBoardFromSchematic")
+            .with("board", self.spec().clone())
+            .with("schematic", schematic.spec().clone())
+            .with(
+                "settings.match_mode",
+                if options.by_reference {
+                    "AMM_REFERENCE"
+                } else {
+                    "AMM_UUID"
+                },
+            )
+            .with("settings.dry_run", options.dry_run)
+            .with("settings.delete_extra_footprints", options.delete_extra)
+            .with("settings.update_footprints", options.update_footprints)
+            .with("settings.transfer_groups", options.transfer_groups)
+            .with("settings.override_locks", options.override_locks)
+            .with("settings.update_fields", true);
+        let reply = self.client().call_within(&command, super::document::LONG)?;
+        Ok(ImportReport::read(&reply))
+    }
+
+    // ---- View ----
+
+    /// The layers the editor shows.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn visible_layers(&self) -> Result<Vec<String>, ApiError> {
+        Ok(self
+            .call(Self::command("GetVisibleLayers"))?
+            .enums("layers"))
+    }
+
+    /// Shows these layers and hides the others.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn show_layers(&self, layers: &[&str]) -> Result<(), ApiError> {
+        let command = Self::command("SetVisibleLayers").with_all("layers", layers.to_vec());
+        self.call(command).map(drop)
+    }
+
+    /// The layer the editor draws on.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn active_layer(&self) -> Result<String, ApiError> {
+        Ok(self
+            .call(Self::command("GetActiveLayer"))?
+            .enumeration("layer"))
+    }
+
+    /// Changes the layer the editor draws on.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_active_layer(&self, layer: &str) -> Result<(), ApiError> {
+        self.call(Self::command("SetActiveLayer").with("layer", layer))
+            .map(drop)
+    }
+
+    /// How the editor dims, colors and mirrors, a `board.commands.BoardEditorAppearanceSettings`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn appearance(&self) -> Result<Message, ApiError> {
+        self.client()
+            .call(&Self::command("GetBoardEditorAppearanceSettings"))
+    }
+
+    /// Changes how the editor dims, colors and mirrors.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn set_appearance(&self, settings: &Message) -> Result<(), ApiError> {
+        let command = Self::command("SetBoardEditorAppearanceSettings");
+        self.client()
+            .call(&command.with("settings", settings.clone()))
+            .map(drop)
+    }
+
+    /// Hands items to the user's cursor to move. KiCad is busy until they are placed.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn move_by_hand(&self, ids: &[&str]) -> Result<(), ApiError> {
+        let command = Self::command("InteractiveMoveItems");
+        self.call(command.with_all("items", ids.iter().map(|i| id(i))))
+            .map(drop)
+    }
+
+    /// Puts a marker like those of the design rule check on the board and returns its identifier.
+    /// `severity` is a name such as `DRS_WARNING`.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn mark(
+        &self,
+        severity: &str,
+        message: &str,
+        at: [f64; 2],
+        items: &[&str],
+    ) -> Result<String, ApiError> {
+        let command = Self::command("InjectDrcError")
+            .with("severity", severity)
+            .with("message", message)
+            .with("position", vector(at[0], at[1]))
+            .with_all("items", items.iter().map(|i| id(i)));
+        Ok(self.call(command)?.text("marker.value").to_owned())
+    }
+
+    /// The footprints by reference. A reference used twice is there twice.
+    ///
+    /// # Errors
+    /// As [`Client::call`](super::Client::call).
+    pub fn footprints(&self) -> Result<Vec<(String, Message)>, ApiError> {
+        let items = self.items(&["KOT_PCB_FOOTPRINT"])?;
+        Ok(items
+            .into_iter()
+            .map(|f| (f.text("reference_field.text.text.text").to_owned(), f))
+            .collect())
+    }
+
+    /// Moves footprints to positions in millimetres and, where given, angles in degrees. Their pads,
+    /// drawings and texts go along; tracks stay. Use inside [`Document::commit`].
+    ///
+    /// # Errors
+    /// When a footprint is not there or locked, before anything is sent, or as [`Document::update`].
+    pub fn move_footprints(
+        &self,
+        moves: &[(&str, [f64; 2], Option<f64>)],
+    ) -> Result<Vec<Message>, ApiError> {
+        let footprints = self.items(&["KOT_PCB_FOOTPRINT"])?;
+        let mut out = Vec::new();
+        for (id, at, angle) in moves {
+            let footprint = footprints.iter().find(|f| item_id(f) == *id);
+            let footprint = footprint
+                .ok_or_else(|| ApiError::Invalid(format!("there is no footprint {id}")))?;
+            if footprint.enumeration("locked") == "LS_LOCKED" {
+                return Err(ApiError::Invalid(format!("footprint {id} is locked")));
+            }
+            let mut footprint = footprint.clone();
+            super::geometry::place(&mut footprint, at.map(nm), *angle);
+            out.push(footprint);
+        }
+        self.update(&out)
+    }
+}
+
+fn origin(drill: bool) -> &'static str {
+    if drill { "BOT_DRILL" } else { "BOT_GRID" }
+}

@@ -17,7 +17,7 @@ cargo clean against shared outputs. No automatic retries after a safety error.
   and WSL). It runs the script of the same name in `../pcb-viewer-rust` for this
   checkout; change and test it there. Direct Cargo bypasses cleanup. Only formatting and other
   non-compiling inspections can run directly.
-- Run `python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: clippy --locked --all-targets --features ipc -- -D warnings ::: test --locked --features ipc`
+- Run `python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: clippy --locked --all-targets --features live -- -D warnings ::: test --locked --features live`
   for parser verification. This runs both Cargo stages under one lock. Every
   new invocation cleans the private `target` again.
 - Wait for conflicting builds to finish. Investigate unknown files, locked

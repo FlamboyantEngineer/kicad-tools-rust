@@ -1,0 +1,241 @@
+//! The symbol and footprint libraries of a running KiCad.
+
+use std::time::{Duration, Instant};
+
+use super::proto::Message;
+use super::{ApiError, Client, Document};
+
+/// A type of library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryType {
+    /// Symbols.
+    Symbol,
+    /// Footprints.
+    Footprint,
+    /// Design blocks.
+    DesignBlock,
+}
+
+impl LibraryType {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Symbol => "LT_SYMBOL",
+            Self::Footprint => "LT_FOOTPRINT",
+            Self::DesignBlock => "LT_DESIGN_BLOCK",
+        }
+    }
+}
+
+/// Which of KiCad's library tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryScope {
+    /// The user's.
+    Global,
+    /// The project's.
+    Project,
+    /// Both.
+    Both,
+}
+
+impl LibraryScope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Global => "LTS_GLOBAL",
+            Self::Project => "LTS_PROJECT",
+            Self::Both => "LTS_BOTH",
+        }
+    }
+}
+
+fn command(name: &str) -> Message {
+    Message::new(&format!("common.commands.{name}"))
+}
+
+/// Fails when a library command was not carried out.
+fn done(reply: &Message) -> Result<(), ApiError> {
+    let status = reply.enumeration("code");
+    if status == "LCS_OK" {
+        return Ok(());
+    }
+    Err(ApiError::Refused {
+        status,
+        message: reply.text("error_message").into(),
+    })
+}
+
+fn names(reply: &Message) -> Vec<(String, String)> {
+    reply
+        .messages("items")
+        .map(|i| {
+            let library = i.text("library_nickname").to_owned();
+            (library, i.text("entry_name").to_owned())
+        })
+        .collect()
+}
+
+/// Libraries. They need the editor that uses them open, or a KiCad without a window.
+impl Client {
+    /// The libraries in the tables with their state, each a `common.types.LibraryStatusEntry`.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn libraries(
+        &self,
+        kinds: &[LibraryType],
+        scope: LibraryScope,
+    ) -> Result<Vec<Message>, ApiError> {
+        let command = command("GetLibraryStatuses")
+            .with_all("types", kinds.iter().map(|k| k.name()))
+            .with("scope", scope.name());
+        Ok(self
+            .call(&command)?
+            .messages("libraries")
+            .cloned()
+            .collect())
+    }
+
+    /// The rows of a library table, each a `common.types.LibraryTableEntry`; `expanded` replaces the
+    /// variables in their locations.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn library_table(
+        &self,
+        kind: LibraryType,
+        scope: LibraryScope,
+        expanded: bool,
+    ) -> Result<Vec<Message>, ApiError> {
+        let command = command("GetLibraryTable")
+            .with("type", kind.name())
+            .with("scope", scope.name())
+            .with("substituted", expanded);
+        Ok(self.call(&command)?.messages("rows").cloned().collect())
+    }
+
+    /// Loads every library. Only a KiCad without a window needs it; the editors do it themselves.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn load_libraries(&self, kinds: &[LibraryType]) -> Result<(), ApiError> {
+        let command = command("LoadAllLibraries").with_all("type", kinds.iter().map(|k| k.name()));
+        done(&self.call_within(&command, super::document::LONG)?)
+    }
+
+    /// Loads libraries again from disk: those named, or all of the table.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn reload_libraries(
+        &self,
+        kind: LibraryType,
+        scope: LibraryScope,
+        names: &[&str],
+    ) -> Result<(), ApiError> {
+        let command = command("ReloadLibrary")
+            .with("type", kind.name())
+            .with("scope", scope.name())
+            .with_all("nickname", names.to_vec());
+        done(&self.call_within(&command, super::document::LONG)?)
+    }
+
+    /// Waits until no library is loading, and returns them.
+    ///
+    /// # Errors
+    /// After `limit`, or as [`Client::call`].
+    pub fn wait_for_libraries(
+        &self,
+        kinds: &[LibraryType],
+        limit: Duration,
+    ) -> Result<Vec<Message>, ApiError> {
+        let end = Instant::now() + limit;
+        loop {
+            let libraries = self.libraries(kinds, LibraryScope::Both)?;
+            let loading = |l: &Message| l.enumeration("status") == "LLS_LOADING";
+            if !libraries.iter().any(loading) {
+                return Ok(libraries);
+            }
+            if Instant::now() >= end {
+                return Err(ApiError::NoAnswer("libraries are still loading".into()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    /// What libraries hold, as library and item name. No name means every loaded library.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn library_items(
+        &self,
+        kind: LibraryType,
+        libraries: &[&str],
+    ) -> Result<Vec<(String, String)>, ApiError> {
+        let command = command("GetLibraryItems")
+            .with("type", kind.name())
+            .with_all("nickname", libraries.to_vec());
+        Ok(names(&self.call(&command)?))
+    }
+
+    /// Finds items as KiCad's chooser does, best first.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn search_libraries(
+        &self,
+        kind: LibraryType,
+        query: &str,
+    ) -> Result<Vec<(String, String)>, ApiError> {
+        let command = command("SearchLibraries")
+            .with("type", kind.name())
+            .with("query", query);
+        Ok(names(&self.call(&command)?))
+    }
+
+    /// Definitions from libraries, as `schematic.types.SchematicSymbol` or `board.types.Footprint`.
+    /// `document` lets the libraries of its project be used.
+    ///
+    /// # Errors
+    /// When an item is not there, or as [`Client::call`].
+    pub fn library_definitions(
+        &self,
+        kind: LibraryType,
+        items: &[(&str, &str)],
+        document: Option<&Document>,
+    ) -> Result<Vec<Message>, ApiError> {
+        let mut command = command("GetItemsFromLibrary")
+            .with("type", kind.name())
+            .with_all(
+                "item_ids",
+                items.iter().map(|(library, name)| {
+                    Message::new("common.types.LibraryIdentifier")
+                        .with("library_nickname", *library)
+                        .with("entry_name", *name)
+                }),
+            );
+        if let Some(document) = document {
+            command.set("document", document.spec().clone());
+        }
+        let found = Document::found(&self.call(&command)?)?;
+        if found.len() == items.len() {
+            Ok(found)
+        } else {
+            Err(ApiError::Invalid(format!(
+                "the libraries have {} of the {} items",
+                found.len(),
+                items.len()
+            )))
+        }
+    }
+
+    /// Opens a footprint in the footprint editor, which has to be open.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_library_footprint(&self, library: &str, name: &str) -> Result<(), ApiError> {
+        let command = command("OpenLibraryItem")
+            .with("type", "DOCTYPE_FOOTPRINT")
+            .with("identifier.library_nickname", library)
+            .with("identifier.entry_name", name);
+        self.call(&command).map(drop)
+    }
+}

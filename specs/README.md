@@ -18,6 +18,7 @@ requirement and its tests in the same pull request.
 | [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing, changing in place | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs`, `src/write/patch.rs` |
 | [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, removing and renaming symbols | `src/library.rs`, `src/write/patch.rs` |
 | [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
+| [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/live.rs` (needs KiCad) |
 | [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/diagnostics.rs`, `tests/input_integrity.rs` |
 
 Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A

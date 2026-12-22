@@ -268,11 +268,11 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 /// A connection to one KiCad instance.
-struct Session {
+pub(crate) struct Session {
     requests: mpsc::Sender<(u32, Vec<u8>)>,
     replies: mpsc::Receiver<io::Result<Vec<u8>>>,
     next: u32,
-    timeout: Duration,
+    pub(crate) timeout: Duration,
     /// Set once an answer failed to arrive. A late one would be taken for the next answer.
     dead: bool,
 }
@@ -285,7 +285,7 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     /// Runs the stream on its own thread: named pipes on Windows have no read timeout.
-    fn start(
+    pub(crate) fn start(
         mut stream: impl Read + Write + Send + 'static,
         timeout: Duration,
     ) -> io::Result<Self> {
@@ -329,6 +329,21 @@ impl Session {
         reply
     }
 
+    /// Whether an answer failed to arrive, so that the connection cannot be used again.
+    #[cfg(feature = "live")]
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    /// Sends an encoded request and returns the encoded answer.
+    pub(crate) fn exchange(&mut self, request: Vec<u8>) -> io::Result<Vec<u8>> {
+        self.next = self.next.wrapping_add(1);
+        self.requests
+            .send((self.next, request))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the connection closed"))?;
+        self.wait()
+    }
+
     /// Sends `command` of `kiapi.common.commands`; returns the reply message's fields, or
     /// `None` when no editor in this instance handles the command.
     fn call(&mut self, command: &str, body: &Message) -> Result<Option<Vec<u8>>, IpcError> {
@@ -343,11 +358,7 @@ impl Session {
             .bytes(2, &body.0);
         let header = Message::default().bytes(2, "kicad-tools");
         let request = Message::default().bytes(1, header.0).bytes(2, any.0);
-        self.next = self.next.wrapping_add(1);
-        self.requests
-            .send((self.next, request.0))
-            .map_err(|_| IpcError::Failed("the connection closed".into()))?;
-        let reply = self.wait()?;
+        let reply = self.exchange(request.0)?;
         let reply = Fields(&reply);
         let status = reply.message(2);
         match status.number(1) {
@@ -458,7 +469,7 @@ impl Session {
 }
 
 /// The API sockets of the KiCad instances of this user, running or not.
-fn sockets() -> Vec<PathBuf> {
+pub(crate) fn sockets() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path) = std::env::var_os("KICAD_API_SOCKET") {
         let path = PathBuf::from(path);
@@ -519,15 +530,12 @@ fn windows_pipes(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn open(socket: &Path) -> io::Result<std::os::unix::net::UnixStream> {
-    let stream = std::os::unix::net::UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-    Ok(stream)
+pub(crate) fn open(socket: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+    std::os::unix::net::UnixStream::connect(socket)
 }
 
 #[cfg(not(unix))]
-fn open(socket: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn open(socket: &Path) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
