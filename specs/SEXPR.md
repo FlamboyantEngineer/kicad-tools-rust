@@ -3,7 +3,8 @@
 ## KT-SEXPR-1 Text
 
 - **1.1** A file is one list `( … )` of lists, bare atoms and strings in double quotes. `sexpr::parse`
-  returns the first expression of the text; what follows its closing parenthesis is ignored.
+  returns the first expression of the text and ignores what follows its closing parenthesis. The file readers report
+  text there, other than blanks and comments, with `kicad.pcb.trailing-text` or `kicad.sch.trailing-text`.
 - **1.2** A UTF-8 byte order mark at the start is skipped. Error offsets still count from the first byte
   of the text.
 - **1.3** Items are separated by ASCII whitespace. An atom also ends at `(`, `)` and `"`.
@@ -30,9 +31,8 @@
 
 - **4.1** `read_any` chooses the reader by the root keyword, never by the file name: `kicad_pcb`,
   `footprint` or `module`, `kicad_footprint_lib`, `kicad_sch`, `kicad_symbol_lib`. Any other gives
-  `Error::NotKicad`, whose `expected` is `kicad_pcb` whatever the file is.
+  `Error::NotKicad`, whose `expected` lists the keywords.
 - **4.2** `read_any` does not follow the child sheets of a schematic.
 - **4.3** The readers accept every version. Rules that changed are chosen by the version in the file. A
   file without a readable version gets the newest rules.
-- **4.4** `Design::source` keeps the version as written, and the generator, except for footprint files,
-  where only the version is kept.
+- **4.4** `Design::source` keeps the version and the generator as written.

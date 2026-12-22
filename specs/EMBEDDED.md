@@ -11,7 +11,8 @@
 - **1.4** Limits: 32 MiB per file and window, and 128 MiB in all. A file used by many footprints is decoded once and
   shared.
 - **1.5** Hidden models and models of an unknown format are not decoded.
-- **1.6** A record that is missing, damaged or over a limit leaves the model's path as it is, without a diagnostic.
+- **1.6** A record that is missing, damaged or over a limit leaves the model's path as it is and gives
+  `kicad.pcb.embedded-model`, once for each name.
 
 ## KT-EMBED-2 Writing
 

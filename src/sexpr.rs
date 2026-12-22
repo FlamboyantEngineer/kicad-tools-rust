@@ -18,6 +18,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use ecad_model::Diagnostic;
+
 /// One element of an S-expression. Atoms, and strings without escapes, borrow from the input
 /// text, so reading a file allocates only for lists and escaped strings.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,42 @@ pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
     parse_node(input, bytes, &mut pos, 0)
 }
 
+/// [`parse`], and the byte offset of the first thing after the expression that is neither blank
+/// nor a comment.
+pub(crate) fn parse_with_rest(input: &str) -> Result<(Node<'_>, Option<usize>), ParseError> {
+    let mut pos = first_token(input);
+    if pos >= input.len() {
+        // The error for an empty input.
+        return parse(input).map(|n| (n, None));
+    }
+    let node = parse_node(input, input.as_bytes(), &mut pos, 0)?;
+    skip_ws(input.as_bytes(), &mut pos);
+    Ok((node, (pos < input.len()).then_some(pos)))
+}
+
+/// Parses the file `name`. Text after its expression is not read, which `code` reports: it is
+/// often a second document, or one that a stray `)` ended early.
+pub(crate) fn parse_file<'a>(
+    name: &str,
+    input: &'a str,
+    code: &'static str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<Node<'a>, ParseError> {
+    let (node, rest) = parse_with_rest(input)?;
+    if let Some(offset) = rest {
+        diagnostics.push(Diagnostic::warning(
+            code,
+            format!("{name}: the text after the end of the document (byte {offset}) was not read"),
+        ));
+    }
+    Ok(node)
+}
+
+/// Byte offset of the root expression in `input`.
+pub(crate) fn root_start(input: &str) -> usize {
+    first_token(input)
+}
+
 /// Keep byte offsets relative to the original file, including an optional UTF-8 BOM.
 fn first_token(input: &str) -> usize {
     let mut pos = if input.starts_with('\u{feff}') {
@@ -91,8 +129,7 @@ pub(crate) fn root_keyword(input: &str) -> &str {
     atom(input, &mut pos)
 }
 
-/// The lists directly inside the root list: their byte range in `input` and their first
-/// argument, such as `symbol` and its name. For editing a file while leaving the rest of its
+/// The items directly inside the root list with their byte ranges in `input`. For editing a file while leaving the rest of its
 /// text alone.
 ///
 /// # Errors
@@ -109,16 +146,22 @@ pub(crate) fn root_lists(input: &str) -> Result<RootLists<'_>, ParseError> {
         });
     }
     pos += 1;
-    let mut lists = Vec::new();
+    let (mut lists, mut atoms) = (Vec::new(), Vec::new());
     loop {
         skip_ws(bytes, &mut pos);
         if bytes.get(pos) == Some(&b')') {
-            return Ok(RootLists { lists, end: pos });
+            return Ok(RootLists {
+                lists,
+                atoms,
+                end: pos,
+            });
         }
         let start = pos;
         let node = parse_node(input, bytes, &mut pos, 1)?;
         if matches!(node, Node::List(_)) {
             lists.push((start..pos, node));
+        } else {
+            atoms.push((start..pos, node));
         }
     }
 }
@@ -127,6 +170,8 @@ pub(crate) fn root_lists(input: &str) -> Result<RootLists<'_>, ParseError> {
 pub(crate) struct RootLists<'a> {
     /// Each list with its byte range.
     pub lists: Vec<(std::ops::Range<usize>, Node<'a>)>,
+    /// Each atom and string with its byte range, the keyword first.
+    pub atoms: Vec<(std::ops::Range<usize>, Node<'a>)>,
     /// Byte offset of the root list's closing parenthesis.
     pub end: usize,
 }

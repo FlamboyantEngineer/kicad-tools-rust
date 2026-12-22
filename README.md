@@ -127,11 +127,11 @@ loose wire ends, and `add_symbol` changes a library while KiCad is open.
 ## Build and test
 
 You need Python 3.11 or newer. Builds go through a script that starts each one with a clean `target`.
+It is a launcher for the one in the `pcb-viewer-rust` checkout next to this folder.
 On Windows write `python` for `python3`.
 
 ```sh
 cargo fmt --all --check
-python3 scripts/test_clean_build.py
 python3 scripts/clean-build.py clippy --locked --all-targets --features ipc -- -D warnings ::: test --locked --features ipc
 python3 scripts/clean-build.py run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```

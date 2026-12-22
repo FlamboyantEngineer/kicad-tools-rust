@@ -22,7 +22,8 @@
   Without a filled `Description`, `descr` is the description. `tags` is stored under `tags`.
 - **2.6** `board_only`, `exclude_from_bom` (also KiCad 5 `virtual`) and `dnp` are kept.
 - **2.7** The height is the KiCad 11 `height`, else the overall height of an extruded body.
-- **2.8** Not kept, and not reported: `exclude_from_pos_files`, the pad functions, clearances, and net ties.
+- **2.8** Not kept, and not reported: `exclude_from_pos_files`, the pad functions, clearances, net ties, and the other settings listed in
+  `FOOTPRINT_SETTINGS` (`src/pcb.rs`). Any other unknown item gives `kicad.pcb.skipped`.
 
 ## KT-FOOTPRINT-3 Texts and drawings
 

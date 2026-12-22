@@ -1,10 +1,11 @@
 //! Read KiCad's embedded model store without decompressing unrelated attachments.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component, ModelFormat, ModelSource};
 use ruzstd::decoding::StreamingDecoder;
 
@@ -32,16 +33,30 @@ fn records<'n, 'a>(parent: &'n Node<'a>) -> HashMap<&'n str, &'n Node<'a>> {
 
 /// Decoded payloads shared by every model that names the same record, with the total budget
 /// charged once per distinct record.
-struct Payloads<'n> {
+struct Payloads<'n, 'd> {
     budget: usize,
     cache: HashMap<*const Node<'n>, Option<Arc<[u8]>>>,
+    diagnostics: &'d mut Vec<Diagnostic>,
+    /// The models already reported.
+    reported: HashSet<String>,
 }
 
-impl<'n> Payloads<'n> {
-    fn new() -> Self {
+impl<'n, 'd> Payloads<'n, 'd> {
+    fn new(diagnostics: &'d mut Vec<Diagnostic>) -> Self {
         Self {
             budget: 4 * MAX_BYTES,
             cache: HashMap::new(),
+            diagnostics,
+            reported: HashSet::new(),
+        }
+    }
+
+    fn report(&mut self, name: &str, why: &str) {
+        if self.reported.insert(name.to_owned()) {
+            self.diagnostics.push(Diagnostic::warning(
+                "kicad.pcb.embedded-model",
+                format!("the embedded 3D model {name} {why}"),
+            ));
         }
     }
 
@@ -58,6 +73,7 @@ impl<'n> Payloads<'n> {
                 continue;
             }
             let Some(record) = find(name) else {
+                self.report(name, "is not in the file");
                 continue;
             };
             let budget = &mut self.budget;
@@ -69,18 +85,17 @@ impl<'n> Payloads<'n> {
                     *budget -= bytes.len();
                     Some(Arc::from(bytes))
                 });
-            let Some(bytes) = bytes else {
+            let Some(bytes) = bytes.clone() else {
+                self.report(name, "is damaged or too large");
                 continue;
             };
-            model.source = ModelSource::Embedded {
-                name: name.to_owned(),
-                data: Arc::clone(bytes),
-            };
+            let name = name.to_owned();
+            model.source = ModelSource::Embedded { name, data: bytes };
         }
     }
 }
 
-pub(crate) fn resolve(root: &Node, board: &mut Board) {
+pub(crate) fn resolve(root: &Node, board: &mut Board, diagnostics: &mut Vec<Diagnostic>) {
     let header = records(root);
     // Components follow file order. The board store wins; two footprints may have
     // distinct local payloads with the same name. Share another footprint's payload
@@ -102,10 +117,7 @@ pub(crate) fn resolve(root: &Node, board: &mut Board) {
             }
         }
     }
-    if header.is_empty() && local.is_empty() {
-        return;
-    }
-    let mut payloads = Payloads::new();
+    let mut payloads = Payloads::new(diagnostics);
     for (i, component) in board.components.iter_mut().enumerate() {
         payloads.apply(component, |name| {
             header
@@ -123,8 +135,9 @@ pub(crate) fn resolve_footprints<'n>(
     root: &'n Node<'n>,
     footprints: &[&'n Node<'n>],
     boards: &mut [Board],
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut payloads = Payloads::new();
+    let mut payloads = Payloads::new(diagnostics);
     // Index the library header once, independent of how many definitions use it.
     let header = records(root);
     for (footprint, board) in footprints.iter().zip(boards) {
