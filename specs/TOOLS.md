@@ -32,10 +32,13 @@ without a window.
 ## KT-TOOLS-2 Editing
 
 - **2.1** An editing tool makes one undo step, or changes nothing when any part fails. `description` names the step.
-- **2.2** With `dry_run` it reports and changes nothing. Changes of existing items are then not sent: 11.0.0-rc1 crashes at the next save
-  after a dropped change of a footprint that is in a group.
+- **2.2** With `dry_run` it reports and changes nothing. A dry run sends no change, creation or deletion: 11.0.0-rc1 crashes at the next save
+  after a dropped change of a footprint that is in a group, and a step that KiCad does not drop would stay. New items are then listed
+  without an id. Only what KiCad has to show first (footprints from a library, new items on a sheet) is made and dropped again. When
+  KiCad does not drop it, the call fails and says that the changes are there.
 - **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, so refilling keeps it.
   An edit with an `expected_revision` that is no longer the document's is refused.
+- **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them.
 
 ## KT-TOOLS-3 Board

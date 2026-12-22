@@ -8,7 +8,8 @@ use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
 use super::pictures::Copy;
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, is_board, mm, page, revision, sheet, step,
+    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
+    page, revision, sheet,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -540,19 +541,29 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if create.is_empty() && update.is_empty() && delete.is_empty() {
         return Err(invalid("nothing to create, update or delete"));
     }
+    if let Some((id, _)) = update.iter().find(|(id, _)| delete.contains(id)) {
+        return Err(invalid(format!("{id} is to be updated and deleted")));
+    }
+    // Everything is looked at before anything is sent.
+    existing(&document, &delete)?;
+    let updated = if update.is_empty() {
+        Vec::new()
+    } else {
+        document.patched(&update)?
+    };
     let target = target(&document, args)?;
-    step(&document, args, "Edit items", || {
+    edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
         if !create.is_empty() {
-            out["created"] = rows(&target.create(&create)?);
+            out["created"] = created(&target, args, &create)?;
         }
         if !delete.is_empty() {
-            document.delete(&delete)?;
+            super::delete(&document, args, &delete)?;
             out["deleted"] = json!(delete.len());
         }
         // Last: see [`super::update`] on dropping one.
-        if !update.is_empty() {
-            out["updated"] = rows(&super::update(&document, args, document.patched(&update)?)?);
+        if !updated.is_empty() {
+            out["updated"] = rows(&super::update(&document, args, updated)?);
         }
         Ok(out)
     })

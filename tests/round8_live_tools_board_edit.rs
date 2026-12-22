@@ -284,8 +284,8 @@ fn extent(item: &Message) -> Option<[i64; 4]> {
         }
         "Pad" => return Some(around(geometry::position(item)?, 500_000)),
         "Zone" => item
-            .messages("outline.polygons.outline.nodes.point")
-            .map(geometry::point)
+            .messages("outline.polygons.outline.nodes")
+            .filter_map(|n| n.message("point").map(geometry::point))
             .collect(),
         "BoardGraphicShape" => ["shape.segment.start", "shape.segment.end"]
             .iter()
@@ -568,4 +568,125 @@ fn a_kicad_that_was_closed_does_not_stop_the_other() {
     let none = Toolbox::new(vec![closed.client.clone()]);
     let error = none.call("list_nets", &json!({})).unwrap_err();
     assert!(matches!(error, ApiError::NotRunning(_)), "{error}");
+}
+
+// ---- Dry runs ----
+
+/// KT-TOOLS-2.2
+#[test]
+fn a_dry_run_sends_nothing() {
+    let mut world = board();
+    world.refuse_drop = true;
+    let kicad = KiCad::new(world);
+    let before = kicad.world().items.clone();
+    let corners = json!([[0, 0], [9, 0], [9, 9]]);
+    for (tool, args, says) in [
+        (
+            "edit_tracks",
+            json!({"nets": ["GND"], "delete": true}),
+            "deleted",
+        ),
+        ("edit_tracks", json!({"nets": ["GND"], "dx": 1}), "changed"),
+        (
+            "add_tracks",
+            json!({"net": "GND", "vias": [{"at": [1, 1]}]}),
+            "created",
+        ),
+        (
+            "add_zones",
+            json!({"zones": [{"net": "GND", "layers": ["F.Cu"], "outline": corners}]}),
+            "created",
+        ),
+        (
+            "create_groups",
+            json!({"groups": [{"name": "g", "ids": ["t1"]}]}),
+            "created",
+        ),
+        (
+            "create_placement_areas",
+            json!({"areas": [{"component_class": "c", "footprints": ["U1"]}]}),
+            "created",
+        ),
+        (
+            "edit_footprints",
+            json!({"changes": [{"reference": "U1", "side": "back"}]}),
+            "footprints",
+        ),
+        (
+            "fillet_tracks",
+            json!({"nets": ["GND"], "radius": 1}),
+            "arcs",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 7, "footprints": ["U1"]}),
+            "moved",
+        ),
+        (
+            "edit_items",
+            json!({"create": [{"@type": "board.types.Track"}], "delete": ["t1"], "update": [{"id": "t2", "locked": "LS_LOCKED"}]}),
+            "updated",
+        ),
+    ] {
+        let mut args = args;
+        args["dry_run"] = json!(true);
+        let done = kicad.run(tool, args);
+        assert_eq!(done["applied"], false, "{tool}: {done}");
+        assert!(!done[says].is_null(), "{tool}: {done}");
+        let world = kicad.world();
+        assert!(world.log.is_empty(), "{tool}: {:?}", world.log);
+        assert!(world.items == before, "{tool}");
+    }
+}
+
+/// KT-TOOLS-2.2
+#[test]
+fn a_look_that_is_not_taken_back_is_an_error() {
+    let mut world = board();
+    world.refuse_drop = true;
+    let kicad = KiCad::new(world);
+    for (tool, args) in [
+        (
+            "add_footprints",
+            json!({"footprints": [{"library_id": "a:b", "x": 1, "y": 1}], "dry_run": true}),
+        ),
+        ("refresh_footprints", json!({"footprints": ["U1"]})),
+    ] {
+        let error = kicad.call(tool, &args).unwrap_err();
+        assert!(error.is_uncertain(), "{error}");
+        assert!(
+            error.to_string().contains("could not be taken back"),
+            "{error}"
+        );
+    }
+}
+
+/// KT-TOOLS-2.5
+#[test]
+fn edit_items_looks_at_everything_first() {
+    let kicad = KiCad::new(board());
+    let new = json!([{"@type": "board.types.Track"}]);
+    let wrong = kicad.refusal(
+        "edit_items",
+        json!({"create": new, "update": [{"id": "t1", "widht": 1}]}),
+    );
+    assert!(wrong.contains("widht"), "{wrong}");
+    let gone = kicad.refusal(
+        "edit_items",
+        json!({"create": new, "delete": ["t1", "gone"]}),
+    );
+    assert!(gone.contains("there is no item gone"), "{gone}");
+    let both = json!({"update": [{"id": "t1"}], "delete": ["t1"]});
+    assert!(
+        kicad
+            .refusal("edit_items", both)
+            .contains("updated and deleted")
+    );
+    let done = kicad.run("edit_items", json!({"create": new, "delete": ["t1"]}));
+    assert_eq!(
+        (&done["applied"], &done["deleted"]),
+        (&json!(true), &json!(1))
+    );
+    assert_eq!(done["created"][0]["id"], "new-1");
+    assert!(!kicad.has("t1"));
 }

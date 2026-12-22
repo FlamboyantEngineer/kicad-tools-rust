@@ -274,13 +274,8 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
 }
 
-/// Makes the changes of `change` one undo step, or drops them in a dry run, and says which.
-fn step(
-    document: &Document,
-    args: &Args,
-    title: &str,
-    change: impl FnOnce() -> Result<Json, ApiError>,
-) -> Result<Json, ApiError> {
+/// Refuses when the document is not the one `expected_revision` names.
+fn expect_revision(document: &Document, args: &Args) -> Result<(), ApiError> {
     if let Some(expected) = args.text("expected_revision")? {
         let now = revision(document)?;
         if now != expected {
@@ -289,34 +284,136 @@ fn step(
             )));
         }
     }
-    let title = args.text("description")?.unwrap_or(title);
-    let dry_run = args.flag("dry_run")?.unwrap_or(false);
-    let mut result = None;
-    let done = document.commit(title, |_| {
-        result = Some(change()?);
-        if dry_run {
-            Err(invalid("dry run"))
-        } else {
-            Ok(())
-        }
-    });
-    let result = match (result, done) {
-        (Some(result), Ok(())) => result,
-        (Some(result), Err(_)) if dry_run => result,
-        (_, Err(e)) => return Err(e),
-        (None, Ok(())) => Json::Null,
-    };
-    let mut out = json!({ "applied": !dry_run });
+    Ok(())
+}
+
+fn is_dry(args: &Args) -> Result<bool, ApiError> {
+    Ok(args.flag("dry_run")?.unwrap_or(false))
+}
+
+/// The result of a tool with `applied` in front.
+fn done(applied: bool, result: Json) -> Json {
+    let mut out = json!({ "applied": applied });
     if let (Some(out), Json::Object(result)) = (out.as_object_mut(), result) {
         out.extend(result);
     }
-    Ok(out)
+    out
+}
+
+/// Makes the changes of `change` one undo step, or takes them back in a dry run, and says which.
+fn step(
+    document: &Document,
+    args: &Args,
+    title: &str,
+    change: impl FnOnce() -> Result<Json, ApiError>,
+) -> Result<Json, ApiError> {
+    expect_revision(document, args)?;
+    if is_dry(args)? {
+        return Ok(done(false, tried(document, change)?));
+    }
+    let title = args.text("description")?.unwrap_or(title);
+    Ok(done(true, document.commit(title, |_| change())?))
+}
+
+/// [`step`] for a change that sends all it changes through [`created`], [`delete`] and [`update`]. They
+/// send nothing in a dry run, so that there is no step to take back.
+fn edit_step(
+    document: &Document,
+    args: &Args,
+    title: &str,
+    change: impl FnOnce() -> Result<Json, ApiError>,
+) -> Result<Json, ApiError> {
+    if is_dry(args)? {
+        expect_revision(document, args)?;
+        return Ok(done(false, change()?));
+    }
+    step(document, args, title, change)
+}
+
+/// Makes changes to see what KiCad makes of them, and takes them back. When KiCad refuses that, they are
+/// on the document, and the error says so.
+fn tried<T>(
+    document: &Document,
+    change: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    /// The open step. It is dropped after a panic as well.
+    struct Open<'a>(&'a Document, Option<Message>);
+    impl Open<'_> {
+        fn take_back(&mut self) -> Result<(), ApiError> {
+            let Some(step) = self.1.take() else {
+                return Ok(());
+            };
+            let command = Message::new("common.commands.EndCommit")
+                .with("action", "CMA_DROP")
+                .with("id", step);
+            self.0.call(command).map(drop)
+        }
+    }
+    impl Drop for Open<'_> {
+        fn drop(&mut self) {
+            let _ = self.take_back();
+        }
+    }
+
+    let reply = document.call(Message::new("common.commands.BeginCommit"))?;
+    let step = reply.message("id").cloned();
+    let step = step.unwrap_or_else(|| Message::new("common.types.KIID"));
+    let mut open = Open(document, Some(step));
+    let result = change();
+    open.take_back().map_err(|e| {
+        let why = result.as_ref().err().map(|e| format!(" after: {e}"));
+        ApiError::NoAnswer(format!(
+            "changes made only to look at them could not be taken back{}: {e}; they are in the document, \
+             in an undo step that is still open",
+            why.unwrap_or_default()
+        ))
+    })?;
+    result
+}
+
+/// Adds items inside an [`edit_step`] and gives a row about each. In a dry run they have no id.
+fn created(document: &Document, args: &Args, items: &[Message]) -> Result<Json, ApiError> {
+    if !is_dry(args)? {
+        return Ok(items::rows(&document.create(items)?));
+    }
+    let mut rows = items::rows(items);
+    for row in rows.as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("id");
+        }
+    }
+    Ok(rows)
+}
+
+/// Deletes items inside an [`edit_step`].
+fn delete(document: &Document, args: &Args, ids: &[&str]) -> Result<(), ApiError> {
+    if is_dry(args)? {
+        return Ok(());
+    }
+    document.delete(ids)
+}
+
+/// The items with these ids. One that is not there is an error.
+fn existing(document: &Document, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let found = document.items_by_id(&ids)?;
+    if found.len() < ids.len() {
+        let known: Vec<_> = found.iter().map(super::item_id).collect();
+        ids.retain(|i| !known.contains(i));
+        return Err(invalid(format!("there is no item {}", ids.join(", "))));
+    }
+    Ok(found)
 }
 
 /// Changes items inside a [`step`]. A dry run sends nothing: when a change of a footprint in a group
 /// is dropped, KiCad 11.0.0-rc1 crashes at the next save.
 fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<Message>, ApiError> {
-    if args.flag("dry_run")? == Some(true) {
+    if is_dry(args)? {
         return Ok(items);
     }
     document.update(&items)

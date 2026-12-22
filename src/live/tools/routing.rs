@@ -9,7 +9,10 @@ use super::super::proto::Message;
 use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
 use super::board::{named, net_filter, parts, reference};
 use super::items::{field_text, layer_name, net_of, row, rows};
-use super::{Args, Effect, Entry, Toolbox, at, invalid, load_libraries, page, step, update};
+use super::{
+    Args, Effect, Entry, Toolbox, at, created, edit_step, invalid, load_libraries, page, tried,
+    update,
+};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
@@ -324,10 +327,10 @@ fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .into_iter()
         .map(|t| copper.tracks[t].clone())
         .collect();
-    step(&board, args, "Round track corners", || {
-        let made = board.create(&arcs)?;
+    edit_step(&board, args, "Round track corners", || {
+        created(&board, args, &arcs)?;
         update(&board, args, tracks)?;
-        Ok(json!({ "arcs": made.len(), "skipped": skipped }))
+        Ok(json!({ "arcs": arcs.len(), "skipped": skipped }))
     })
 }
 
@@ -404,7 +407,7 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if changed.is_empty() {
         return Ok(json!({ "applied": false, "moved": [], "locked_left": left }));
     }
-    step(&board, args, "Snap to grid", || {
+    edit_step(&board, args, "Snap to grid", || {
         let moved = update(&board, args, changed)?;
         Ok(json!({ "moved": rows(&moved), "locked_left": left }))
     })
@@ -419,9 +422,9 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .map(super::library_id)
         .transpose()?;
     load_libraries(board.client(), LibraryType::Footprint);
-    let mut fresh = Vec::new();
-    // Placed for a moment, so that KiCad turns and flips the drawing; the step is dropped.
-    let looked = board.commit("Look at footprints", |_| {
+    // Placed for a moment, so that KiCad turns and flips the drawing.
+    let fresh = tried(&board, || {
+        let mut fresh = Vec::new();
         for footprint in &chosen {
             let own = |f: &str| footprint.text(&format!("definition.id.{f}"));
             let (library, name) = other.unwrap_or((own("library_nickname"), own("entry_name")));
@@ -430,13 +433,8 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             let angle = footprint.number("orientation.value_degrees");
             fresh.push(board.place(library, name, place, angle, back)?);
         }
-        Err::<(), _>(invalid("only looked"))
-    });
-    if fresh.len() != chosen.len() {
-        return Err(looked
-            .err()
-            .unwrap_or_else(|| invalid("KiCad placed no footprint")));
-    }
+        Ok(fresh)
+    })?;
     let (mut items, mut report) = (Vec::new(), Vec::new());
     for (old, new) in chosen.iter().zip(fresh) {
         let old_pads: Vec<_> = parts(old, "Pad").collect();
@@ -505,7 +503,7 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         report.push(one);
         items.push(item);
     }
-    step(&board, args, "Refresh footprints", || {
+    edit_step(&board, args, "Refresh footprints", || {
         update(&board, args, items)?;
         Ok(json!({ "footprints": report }))
     })

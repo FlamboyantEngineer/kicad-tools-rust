@@ -9,7 +9,8 @@ use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
 use super::items::{field_text, layer, layer_name, layers, net_of, row, rows, same_net, within};
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, step, update,
+    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, fits, invalid, is_dry,
+    library_id, load_libraries, page, step, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -385,7 +386,7 @@ fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             plans.push((id, change));
         }
     }
-    step(&board, args, "Edit footprints", || {
+    edit_step(&board, args, "Edit footprints", || {
         if !flip.is_empty() {
             let ids: Vec<_> = flip.iter().map(String::as_str).collect();
             for footprint in flip_over(&board, args, &all, &ids)? {
@@ -409,7 +410,7 @@ fn flip_over(
     all: &[(String, Message)],
     ids: &[&str],
 ) -> Result<Vec<Message>, ApiError> {
-    if args.flag("dry_run")? != Some(true) {
+    if !is_dry(args)? {
         return board.flip(ids, false);
     }
     let footprints = all.iter().filter(|(_, f)| ids.contains(&item_id(f)));
@@ -724,8 +725,8 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if items.is_empty() {
         return Err(invalid("there are no tracks or vias to add"));
     }
-    step(&board, args, "Add tracks", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add tracks", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -770,8 +771,8 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     if args.flag("delete")? == Some(true) {
         let ids: Vec<_> = items.iter().map(item_id).collect();
-        return step(&board, args, "Delete tracks", || {
-            board.delete(&ids)?;
+        return edit_step(&board, args, "Delete tracks", || {
+            delete(&board, args, &ids)?;
             Ok(json!({ "deleted": summary(&items) }))
         });
     }
@@ -811,7 +812,7 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             item.set("layer", layer.as_str());
         }
     }
-    step(&board, args, "Edit tracks", || {
+    edit_step(&board, args, "Edit tracks", || {
         let changed = update(&board, args, items)?;
         Ok(json!({ "changed": summary(&changed) }))
     })
@@ -894,8 +895,8 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         items.push(item);
     }
-    step(&board, args, "Add zones", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add zones", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -961,8 +962,8 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 .with_all("items", ids)
         })
         .collect();
-    step(&board, args, "Group items", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Group items", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -1038,8 +1039,8 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 .with("rule_area_settings.placement_source", name),
         );
     }
-    step(&board, args, "Add placement areas", || {
-        Ok(json!({ "created": rows(&board.create(&items)?) }))
+    edit_step(&board, args, "Add placement areas", || {
+        Ok(json!({ "created": created(&board, args, &items)? }))
     })
 }
 
@@ -1219,7 +1220,7 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             "nets_left_out": mixed }),
         );
     }
-    step(&board, args, "Repeat layout", || {
+    edit_step(&board, args, "Repeat layout", || {
         let mut flipped = BTreeMap::new();
         if !flip.is_empty() {
             for footprint in flip_over(&board, args, &all, &flip)? {
@@ -1234,7 +1235,7 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         // Before the change of footprints: see [`update`] on dropping one.
         if !copies.is_empty() {
-            board.create(&copies)?;
+            created(&board, args, &copies)?;
         }
         let moved = if items.is_empty() {
             Vec::new()
