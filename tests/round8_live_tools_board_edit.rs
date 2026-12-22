@@ -690,3 +690,62 @@ fn edit_items_looks_at_everything_first() {
     assert_eq!(done["created"][0]["id"], "new-1");
     assert!(!kicad.has("t1"));
 }
+
+// ---- Revisions ----
+
+fn zone(id: &str, kind: &str, [left, top, right, bottom]: [f64; 4]) -> Message {
+    let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+    let nodes = corners.map(|[x, y]| m("common.types.PolyLineNode").with("point", vector(x, y)));
+    let line = m("common.types.PolyLine").with_all("nodes", nodes);
+    m("board.types.Zone")
+        .with("id.value", id)
+        .with("type", kind)
+        .with_all("layers", ["BL_F_Cu"])
+        .with("outline.polygons.outline", line.with("closed", true))
+}
+
+/// KT-TOOLS-2.3
+#[test]
+fn a_refill_keeps_the_revision_and_heeds_it() {
+    let inside = zone("z", "ZT_COPPER", [0.0, 0.0, 1.0, 1.0]);
+    let mut world = board();
+    world.items[0].push("definition.items", inside.pack());
+    let kicad = KiCad::new(world);
+    let revision = || kicad.run("get_session", json!({}))["open"][0]["revision"].clone();
+    let before = revision();
+    {
+        let mut world = kicad.world();
+        let part = world.items[0]
+            .messages_mut("definition.items")
+            .last()
+            .unwrap();
+        *part = inside.clone().with("filled", true).pack();
+    }
+    assert_eq!(revision(), before);
+    kicad.run("refill_zones", json!({"expected_revision": before}));
+
+    let old = kicad.refusal("refill_zones", json!({"expected_revision": "0"}));
+    assert!(old.contains("has changed since"), "{old}");
+    let named = kicad.refusal("refill_zones", json!({"description": "x"}));
+    assert!(named.contains("no argument description"), "{named}");
+}
+
+/// KT-TOOLS-4.10
+#[test]
+fn changes_are_counted_within_one_document() {
+    let kicad = KiCad::new(board());
+    let tools = kicad.tools();
+    let ask = |args: Json| tools.call("get_design_changes", &args);
+    let first = ask(json!({})).unwrap()["revision"].clone();
+    kicad.world().items.remove(4);
+    let changed = ask(json!({"since": first})).unwrap();
+    assert_eq!(changed["changes"][0]["change"], "removed");
+    assert_eq!(
+        (&changed["total"], &changed["changes"][0]["id"]),
+        (&json!(1), &json!("t1"))
+    );
+
+    kicad.world().documents = vec![("DOCTYPE_PCB", "b")];
+    let error = ask(json!({"since": first})).unwrap_err().to_string();
+    assert!(error.contains("another document"), "{error}");
+}

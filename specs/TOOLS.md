@@ -36,10 +36,11 @@ without a window.
   after a dropped change of a footprint that is in a group, and a step that KiCad does not drop would stay. New items are then listed
   without an id. Only what KiCad has to show first (footprints from a library, new items on a sheet) is made and dropped again. When
   KiCad does not drop it, the call fails and says that the changes are there.
-- **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, so refilling keeps it.
+- **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, also those inside footprints, so
+  refilling keeps it.
   An edit with an `expected_revision` that is no longer the document's is refused.
-- **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them.
+- **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
 
 ## KT-TOOLS-3 Board
 
@@ -74,7 +75,7 @@ without a window.
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back.
-- **4.10** `get_design_changes` compares the items with those of one of its last eight answers.
+- **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
 
 ## KT-TOOLS-5 Exports and settings
 

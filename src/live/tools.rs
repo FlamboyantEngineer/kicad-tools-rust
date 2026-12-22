@@ -116,6 +116,8 @@ fn schema(tool: &Entry) -> Json {
         properties.extend(object(EDIT));
     }
     properties.extend(object(tool.properties));
+    // A tool that has no use for one of them says null.
+    properties.retain(|_, p| !p.is_null());
     let mut schema = json!({
         "type": "object",
         "properties": properties,
@@ -343,9 +345,10 @@ fn tried<T>(
             let Some(step) = self.1.take() else {
                 return Ok(());
             };
-            let command = Message::new("common.commands.EndCommit")
-                .with("action", "CMA_DROP")
-                .with("id", step);
+            let mut command = Message::new("common.commands.EndCommit").with("action", "CMA_DROP");
+            if step.has("value") {
+                command.set("id", step);
+            }
             self.0.call(command).map(drop)
         }
     }

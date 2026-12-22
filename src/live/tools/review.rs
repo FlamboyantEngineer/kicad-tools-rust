@@ -42,8 +42,23 @@ pub(super) const TOOLS: &[Entry] = &[
 /// The items of a design by sheet and id: their content, and the row about each.
 pub(super) type Items = BTreeMap<String, (String, Json)>;
 
-/// The designs [`changes`] was asked about, by revision.
-pub(super) type Snapshots = Mutex<Vec<(String, Items)>>;
+/// A design [`changes`] was asked about.
+#[derive(Debug)]
+pub(super) struct Snapshot {
+    revision: String,
+    /// Which document it is of: see [`name_of`].
+    document: String,
+    items: Items,
+}
+
+pub(super) type Snapshots = Mutex<Vec<Snapshot>>;
+
+/// A text that is another for another document.
+fn name_of(document: &Document) -> String {
+    let path = document.path().unwrap_or_default();
+    let kind = document.spec().enumeration("type");
+    format!("{kind} {} {}", document.folder().display(), path.display())
+}
 
 const REMEMBERED: usize = 8;
 
@@ -56,9 +71,7 @@ pub(super) fn read_items(document: &Document) -> Result<Items, ApiError> {
             if let Some(sheet) = sheet {
                 about["sheet"] = json!(sheet);
             }
-            if item.kind() == "Zone" {
-                item.clear("filled_polygons").clear("filled");
-            }
+            without_fills(&mut item);
             let key = format!("{}{}", sheet.unwrap_or_default(), item_id(&item));
             items.insert(key, (item.to_json().to_string(), about));
         }
@@ -75,6 +88,24 @@ pub(super) fn read_items(document: &Document) -> Result<Items, ApiError> {
     Ok(items)
 }
 
+/// Clears the fills of a zone, or of the zones in a footprint.
+fn without_fills(item: &mut Message) {
+    match item.kind() {
+        "Zone" => {
+            item.clear("filled_polygons").clear("filled");
+        }
+        "FootprintInstance" => {
+            for part in item.messages_mut("definition.items") {
+                if let Some(mut zone) = part.unpack().filter(|p| p.kind() == "Zone") {
+                    without_fills(&mut zone);
+                    *part = zone.pack();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn revision_of(items: &Items) -> String {
     let mut all = String::new();
     for (key, (text, _)) in items {
@@ -86,15 +117,26 @@ pub(super) fn revision_of(items: &Items) -> String {
 fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
     let items = read_items(&document)?;
-    let now = revision_of(&items);
+    let (now, name) = (revision_of(&items), name_of(&document));
     let mut known = kicad
         .snapshots
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let mut out = Vec::new();
     if let Some(since) = args.text("since")? {
-        let old = known.iter().find(|(r, _)| r == since);
-        let (_, old) = old.ok_or_else(|| invalid(format!("the revision {since} is not remembered: call without since, and read the design again")))?;
+        let mut of_revision = known.iter().filter(|s| s.revision == since).peekable();
+        if of_revision.peek().is_none() {
+            return Err(invalid(format!(
+                "the revision {since} is not remembered: call without since, and read the design again"
+            )));
+        }
+        let old = of_revision.find(|s| s.document == name);
+        let old = old.ok_or_else(|| {
+            invalid(format!(
+                "the revision {since} is of another document: call without since"
+            ))
+        })?;
+        let old = &old.items;
         let mut note = |about: &Json, how: &str| {
             let mut about = about.clone();
             about["change"] = json!(how);
@@ -111,11 +153,15 @@ fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             note(about, "removed");
         }
     }
-    known.retain(|(r, _)| *r != now);
+    known.retain(|s| s.revision != now || s.document != name);
     if known.len() >= REMEMBERED {
         known.remove(0);
     }
-    known.push((now.clone(), items));
+    known.push(Snapshot {
+        revision: now.clone(),
+        document: name,
+        items,
+    });
     drop(known);
     let mut out = page(args, "changes", out, 100)?;
     out["revision"] = json!(now);

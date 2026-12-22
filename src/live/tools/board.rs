@@ -9,8 +9,8 @@ use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
 use super::items::{field_text, layer, layer_name, layers, net_of, row, rows, same_net, within};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, fits, invalid, is_dry,
-    library_id, load_libraries, page, step, update,
+    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, expect_revision, fits, invalid,
+    is_dry, library_id, load_libraries, page, step, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -140,13 +140,15 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "refill_zones",
         description: "Fill the copper zones of the open board again and wait for it.",
         effect: Effect::Edits,
-        properties: "",
+        properties: r#""description": null"#,
         required: &[],
         run: |kicad, args| {
-            if args.flag("dry_run")? == Some(true) {
+            if is_dry(args)? {
                 return Err(invalid("filling zones has no dry run"));
             }
-            kicad.board()?.refill_zones(&[])?;
+            let board = kicad.board()?;
+            expect_revision(&board, args)?;
+            board.refill_zones(&[])?;
             Ok(json!({ "applied": true }))
         },
     },
