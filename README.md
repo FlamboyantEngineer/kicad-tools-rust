@@ -16,6 +16,15 @@ let design = kicad_tools::read_any("board.kicad_pcb", &std::fs::read_to_string(p
 let project = kicad_tools::read_project(std::path::Path::new("design.kicad_pro"))?;
 ```
 
+It also writes library parts for KiCad 9 and later: `write::footprint` (with the 3D model
+inside the file when `embed_models` is set) and `write::symbol`; `library::put_symbol` adds a
+symbol to a `.kicad_sym` library and leaves the rest of the file as it is, and
+`library::put_table_row` lists a library in a project's table.
+
+The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
+refuses when KiCad 9 or 10 is open or the library has unsaved edits, and `reload` tells
+KiCad 11 to load the changed library again. `examples/add_symbol.rs` shows the order.
+
 For symbols with KiCad 10.99 pin maps, `Pin.number` is the logical number
 shown on the schematic. Use `Pin::pad_numbers()` to match its physical pads.
 The reader applies the footprint association, selected map and placement edits.

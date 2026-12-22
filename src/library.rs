@@ -1,0 +1,266 @@
+//! Changes symbol libraries and library tables in place.
+//!
+//! Every function takes the text of a file and returns its new text; what is not changed keeps
+//! its exact spelling, including entries this crate does not understand. A footprint library is
+//! a `.pretty` directory with one file per footprint, so [`crate::write::footprint`] is enough
+//! for it.
+
+use std::fmt::Write as _;
+
+use ecad_model::schematic::SchSymbol;
+
+use crate::sexpr::{ParseError, root_lists};
+use crate::write::{self, SYMBOL_VERSION, quote};
+
+/// Why a library or table could not be changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LibraryError {
+    /// The text is not well-formed.
+    Syntax(ParseError),
+    /// The text is another kind of file; holds the expected root keyword.
+    WrongFile(&'static str),
+    /// The library already has a symbol of this name.
+    Exists(String),
+}
+
+impl std::fmt::Display for LibraryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax(e) => e.fmt(f),
+            Self::WrongFile(expected) => write!(f, "the file is not a {expected}"),
+            Self::Exists(name) => write!(f, "the library already has a symbol named {name}"),
+        }
+    }
+}
+
+impl std::error::Error for LibraryError {}
+
+impl From<ParseError> for LibraryError {
+    fn from(e: ParseError) -> Self {
+        Self::Syntax(e)
+    }
+}
+
+/// Adds `symbol` to the `.kicad_sym` library `text`, or to a new library when there is none.
+///
+/// A symbol of the same name is replaced when `replace` is set.
+///
+/// # Errors
+/// When `text` is not a symbol library, or the name is taken and `replace` is not set.
+pub fn put_symbol(
+    text: Option<&str>,
+    symbol: &SchSymbol,
+    replace: bool,
+) -> Result<String, LibraryError> {
+    let Some(text) = text else {
+        let mut o = format!("(kicad_symbol_lib\n\t(version {SYMBOL_VERSION})\n");
+        o.push_str("\t(generator \"kicad-tools\")\n\t(generator_version \"9.0\")\n");
+        o.push_str(&write::symbol(symbol, SYMBOL_VERSION));
+        o.push_str(")\n");
+        return Ok(o);
+    };
+    expect_root(text, "kicad_symbol_lib")?;
+    let root = root_lists(text)?;
+    let name = symbol
+        .lib_id
+        .rsplit_once(':')
+        .map_or(symbol.lib_id.as_str(), |(_, n)| n);
+    let version = root
+        .lists
+        .iter()
+        .find(|(_, n)| n.is("version"))
+        .and_then(|(_, n)| n.arg_str(0))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SYMBOL_VERSION);
+    let entry = write::symbol(symbol, version);
+    let old = root
+        .lists
+        .iter()
+        .find(|(_, n)| n.is("symbol") && n.arg_str(0) == Some(name));
+    match old {
+        Some(_) if !replace => Err(LibraryError::Exists(name.to_owned())),
+        Some((range, _)) => Ok(format!(
+            "{}{}{}",
+            &text[..range.start],
+            entry.trim(),
+            &text[range.end..]
+        )),
+        None => Ok(insert(text, root.end, &entry)),
+    }
+}
+
+/// The names of the symbols in the `.kicad_sym` library `text`, in file order.
+///
+/// # Errors
+/// When `text` is not a symbol library.
+pub fn symbol_names(text: &str) -> Result<Vec<String>, LibraryError> {
+    expect_root(text, "kicad_symbol_lib")?;
+    Ok(root_lists(text)?
+        .lists
+        .iter()
+        .filter(|(_, n)| n.is("symbol"))
+        .filter_map(|(_, n)| n.arg_str(0).map(str::to_owned))
+        .collect())
+}
+
+/// What a library or library table holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryKind {
+    /// Symbols: `.kicad_sym` files, listed in `sym-lib-table`.
+    Symbol,
+    /// Footprints: `.pretty` directories, listed in `fp-lib-table`.
+    Footprint,
+}
+
+impl LibraryKind {
+    /// The file name of a project's table of such libraries.
+    pub fn table_name(self) -> &'static str {
+        match self {
+            Self::Symbol => "sym-lib-table",
+            Self::Footprint => "fp-lib-table",
+        }
+    }
+
+    fn root(self) -> &'static str {
+        match self {
+            Self::Symbol => "sym_lib_table",
+            Self::Footprint => "fp_lib_table",
+        }
+    }
+}
+
+/// One library of a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRow {
+    /// The nickname symbols and footprints refer to.
+    pub name: String,
+    /// Where the library is, with variables such as `${KIPRJMOD}` unexpanded.
+    pub uri: String,
+}
+
+/// The libraries listed in the table `text`.
+///
+/// # Errors
+/// When `text` is not a table of this kind.
+pub fn table_rows(text: &str, kind: LibraryKind) -> Result<Vec<TableRow>, LibraryError> {
+    expect_root(text, kind.root())?;
+    Ok(root_lists(text)?
+        .lists
+        .iter()
+        .filter(|(_, n)| n.is("lib"))
+        .map(|(_, n)| TableRow {
+            name: n.value("name").unwrap_or_default().to_owned(),
+            uri: n.value("uri").unwrap_or_default().to_owned(),
+        })
+        .collect())
+}
+
+/// Adds a KiCad library to the table `text`, or to a new table when there is none. Returns
+/// `None` when the table already lists the nickname.
+///
+/// # Errors
+/// When `text` is not a table of this kind.
+pub fn put_table_row(
+    text: Option<&str>,
+    kind: LibraryKind,
+    row: &TableRow,
+) -> Result<Option<String>, LibraryError> {
+    let mut entry = String::new();
+    let _ = writeln!(
+        entry,
+        "  (lib (name {})(type \"KiCad\")(uri {})(options \"\")(descr \"\"))",
+        quote(&row.name),
+        quote(&row.uri)
+    );
+    let Some(text) = text else {
+        return Ok(Some(format!("({}\n  (version 7)\n{entry})\n", kind.root())));
+    };
+    if table_rows(text, kind)?.iter().any(|r| r.name == row.name) {
+        return Ok(None);
+    }
+    Ok(Some(insert(text, root_lists(text)?.end, &entry)))
+}
+
+/// `entry` put on lines of its own before the closing parenthesis at `end`.
+fn insert(text: &str, end: usize, entry: &str) -> String {
+    let head = text[..end].trim_end_matches([' ', '\t']);
+    let gap = if head.ends_with('\n') { "" } else { "\n" };
+    format!("{head}{gap}{entry}{}", &text[end..])
+}
+
+fn expect_root(text: &str, expected: &'static str) -> Result<(), LibraryError> {
+    if crate::sexpr::root_keyword(text) == expected {
+        Ok(())
+    } else {
+        Err(LibraryError::WrongFile(expected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str, value: &str) -> SchSymbol {
+        SchSymbol {
+            lib_id: name.into(),
+            value: value.into(),
+            unit: 1,
+            ..SchSymbol::default()
+        }
+    }
+
+    #[test]
+    fn adds_and_replaces_symbols_and_keeps_the_rest() {
+        let one = put_symbol(None, &named("A", "1"), false).unwrap();
+        // An entry with spelling and tokens this crate would not write.
+        let odd = "(symbol \"ODD ) (\"   (future_token \"\\\"\" 1)\n\n  )";
+        let end = one.rfind(')').unwrap();
+        let two = format!("{}{odd}\n)\n", &one[..end]);
+        let three = put_symbol(Some(&two), &named("B", "2"), false).unwrap();
+        assert!(three.contains(odd));
+        assert_eq!(symbol_names(&three).unwrap(), ["A", "ODD ) (", "B"]);
+        assert_eq!(
+            put_symbol(Some(&three), &named("A", "3"), false),
+            Err(LibraryError::Exists("A".into()))
+        );
+        let four = put_symbol(Some(&three), &named("Lib:A", "3"), true).unwrap();
+        assert!(four.contains(odd));
+        assert_eq!(symbol_names(&four).unwrap(), ["A", "ODD ) (", "B"]);
+        let read = crate::read_symbol_library("l.kicad_sym", &four).unwrap();
+        assert_eq!(read.symbols[0].value, "3");
+    }
+
+    #[test]
+    fn refuses_other_files() {
+        assert_eq!(
+            put_symbol(Some("(kicad_pcb)"), &named("A", ""), false),
+            Err(LibraryError::WrongFile("kicad_symbol_lib"))
+        );
+        assert!(matches!(
+            put_symbol(Some("(kicad_symbol_lib (symbol"), &named("A", ""), false),
+            Err(LibraryError::Syntax(_))
+        ));
+    }
+
+    #[test]
+    fn lists_a_library_once() {
+        let row = TableRow {
+            name: "Parts".into(),
+            uri: "${KIPRJMOD}/lib/Parts.pretty".into(),
+        };
+        let kind = LibraryKind::Footprint;
+        let new = put_table_row(None, kind, &row).unwrap().unwrap();
+        assert_eq!(table_rows(&new, kind).unwrap(), std::slice::from_ref(&row));
+        assert_eq!(put_table_row(Some(&new), kind, &row), Ok(None));
+        let other = TableRow {
+            name: "More".into(),
+            ..row
+        };
+        let both = put_table_row(Some(&new), kind, &other).unwrap().unwrap();
+        assert_eq!(table_rows(&both, kind).unwrap().len(), 2);
+        assert_eq!(
+            table_rows(&both, LibraryKind::Symbol),
+            Err(LibraryError::WrongFile("sym_lib_table"))
+        );
+    }
+}
