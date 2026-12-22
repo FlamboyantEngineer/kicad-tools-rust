@@ -51,6 +51,7 @@
 | Expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
 | Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
+| Fields of the derived symbols of a library, inherited ones included | 524,288 (`MAX_EXPANDED_ITEMS`) | Further derived symbols keep their own fields only, `kicad.sch.unsupported` |
 | Bodies of placed symbols, all sheets of a schematic | 2,097,152 points, pins, pads and texts (`MAX_PLACED_ITEMS`) | Further symbols have fields only, `kicad.sch.unsupported` |
 | Embedded file | 32 MiB, 128 MiB in all | Model path stays, `kicad.pcb.embedded-model` |
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |

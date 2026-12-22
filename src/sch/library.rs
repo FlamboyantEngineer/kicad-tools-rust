@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Diagnostic, Node, common, sub_symbol_unit};
+use super::{Diagnostic, MAX_EXPANDED_ITEMS, Node, common, sub_symbol_unit};
 
 pub(crate) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)> {
     let private = matches!(p.arg(0), Some(Node::Atom("private")));
@@ -38,7 +38,9 @@ pub(super) struct SymbolDefinition<'s> {
 }
 
 impl<'s> SymbolDefinition<'s> {
-    fn derive(node: &'s Node<'s>, parent: Option<&Self>, standalone: bool) -> Self {
+    /// The definition of `node` on top of `parent`. Without `merge` its own fields replace all
+    /// inherited ones.
+    fn derive(node: &'s Node<'s>, parent: Option<&Self>, standalone: bool, merge: bool) -> Self {
         let mut def = parent.cloned().unwrap_or_default();
         if parent.is_none() {
             let name = node.arg_str(0).unwrap_or("");
@@ -98,6 +100,9 @@ impl<'s> SymbolDefinition<'s> {
         // Placed symbols already carry their own fields. Only an independent
         // symbol library needs a merged list for every derived symbol.
         if standalone && node.child("property").is_some() {
+            if !merge {
+                def.properties = Rc::default();
+            }
             let inherited: HashSet<&str> = def
                 .properties
                 .iter()
@@ -125,6 +130,10 @@ pub(super) struct SymbolLibrary<'s> {
     standalone: bool,
     nodes: HashMap<&'s str, &'s Node<'s>>,
     resolved: HashMap<&'s str, Rc<SymbolDefinition<'s>>>,
+    /// Fields in the merged lists of derived symbols, against [`MAX_EXPANDED_ITEMS`].
+    merged: usize,
+    /// Derived symbols whose inherited fields were left out by that limit.
+    pub unmerged: usize,
 }
 
 impl<'s> SymbolLibrary<'s> {
@@ -154,7 +163,7 @@ impl<'s> SymbolLibrary<'s> {
     /// The definition of `name` without what it inherits.
     pub fn own(&self, name: &str) -> Option<SymbolDefinition<'s>> {
         let node = self.nodes.get(name)?;
-        Some(SymbolDefinition::derive(node, None, self.standalone))
+        Some(SymbolDefinition::derive(node, None, self.standalone, true))
     }
 
     pub fn resolve(
@@ -167,7 +176,12 @@ impl<'s> SymbolLibrary<'s> {
         }
         let (&id, &symbol) = self.nodes.get_key_value(name)?;
         if symbol.child("extends").is_none() {
-            let def = Rc::new(SymbolDefinition::derive(symbol, None, self.standalone));
+            let def = Rc::new(SymbolDefinition::derive(
+                symbol,
+                None,
+                self.standalone,
+                true,
+            ));
             self.resolved.insert(id, def.clone());
             return Some(def);
         }
@@ -188,7 +202,12 @@ impl<'s> SymbolLibrary<'s> {
                 for (id, symbol) in chain.drain(start..) {
                     self.resolved.insert(
                         id,
-                        Rc::new(SymbolDefinition::derive(symbol, None, self.standalone)),
+                        Rc::new(SymbolDefinition::derive(
+                            symbol,
+                            None,
+                            self.standalone,
+                            true,
+                        )),
                     );
                 }
                 break self.resolved.get(key).cloned();
@@ -214,11 +233,19 @@ impl<'s> SymbolLibrary<'s> {
             (key, node) = (id, symbol);
         };
         for (id, symbol) in chain.into_iter().rev() {
+            // Each member of a chain lists the fields of all those before it.
+            let own = self.standalone && symbol.child("property").is_some();
+            let merge = self.merged < MAX_EXPANDED_ITEMS;
             let def = Rc::new(SymbolDefinition::derive(
                 symbol,
                 parent.as_deref(),
                 self.standalone,
+                merge,
             ));
+            if own && parent.is_some() {
+                self.merged += def.properties.len();
+                self.unmerged += usize::from(!merge);
+            }
             self.resolved.insert(id, def.clone());
             parent = Some(def);
         }

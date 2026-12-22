@@ -806,7 +806,11 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         }
         symbols.push(sym);
     }
-    let notes = std::mem::take(&mut reader.links.notes);
+    let unmerged = reader.lib.unmerged;
+    let mut notes = std::mem::take(&mut reader.links.notes);
+    if unmerged > 0 {
+        notes.insert((UNSUPPORTED, INHERITANCE_BUDGET.to_owned()), unmerged);
+    }
     flush_notes(notes, &mut design.diagnostics);
     design.symbols = symbols;
     Ok(design)
@@ -2915,6 +2919,8 @@ const MAX_PLACED_ITEMS: usize = 1 << 21;
 const TEXT_ITEM: usize = 64;
 /// The note for symbols of a library past [`MAX_EXPANDED_ITEMS`].
 const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
+/// The note for derived symbols of a library past [`MAX_EXPANDED_ITEMS`] inherited fields.
+const INHERITANCE_BUDGET: &str = "inherited symbol fields over the file's budget omitted";
 /// The note for [`MAX_PLACED_ITEMS`].
 const PLACED_BUDGET: &str = "placed symbol bodies over the schematic's budget omitted";
 /// The note for [`MAX_EXPANDED_ITEMS`].

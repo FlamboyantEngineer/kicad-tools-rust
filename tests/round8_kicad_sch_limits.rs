@@ -66,3 +66,29 @@ fn placed_bodies_have_a_budget_per_schematic() {
     assert!(drawn(&design).0 <= limit + 2_000, "{:?}", drawn(&design));
     assert_eq!(unsupported(&design.diagnostics).len(), 1);
 }
+
+/// KS8-15: a long chain of derived symbols, the last one first, is not merged without end.
+#[test]
+fn a_chain_of_derived_symbols_has_a_budget() {
+    let chain = |n: usize| {
+        let derived = (1..n).rev().map(|i| {
+            let parent = i - 1;
+            format!(r#"(symbol "S{i}" (extends "S{parent}") (property "P{i}" "v"))"#)
+        });
+        let derived: String = derived.collect();
+        let text = format!(
+            r#"(kicad_symbol_lib (version 20241209) {derived} (symbol "S0" (symbol "S0_1_1")))"#
+        );
+        kicad_tools::read_symbol_library("a.kicad_sym", &text).unwrap()
+    };
+    // Below the limit every field is inherited.
+    let design = chain(100);
+    assert_eq!(design.symbols[0].fields.len(), 99);
+    assert_eq!(unsupported(&design.diagnostics), [""; 0]);
+    // The first symbol read stands on all others: 8 million merged fields without a limit.
+    let design = chain(4_000);
+    assert_eq!(design.symbols.len(), 4_000);
+    assert_eq!(design.symbols[0].fields[0].name, "P3999");
+    let inherited = "inherited symbol fields over the file's budget omitted: 2975 item(s)";
+    assert_eq!(unsupported(&design.diagnostics)[0], inherited);
+}
