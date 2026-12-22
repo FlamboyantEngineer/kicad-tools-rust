@@ -1321,3 +1321,101 @@ fn groups_and_new_footprints_are_checked_first() {
             .contains("names no library")
     );
 }
+
+// ---- Fillets ----
+
+/// A corner at 30, 20 whose tracks go to 20, 20 and 30, 30, with these items.
+fn corner(items: Vec<Message>) -> KiCad {
+    let mut world = board();
+    world.items.extend(items);
+    KiCad::new(world)
+}
+
+const THROUGH: [&str; 2] = ["BL_F_Cu", "BL_B_Cu"];
+
+/// KT-TOOLS-3.5
+#[test]
+fn a_fillet_cuts_nothing_off() {
+    let arc = m("board.types.Arc")
+        .with("id.value", "x")
+        .with("start", vector(29.0, 19.0))
+        .with("mid", vector(28.95, 20.0))
+        .with("end", vector(29.0, 21.0))
+        .with("width.value_nm", 200_000)
+        .with("layer", "BL_F_Cu")
+        .with("net.name", "GND");
+    let with_pad = footprint(
+        "x",
+        "X1",
+        [30.4, 21.0],
+        vec![pad("xp", "1", "GND", [30.4, 21.0])],
+    );
+    for (what, item) in [
+        ("an end", track("x", "GND", [29.5, 20.0], [29.5, 10.0])),
+        (
+            "an end beside the line",
+            track("x", "GND", [29.5, 19.85], [29.5, 10.0]),
+        ),
+        ("a crossing", track("x", "GND", [29.0, 21.0], [29.0, 10.0])),
+        ("a via", via("x", "GND", [30.0, 20.5], THROUGH)),
+        ("an arc", arc),
+        ("a pad", with_pad),
+    ] {
+        let kicad = corner(vec![item]);
+        let before = kicad.world().items.clone();
+        let done = kicad.run("fillet_tracks", json!({"radius": 2, "ids": ["t1", "t2"]}));
+        assert_eq!(
+            (&done["applied"], &done["arcs"]),
+            (&json!(false), &json!(0)),
+            "{what}"
+        );
+        let why = done["skipped"][0]["why"].as_str().unwrap();
+        assert!(why.contains("something else joins"), "{what}: {why}");
+        assert!(kicad.world().items == before, "{what}");
+    }
+}
+
+/// KT-TOOLS-3.5
+#[test]
+fn a_fillet_is_made_where_nothing_is_lost() {
+    for (what, item) in [
+        (
+            "an end farther away",
+            track("x", "GND", [27.0, 20.0], [27.0, 10.0]),
+        ),
+        ("another net", track("x", "VCC", [29.5, 20.0], [29.5, 10.0])),
+        (
+            "another layer",
+            track("x", "GND", [29.5, 20.0], [29.5, 10.0]).with("layer", "BL_B_Cu"),
+        ),
+        (
+            "a buried via",
+            via("x", "GND", [30.0, 20.5], ["BL_In1_Cu", "BL_In2_Cu"]),
+        ),
+        // It goes on from what stays, and only passes the piece.
+        (
+            "the next track",
+            track("x", "GND", [20.0, 20.0], [29.0, 20.0]),
+        ),
+    ] {
+        let kicad = corner(vec![item]);
+        let done = kicad.run("fillet_tracks", json!({"radius": 2, "ids": ["t1", "t2"]}));
+        assert_eq!(
+            (&done["applied"], &done["arcs"]),
+            (&json!(true), &json!(1)),
+            "{what}: {done}"
+        );
+        assert_eq!(kicad.item("t1").int("end.x_nm"), 28_000_000, "{what}");
+        assert_eq!(kicad.item("t2").int("start.y_nm"), 22_000_000, "{what}");
+    }
+    // Both ends of one track, with the arc of the first corner near the second.
+    let kicad = corner(vec![track("x", "GND", [30.0, 30.0], [40.0, 30.0])]);
+    kicad.world().items.retain(|i| item_id(i) != "v1");
+    let done = kicad.run("fillet_tracks", json!({"radius": 4.9, "nets": ["GND"]}));
+    assert_eq!(done["arcs"], 2, "{done}");
+    let middle = kicad.item("t2");
+    assert_eq!(
+        (middle.int("start.y_nm"), middle.int("end.y_nm")),
+        (24_900_000, 25_100_000)
+    );
+}

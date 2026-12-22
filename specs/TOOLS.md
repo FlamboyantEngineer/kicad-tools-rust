@@ -62,7 +62,8 @@ without a window.
   that do not are named. Copper that is there already is not added again.
 - **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity.
 - **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
-  locked tracks and where a track is too short, and says so.
+  locked tracks and where a track is too short, and says so. It also skips a corner when an end, a crossing track, an arc, a via or a pad
+  of the net touches a piece that the arc replaces and not what stays of the tracks: it would lose its contact.
 - **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
   attributes and link to the symbol, and pads the net of the pad with the same number. Fields the user added stay.
