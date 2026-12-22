@@ -184,7 +184,7 @@ pub fn is_open(shape: &Shape) -> bool {
     )
 }
 
-/// Points along KiCad's `SHAPE_ELLIPSE` arc: the point at parameter `t` is
+/// Points along a KiCad elliptical arc: the point at parameter `t` is
 /// `centre + R(rotation)·(major·cos t, minor·sin t)` in the file's Y-down frame, from
 /// `start` to `end` degrees (an end before the start wraps once; a difference of a whole turn or
 /// more is one whole turn). `centre` is the model point of the centre and `y_sign` maps a file-frame offset onto
@@ -197,7 +197,7 @@ pub fn ellipse_arc_points(
     (start, end): (f64, f64),
     y_sign: f64,
 ) -> Vec<Point> {
-    // As `SHAPE_ELLIPSE::sweepRange`: a whole turn or more is a whole turn, an end before the
+    // A whole turn or more is a whole turn, an end before the
     // start wraps once. No loop: a hostile angle such as 1e20 must not hang the reader.
     let d = end - start;
     let sweep = if !d.is_finite() || d.abs() >= 360.0 {
@@ -299,13 +299,13 @@ pub fn pcb_fill_token<'a>(node: &'a Node) -> Option<&'a str> {
 /// text is the base width, which KiCad draws [`BOLD_STROKE_MULTIPLIER`] times wider.
 pub const BOLD_BASE_WIDTH_FROM: u64 = 20_260_826;
 
-/// KiCad's pen multiplier for bold stroke-font text (`gr_text.h`).
+/// KiCad's pen multiplier for bold stroke-font text.
 pub const BOLD_STROKE_MULTIPLIER: f64 = 1.6;
 
 /// Reads `(effects (font (face) (size h w) (thickness) (line_spacing) (bold) (italic) (color))
 /// (justify …) (hide))` into a text style and visibility, for a file of format `version`.
 ///
-/// `thickness` becomes the pen KiCad draws (`EDA_TEXT::GetEffectiveTextPenWidth`): from
+/// `thickness` becomes the pen KiCad draws: from
 /// [`BOLD_BASE_WIDTH_FROM`] on, a bold stroke-font text stores its base width, drawn
 /// [`BOLD_STROKE_MULTIPLIER`] times wider; older files store the drawn width. An explicit pen
 /// is then clamped to a quarter of the smaller text size.

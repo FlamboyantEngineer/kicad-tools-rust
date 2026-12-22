@@ -826,7 +826,7 @@ impl<'d> BoardReader<'d> {
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
         // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
-        // is through, whatever pair it names (`PCB_VIA::SanitizeLayers`).
+        // is through, whatever pair it names.
         let typed = ["blind", "buried", "micro"].iter().any(|t| n.has_atom(t));
         let span = if let Some(ls) = n.child("layers") {
             let first = ls.arg_str(0).unwrap_or("");
@@ -1215,7 +1215,7 @@ impl<'d> BoardReader<'d> {
         text.rotation = normalize_degrees(own + parent);
         let corners: Vec<Point> = match (common::point(n, "start"), common::point(n, "end")) {
             // KiCad 11 keeps the rectangle unrotated (in the footprint's own axes) and turns
-            // it about its centre by the text angle (`PCB_TEXTBOX::GetCorners`); only the
+            // it about its centre by the text angle; only the
             // centre goes through the footprint placement, the half sizes are scaled.
             (Some(a), Some(b)) if self.version >= FIRST_FP_AFFINE_TRANSFORM => {
                 let [sx, sy] = place.scale;
@@ -1536,7 +1536,7 @@ impl<'d> BoardReader<'d> {
             }
         }
         // Since KiCad 9, a plated through-hole pad placed on a board has a land on every
-        // copper layer, whatever it lists (`FOOTPRINT::FixUpPadsForBoard`), unless its
+        // copper layer, whatever it lists, unless its
         // footprint has a custom stack-up. Footprint libraries keep the listed layers.
         if kind == PadKind::ThroughHole && self.vars.is_some() && !custom_stackup {
             for l in self.board.copper_layers() {
@@ -2333,7 +2333,7 @@ impl Traces {
 const MAX_INDEX_CELLS: i64 = 1 << 20;
 
 /// Whether a via or pad with unconnected-layer `mode` flashes its land on `layer` only when
-/// something connects there, as KiCad's `ConditionallyFlashed`. Connectivity sees only the
+/// something connects there, as KiCad does. Connectivity sees only the
 /// hole of such an item on such a layer.
 fn conditional(mode: Option<Unconnected>, span: LayerSpan, layer: Layer) -> bool {
     match mode {
@@ -2591,7 +2591,7 @@ impl Connections {
     }
 
     /// Whether something of its net keeps the land of `item` on `layer`, where the land is
-    /// conditional, as KiCad's `IsConnectedOnLayer`: a track or arc reaching its hole, or a
+    /// conditional, as in KiCad: a track or arc reaching its hole, or a
     /// via or pad (not one of the same footprint) whose shape on that layer touches the hole.
     /// Such a via or pad shows its own hole where it flashes conditionally too, and two pads
     /// that both remove unused lands never keep each other's.
@@ -2887,7 +2887,7 @@ fn tenting(node: &Node) -> [Option<bool>; 2] {
 }
 
 /// Whether a rectangular pad is chamfered: a positive `chamfer_ratio`, or `(chamfer …)` naming
-/// a corner (KiCad's parser makes either a `CHAMFERED_RECT`).
+/// a corner (KiCad reads either as a chamfered pad).
 fn is_chamfered(n: &Node) -> bool {
     n.number("chamfer_ratio").is_some_and(|r| r > 0.0)
         || n.child("chamfer").is_some_and(|c| {
@@ -2898,7 +2898,7 @@ fn is_chamfered(n: &Node) -> bool {
 }
 
 /// A pad's `roundrect_rratio`, `default` when absent, clamped to [0, 0.5] as
-/// `PAD::SetRoundRectRadiusRatio` does.
+/// KiCad does.
 fn rratio(n: &Node, default: f64) -> f64 {
     n.number("roundrect_rratio")
         .filter(|r| r.is_finite())
@@ -2908,7 +2908,7 @@ fn rratio(n: &Node, default: f64) -> f64 {
 
 /// A chamfered pad: the corners named by `(chamfer …)` are cut by `chamfer_ratio` (KiCad's
 /// default 0.2 when only the corners are given, clamped to [0, 0.5]) of the smaller side; the
-/// others are rounded by `radius_ratio` of it (`TransformRoundChamferedRectToPolygon`).
+/// others are rounded by `radius_ratio` of it.
 fn chamfered(n: &Node, size: Size, radius_ratio: f64) -> PadShape {
     let ratio = n
         .number("chamfer_ratio")
@@ -3078,7 +3078,7 @@ fn arc_band(
 }
 
 /// Reads a `gr_ellipse`/`fp_ellipse` (a [`Shape::Ellipse`]) or `gr_ellipse_arc`/
-/// `fp_ellipse_arc` (a [`Shape::Polyline`]), as KiCad's `SHAPE_ELLIPSE` evaluates them: the
+/// `fp_ellipse_arc` (a [`Shape::Polyline`]), as KiCad evaluates them: the
 /// point at parameter `t` is `center + R(rotation)·(major·cos t, minor·sin t)` in the file's
 /// Y-down frame, and an arc runs from `start_angle` up to `end_angle`.
 fn ellipse(n: &Node) -> Option<Shape> {

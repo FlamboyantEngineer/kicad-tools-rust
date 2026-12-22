@@ -12,7 +12,7 @@ pub(crate) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)
     Some((private, p.arg_str(first)?, p.arg_str(first + 1)?))
 }
 
-/// The fields every KiCad symbol has (`MANDATORY_FIELDS`).
+/// The fields every KiCad symbol has.
 const MANDATORY_FIELDS: [&str; 5] = [
     "Reference",
     "Value",
@@ -58,7 +58,7 @@ impl<'s> SymbolDefinition<'s> {
                 .unwrap_or(0)
                 .max(1);
         }
-        // KiCad's `Flatten` starts from a copy of the root symbol: the power kind, the
+        // KiCad starts from a copy of the root symbol: the power kind, the
         // exclusion flags and the pin text settings are the root's, whatever a derived
         // symbol states.
         if parent.is_none() {

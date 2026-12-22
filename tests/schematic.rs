@@ -587,7 +587,7 @@ fn symbol_libraries_carry_fields_and_inherit_from_their_parents() {
     );
 }
 
-/// KS6-4 corrected this test: as KiCad's `Flatten`, an empty mandatory field lets the
+/// KS6-4 corrected this test: as in KiCad, an empty mandatory field lets the
 /// inherited value through, and the exclusion flags come from the root symbol.
 #[test]
 fn deep_forward_inheritance_preserves_the_body_and_nearest_field_overrides() {
@@ -1419,7 +1419,7 @@ fn sheet_states_and_sheet_variants_reach_the_parts_below() {
 #[test]
 fn a_sheet_used_below_a_dnp_sheet_and_elsewhere_is_fitted_per_instance() {
     // KS16: one child sheet placed twice, once by a `(dnp yes)` sheet symbol. As drawn, only
-    // the parts of that instance are not fitted (`SCH_SHEET_PATH::GetDNP`).
+    // the parts of that instance are not fitted.
     let placed = |uid: &str, flags: &str| {
         format!(
             r#"(sheet (at 150 30) (size 20 10) (uuid "{uid}") {flags}

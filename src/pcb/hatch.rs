@@ -1,5 +1,5 @@
-//! Hatched shape fills (`hatch`, `reverse_hatch`, `cross_hatch`), drawn as KiCad's
-//! `EDA_SHAPE::UpdateHatching` draws them: 45° lines inside the shape, as wide as the shape's
+//! Hatched shape fills (`hatch`, `reverse_hatch`, `cross_hatch`), drawn as KiCad
+//! draws them: 45° lines inside the shape, as wide as the shape's
 //! stroke and ten widths apart.
 
 use ecad_model::geometry::{Contour, Coord, Point, Shape};
