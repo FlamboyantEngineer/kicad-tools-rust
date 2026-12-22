@@ -115,6 +115,35 @@ pub(crate) fn read_board_with(
     settings: Option<&crate::json::Json>,
     dru: Option<&str>,
 ) -> Result<Design, Error> {
+    read_board_and_ids(file_name, text, project, settings, dru).map(|(design, _)| design)
+}
+
+/// KiCad's identifiers of a board's items that are not locked, each list beside the one of the same name in [`Board`].
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "live"), allow(dead_code))]
+pub(crate) struct ItemIds {
+    pub(crate) components: Vec<Option<String>>,
+    pub(crate) tracks: Vec<Option<String>>,
+    pub(crate) vias: Vec<Option<String>>,
+}
+
+/// An item's `uuid`, or `tstamp` in files of KiCad 7 and older. `None` when it is locked.
+fn item_id(n: &Node) -> Option<String> {
+    if n.flag("locked") || n.has_atom("locked") {
+        return None;
+    }
+    let id = n.value("uuid").or_else(|| n.value("tstamp"))?;
+    Some(id.to_owned())
+}
+
+/// [`read_board_with`], and the identifiers of the items.
+pub(crate) fn read_board_and_ids(
+    file_name: &str,
+    text: &str,
+    project: &ProjectText,
+    settings: Option<&crate::json::Json>,
+    dru: Option<&str>,
+) -> Result<(Design, ItemIds), Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     if !root.is("kicad_pcb") {
@@ -141,11 +170,12 @@ pub(crate) fn read_board_with(
         variables: project.variables.clone(),
     });
     reader.read_root(&root);
+    let ids = std::mem::take(&mut reader.ids);
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board, &mut design.diagnostics);
     crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
     design.board = Some(board);
-    Ok(design)
+    Ok((design, ids))
 }
 
 /// A stack-up value of a dielectric with `addsublayer` sublayers: KiCad lists one value per
@@ -435,6 +465,7 @@ struct BoardVars {
 
 struct BoardReader<'d> {
     board: Board,
+    ids: ItemIds,
     /// Text variables of a board file; `None` when reading footprint files.
     vars: Option<BoardVars>,
     /// Vias with unconnected-layer removal.
@@ -473,6 +504,7 @@ impl<'d> BoardReader<'d> {
         }
         let mut reader = Self {
             board,
+            ids: ItemIds::default(),
             vars: None,
             unused_layers: Vec::new(),
             layers,
@@ -797,6 +829,7 @@ impl<'d> BoardReader<'d> {
                 keepout: None,
             });
         }
+        self.ids.tracks.push(item_id(n));
         self.board.tracks.push(Track {
             layer,
             width,
@@ -904,6 +937,7 @@ impl<'d> BoardReader<'d> {
         }
         // Unconnected-layer removal is decided once every track is known.
         self.queue_unused_layers(n, LandOf::Via(self.board.vias.len()));
+        self.ids.vias.push(item_id(n));
         self.board.vias.push(via);
     }
 
@@ -1423,6 +1457,7 @@ impl<'d> BoardReader<'d> {
         }
         component.exclude_from_bom |= n.flag("exclude_from_bom");
         component.do_not_populate |= n.flag("dnp");
+        self.ids.components.push(item_id(n));
         self.board.components.push(component);
         let id = self.board.components.len() - 1;
         // A footprint with its own `(stackup …)` keeps its pads' layers as listed.
@@ -2787,6 +2822,8 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
         .iter()
         .filter(|l| matches!(l.arg_str(1), Some("signal" | "power" | "mixed" | "jumper")))
         .filter_map(|l| l.arg_str(0))
+        // Development versions of KiCad 9 wrote `(39 "User.1" signal)`.
+        .filter(|name| !name.starts_with("User."))
         .collect();
     let copper_count = u8::try_from(copper.len()).unwrap_or(u8::MAX).max(2);
     let mut map = LayerMap::new(copper_count);

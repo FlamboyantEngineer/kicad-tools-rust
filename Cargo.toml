@@ -15,6 +15,8 @@ categories = ["parser-implementations", "science"]
 # Cargo cannot fetch git dependencies from SHA-256 repositories, so the model is used from a
 # sibling checkout of pcb-viewer-rust (CI clones it next to this repository).
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0", default-features = false }
+# Changes for many items at once, and their merge with a board that changed meanwhile.
+ecad-edit = { path = "../pcb-viewer-rust/crates/ecad-edit", version = "0.1.0", default-features = false, optional = true }
 
 # Embedded model records are base64-encoded Zstandard frames, including on WebAssembly.
 base64 = "0.22"
@@ -26,7 +28,7 @@ serde_json = { version = "1", optional = true }
 # Talks to a running KiCad through its API socket. Native only; adds no dependency.
 ipc = []
 # Reads and edits the board and schematic open in KiCad. Adds serde_json.
-live = ["ipc", "dep:serde_json"]
+live = ["ipc", "dep:ecad-edit", "dep:serde_json"]
 
 [profile.dev]
 debug = 0

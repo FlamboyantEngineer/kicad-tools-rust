@@ -2170,3 +2170,13 @@ fn routed_lengths_die_lengths_and_stackup_permittivity() {
     let seg = &board.lengths.diff_pairs[0].segments[0];
     assert_eq!(seg.skew, mm(1.5));
 }
+
+/// KT-BOARD-1.1
+#[test]
+fn user_layers_of_type_signal_are_not_copper() {
+    let source = r#"(kicad_pcb (version 20240706)
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (39 "User.1" signal) (25 "Edge.Cuts" user)))"#;
+    let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
+    assert_eq!(board.copper_layer_count, 2);
+    assert_eq!(board.copper_layers().len(), 2);
+}

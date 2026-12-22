@@ -67,3 +67,18 @@ Linux: the board editor with its window, boards and schematics without one. Name
 
 - **9.1** `tests/live.rs` drives a real KiCad and runs only when asked for:
   `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live --test live -- --ignored`.
+
+## KT-LIVE-10 Bursts
+
+`BurstBoard` is the open board as an `ecad_edit::Target`. How changes are merged is specified by `ecad-edit` in
+pcb-viewer-rust.
+
+- **10.1** A burst is one undo step. It adds tracks, arcs and vias, deletes, and moves footprints, in this order. Zones are
+  filled again afterwards.
+- **10.2** Afterwards KiCad has what the plan says, and what the user changed meanwhile.
+- **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net. A class
+  below the minimums of the board setup gets those. Custom rules are not read. What is locked has no id.
+- **10.4** A burst for a board that has changed is refused. Everything is looked up before the first change, so that
+  a burst that cannot be made leaves no trace.
+- **10.5** The errors that count for taking a burst back are those about copper, holes and parts in each other's way. Open
+  connections and findings about looks do not count.

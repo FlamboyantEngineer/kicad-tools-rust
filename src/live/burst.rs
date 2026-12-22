@@ -1,0 +1,393 @@
+//! Many changes of the open board in one step, through [`ecad_edit`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ecad_edit::{Access, Applied, ApplyError, BoardIds, Change, NetRule, Rules, Snapshot, Target};
+use ecad_model::geometry::{Point, Shape};
+use ecad_model::layer::{Layer, LayerSpan};
+
+use super::proto::Message;
+use super::{ApiError, Board, Severity, geometry, item_id};
+
+/// The board open in KiCad as a [`Target`] for bursts of changes: each becomes one undo step. For a
+/// file that is not open, use the board of a [`Server`](super::Server) and
+/// [save](super::Document::save) it afterwards.
+///
+/// ```no_run
+/// use ecad_edit::{Options, Target, run};
+/// use kicad_tools::live::{BurstBoard, Client};
+///
+/// let mut board = BurstBoard::new(Client::connect()?.board()?);
+/// let read = board.read()?;
+/// // Take as long as you like to plan on `read.board`.
+/// let changes = Vec::new();
+/// let report = run(&mut board, &read, changes, &Options::default(), |_, _| Vec::new());
+/// # Ok::<(), kicad_tools::live::ApiError>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct BurstBoard(Board);
+
+/// Findings of KiCad's check that say that copper or parts are where they must not be.
+const BREAKS: [&str; 13] = [
+    "allowed_items",
+    "clearance",
+    "copper_outside_board",
+    "creepage",
+    "drilled_holes_colocated",
+    "drilled_holes_too_close",
+    "edge_clearance",
+    "hole_clearance",
+    "npth_in_courtyard",
+    "overlapping_footprints",
+    "pth_in_courtyard",
+    "shorting_items",
+    "tracks_crossing",
+];
+
+fn invalid(why: String) -> ApiError {
+    ApiError::Invalid(why)
+}
+
+/// KiCad's Y points down.
+fn place(p: Point) -> Message {
+    Message::new("common.types.Vector2")
+        .with("x_nm", p.x)
+        .with("y_nm", -p.y)
+}
+
+fn layer_code(layer: Layer) -> Result<String, ApiError> {
+    match layer {
+        Layer::TOP_COPPER => Ok("BL_F_Cu".to_owned()),
+        Layer::BOTTOM_COPPER => Ok("BL_B_Cu".to_owned()),
+        Layer::Copper(n) => Ok(format!("BL_In{n}_Cu")),
+        other => Err(invalid(format!("{} is not a copper layer", other.key()))),
+    }
+}
+
+fn track(layer: Layer, width: i64, shape: &Shape, net: Option<&str>) -> Result<Message, ApiError> {
+    let mut item = match shape {
+        Shape::Line { start, end } => Message::new("board.types.Track")
+            .with("start", place(*start))
+            .with("end", place(*end)),
+        Shape::Arc {
+            center,
+            radius,
+            start_angle,
+            sweep,
+        } => {
+            let on = |part: f64| {
+                let (sin, cos) = (start_angle + sweep * part).to_radians().sin_cos();
+                let radius = *radius as f64;
+                place(*center + Point::from_f64(radius * cos, radius * sin))
+            };
+            Message::new("board.types.Arc")
+                .with("start", on(0.0))
+                .with("mid", on(0.5))
+                .with("end", on(1.0))
+        }
+        _ => return Err(invalid("a track is a line or an arc".to_owned())),
+    };
+    item.set("width.value_nm", width);
+    item.set("layer", layer_code(layer)?);
+    if let Some(net) = net {
+        item.set("net.name", net);
+    }
+    Ok(item)
+}
+
+fn via(
+    at: Point,
+    diameter: i64,
+    drill: i64,
+    span: LayerSpan,
+    net: Option<&str>,
+) -> Result<Message, ApiError> {
+    let (from, to) = (layer_code(span.from)?, layer_code(span.to)?);
+    let outer = |l: Layer| l == Layer::TOP_COPPER || l == Layer::BOTTOM_COPPER;
+    let kind = match (outer(span.from), outer(span.to)) {
+        (true, true) => "VT_THROUGH",
+        (false, false) => "VT_BURIED",
+        _ => "VT_BLIND",
+    };
+    let size = |d: i64| {
+        Message::new("common.types.Vector2")
+            .with("x_nm", d)
+            .with("y_nm", d)
+    };
+    let land = Message::new("board.types.PadStackLayer")
+        .with("layer", "BL_F_Cu")
+        .with("shape", "PSS_CIRCLE")
+        .with("size", size(diameter));
+    let mut item = Message::new("board.types.Via")
+        .with("position", place(at))
+        .with("type", kind)
+        .with("pad_stack.type", "PST_NORMAL")
+        .with("pad_stack.drill.diameter", size(drill))
+        .with("pad_stack.drill.shape", "DS_CIRCLE")
+        .with("pad_stack.drill.start_layer", from.as_str())
+        .with("pad_stack.drill.end_layer", to.as_str());
+    item.push("pad_stack.copper_layers", land);
+    item.push("pad_stack.layers", from);
+    item.push("pad_stack.layers", to);
+    if let Some(net) = net {
+        item.set("net.name", net);
+    }
+    Ok(item)
+}
+
+/// A burst as commands: what to add, delete and update.
+struct Commands {
+    create: Vec<Message>,
+    delete: Vec<String>,
+    update: Vec<Message>,
+}
+
+impl BurstBoard {
+    /// Changes `board` in bursts.
+    pub fn new(board: Board) -> Self {
+        Self(board)
+    }
+
+    /// The open board.
+    pub fn board(&self) -> &Board {
+        &self.0
+    }
+
+    /// The sizes and distances of the board setup and of the class in force for each net, whose name goes
+    /// in the net.
+    fn rules(&self, board: &mut ecad_model::Board) -> Result<Rules, ApiError> {
+        let setup = self.0.rules()?;
+        let least = |field: &str| setup.int(&format!("constraints.{field}.value_nm"));
+        let size = |class: &Message| {
+            let land = class.messages("board.via_stack.copper_layers").next();
+            NetRule {
+                clearance: class
+                    .int("board.clearance.value_nm")
+                    .max(least("min_clearance")),
+                track_width: class
+                    .int("board.track_width.value_nm")
+                    .max(least("min_track_width")),
+                via_diameter: land
+                    .map_or(0, |l| l.int("size.x_nm"))
+                    .max(least("min_via_size")),
+                via_drill: class
+                    .int("board.via_stack.drill.diameter.x_nm")
+                    .max(least("min_through_drill")),
+            }
+        };
+        let mut classes = BTreeMap::new();
+        let mut of_net = BTreeMap::new();
+        for (net, class) in self.0.classes_of(&self.0.nets(&[])?)? {
+            let name = class.text("name").to_owned();
+            classes.entry(name.clone()).or_insert_with(|| size(&class));
+            of_net.insert(net, name);
+        }
+        for net in &mut board.nets {
+            if let Some(class) = of_net.get(&net.name) {
+                net.class = Some(class.clone());
+            }
+        }
+        let mut out = Rules {
+            classes,
+            edge_clearance: least("copper_edge_clearance"),
+            hole_to_hole: least("hole_to_hole_min"),
+            ..Rules::default()
+        };
+        if let Some(default) = out.classes.get("Default") {
+            out.default = *default;
+        }
+        Ok(out)
+    }
+
+    fn commands(&self, expected: &Snapshot, changes: &[Change]) -> Result<Commands, ApiError> {
+        let mut out = Commands {
+            create: Vec::new(),
+            delete: Vec::new(),
+            update: Vec::new(),
+        };
+        let mut moves = Vec::new();
+        for change in changes {
+            match change {
+                Change::AddTrack {
+                    layer,
+                    width,
+                    shape,
+                    net,
+                } => out
+                    .create
+                    .push(track(*layer, *width, shape, net.as_deref())?),
+                Change::AddVia {
+                    position,
+                    diameter,
+                    drill,
+                    span,
+                    net,
+                } => {
+                    let via = via(*position, *diameter, *drill, *span, net.as_deref())?;
+                    out.create.push(via);
+                }
+                Change::RemoveTrack { id } | Change::RemoveVia { id } => {
+                    out.delete.push(id.clone());
+                }
+                Change::MoveComponent {
+                    id,
+                    position,
+                    rotation,
+                } => moves.push((id, *position, *rotation)),
+            }
+        }
+        // Everything is looked at before the first change: KiCad 11.0.0-rc1 can crash after a dropped one.
+        let ids: Vec<&str> = out.delete.iter().map(String::as_str).collect();
+        let ids: Vec<&str> = ids
+            .into_iter()
+            .chain(moves.iter().map(|m| m.0.as_str()))
+            .collect();
+        let items = if ids.is_empty() {
+            Vec::new()
+        } else {
+            self.0.items_by_id(&ids)?
+        };
+        let items: BTreeMap<&str, &Message> = items.iter().map(|i| (item_id(i), i)).collect();
+        for id in ids {
+            let item = items.get(id);
+            let item = item.ok_or_else(|| invalid(format!("there is no item {id}")))?;
+            if item.enumeration("locked") == "LS_LOCKED" {
+                return Err(invalid(format!("the item {id} is locked")));
+            }
+        }
+        for (id, position, rotation) in moves {
+            let known = expected.ids.components.iter();
+            let mut parts = known.zip(&expected.board.components);
+            let part = parts.find(|(i, _)| i.as_ref() == Some(id));
+            let (_, part) = part.ok_or_else(|| invalid(format!("there is no part {id}")))?;
+            let mut footprint = (*items[id.as_str()]).clone();
+            // Both count counterclockwise as seen from the top, but not from the same start on the bottom.
+            let angle = footprint.number("orientation.value_degrees") + rotation - part.rotation;
+            geometry::place(&mut footprint, [position.x, -position.y], Some(angle));
+            out.update.push(footprint);
+        }
+        Ok(out)
+    }
+}
+
+impl Target for BurstBoard {
+    type Error = ApiError;
+
+    fn access(&self) -> Access {
+        Access {
+            unsaved_changes: true,
+            undo: true,
+            refills_pours: true,
+            checks: true,
+        }
+    }
+
+    fn read(&mut self) -> Result<Snapshot, ApiError> {
+        let name = self.0.path().unwrap_or_default();
+        let name = name.file_name().unwrap_or_default().to_string_lossy();
+        let text = self.0.to_text()?;
+        let read = crate::pcb::read_board_and_ids(
+            &name,
+            &text,
+            &crate::sch::ProjectText::default(),
+            None,
+            None,
+        );
+        let (design, ids) = read.map_err(|e| invalid(e.to_string()))?;
+        let mut board = design.board.unwrap_or_default();
+        let rules = self.rules(&mut board)?;
+        let ids = BoardIds {
+            components: ids.components,
+            tracks: ids.tracks,
+            vias: ids.vias,
+            stable: true,
+            ..BoardIds::default()
+        };
+        Ok(Snapshot::new(board, ids, rules))
+    }
+
+    /// Adds, deletes and moves in one undo step, then fills the zones again.
+    fn apply(
+        &mut self,
+        title: &str,
+        expected: &Snapshot,
+        changes: &[Change],
+    ) -> Result<Applied, ApplyError<ApiError>> {
+        let commands = self.commands(expected, changes)?;
+        if self.read()?.content() != expected.content() {
+            return Err(ApplyError::Changed);
+        }
+        let added = self.0.commit(title, |board| {
+            let added = board.create(&commands.create)?;
+            let ids: Vec<&str> = commands.delete.iter().map(String::as_str).collect();
+            board.delete(&ids)?;
+            board.update(&commands.update)?;
+            Ok(added)
+        })?;
+        let mut notes = Vec::new();
+        // The burst is there already, so this is no failure of it.
+        if expected.board.zones.iter().any(|z| z.keepout.is_none())
+            && let Err(e) = self.0.refill_zones(&[])
+        {
+            notes.push(format!("the zones could not be filled again: {e}"));
+        }
+        Ok(Applied {
+            added: added.iter().map(|i| item_id(i).to_owned()).collect(),
+            notes,
+        })
+    }
+
+    /// The errors about copper and parts that are in each other's way. Open connections and findings
+    /// about looks are not among them.
+    fn errors(&mut self) -> Result<Option<Vec<String>>, ApiError> {
+        let found = self.0.check()?.findings;
+        let errors = found
+            .into_iter()
+            .filter(|f| f.severity == Severity::Error && BREAKS.contains(&f.code.as_str()));
+        // KiCad's texts hold distances that change with every fill.
+        let errors = errors.map(|f| {
+            let items: BTreeSet<_> = f.items.into_iter().collect();
+            let items: Vec<_> = items.into_iter().collect();
+            format!("{}: {}", f.code, items.join(", "))
+        });
+        Ok(Some(errors.collect()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-LIVE-10.1
+    #[test]
+    fn new_copper_as_messages() {
+        let arc = Shape::Arc {
+            center: Point::from_mm(1.0, 2.0),
+            radius: 1_000_000,
+            start_angle: 0.0,
+            sweep: 90.0,
+        };
+        let item = track(Layer::Copper(2), 200_000, &arc, Some("A")).unwrap();
+        assert_eq!(item.kind(), "Arc");
+        assert_eq!(item.text("net.name"), "A");
+        assert_eq!(item.enumeration("layer"), "BL_In2_Cu");
+        let [x, y] = geometry::point(item.message("mid").unwrap());
+        assert_eq!([x, y], [1_707_107, -2_707_107]);
+
+        let span = LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::Copper(1),
+        };
+        let item = via(Point::ZERO, 600_000, 300_000, span, None).unwrap();
+        assert_eq!(item.enumeration("type"), "VT_BLIND");
+        assert!(
+            track(
+                Layer::SolderPaste(ecad_model::layer::Side::Top),
+                1,
+                &arc,
+                None
+            )
+            .is_err()
+        );
+    }
+}

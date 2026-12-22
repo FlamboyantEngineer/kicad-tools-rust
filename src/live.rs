@@ -25,6 +25,7 @@
 //! ```
 
 mod board;
+mod burst;
 mod checks;
 mod client;
 mod document;
@@ -37,6 +38,7 @@ mod server;
 pub mod tools;
 
 pub use board::{Board, ImportOptions, ImportReport};
+pub use burst::BurstBoard;
 pub use checks::{Check, Diagnostic, Severity};
 pub use client::{ApiError, Client, Options, Version};
 pub use document::{Document, JobReport, id, item_id, nm, to_mm, vector};
