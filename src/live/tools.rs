@@ -36,7 +36,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value as Json, json};
 
 use super::proto::Message;
-use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet};
+use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
 
 /// One tool.
 #[derive(Debug, Clone)]
@@ -482,6 +482,35 @@ fn fits(pattern: &str, text: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
+/// The farthest a place can be from the origin and the longest a length can be, in nanometres (KT-LIMIT-3).
+const FARTHEST: i64 = 2_147_483_637;
+
+/// Millimetres as nanometres, when `what` can be that long.
+fn nanometres(what: &str, mm: f64) -> Result<i64, ApiError> {
+    let length = nm(mm);
+    if mm.is_finite() && length.unsigned_abs() <= FARTHEST.unsigned_abs() {
+        return Ok(length);
+    }
+    Err(invalid(format!(
+        "{what} is {mm}: lengths are millimetres, at most 2147"
+    )))
+}
+
+/// A place that was worked out, when a document reaches that far.
+fn on_document(what: &str, place: [i64; 2]) -> Result<[i64; 2], ApiError> {
+    for value in place {
+        nanometres(what, to_mm(value))?;
+    }
+    Ok(place)
+}
+
+/// A place or size in nanometres as KiCad's message.
+fn vector_nm([x, y]: [i64; 2]) -> Message {
+    Message::new("common.types.Vector2")
+        .with("x_nm", x)
+        .with("y_nm", y)
+}
+
 /// The arguments of a call, or one object in them.
 struct Args<'a>(&'a Map<String, Json>);
 
@@ -512,6 +541,40 @@ impl<'a> Args<'a> {
 
     fn number(&self, key: &str) -> Result<Option<f64>, ApiError> {
         self.typed(key, "a number", Json::as_f64)
+    }
+
+    /// A length in millimetres as nanometres.
+    fn length(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        let given = self.number(key)?;
+        given.map(|mm| nanometres(key, mm)).transpose()
+    }
+
+    /// A length that is not below 0, such as a clearance.
+    fn distance(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        match self.length(key)? {
+            Some(length) if length < 0 => Err(invalid(format!("{key} cannot be below 0"))),
+            length => Ok(length),
+        }
+    }
+
+    /// A length above 0, such as a width.
+    fn size(&self, key: &str) -> Result<Option<i64>, ApiError> {
+        match self.length(key)? {
+            Some(length) if length <= 0 => Err(invalid(format!("{key} is a length above 0"))),
+            length => Ok(length),
+        }
+    }
+
+    /// A point in nanometres.
+    fn place(&self, key: &str) -> Result<Option<[i64; 2]>, ApiError> {
+        let point = self.point(key)?;
+        point.map(|p| nanometres_of(key, p)).transpose()
+    }
+
+    /// Points in nanometres.
+    fn places(&self, key: &str) -> Result<Vec<[i64; 2]>, ApiError> {
+        let points = self.points(key)?.into_iter();
+        points.map(|p| nanometres_of(key, p)).collect()
     }
 
     fn flag(&self, key: &str) -> Result<Option<bool>, ApiError> {
@@ -576,6 +639,10 @@ impl<'a> Args<'a> {
             Some([a.min(c), b.min(d), a.max(c), b.max(d)])
         })
     }
+}
+
+fn nanometres_of(what: &str, [x, y]: [f64; 2]) -> Result<[i64; 2], ApiError> {
+    Ok([nanometres(what, x)?, nanometres(what, y)?])
 }
 
 fn point(v: &Json) -> Option<[f64; 2]> {

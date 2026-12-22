@@ -10,8 +10,8 @@ use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
 use super::board::{named, net_filter, parts, reference, wanted_nets};
 use super::items::{field_text, layer_name, net_of, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries, page,
-    tried, update,
+    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
+    on_document, page, tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -238,7 +238,7 @@ impl Copper {
 }
 
 fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let radius = args.number("radius")?.unwrap_or(0.0) * 1e6;
+    let radius = args.size("radius")?.unwrap_or(0) as f64;
     if radius < 1000.0 {
         return Err(invalid("radius is a length in mm above 0"));
     }
@@ -339,10 +339,8 @@ fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let grid = nm(args.number("grid")?.unwrap_or(0.0));
-    if grid <= 0 {
-        return Err(invalid("grid is a length in mm above 0"));
-    }
+    let grid = args.size("grid")?;
+    let grid = grid.ok_or_else(|| invalid("grid is a length in mm above 0"))?;
     let (names, mut ids) = (args.filter("footprints")?, args.filter("ids")?);
     if names.is_empty() && ids.is_empty() {
         return Err(invalid("give footprints or ids"));
@@ -352,10 +350,11 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let origin = board.origin(false)?.map(nm);
     let on = |p: [i64; 2]| {
-        [0, 1].map(|i| {
+        let to = [0, 1].map(|i| {
             let off = p[i] - origin[i];
             origin[i] + (off + grid.div_euclid(2)).div_euclid(grid) * grid
-        })
+        });
+        on_document("a place on the grid", to)
     };
     let all = board.footprints()?;
     let mut items: Vec<Message> = named(&all, &names)?.into_iter().cloned().collect();
@@ -363,6 +362,11 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if !items.iter().any(|i| item_id(i) == item_id(&item)) {
             items.push(item);
         }
+    }
+    // Other kinds have no lock to ask for, or no place of their own.
+    let kinds = ["FootprintInstance", "Via", "Track"];
+    if let Some(item) = items.iter().find(|i| !kinds.contains(&i.kind())) {
+        return Err(invalid(format!("a {} is not put on a grid", item.kind())));
     }
     let locked = args.flag("include_locked")? != Some(true);
     let before = items.len();
@@ -373,12 +377,12 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let old = item.clone();
         match item.kind() {
             "FootprintInstance" => {
-                let to = on(geometry::position(&item).unwrap_or_default());
+                let to = on(geometry::position(&item).unwrap_or_default())?;
                 geometry::place(&mut item, to, None);
             }
             "Via" => {
                 let now = geometry::position(&item).unwrap_or_default();
-                let to = on(now);
+                let to = on(now)?;
                 let shift = [to[0] - now[0], to[1] - now[1]];
                 geometry::transform(
                     &mut item,
@@ -389,8 +393,9 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                     },
                 );
             }
-            "Track" => {
-                let to = ends(&item).map(on);
+            _ => {
+                let [start, end] = ends(&item);
+                let to = [on(start)?, on(end)?];
                 if to[0] == to[1] {
                     return Err(invalid(format!(
                         "the track {} would have no length",
@@ -402,7 +407,6 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                         .set(&format!("{field}.y_nm"), y);
                 }
             }
-            kind => return Err(invalid(format!("a {kind} is not put on a grid"))),
         }
         if item != old {
             changed.push(item);

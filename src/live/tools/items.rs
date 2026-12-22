@@ -31,7 +31,7 @@ pub(super) const TOOLS: &[Entry] = &[
             "kinds": {"type": "array", "items": {"type": "string"}, "description": "pcb: footprint pad track arc via zone text textbox shape dimension group table image barcode field marker point. schematic: symbol wire junction no_connect label global_label hierarchical_label directive_label sheet text textbox shape image table bus_entry group rule_area. All when left out."},
             "query": {"type": "string", "description": "Part of a reference, value, name or text, or a pattern with * and ?."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Board only: names or patterns."},
-            "layers": {"type": "array", "items": {"type": "string"}, "description": "Board only, such as F.Cu."},
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "Board only, such as F.Cu. A via is on every layer it goes through."},
             "sheet": {"type": "string", "description": "Schematic only: a sheet's name or path, / for the root."},
             "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items placed in it."},
             "offset": {"type": "integer"},
@@ -227,14 +227,54 @@ pub(super) fn layer_name(layer: &str) -> String {
 pub(super) fn layer(board: &Board, name: &str) -> Result<String, ApiError> {
     let canonical = format!("BL_{}", name.replacen('.', "_", 1));
     let known = json!({ "layer": canonical });
-    if Message::from_json("board.types.Track", &known).is_ok() {
+    // KiCad's names for no layer.
+    let none = |l: &str| ["", "BL_UNKNOWN", "BL_UNDEFINED", "BL_UNSELECTED"].contains(&l);
+    if !none(&canonical) && Message::from_json("board.types.Track", &known).is_ok() {
         return Ok(canonical);
     }
-    let found = board.layer_by_name(name)?;
-    if found.is_empty() || found == "BL_UNKNOWN" || found == "BL_UNDEFINED" {
+    let found = match board.layer_by_name(name) {
+        Err(ApiError::Refused { status, .. }) if status == "AS_BAD_REQUEST" => String::new(),
+        found => found?,
+    };
+    if none(&found) {
         return Err(invalid(format!("there is no layer {name}")));
     }
     Ok(found)
+}
+
+/// [`layer`], for what has to be copper.
+pub(super) fn copper_layer(board: &Board, name: &str) -> Result<String, ApiError> {
+    let layer = layer(board, name)?;
+    if depth(&layer).is_none() {
+        return Err(invalid(format!("{name} is not a copper layer")));
+    }
+    Ok(layer)
+}
+
+/// Where a copper layer lies between the front, 0, and the back; `None` for another layer.
+pub(super) fn depth(layer: &str) -> Option<u32> {
+    match layer {
+        "BL_F_Cu" => Some(0),
+        "BL_B_Cu" => Some(u32::MAX),
+        _ => layer
+            .strip_prefix("BL_In")?
+            .strip_suffix("_Cu")?
+            .parse()
+            .ok(),
+    }
+}
+
+/// Whether an item is on one of these layers. A via is on every copper layer it goes through.
+pub(super) fn is_on(item: &Message, layers: &[String]) -> bool {
+    let own = layer_codes(item);
+    if item.kind() == "Via" {
+        let ends = own.iter().filter_map(|l| depth(l));
+        let (first, last) = (ends.clone().min(), ends.max());
+        let through = first.unwrap_or(0)..=last.unwrap_or(u32::MAX);
+        let mut wanted = layers.iter().filter_map(|l| depth(l));
+        return wanted.any(|d| through.contains(&d));
+    }
+    own.iter().any(|l| layers.contains(l))
 }
 
 pub(super) fn layers(board: &Board, names: &[&str]) -> Result<Vec<String>, ApiError> {
@@ -254,17 +294,14 @@ pub(super) fn field_text<'a>(item: &'a Message, field: &str) -> &'a str {
     item.message(field).map_or("", |f| f.text(inner))
 }
 
-/// The layers an item is on, as KiCad names them.
-fn on_layers(item: &Message) -> Vec<String> {
-    let field = ["layer", "layers", "pad_stack.layers"]
-        .into_iter()
-        .find(|f| item.has_field(f));
+/// The layers an item names, such as `BL_F_Cu`: for a via the first and the last.
+fn layer_codes(item: &Message) -> Vec<String> {
     if item.kind().starts_with("Schematic") {
         return Vec::new();
     }
-    field.map_or_else(Vec::new, |f| {
-        item.enums(f).iter().map(|l| layer_name(l)).collect()
-    })
+    let fields = ["layer", "layers", "pad_stack.layers"];
+    let field = fields.into_iter().find(|f| item.has_field(f));
+    field.map_or_else(Vec::new, |f| item.enums(f))
 }
 
 /// What an item is called: its reference, name or text.
@@ -342,7 +379,7 @@ pub(super) fn row(item: &Message) -> Json {
                 .map_or(Json::Null, |e| at(geometry::point(e))),
         );
     }
-    let layers = on_layers(item);
+    let layers: Vec<_> = layer_codes(item).iter().map(|l| layer_name(l)).collect();
     match layers.as_slice() {
         [] => {}
         [one] => put("layer", json!(one)),
@@ -452,11 +489,12 @@ fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         Vec::new()
     };
-    let layers: Vec<String> = args
-        .filter("layers")?
-        .iter()
-        .map(|l| Ok(layer_name(&layer(&Board::new(document.clone()), l)?)))
-        .collect::<Result<_, ApiError>>()?;
+    let names = args.filter("layers")?;
+    let layers = if board {
+        layers(&Board::new(document.clone()), &names)?
+    } else {
+        Vec::new()
+    };
     let items = match args.text("sheet")? {
         Some(name) => {
             let schematic = Schematic::new(&document);
@@ -475,7 +513,7 @@ fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         };
         query.is_none_or(|q| texts().iter().any(|t| fits(q, t)))
             && (nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(item))))
-            && (layers.is_empty() || on_layers(item).iter().any(|l| layers.contains(l)))
+            && (layers.is_empty() || is_on(item, &layers))
             && region.is_none_or(|r| within(item, r))
     });
     page(args, "items", fitting.map(row).collect(), 100)

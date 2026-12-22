@@ -856,3 +856,292 @@ fn names_and_ids_that_are_not_there_are_errors() {
     let error = kicad.refusal("list_items", json!({"layers": ["F.Cu"]}));
     assert!(error.contains("layers is for a board"), "{error}");
 }
+
+// ---- Sizes, layers and vias ----
+
+/// KT-TOOLS-1.8 and KT-LIMIT-1.3
+#[test]
+fn sizes_and_places_that_make_no_sense_are_refused() {
+    let kicad = KiCad::new(board());
+    let square = json!([[0, 0], [10, 0], [10, 10]]);
+    let zone = |key: &str, value: Json| {
+        let mut zone = json!({"net": "GND", "layers": ["F.Cu"], "outline": square});
+        zone[key] = value;
+        json!({ "zones": [zone] })
+    };
+    let area = |key: &str, value: Json| {
+        let mut area = json!({"component_class": "c", "footprints": ["U1"]});
+        area[key] = value;
+        json!({ "areas": [area] })
+    };
+    let tracks = |track: Json| json!({"net": "GND", "tracks": [track]});
+    let vias = |via: Json| json!({"net": "GND", "vias": [via]});
+    for (tool, args, says) in [
+        ("add_zones", zone("priority", json!(-1)), "priority is -1"),
+        ("add_zones", zone("priority", json!(1e12)), "priority is"),
+        (
+            "add_zones",
+            zone("priority", json!(1.7)),
+            "priority is not a whole number",
+        ),
+        (
+            "add_zones",
+            zone("clearance", json!(-1)),
+            "clearance cannot be below 0",
+        ),
+        (
+            "add_zones",
+            zone("min_width", json!(0)),
+            "min_width is a length above 0",
+        ),
+        (
+            "add_zones",
+            zone("layers", json!(["F.SilkS"])),
+            "not a copper layer",
+        ),
+        ("add_zones", zone("layers", json!([])), "layers is empty"),
+        (
+            "add_zones",
+            zone("keep_out", json!(["tracks"])),
+            "net is for copper",
+        ),
+        (
+            "add_zones",
+            zone("outline", json!([[1, 1], [1, 1], [1, 1]])),
+            "three corners",
+        ),
+        (
+            "add_zones",
+            zone("outline", json!([[1, 1], [2, 2], [3, 3]])),
+            "no area",
+        ),
+        (
+            "create_placement_areas",
+            area("margin", json!(-50)),
+            "margin cannot be below 0",
+        ),
+        (
+            "create_placement_areas",
+            area("margin", json!(2147)),
+            "edge of the area",
+        ),
+        (
+            "create_placement_areas",
+            area("region", json!([1, 1, 1, 5])),
+            "three corners",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "ids": ["f1-ref"]}),
+            "a Field is not put on a grid",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "ids": ["p1"]}),
+            "a Pad is not put on a grid",
+        ),
+        (
+            "snap_to_grid",
+            json!({"grid": 1e-9, "ids": ["t1"]}),
+            "grid is a length above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "dx": 40_000}),
+            "lengths are millimetres",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "dx": 2140}),
+            "at most 2147",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "layer": "F.SilkS"}),
+            "not a copper layer",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "layer": "UNKNOWN"}),
+            "UNKNOWN",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "width": 1e-9}),
+            "width is a length above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1", "v1"], "via_drill": 5}),
+            "the via v1",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["v1"], "via_diameter": -1}),
+            "above 0",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"]}),
+            "give a change or delete",
+        ),
+        (
+            "edit_tracks",
+            json!({"ids": ["t1"], "delete": true, "width": 1}),
+            "do not go together",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Cu", "points": [[1, 1], [1, 1]]})),
+            "twice in a row",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Cu", "points": [[1, 1], [4e4, 1]]})),
+            "lengths are millimetres",
+        ),
+        (
+            "add_tracks",
+            tracks(json!({"layer": "F.Mask", "points": [[1, 1], [4, 1]]})),
+            "not a copper layer",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "layers": ["F.Cu", "F.Cu"]})),
+            "to another one",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "layers": ["F.SilkS", "B.Cu"]})),
+            "not a copper layer",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "micro": true})),
+            "needs its two layers",
+        ),
+        (
+            "add_tracks",
+            vias(json!({"at": [0, 0], "drill": 0.7})),
+            "larger diameter",
+        ),
+    ] {
+        let error = kicad.refusal(tool, args);
+        assert!(error.contains(says), "{tool}: {error}");
+    }
+}
+
+/// KT-TOOLS-3.8
+#[test]
+fn a_via_is_named_by_the_layers_it_joins() {
+    let kicad = KiCad::new(board());
+    let at = [0, 0];
+    for (layers, micro, kind, first) in [
+        (json!(null), false, "VT_THROUGH", "BL_F_Cu"),
+        (json!(["B.Cu", "F.Cu"]), false, "VT_THROUGH", "BL_F_Cu"),
+        (json!(["In2.Cu", "F.Cu"]), false, "VT_BLIND", "BL_F_Cu"),
+        (json!(["B.Cu", "In2.Cu"]), false, "VT_BLIND", "BL_In2_Cu"),
+        (
+            json!(["In10.Cu", "In2.Cu"]),
+            false,
+            "VT_BURIED",
+            "BL_In2_Cu",
+        ),
+        (json!(["B.Cu", "In2.Cu"]), true, "VT_MICRO", "BL_In2_Cu"),
+    ] {
+        let mut via = json!({"at": at, "layers": layers, "micro": micro});
+        if micro {
+            via["diameter"] = json!(0.3);
+            via["drill"] = json!(0.1);
+        }
+        let made = kicad.run("add_tracks", json!({"net": "GND", "vias": [via]}));
+        let via = kicad.item(made["created"][0]["id"].as_str().unwrap());
+        assert_eq!(via.enumeration("type"), kind, "{layers}");
+        assert_eq!(via.enums("pad_stack.layers")[0], first, "{layers}");
+        assert_eq!(via.enumeration("pad_stack.drill.start_layer"), first);
+    }
+}
+
+/// KT-TOOLS-3.2
+#[test]
+fn vias_are_on_the_layers_they_go_through() {
+    let kicad = KiCad::new(board());
+    let front =
+        json!({"layers": ["F.Cu"], "kinds": ["track", "via"], "nets": ["GND"], "delete": true});
+    let done = kicad.run("edit_tracks", front);
+    assert_eq!(
+        (&done["deleted"]["tracks"], &done["deleted"]["vias"]),
+        (&json!(2), &json!(1))
+    );
+    assert!(kicad.has("v2") && !kicad.has("v1"));
+
+    let kicad = KiCad::new(board());
+    let on = |layer: &str| {
+        let found = kicad.run("list_items", json!({"kinds": ["via"], "layers": [layer]}));
+        let found = found["items"].as_array().unwrap().clone();
+        found
+            .iter()
+            .map(|i| i["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(on("In1.Cu"), ["v1", "v2"]);
+    assert_eq!(on("B.Cu"), ["v1"]);
+    assert_eq!(on("F.SilkS"), [""; 0]);
+}
+
+/// KT-TOOLS-2.4 and 3.2
+#[test]
+fn locked_tracks_stay_unless_the_call_is_about_the_lock() {
+    let mut world = board();
+    world.items[4].set("locked", "LS_LOCKED");
+    let kicad = KiCad::new(world);
+    kicad.refusal(
+        "edit_tracks",
+        json!({"nets": ["GND"], "locked": true, "delete": true}),
+    );
+    let done = kicad.run(
+        "edit_tracks",
+        json!({"nets": ["GND"], "locked": false, "width": 1}),
+    );
+    assert_eq!(
+        done["changed"],
+        json!({"tracks": 1, "arcs": 0, "vias": 2, "locked_left": 1})
+    );
+    assert_eq!(kicad.item("t1").int("width.value_nm"), 200_000);
+    let done = kicad.run("edit_tracks", json!({"ids": ["t1"], "locked": false}));
+    assert_eq!(done["changed"]["tracks"], 1);
+    assert_eq!(kicad.item("t1").enumeration("locked"), "LS_UNLOCKED");
+    // What is as asked for is not sent again.
+    let done = kicad.run("edit_tracks", json!({"ids": ["t1"], "locked": false}));
+    assert_eq!(
+        (&done["applied"], &done["unchanged"]),
+        (&json!(false), &json!(1))
+    );
+    let done = kicad.run(
+        "edit_tracks",
+        json!({"ids": ["t1", "t3"], "via_drill": 0.2}),
+    );
+    assert_eq!(
+        (&done["applied"], &done["unchanged"]),
+        (&json!(false), &json!(2))
+    );
+}
+
+/// KT-TOOLS-3.9
+#[test]
+fn zones_and_rule_areas() {
+    let kicad = KiCad::new(board());
+    let corners = json!([[0, 0], [10, 0], [10, 10], [0, 0]]);
+    let zones = json!([
+        {"net": "GND", "layers": ["F.Cu", "In1.Cu"], "outline": corners, "priority": 3},
+        {"keep_out": ["tracks", "vias"], "layers": ["F.Cu"], "outline": corners},
+    ]);
+    kicad.run("add_zones", json!({ "zones": zones }));
+    let (copper, rule) = (kicad.item("new-1"), kicad.item("new-2"));
+    assert_eq!(
+        (copper.int("priority"), copper.enums("layers").len()),
+        (3, 2)
+    );
+    assert_eq!(copper.list("outline.polygons.outline.nodes").len(), 3);
+    assert!(rule.flag("rule_area_settings.keepout_vias"));
+}

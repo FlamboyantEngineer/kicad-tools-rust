@@ -7,10 +7,13 @@ use serde_json::{Value as Json, json};
 use super::super::geometry::{self, Motion, point};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
-use super::items::{field_text, layer, layer_name, layers, net_of, row, rows, same_net, within};
+use super::items::{
+    copper_layer, depth, field_text, is_on, layer, layer_name, layers, net_of, row, rows, same_net,
+    within,
+};
 use super::{
     Args, Effect, Entry, Toolbox, at, created, delete, edit_step, expect_revision, fits, invalid,
-    is_dry, library_id, load_libraries, page, step, update,
+    is_dry, library_id, load_libraries, nanometres, on_document, page, step, update, vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -104,7 +107,7 @@ pub(super) const TOOLS: &[Entry] = &[
         properties: r#"
             "ids": {"type": "array", "items": {"type": "string"}},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
-            "layers": {"type": "array", "items": {"type": "string"}, "description": "Tracks and arcs on these layers. Vias are left out unless kinds names them."},
+            "layers": {"type": "array", "items": {"type": "string"}, "description": "Tracks and arcs on these layers. Vias are left out unless kinds names them; then those that go through one of the layers."},
             "kinds": {"type": "array", "items": {"enum": ["track", "arc", "via"]}},
             "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items that lie inside."},
             "width": {"type": "number", "description": "New width of tracks and arcs."},
@@ -114,7 +117,7 @@ pub(super) const TOOLS: &[Entry] = &[
             "dx": {"type": "number"}, "dy": {"type": "number"},
             "locked": {"type": "boolean"},
             "delete": {"type": "boolean"},
-            "include_locked": {"type": "boolean", "description": "Default false: locked items are left as they are, and counted."}"#,
+            "include_locked": {"type": "boolean", "description": "Default false: locked items are left as they are, and counted. A call that only locks or unlocks reaches them anyway."}"#,
         required: &[],
         run: edit_tracks,
     },
@@ -128,7 +131,7 @@ pub(super) const TOOLS: &[Entry] = &[
                 "keep_out": {"type": "array", "items": {"enum": ["copper", "tracks", "vias", "pads", "footprints"]}, "description": "Makes it a rule area."},
                 "layers": {"type": "array", "items": {"type": "string"}},
                 "outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Corners [x, y] in mm."},
-                "name": {"type": "string"}, "priority": {"type": "integer"},
+                "name": {"type": "string"}, "priority": {"type": "integer", "description": "From 0, the default. The higher one is filled first."},
                 "clearance": {"type": "number"}, "min_width": {"type": "number"},
                 "pads": {"enum": ["thermal", "solid", "none", "thermal_for_through_holes"]},
                 "thermal_gap": {"type": "number"}, "spoke_width": {"type": "number"}},
@@ -656,6 +659,51 @@ pub(super) fn size_via(item: &mut Message, stack: &str, size: Option<f64>, drill
     }
 }
 
+/// The first and last layer of a via and its type in KiCad, from its two layers in either order. Without
+/// layers it goes through the board.
+fn via_span(layers: &[String], micro: bool) -> Result<(&str, &str, &'static str), ApiError> {
+    let (a, b) = match layers {
+        [] if micro => return Err(invalid("a micro via needs its two layers")),
+        [] => ("BL_F_Cu", "BL_B_Cu"),
+        [a, b] => (a.as_str(), b.as_str()),
+        _ => return Err(invalid("layers of a via are its first and its last")),
+    };
+    let depth = |layer: &str| {
+        let depth = depth(layer);
+        depth.ok_or_else(|| invalid(format!("{} is not a copper layer", layer_name(layer))))
+    };
+    let (from, to) = (depth(a)?, depth(b)?);
+    if from == to {
+        return Err(invalid("a via goes from one layer to another one"));
+    }
+    let kind = match (from.min(to), from.max(to)) {
+        _ if micro => "VT_MICRO",
+        (0, u32::MAX) => "VT_THROUGH",
+        (0, _) | (_, u32::MAX) => "VT_BLIND",
+        _ => "VT_BURIED",
+    };
+    Ok(if from < to {
+        (a, b, kind)
+    } else {
+        (b, a, kind)
+    })
+}
+
+/// Refuses a via without a drill, or with one that leaves no copper on some layer.
+fn check_via(via: &Message) -> Result<(), ApiError> {
+    let sizes = via.messages("pad_stack.copper_layers");
+    let size = sizes.map(|s| s.int("size.x_nm")).min().unwrap_or(0);
+    let drill = via.int("pad_stack.drill.diameter.x_nm");
+    if drill <= 0 || size <= drill {
+        return Err(invalid(format!(
+            "a via needs a drill and a larger diameter, not {} and {} mm",
+            to_mm(drill),
+            to_mm(size)
+        )));
+    }
+    Ok(())
+}
+
 fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let net = net(&board, args.needs_text("net")?)?;
@@ -664,26 +712,25 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let from_class = |path: &str| Some(class.int(path)).filter(|n| *n > 0);
     let mut items = Vec::new();
     for track in args.objects("tracks")? {
-        let layer = layer(&board, track.needs_text("layer")?)?;
-        if !layer.ends_with("_Cu") {
-            return Err(invalid(format!(
-                "{} is not a copper layer",
-                layer_name(&layer)
-            )));
-        }
-        let width = track.number("width")?.map(nm);
+        let layer = copper_layer(&board, track.needs_text("layer")?)?;
+        let width = track.size("width")?;
         let width = width.or_else(|| from_class("board.track_width.value_nm"));
-        let width = width.filter(|w| *w > 0);
         let width = width.ok_or_else(|| invalid("a track has no width"))?;
-        let points = track.points("points")?;
+        let points = track.places("points")?;
         if points.len() < 2 {
             return Err(invalid("a track needs two points or more"));
         }
         for pair in points.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(invalid(format!(
+                    "a track has the point {} twice in a row",
+                    at(pair[0])
+                )));
+            }
             items.push(
                 Message::new("board.types.Track")
-                    .with("start", vector(pair[0][0], pair[0][1]))
-                    .with("end", vector(pair[1][0], pair[1][1]))
+                    .with("start", vector_nm(pair[0]))
+                    .with("end", vector_nm(pair[1]))
                     .with("width.value_nm", width)
                     .with("layer", layer.as_str())
                     .with("net", net.clone()),
@@ -692,29 +739,15 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     for via in args.objects("vias")? {
         let place = via
-            .point("at")?
+            .place("at")?
             .ok_or_else(|| invalid("a via has no place"))?;
-        let ends = layers(&board, &via.texts("layers")?)?;
-        let (first, last) = match ends.as_slice() {
-            [] => ("BL_F_Cu", "BL_B_Cu"),
-            [a, b] => (a.as_str(), b.as_str()),
-            _ => return Err(invalid("layers of a via are its first and its last")),
-        };
-        let through = (first, last) == ("BL_F_Cu", "BL_B_Cu");
-        let outer = |l: &str| l == "BL_F_Cu" || l == "BL_B_Cu";
         let micro = via.flag("micro")? == Some(true);
+        let ends = layers(&board, &via.filter("layers")?)?;
+        let (first, last, kind) = via_span(&ends, micro)?;
         let mut item = Message::new("board.types.Via")
-            .with("position", vector(place[0], place[1]))
+            .with("position", vector_nm(place))
             .with("net", net.clone())
-            .with(
-                "type",
-                match () {
-                    () if micro => "VT_MICRO",
-                    () if through => "VT_THROUGH",
-                    () if outer(first) || outer(last) => "VT_BLIND",
-                    () => "VT_BURIED",
-                },
-            );
+            .with("type", kind);
         let stack = if micro {
             "board.microvia_stack"
         } else {
@@ -726,8 +759,8 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         size_via(
             &mut item,
             "pad_stack",
-            via.number("diameter")?,
-            via.number("drill")?,
+            via.size("diameter")?.map(to_mm),
+            via.size("drill")?.map(to_mm),
         );
         item.clear("pad_stack.layers");
         for layer in [first, last] {
@@ -735,12 +768,7 @@ fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         item.set("pad_stack.drill.start_layer", first);
         item.set("pad_stack.drill.end_layer", last);
-        let size = item.messages("pad_stack.copper_layers").next();
-        let size = size.map_or(0, |s| s.int("size.x_nm"));
-        let drill = item.int("pad_stack.drill.diameter.x_nm");
-        if drill <= 0 || size <= drill {
-            return Err(invalid("a via needs a drill and a larger diameter"));
-        }
+        check_via(&item)?;
         items.push(item);
     }
     if items.is_empty() {
@@ -756,6 +784,33 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if !filters.iter().any(|f| args.get(f).is_some()) {
         return Err(invalid("give at least one filter"));
     }
+    let changes = [
+        "width",
+        "layer",
+        "net",
+        "via_diameter",
+        "via_drill",
+        "dx",
+        "dy",
+        "locked",
+    ];
+    let changes: Vec<_> = changes
+        .into_iter()
+        .filter(|c| args.get(c).is_some())
+        .collect();
+    let deletes = args.flag("delete")? == Some(true);
+    match changes.first() {
+        Some(change) if deletes => {
+            return Err(invalid(format!("delete and {change} do not go together")));
+        }
+        None if !deletes => return Err(invalid("give a change or delete")),
+        _ => {}
+    }
+    // Locking is what a locked item is open to.
+    let include_locked = args.flag("include_locked")?.unwrap_or(false) || changes == ["locked"];
+    let width = args.size("width")?;
+    let (size, drill) = (args.size("via_diameter")?, args.size("via_drill")?);
+    let shift = [args.length("dx")?, args.length("dy")?].map(|d| d.unwrap_or(0));
     let (ids, kinds, on) = (
         args.filter("ids")?,
         args.filter("kinds")?,
@@ -778,21 +833,14 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     let kind = |item: &Message| item.kind().to_lowercase();
     let fitting = all.into_iter().filter(|item| {
-        let is_via = item.kind() == "Via";
         (ids.is_empty() || ids.contains(&item_id(item)))
             && (kinds.is_empty() || kinds.contains(&kind(item).as_str()))
             && (nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(item))))
             && (on.is_empty()
-                || if is_via {
-                    !kinds.is_empty()
-                } else {
-                    on.contains(&item.enumeration("layer"))
-                })
+                || is_on(item, &on) && (item.kind() != "Via" || kinds.contains(&"via")))
             && region.is_none_or(|r| within(item, r))
     });
-    let include_locked =
-        args.flag("include_locked")?.unwrap_or(false) || args.get("locked").is_some();
-    let (locked, mut items): (Vec<_>, Vec<_>) =
+    let (locked, items): (Vec<_>, Vec<_>) =
         fitting.partition(|i| !include_locked && i.enumeration("locked") == "LS_LOCKED");
     let summary = |items: &[Message]| {
         let count = |k: &str| items.iter().filter(|i| i.kind() == k).count();
@@ -801,7 +849,7 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if items.is_empty() {
         return Ok(json!({ "applied": false, "changed": summary(&items) }));
     }
-    if args.flag("delete")? == Some(true) {
+    if deletes {
         let ids: Vec<_> = items.iter().map(item_id).collect();
         return edit_step(&board, args, "Delete tracks", || {
             delete(&board, args, &ids)?;
@@ -809,19 +857,17 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         });
     }
     let new_net = args.text("net")?.map(|n| net(&board, n)).transpose()?;
-    let new_layer = args.text("layer")?.map(|l| layer(&board, l)).transpose()?;
-    let (width, locked_now) = (args.number("width")?, args.flag("locked")?);
-    if width.is_some_and(|w| w <= 0.0) {
-        return Err(invalid("a width is more than 0"));
-    }
-    let (size, drill) = (args.number("via_diameter")?, args.number("via_drill")?);
-    let shift = [args.number("dx")?, args.number("dy")?].map(|d| d.map_or(0, nm));
+    let new_layer = args.text("layer")?;
+    let new_layer = new_layer.map(|l| copper_layer(&board, l)).transpose()?;
+    let locked_now = args.flag("locked")?;
     let motion = Motion {
         center: [0, 0],
         angle: 0.0,
         shift,
     };
-    for item in &mut items {
+    let mut changed = Vec::new();
+    for old in &items {
+        let mut item = old.clone();
         if let Some(net) = &new_net {
             item.set("net", net.clone());
         }
@@ -829,31 +875,70 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             item.set("locked", lock(locked));
         }
         if shift != [0, 0] {
-            geometry::transform(item, &motion);
+            geometry::transform(&mut item, &motion);
+            for end in ["position", "start", "mid", "end"] {
+                if item.has_field(end) {
+                    on_document(end, item.message(end).map(point).unwrap_or_default())?;
+                }
+            }
         }
         if item.kind() == "Via" {
             if size.is_some() || drill.is_some() {
-                size_via(item, "pad_stack", size, drill);
+                size_via(&mut item, "pad_stack", size.map(to_mm), drill.map(to_mm));
+                check_via(&item)
+                    .map_err(|e| invalid(format!("the via {}: {e}", item_id(&item))))?;
             }
-            continue;
+        } else {
+            if let Some(width) = width {
+                item.set("width.value_nm", width);
+            }
+            if let Some(layer) = &new_layer {
+                item.set("layer", layer.as_str());
+            }
         }
-        if let Some(width) = width {
-            item.set("width.value_nm", nm(width));
-        }
-        if let Some(layer) = &new_layer {
-            item.set("layer", layer.as_str());
+        if item != *old {
+            changed.push(item);
         }
     }
+    let unchanged = items.len() - changed.len();
+    if changed.is_empty() {
+        return Ok(
+            json!({ "applied": false, "changed": summary(&changed), "unchanged": unchanged }),
+        );
+    }
     edit_step(&board, args, "Edit tracks", || {
-        let changed = update(&board, args, items)?;
-        Ok(json!({ "changed": summary(&changed) }))
+        let changed = update(&board, args, changed)?;
+        Ok(json!({ "changed": summary(&changed), "unchanged": unchanged }))
     })
 }
 
-fn outline(points: &[[f64; 2]]) -> Message {
+/// The corners of an outline that has an area.
+fn corners(given: Vec<[i64; 2]>) -> Result<Vec<[i64; 2]>, ApiError> {
+    let mut points = given;
+    // The first corner may be given again at the end.
+    points.dedup();
+    while points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    if points.len() < 3 {
+        return Err(invalid("an outline needs three corners or more"));
+    }
+    let next = points.iter().cycle().skip(1);
+    let twice: i128 = points
+        .iter()
+        .zip(next)
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
+        .sum();
+    if twice == 0 {
+        return Err(invalid("the outline has no area"));
+    }
+    Ok(points)
+}
+
+fn outline(points: &[[i64; 2]]) -> Message {
     let nodes = points
         .iter()
-        .map(|[x, y]| Message::new("common.types.PolyLineNode").with("point", vector(*x, *y)));
+        .map(|p| Message::new("common.types.PolyLineNode").with("point", vector_nm(*p)));
     let line = Message::new("common.types.PolyLine")
         .with_all("nodes", nodes)
         .with("closed", true);
@@ -864,14 +949,15 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = kicad.board()?;
     let mut items = Vec::new();
     for zone in args.objects("zones")? {
-        let points = zone.points("outline")?;
-        if points.len() < 3 {
-            return Err(invalid("an outline needs three corners or more"));
-        }
-        let on = layers(&board, &zone.texts("layers")?)?;
-        if on.is_empty() {
-            return Err(invalid("a zone needs a layer"));
-        }
+        let points = corners(zone.places("outline")?)?;
+        let keep_out = zone.filter("keep_out")?;
+        let names = zone.filter("layers")?;
+        let on = if keep_out.is_empty() {
+            let on = names.iter().map(|n| copper_layer(&board, n));
+            on.collect::<Result<_, _>>()?
+        } else {
+            layers(&board, &names)?
+        };
         let mut item = Message::new("board.types.Zone")
             .with_all("layers", on)
             .with("outline.polygons", outline(&points))
@@ -880,7 +966,6 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if let Some(name) = zone.text("name")? {
             item.set("name", name);
         }
-        let keep_out = zone.texts("keep_out")?;
         if keep_out.is_empty() {
             let net = net(&board, zone.needs_text("net")?)?;
             let pads = match zone.text("pads")?.unwrap_or("thermal") {
@@ -890,31 +975,53 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 "thermal_for_through_holes" => "ZCS_PTH_THERMAL",
                 other => return Err(invalid(format!("pads cannot be {other}"))),
             };
-            let length =
-                |key: &str, usual: f64| Ok::<_, ApiError>(nm(zone.number(key)?.unwrap_or(usual)));
+            let distance = |key: &str, usual| {
+                Ok::<_, ApiError>(zone.distance(key)?.unwrap_or_else(|| nm(usual)))
+            };
+            let size =
+                |key: &str, usual| Ok::<_, ApiError>(zone.size(key)?.unwrap_or_else(|| nm(usual)));
+            // Whole, says the schema.
+            let priority = zone.number("priority")?.unwrap_or(0.0);
+            if !(0.0..=f64::from(u32::MAX)).contains(&priority) {
+                return Err(invalid(format!(
+                    "priority is {priority}: it is a whole number from 0; 0 is filled last"
+                )));
+            }
             item.set("type", "ZT_COPPER")
-                .set("priority", zone.number("priority")?.unwrap_or(0.0) as i64)
+                .set("priority", priority as i64)
                 .set("copper_settings.net", net)
                 .set(
                     "copper_settings.clearance.value_nm",
-                    length("clearance", 0.2)?,
+                    distance("clearance", 0.2)?,
                 )
                 .set(
                     "copper_settings.min_thickness.value_nm",
-                    length("min_width", 0.25)?,
+                    size("min_width", 0.25)?,
                 )
                 .set("copper_settings.connection.zone_connection", pads)
                 .set(
                     "copper_settings.connection.thermal_spokes.gap.value_nm",
-                    length("thermal_gap", 0.5)?,
+                    distance("thermal_gap", 0.5)?,
                 )
                 .set(
                     "copper_settings.connection.thermal_spokes.width.value_nm",
-                    length("spoke_width", 0.5)?,
+                    size("spoke_width", 0.5)?,
                 )
                 .set("copper_settings.fill_mode", "ZFM_SOLID")
                 .set("copper_settings.island_mode", "IRM_ALWAYS");
         } else {
+            let of_copper = [
+                "net",
+                "priority",
+                "clearance",
+                "min_width",
+                "pads",
+                "thermal_gap",
+                "spoke_width",
+            ];
+            if let Some(key) = of_copper.iter().find(|k| zone.get(k).is_some()) {
+                return Err(invalid(format!("{key} is for copper, not with keep_out")));
+            }
             item.set("type", "ZT_RULE_AREA");
             item.set("rule_area_settings.placement_enabled", false);
             for what in keep_out {
@@ -1009,7 +1116,7 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let groups = board.items(&["KOT_PCB_GROUP"])?;
     let mut areas: Vec<Area> = Vec::new();
     for area in args.objects("areas")? {
-        let margin = area.number("margin")?.unwrap_or(1.0);
+        let margin = area.distance("margin")?.map_or(1.0, to_mm);
         let region = area.region("region")?;
         let ids = |f: Vec<&Message>| f.into_iter().map(|f| item_id(f).to_owned()).collect();
         let (kind, name, inside): (_, _, Vec<String>) = if let Some(sheet) = area.text("sheet")? {
@@ -1057,7 +1164,14 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             Some(region) => region,
             None => around(&board, &inside, margin)?,
         };
-        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        let edge = |mm| nanometres("an edge of the area", mm);
+        let (left, top, right, bottom) = (edge(left)?, edge(top)?, edge(right)?, edge(bottom)?);
+        let corners = corners(vec![
+            [left, top],
+            [right, top],
+            [right, bottom],
+            [left, bottom],
+        ])?;
         items.push(
             Message::new("board.types.Zone")
                 .with("type", "ZT_RULE_AREA")
@@ -1083,17 +1197,18 @@ fn around(board: &Board, ids: &[String], margin: f64) -> Result<[f64; 4], ApiErr
         return Err(invalid("an area needs footprints or a region"));
     }
     let start = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    let [l, t, r, b] = board
-        .bounds(&ids, false)?
-        .into_iter()
-        .fold(start, |all, (_, one)| {
-            [
-                all[0].min(one[0]),
-                all[1].min(one[1]),
-                all[2].max(one[2]),
-                all[3].max(one[3]),
-            ]
-        });
+    let boxes = board.bounds(&ids, false)?;
+    if boxes.is_empty() {
+        return Err(invalid("KiCad does not say where the area's items are"));
+    }
+    let [l, t, r, b] = boxes.into_iter().fold(start, |all, (_, one)| {
+        [
+            all[0].min(one[0]),
+            all[1].min(one[1]),
+            all[2].max(one[2]),
+            all[3].max(one[3]),
+        ]
+    });
     Ok([l - margin, t - margin, r + margin, b + margin])
 }
 

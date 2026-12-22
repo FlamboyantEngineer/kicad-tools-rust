@@ -31,6 +31,8 @@ without a window.
 - **1.7** A list that limits what a tool takes (`ids`, `nets`, `kinds`, `layers`, `targets`, ...) is an error when it is empty: it fits nothing, and
   is never taken for all. A net name or an id that is not there is an error; a pattern that fits nothing is not. An argument for the other
   kind of document is an error.
+- **1.8** A length or place beyond ±2147 mm is an error, as is a width, size or grid that is not above 0. Tracks, vias and copper zones go on
+  copper layers only.
 
 ## KT-TOOLS-2 Editing
 
@@ -42,13 +44,15 @@ without a window.
 - **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, also those inside footprints, so
   refilling keeps it.
   An edit with an `expected_revision` that is no longer the document's is refused.
-- **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them.
+- **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them;
+  only `include_locked`, or a call that does nothing but lock or unlock, reaches them.
 - **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
 
 ## KT-TOOLS-3 Board
 
 - **3.1** `edit_footprints` finds footprints by reference, by a pattern with `*` and `?`, or by id. A name that fits nothing is an error.
-- **3.2** `edit_tracks` changes or deletes what fits all its filters, and needs one.
+- **3.2** `edit_tracks` changes or deletes what fits all its filters, and needs one. A via fits `layers` when it goes through one of them
+  and `kinds` names vias. Only locked items stay (2.4); what is as asked for already is not sent, and is counted as `unchanged`.
 - **3.3** `repeat_layout` gives the footprints of other channels the place, angle and side their counterparts in the source sheet have from
   the anchor. Counterparts have the same symbol in the same sheet file. Copper is copied when all its nets have a counterpart; nets
   that do not are named. Copper that is there already is not added again.
@@ -58,6 +62,10 @@ without a window.
 - **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
   attributes and link to the symbol, and pads the net of the pad with the same number. Fields the user added stay.
+
+- **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
+  buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.
+- **3.9** An outline needs an area. `keep_out` does not go with what is for copper.
 
 ## KT-TOOLS-4 Schematic
 
