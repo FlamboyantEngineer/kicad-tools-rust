@@ -1,0 +1,624 @@
+//! The connection: finding KiCad, sending commands, and what can go wrong.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::proto::Message;
+use super::{Board, Document, Schematic};
+use crate::ipc::{self, Session};
+
+/// How often a busy KiCad is asked again.
+const BUSY_PAUSE: Duration = Duration::from_millis(200);
+
+/// Why a command failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// No KiCad answers, or none has the wanted document open. Nothing was sent.
+    NotRunning(String),
+    /// This KiCad, of the given version, is older than 11.
+    TooOld(String),
+    /// The answer did not arrive. KiCad may have carried the command out all the same: read the
+    /// document again before repeating a change.
+    NoAnswer(String),
+    /// KiCad refused.
+    Refused {
+        /// KiCad's status, such as `AS_UNHANDLED`.
+        status: String,
+        /// KiCad's reason.
+        message: String,
+    },
+    /// KiCad took the command but not every item in it.
+    Rejected {
+        /// The item's place in the command, counted from 0.
+        index: usize,
+        /// The item's status, such as `ISC_INVALID_DATA`.
+        status: String,
+        /// KiCad's reason.
+        message: String,
+    },
+    /// The answer or the input makes no sense.
+    Invalid(String),
+}
+
+impl ApiError {
+    /// Whether this KiCad does not have the command, or its editor is not open.
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Refused { status, .. }
+            if status == "AS_UNHANDLED" || status == "AS_UNIMPLEMENTED")
+    }
+
+    /// Whether KiCad was still busy, with a dialog or a running tool, after
+    /// [`Options::busy_wait`].
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Refused { status, .. }
+            if status == "AS_BUSY" || status == "AS_NOT_READY")
+    }
+
+    /// Whether a change may have been made although the command failed.
+    pub fn is_uncertain(&self) -> bool {
+        matches!(self, Self::NoAnswer(_))
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRunning(why) => write!(
+                f,
+                "No KiCad to talk to: {why}. Open the project in KiCad and turn on its API in \
+                 Preferences > Plugins"
+            ),
+            Self::TooOld(version) => write!(f, "KiCad {version} is open, and KiCad 11 is needed"),
+            Self::NoAnswer(why) => write!(
+                f,
+                "KiCad did not answer ({why}). It may have carried the command out; read the \
+                 document again before repeating a change"
+            ),
+            Self::Refused { status, message } if message.is_empty() => {
+                write!(f, "KiCad refused the command: {status}")
+            }
+            Self::Refused { status, message } => write!(f, "KiCad refused: {message} ({status})"),
+            Self::Rejected {
+                index,
+                status,
+                message,
+            } => write!(f, "KiCad rejected item {index}: {status} {message}"),
+            Self::Invalid(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// How to connect.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The name KiCad logs for this program.
+    pub name: String,
+    /// The instance's token. KiCad gives plugins it starts one in `KICAD_API_TOKEN`; empty accepts
+    /// whichever instance answers.
+    pub token: String,
+    /// How long one answer may take. Exports and checks get ten minutes.
+    pub timeout: Duration,
+    /// How long to keep asking while KiCad says it is busy. A busy KiCad has not run the command,
+    /// so asking again does not repeat a change.
+    pub busy_wait: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            name: "kicad-tools".into(),
+            token: std::env::var("KICAD_API_TOKEN").unwrap_or_default(),
+            timeout: Duration::from_secs(15),
+            busy_wait: Duration::from_secs(10),
+        }
+    }
+}
+
+/// KiCad's version.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    /// 11 in 11.0.2.
+    pub major: u32,
+    /// 0 in 11.0.2.
+    pub minor: u32,
+    /// 2 in 11.0.2.
+    pub patch: u32,
+    /// The version with its build.
+    pub full: String,
+}
+
+/// A connection to one running KiCad. Clones share it, and commands run one after the other.
+#[derive(Clone)]
+pub struct Client(Arc<Inner>);
+
+struct Inner {
+    socket: PathBuf,
+    options: Options,
+    state: Mutex<State>,
+}
+
+struct State {
+    session: Option<Session>,
+    token: String,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Client").field(&self.0.socket).finish()
+    }
+}
+
+impl Client {
+    /// Connects to the running KiCad: the one `KICAD_API_SOCKET` names, else the first that answers.
+    ///
+    /// # Errors
+    /// When none answers.
+    pub fn connect() -> Result<Self, ApiError> {
+        let mut too_old = None;
+        for socket in ipc::sockets() {
+            match Self::open(&socket, Options::default()) {
+                Ok(client) => return Ok(client),
+                Err(e @ ApiError::TooOld(_)) => too_old = Some(e),
+                Err(_) => {}
+            }
+        }
+        Err(too_old.unwrap_or_else(|| ApiError::NotRunning("its API does not answer".into())))
+    }
+
+    /// Connects to every running KiCad that answers. The board and schematic editor of one project
+    /// can run as two instances.
+    pub fn connect_all(options: &Options) -> Vec<Self> {
+        ipc::sockets()
+            .iter()
+            .filter_map(|socket| Self::open(socket, options.clone()).ok())
+            .collect()
+    }
+
+    /// Connects to the KiCad behind `socket`, a path that may start with `ipc://`.
+    ///
+    /// # Errors
+    /// When it is older than KiCad 11, does not answer or belongs to an instance with another token.
+    pub fn open(socket: &Path, options: Options) -> Result<Self, ApiError> {
+        let socket = match socket.to_str().and_then(|s| s.strip_prefix("ipc://")) {
+            Some(path) => PathBuf::from(path),
+            None => socket.to_owned(),
+        };
+        let token = options.token.clone();
+        let client = Self(Arc::new(Inner {
+            socket,
+            options,
+            state: Mutex::new(State {
+                session: None,
+                token,
+            }),
+        }));
+        let version = client.version()?;
+        if version.major < 11 {
+            return Err(ApiError::TooOld(version.full));
+        }
+        Ok(client)
+    }
+
+    /// The socket this client uses.
+    pub fn socket(&self) -> &Path {
+        &self.0.socket
+    }
+
+    /// Sends a command and returns KiCad's answer.
+    ///
+    /// # Errors
+    /// When KiCad refuses or does not answer.
+    pub fn call(&self, command: &Message) -> Result<Message, ApiError> {
+        self.call_within(command, self.0.options.timeout)
+    }
+
+    /// [`Client::call`] with its own limit for the answer.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn call_within(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
+        let end = Instant::now() + self.0.options.busy_wait;
+        loop {
+            match self.call_once(command, limit) {
+                Err(e) if e.is_busy() && Instant::now() < end => std::thread::sleep(BUSY_PAUSE),
+                other => return other,
+            }
+        }
+    }
+
+    fn call_once(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
+        let state = self.0.state.lock();
+        let mut state = state.unwrap_or_else(PoisonError::into_inner);
+        if state.session.as_ref().is_none_or(Session::is_dead) {
+            let not_running = |e: std::io::Error| ApiError::NotRunning(e.to_string());
+            let stream = ipc::open(&self.0.socket).map_err(not_running)?;
+            let session = Session::start(stream, self.0.options.timeout.min(limit));
+            state.session = Some(session.map_err(not_running)?);
+        }
+        let request = Message::new("common.ApiRequest")
+            .with("header.kicad_token", state.token.as_str())
+            .with("header.client_name", self.0.options.name.as_str())
+            .with("message", command.pack());
+        let Some(session) = state.session.as_mut() else {
+            unreachable!("connected above")
+        };
+        session.timeout = limit;
+        let reply = session.exchange(request.encode());
+        let reply = reply.map_err(|e| ApiError::NoAnswer(e.to_string()))?;
+        let reply = Message::decode("common.ApiResponse", &reply)
+            .map_err(|e| ApiError::NoAnswer(e.to_string()))?;
+        let status = reply.enumeration("status.status");
+        if status != "AS_OK" {
+            return Err(ApiError::Refused {
+                status,
+                message: reply.text("status.error_message").into(),
+            });
+        }
+        if state.token.is_empty() {
+            state.token = reply.text("header.kicad_token").into();
+        }
+        let Some(any) = reply.message("message") else {
+            return Ok(Message::new("google.protobuf.Empty"));
+        };
+        any.unpack().ok_or_else(|| {
+            let what = any.text("type_url");
+            ApiError::Invalid(format!("KiCad answered with an unknown message {what}"))
+        })
+    }
+
+    /// KiCad's version.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn version(&self) -> Result<Version, ApiError> {
+        let v = self.call(&Message::new("common.commands.GetVersion"))?;
+        let part = |name: &str| u32::try_from(v.int(name)).unwrap_or_default();
+        Ok(Version {
+            major: part("version.major"),
+            minor: part("version.minor"),
+            patch: part("version.patch"),
+            full: v.text("version.full_version").into(),
+        })
+    }
+
+    /// The open documents of a type such as `DOCTYPE_PCB`; none when this KiCad has no editor for it.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn documents(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        let command = Message::new("common.commands.GetOpenDocuments").with("type", kind);
+        match self.call(&command) {
+            Ok(reply) => Ok(reply
+                .messages("documents")
+                .map(|d| Document::new(self.clone(), d.clone()))
+                .collect()),
+            Err(e) if e.is_unsupported() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The open board.
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn board(&self) -> Result<Board, ApiError> {
+        let mut found = self.documents("DOCTYPE_PCB")?;
+        if found.is_empty() {
+            return Err(ApiError::NotRunning("no board is open".into()));
+        }
+        Ok(Board::new(found.swap_remove(0)))
+    }
+
+    /// The open schematic, all its sheets..
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn schematic(&self) -> Result<Schematic, ApiError> {
+        let mut found = self.documents("DOCTYPE_SCHEMATIC")?;
+        if found.is_empty() {
+            return Err(ApiError::NotRunning("no schematic is open".into()));
+        }
+        Ok(Schematic::new(&found.swap_remove(0)))
+    }
+
+    /// Opens a file of type `kind`, such as `DOCTYPE_SCHEMATIC`. Only a KiCad without a window
+    /// ([`Server`](super::Server)) can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("OpenDocument", path, kind)
+    }
+
+    /// Makes a document, with its project if there is none, in memory until it is saved. Only a
+    /// KiCad without a window can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn create_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("CreateDocument", path, kind)
+    }
+
+    fn document_command(&self, name: &str, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        let command = Message::new(&format!("common.commands.{name}"))
+            .with("type", kind)
+            .with("path", path.to_string_lossy().into_owned());
+        let reply = self.call_within(&command, super::document::LONG)?;
+        let spec = reply.message("document").cloned();
+        let spec = spec.ok_or_else(|| ApiError::Invalid("KiCad opened no document".into()))?;
+        Ok(Document::new(self.clone(), spec))
+    }
+
+    /// Runs an action of an editor by its internal name, such as `pcbnew.InteractiveSelection.ClearSelection`.
+    /// Returns KiCad's status: `RAS_OK`, `RAS_INVALID` or `RAS_FRAME_NOT_OPEN`. KiCad does not
+    /// promise that these names stay.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn run_action(&self, action: &str) -> Result<String, ApiError> {
+        let command = Message::new("common.commands.RunAction").with("action", action);
+        Ok(self.call(&command)?.enumeration("status"))
+    }
+
+    /// Redraws an editor, such as `FT_PCB_EDITOR`.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn refresh(&self, frame: &str) -> Result<(), ApiError> {
+        let command = Message::new("common.commands.RefreshEditor").with("frame", frame);
+        self.call(&command).map(drop)
+    }
+
+    /// Where a program of this KiCad is, such as `kicad-cli`.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn program(&self, name: &str) -> Result<PathBuf, ApiError> {
+        let command = Message::new("common.commands.GetKiCadBinaryPath").with("binary_name", name);
+        Ok(self.call(&command)?.text("path").into())
+    }
+
+    /// The folder for a plugin's settings.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn plugin_settings(&self, identifier: &str) -> Result<PathBuf, ApiError> {
+        let command = Message::new("common.commands.GetPluginSettingsPath");
+        let reply = self.call(&command.with("identifier", identifier))?;
+        Ok(reply.text("response").into())
+    }
+
+    /// KiCad's folders by kind, such as `PATH_STOCK_FOOTPRINTS`.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn paths(&self) -> Result<Vec<(String, PathBuf)>, ApiError> {
+        let reply = self.call(&Message::new("common.commands.GetPaths"))?;
+        Ok(reply
+            .messages("paths")
+            .map(|p| (p.enumeration("type"), p.text("path").into()))
+            .collect())
+    }
+
+    /// The box around a text (`common.types.Text`) as KiCad draws it.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn text_extents(&self, text: &Message) -> Result<Message, ApiError> {
+        self.call(&Message::new("common.commands.GetTextExtents").with("text", text.clone()))
+    }
+
+    /// Texts and text boxes (`common.types.Text`, `common.types.TextBox`) as the shapes KiCad draws, one
+    /// `common.types.CompoundShape` each.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn text_shapes(&self, texts: &[Message]) -> Result<Vec<Message>, ApiError> {
+        let mut command = Message::new("common.commands.GetTextAsShapes");
+        for text in texts {
+            let field = if text.kind() == "TextBox" {
+                "textbox"
+            } else {
+                "text"
+            };
+            command.push(
+                "text",
+                Message::new("common.commands.TextOrTextBox").with(field, text.clone()),
+            );
+        }
+        let reply = self.call(&command)?;
+        Ok(reply
+            .messages("text_with_shapes")
+            .filter_map(|t| t.message("shapes").cloned())
+            .collect())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::mpsc;
+
+    use super::*;
+
+    /// What the stand-in for KiCad does with a command.
+    enum Answer {
+        Reply(&'static str, Message),
+        Hang,
+    }
+
+    fn ok() -> Answer {
+        Answer::Reply("AS_OK", Message::new("google.protobuf.Empty"))
+    }
+
+    fn version(major: i64) -> Answer {
+        let version = Message::new("common.commands.GetVersionResponse");
+        Answer::Reply("AS_OK", version.with("version.major", major))
+    }
+
+    /// Answers one connection as KiCad does.
+    fn serve(
+        mut stream: UnixStream,
+        answer: &impl Fn(&Message) -> Answer,
+        log: &mpsc::Sender<Message>,
+    ) {
+        let mut hello = [0; 8];
+        stream.read_exact(&mut hello).unwrap();
+        stream.write_all(b"\0SP\0\0\x31\0\0").unwrap();
+        let mut head = [0; 9];
+        while stream.read_exact(&mut head).is_ok() {
+            let len = u64::from_be_bytes(head[1..].try_into().unwrap());
+            let mut body = vec![0; len as usize];
+            stream.read_exact(&mut body).unwrap();
+            let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
+            let command = request.message("message").and_then(Message::unpack);
+            let command = command.unwrap();
+            let _ = log.send(command.clone());
+            let Answer::Reply(status, message) = answer(&command) else {
+                continue;
+            };
+            let reply = Message::new("common.ApiResponse")
+                .with("header.kicad_token", "token")
+                .with("status.status", status)
+                .with("status.error_message", "why")
+                .with("message", message.pack())
+                .encode();
+            let mut out = vec![1];
+            out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
+            out.extend_from_slice(&body[..4]);
+            out.extend_from_slice(&reply);
+            stream.write_all(&out).unwrap();
+        }
+    }
+
+    /// Removes the socket's file.
+    struct Socket(PathBuf);
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Connects to a stand-in for KiCad. The commands it gets arrive at the receiver.
+    fn kicad(
+        answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
+    ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("kicad-tools-test-{}-{count}.sock", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (log, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                for stream in listener.incoming() {
+                    scope.spawn(|| serve(stream.unwrap(), &answer, &log));
+                }
+            });
+        });
+        let options = Options {
+            timeout: Duration::from_millis(300),
+            busy_wait: Duration::from_secs(5),
+            ..Options::default()
+        };
+        (Client::open(&path, options), seen, Socket(path))
+    }
+
+    fn names(seen: &mpsc::Receiver<Message>) -> Vec<String> {
+        seen.try_iter().map(|m| m.kind().to_owned()).collect()
+    }
+
+    /// KT-LIVE-1.2
+    #[test]
+    fn refuses_a_kicad_before_11() {
+        let (client, _, _socket) = kicad(|_| version(10));
+        assert!(matches!(client, Err(ApiError::TooOld(_))));
+    }
+
+    /// KT-LIVE-2.2, 2.4
+    #[test]
+    fn waits_for_a_busy_kicad_and_names_a_refusal() {
+        let tries = AtomicU32::new(0);
+        let (client, seen, _socket) = kicad(move |command| match command.kind() {
+            "GetVersion" => version(11),
+            "Ping" if tries.fetch_add(1, Ordering::Relaxed) == 0 => {
+                Answer::Reply("AS_BUSY", Message::new("google.protobuf.Empty"))
+            }
+            "Ping" => ok(),
+            _ => Answer::Reply("AS_UNHANDLED", Message::new("google.protobuf.Empty")),
+        });
+        let client = client.unwrap();
+        client.call(&Message::new("common.commands.Ping")).unwrap();
+        assert_eq!(names(&seen), ["GetVersion", "Ping", "Ping"]);
+        let refused = client.run_action("x").unwrap_err();
+        assert!(refused.is_unsupported() && refused.to_string().contains("why"));
+        // An editor that is not there has no documents.
+        assert!(client.documents("DOCTYPE_PCB").unwrap().is_empty());
+        assert!(matches!(client.board(), Err(ApiError::NotRunning(_))));
+    }
+
+    fn board(command: &Message) -> Answer {
+        match command.kind() {
+            "GetVersion" => version(11),
+            "GetOpenDocuments" => {
+                let document = Message::new("common.types.DocumentSpecifier")
+                    .with("type", "DOCTYPE_PCB")
+                    .with("board_filename", "a.kicad_pcb");
+                let reply = Message::new("common.commands.GetOpenDocumentsResponse");
+                Answer::Reply("AS_OK", reply.with_all("documents", [document]))
+            }
+            "BeginCommit" => Answer::Reply(
+                "AS_OK",
+                Message::new("common.commands.BeginCommitResponse").with("id.value", "step"),
+            ),
+            "DeleteItems" => {
+                let failed = Message::new("common.commands.ItemDeletionResult")
+                    .with("status", "IDS_NONEXISTENT");
+                let reply = Message::new("common.commands.DeleteItemsResponse")
+                    .with("status", "IRS_OK")
+                    .with_all("deleted_items", [failed]);
+                Answer::Reply("AS_OK", reply)
+            }
+            "SaveDocument" => Answer::Hang,
+            _ => ok(),
+        }
+    }
+
+    /// KT-LIVE-4.1, 4.2
+    #[test]
+    fn a_failed_change_leaves_nothing() {
+        let (client, seen, _socket) = kicad(board);
+        let board = client.unwrap().board().unwrap();
+        names(&seen);
+        board.commit("Nothing", |_| Ok(())).unwrap();
+        let sent: Vec<_> = seen.try_iter().collect();
+        assert_eq!(sent[1].enumeration("action"), "CMA_COMMIT");
+        assert_eq!(sent[1].text("message"), "Nothing");
+        assert_eq!(sent[1].text("id.value"), "step");
+        let failed = board.commit("Delete", |b| b.delete(&["gone"]));
+        assert!(matches!(failed, Err(ApiError::Rejected { index: 0, .. })));
+        let sent: Vec<_> = seen.try_iter().collect();
+        assert_eq!(sent.last().unwrap().enumeration("action"), "CMA_DROP");
+    }
+
+    /// KT-LIVE-2.3
+    #[test]
+    fn a_missing_answer_is_uncertain_and_the_next_command_connects_again() {
+        let (client, seen, _socket) = kicad(board);
+        let board = client.unwrap().board().unwrap();
+        let limit = Duration::from_millis(50);
+        let save = Message::new("common.commands.SaveDocument");
+        let lost = board.client().call_within(&save, limit).unwrap_err();
+        assert!(lost.is_uncertain());
+        names(&seen);
+        board.clear_selection().unwrap();
+        assert_eq!(names(&seen), ["ClearSelection"]);
+    }
+}

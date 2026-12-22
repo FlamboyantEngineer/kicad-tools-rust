@@ -20,10 +20,13 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0",
 base64 = "0.22"
 # Without `hash`, a frame's optional checksum is not computed; KiCad writes none.
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+serde_json = { version = "1", optional = true }
 
 [features]
 # Talks to a running KiCad through its API socket. Native only; adds no dependency.
 ipc = []
+# Reads and edits the board and schematic open in KiCad. Adds serde_json.
+live = ["ipc", "dep:serde_json"]
 
 [profile.dev]
 debug = 0

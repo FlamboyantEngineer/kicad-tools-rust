@@ -1,0 +1,64 @@
+# The board and schematic open in KiCad
+
+The module `live` needs the feature `live` and a native target. It adds `serde_json`. It has been tested with KiCad 11.0.0-rc1 on
+Linux: the board editor with its window, boards and schematics without one. Named pipes on Windows were not tried.
+
+## KT-LIVE-1 Connecting
+
+- **1.1** `Client::connect` takes the first KiCad that answers, looked for as in KT-IPC-2.1. `connect_all` gives every one.
+- **1.2** A KiCad older than 11, which includes the 10.99 development versions, gives `ApiError::TooOld` with its version.
+- **1.3** After the first answer every command carries that instance's token, so that another KiCad at the same socket refuses it.
+- **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
+  view. Its libraries have to be loaded first with `Client::load_libraries`.
+
+## KT-LIVE-2 Commands
+
+- **2.1** `Client::call` sends any message of the API. `src/live/schema.txt` lists them. A field this version does not know is kept
+  and sent back unchanged; a type it does not know stays packed.
+- **2.2** While KiCad is busy or not ready, a command is repeated for `Options::busy_wait`.
+- **2.3** An answer may take `Options::timeout`; exports, checks, fills and imports ten minutes. A missing answer gives `NoAnswer`,
+  for which `is_uncertain` is true: the change may have been made. It is never repeated. The next command connects again.
+- **2.4** A command KiCad does not have, or whose editor is not open, gives an error for which `is_unsupported` is true. 11.0.0-rc1 has no
+  handler for `set_stackup`, text variables, `library_table`, `search_libraries` and `refresh`.
+
+## KT-LIVE-3 Reading
+
+- **3.1** Items are messages with KiCad's field names, lengths in nanometres and Y down. `Message::to_json` and `from_json` use
+  the JSON form of Protocol Buffers.
+- **3.2** `Board::design` and `Schematic::design` give the open document with its unsaved changes as `read_board` and `read_project`
+  give a file. The schematic's sheets come from KiCad, the project's settings from disk.
+- **3.3** `Schematic` commands reach all sheets. After `on(sheet)` they are limited to that sheet, and new items go there.
+
+## KT-LIVE-4 Changing
+
+- **4.1** `commit` makes all changes in its closure one undo step with the given title.
+- **4.2** When the closure or KiCad fails, the step is dropped and the document is as before.
+- **4.3** An item KiCad does not take gives `Rejected` with its place in the list. `patch` checks every item before it sends any.
+
+## KT-LIVE-5 Footprints and the schematic
+
+- **5.1** `move_footprints` moves pads, drawings, texts, dimensions, tables and zone fills with the footprint. A zone's outline and
+  the shapes of a pad are in their own coordinates and stay.
+- **5.2** Quarter turns are exact. At other angles a rectangle becomes a polygon, and places are rounded to a nanometre.
+- **5.3** A locked footprint is an error, and nothing moves.
+- **5.4** `update_from_schematic` does what Update PCB from Schematic does. KiCad needs both documents open in the same instance.
+  `dry_run` reports and changes nothing.
+
+## KT-LIVE-6 Checks
+
+- **6.1** `check` runs KiCad's own rule check on the open document. Findings the user excluded are counted, not listed.
+- **6.2** The check uses the zones as they are filled. `refill_zones` fills them and returns when it is done.
+
+## KT-LIVE-7 Project settings
+
+- **7.1** Net classes, their assignments and text variables are added to the project's, or with `replace` take their place.
+
+## KT-LIVE-8 Exports
+
+- **8.1** `export` runs any job message (`board.jobs.*`, `schematic.jobs.*`) on the open document and returns the files KiCad names.
+- **8.2** A job that fails is an error with KiCad's text; one with warnings returns them.
+
+## KT-LIVE-9 Tests
+
+- **9.1** `tests/live.rs` drives a real KiCad and runs only when asked for:
+  `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live --test live -- --ignored`.

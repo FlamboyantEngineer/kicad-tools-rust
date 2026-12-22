@@ -1,0 +1,3578 @@
+# KiCad's API messages, written by tools/api-schema.py from kicad-python (MIT, see THIRD-PARTY.md).
+# Names lack their first part, `kiapi.`.
+# message|map <name>, then <number> [*repeated ?optional]<field> <type> [<oneof>]; enum <name>, then values.
+message board.BoardDesignRules
+1 constraints board.MinimumConstraints
+2 predefined_sizes board.PredefinedSizes
+3 solder_mask_paste board.SolderMaskPasteDefaults
+4 teardrops board.TeardropDefaults
+5 via_protection board.ViaProtectionDefaults
+6 *severities board.DrcSeveritySetting
+7 *exclusions board.DrcExclusion
+message board.BoardEdgeConnector
+1 type board.BoardEdgeConnectorType
+message board.BoardEdgeSettings
+1 connector board.BoardEdgeConnector
+2 castellation board.Castellation
+3 plating board.EdgePlating
+message board.BoardFinish
+1 type_name string
+message board.BoardImpedanceControl
+1 is_controlled bool
+message board.BoardLayerGraphicsDefaults
+1 layer board.BoardLayerClass
+2 text common.types.TextAttributes
+3 line_thickness common.types.Distance
+message board.BoardSettings
+1 graphics_defaults board.GraphicsDefaults
+message board.BoardStackup
+1 finish board.BoardFinish
+2 impedance board.BoardImpedanceControl
+3 edge board.BoardEdgeSettings
+4 *layers board.BoardStackupLayer
+message board.BoardStackupDielectricLayer
+1 *layer board.BoardStackupDielectricProperties
+2 type board.BoardStackupDielectricType
+message board.BoardStackupDielectricProperties
+1 epsilon_r double
+2 loss_tangent double
+3 material_name string
+4 thickness common.types.Distance
+5 thickness_locked bool
+6 ?spec_frequency double
+7 dielectric_model board.DielectricModel
+message board.BoardStackupLayer
+1 thickness common.types.Distance
+2 layer board.types.BoardLayer
+3 enabled bool
+4 type board.BoardStackupLayerType
+5 dielectric board.BoardStackupDielectricLayer details
+6 color common.types.Color
+7 material_name string
+8 user_name string
+9 soldermask board.BoardStackupSoldermaskLayer details
+10 silkscreen board.BoardStackupSilkscreenLayer details
+message board.BoardStackupSilkscreenLayer
+1 material_name string
+message board.BoardStackupSoldermaskLayer
+1 epsilon_r double
+2 loss_tangent double
+3 material_name string
+4 thickness common.types.Distance
+message board.Castellation
+message board.CustomRule
+1 condition string
+2 *constraints board.CustomRuleConstraint
+3 single_layer board.types.BoardLayer layer_condition
+4 layer_mode board.CustomRuleLayerMode layer_condition
+5 severity common.types.RuleSeverity
+6 name string
+7 ?comments string
+message board.CustomRuleConstraint
+1 type board.CustomRuleConstraintType
+2 ?name string
+3 numeric common.types.MinOptMax value
+4 disallow board.CustomRuleDisallowSettings value
+5 zone_connection board.types.ZoneConnectionStyle value
+6 assertion_expression string value
+7 return_path board.CustomRuleReturnPathSettings value
+100 *options board.CustomRuleConstraintOption
+message board.CustomRuleDisallowSettings
+1 *types board.CustomRuleDisallowType
+message board.CustomRuleReturnPathSettings
+1 reference_layer string
+2 reference_net string
+message board.DrcExclusion
+1 marker board.DrcMarker
+2 comment string
+message board.DrcMarker
+1 error_type board.DrcErrorType
+2 position common.types.Vector2
+3 *items common.types.KIID
+4 layer board.types.BoardLayer
+5 violating_rule string
+6 description string
+7 severity common.types.RuleSeverity
+8 excluded bool
+9 marker_type int32
+message board.DrcSeveritySetting
+1 rule_type board.DrcErrorType
+2 severity common.types.RuleSeverity
+message board.EdgePlating
+1 has_edge_plating bool
+message board.GraphicsDefaults
+1 *layers board.BoardLayerGraphicsDefaults
+message board.MinimumConstraints
+1 min_clearance common.types.Distance
+2 min_groove_width common.types.Distance
+3 min_connection_width common.types.Distance
+4 min_track_width common.types.Distance
+5 min_via_annular_width common.types.Distance
+6 min_via_size common.types.Distance
+7 min_through_drill common.types.Distance
+8 min_microvia_size common.types.Distance
+9 min_microvia_drill common.types.Distance
+10 copper_edge_clearance common.types.Distance
+11 hole_clearance common.types.Distance
+12 hole_to_hole_min common.types.Distance
+13 silk_clearance common.types.Distance
+14 min_resolved_spokes int32
+15 min_silk_text_height common.types.Distance
+16 min_silk_text_thickness common.types.Distance
+message board.PredefinedSizes
+1 *tracks board.PresetTrackWidth
+2 *vias board.PresetViaDimension
+3 *diff_pairs board.PresetDiffPairDimension
+message board.PresetDiffPairDimension
+1 width common.types.Distance
+2 gap common.types.Distance
+3 via_gap common.types.Distance
+message board.PresetTrackWidth
+1 width common.types.Distance
+message board.PresetViaDimension
+1 diameter common.types.Distance
+2 drill common.types.Distance
+message board.SolderMaskPasteDefaults
+1 mask_expansion common.types.Distance
+2 mask_min_width common.types.Distance
+3 mask_to_copper_clearance common.types.Distance
+4 paste_margin common.types.Distance
+5 paste_margin_ratio double
+6 allow_soldermask_bridges_in_footprints bool
+message board.TeardropDefaults
+1 target_vias bool
+2 target_pth_pads bool
+3 target_smd_pads bool
+4 target_track_to_track bool
+5 use_round_shapes_only bool
+6 *target_params board.TeardropTargetEntry
+message board.TeardropTargetEntry
+1 target board.TeardropTarget
+2 params board.TeardropTargetParams
+message board.TeardropTargetParams
+1 enabled bool
+2 max_length common.types.Distance
+3 max_width common.types.Distance
+4 best_length_ratio double
+5 best_width_ratio double
+6 width_to_size_filter_ratio double
+7 curved_edges bool
+8 allow_two_tracks bool
+9 on_pads_in_zones bool
+message board.ViaProtectionDefaults
+1 tent_front bool
+2 tent_back bool
+3 cover_front bool
+4 cover_back bool
+5 plug_front bool
+6 plug_back bool
+7 cap bool
+8 fill bool
+message board.commands.AddEmbeddedFiles
+1 board common.types.DocumentSpecifier
+2 files common.types.EmbeddedFiles
+message board.commands.BoardDesignRulesResponse
+1 rules board.BoardDesignRules
+2 custom_rules_status board.commands.CustomRulesStatus
+message board.commands.BoardEditorAppearanceSettings
+1 inactive_layer_display board.commands.InactiveLayerDisplayMode
+2 net_color_display board.commands.NetColorDisplayMode
+3 board_flip board.commands.BoardFlipMode
+4 ratsnest_display board.commands.RatsnestDisplayMode
+message board.commands.BoardEnabledLayersResponse
+1 copper_layer_count uint32
+2 *layers board.types.BoardLayer
+message board.commands.BoardLayerNameResponse
+1 name string
+message board.commands.BoardLayerResponse
+1 layer board.types.BoardLayer
+message board.commands.BoardLayers
+1 *layers board.types.BoardLayer
+message board.commands.BoardPlotSettingsResponse
+1 plot_settings board.jobs.BoardPlotSettings
+message board.commands.BoardStackupResponse
+1 stackup board.BoardStackup
+message board.commands.CheckPadstackPresenceOnLayers
+1 board common.types.DocumentSpecifier
+2 *items common.types.KIID
+3 *layers board.types.BoardLayer
+message board.commands.CustomRulesResponse
+1 status board.commands.CustomRulesStatus
+2 *rules board.CustomRule
+3 error_text string
+message board.commands.FlipItems
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+3 direction board.commands.BoardFlipDirection
+message board.commands.FlipItemsResponse
+1 header common.types.ItemHeader
+2 status common.types.ItemRequestStatus
+3 *flipped_items board.commands.ItemFlipResult
+message board.commands.GetActiveLayer
+1 board common.types.DocumentSpecifier
+message board.commands.GetBoardDesignRules
+1 board common.types.DocumentSpecifier
+message board.commands.GetBoardEditorAppearanceSettings
+message board.commands.GetBoardEnabledLayers
+1 board common.types.DocumentSpecifier
+message board.commands.GetBoardLayerByName
+1 board common.types.DocumentSpecifier
+2 name string
+message board.commands.GetBoardLayerName
+1 board common.types.DocumentSpecifier
+2 layer board.types.BoardLayer
+message board.commands.GetBoardOrigin
+1 board common.types.DocumentSpecifier
+2 type board.commands.BoardOriginType
+message board.commands.GetBoardPlotSettings
+1 board common.types.DocumentSpecifier
+message board.commands.GetBoardStackup
+1 board common.types.DocumentSpecifier
+message board.commands.GetConnectedItems
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+3 *types common.types.KiCadObjectType
+message board.commands.GetCustomDesignRules
+1 board common.types.DocumentSpecifier
+message board.commands.GetEmbeddedFiles
+1 board common.types.DocumentSpecifier
+message board.commands.GetGraphicsDefaults
+1 board common.types.DocumentSpecifier
+message board.commands.GetItemsByNet
+1 header common.types.ItemHeader
+2 *types common.types.KiCadObjectType
+4 *nets board.types.Net
+message board.commands.GetItemsByNetClass
+1 header common.types.ItemHeader
+2 *types common.types.KiCadObjectType
+3 *net_classes string
+message board.commands.GetNetClassForNets
+1 *net board.types.Net
+message board.commands.GetNets
+1 board common.types.DocumentSpecifier
+2 *netclass_filter string
+message board.commands.GetPadShapeAsPolygon
+1 board common.types.DocumentSpecifier
+2 *pads common.types.KIID
+3 layer board.types.BoardLayer
+message board.commands.GetVisibleLayers
+1 board common.types.DocumentSpecifier
+message board.commands.GraphicsDefaultsResponse
+1 defaults board.GraphicsDefaults
+message board.commands.ImportNetlist
+1 board common.types.DocumentSpecifier
+2 netlist_path string
+3 dry_run bool
+4 match_mode board.commands.NetlistMatchMode
+5 delete_extra_footprints bool
+6 update_footprints bool
+7 transfer_groups bool
+8 override_locks bool
+message board.commands.ImportNetlistResponse
+1 error_count uint32
+2 warning_count uint32
+3 new_footprint_count uint32
+4 report string
+message board.commands.InjectDrcError
+1 board common.types.DocumentSpecifier
+2 severity board.commands.DrcSeverity
+3 message string
+4 position common.types.Vector2
+5 *items common.types.KIID
+message board.commands.InjectDrcErrorResponse
+1 marker common.types.KIID
+message board.commands.InteractiveMoveItems
+1 board common.types.DocumentSpecifier
+2 *items common.types.KIID
+message board.commands.ItemFlipResult
+1 status common.commands.ItemStatus
+2 item google.protobuf.Any
+message board.commands.NetClassForNetsResponse
+1 *classes board.commands.NetClassForNetsResponse.ClassesEntry
+map board.commands.NetClassForNetsResponse.ClassesEntry
+1 key string
+2 value common.project.NetClass
+message board.commands.NetsResponse
+1 *nets board.types.Net
+message board.commands.PadShapeAsPolygonResponse
+1 *pads common.types.KIID
+2 *polygons common.types.PolygonWithHoles
+message board.commands.PadstackPresenceEntry
+1 item common.types.KIID
+2 layer board.types.BoardLayer
+3 presence board.commands.PadstackPresence
+message board.commands.PadstackPresenceResponse
+1 *entries board.commands.PadstackPresenceEntry
+message board.commands.PlaceFootprintFromLibrary
+1 header common.types.ItemHeader
+2 lib_id common.types.LibraryIdentifier
+3 position common.types.Vector2
+4 ?orientation common.types.Angle
+5 ?layer board.types.BoardLayer
+message board.commands.RefillZones
+1 board common.types.DocumentSpecifier
+2 *zones common.types.KIID
+message board.commands.SetActiveLayer
+1 board common.types.DocumentSpecifier
+2 layer board.types.BoardLayer
+message board.commands.SetBoardDesignRules
+1 board common.types.DocumentSpecifier
+2 rules board.BoardDesignRules
+message board.commands.SetBoardEditorAppearanceSettings
+1 settings board.commands.BoardEditorAppearanceSettings
+message board.commands.SetBoardEnabledLayers
+1 board common.types.DocumentSpecifier
+2 copper_layer_count uint32
+3 *layers board.types.BoardLayer
+message board.commands.SetBoardOrigin
+1 board common.types.DocumentSpecifier
+2 type board.commands.BoardOriginType
+3 origin common.types.Vector2
+message board.commands.SetBoardPlotSettings
+1 board common.types.DocumentSpecifier
+2 plot_settings board.jobs.BoardPlotSettings
+message board.commands.SetCustomDesignRules
+1 board common.types.DocumentSpecifier
+2 *rules board.CustomRule
+message board.commands.SetEmbeddedFiles
+1 board common.types.DocumentSpecifier
+2 files common.types.EmbeddedFiles
+message board.commands.SetVisibleLayers
+1 board common.types.DocumentSpecifier
+2 *layers board.types.BoardLayer
+message board.commands.UpdateBoardStackup
+1 board common.types.DocumentSpecifier
+2 stackup board.BoardStackup
+message board.jobs.BoardPlotSettings
+1 *layers board.types.BoardLayer
+2 *common_layers board.types.BoardLayer
+3 color_theme string
+4 drawing_sheet string
+5 variant string
+6 mirror bool
+7 black_and_white bool
+8 negative bool
+9 scale double
+10 sketch_pads_on_fab_layers bool
+11 hide_dnp_footprints_on_fab_layers bool
+12 sketch_dnp_footprints_on_fab_layers bool
+13 crossout_dnp_footprints_on_fab_layers bool
+14 plot_footprint_values bool
+15 plot_reference_designators bool
+16 plot_drawing_sheet bool
+17 subtract_solder_mask_from_silk bool
+18 plot_pad_numbers bool
+19 drill_marks board.jobs.PlotDrillMarks
+20 use_drill_origin bool
+21 check_zones_before_plot bool
+message board.jobs.ExcellonFormatOptions
+1 ?mirror_y bool
+2 ?minimal_header bool
+3 ?combine_pth_npth bool
+4 ?route_oval_holes bool
+message board.jobs.FabExportContent
+1 data_set board.jobs.FabDataSet
+2 sections string
+3 net_names board.jobs.FabNetNamePolicy
+message board.jobs.RunBoardJobExport3D
+1 job_settings common.types.RunJobSettings
+2 variant string
+3 format board.jobs.Board3DFormat
+4 net_filter string
+5 component_filter string
+6 has_user_origin bool
+7 origin common.types.Vector2
+8 overwrite bool
+9 use_grid_origin bool
+10 use_drill_origin bool
+11 use_defined_origin bool
+12 use_pcb_center_origin bool
+13 include_unspecified bool
+14 include_dnp bool
+15 substitute_models bool
+16 board_outlines_chaining_epsilon double
+17 board_only bool
+18 cut_vias_in_body bool
+19 export_board_body bool
+20 export_components bool
+21 export_tracks_and_vias bool
+22 export_pads bool
+23 export_zones bool
+24 export_inner_copper bool
+25 export_silkscreen bool
+26 export_soldermask bool
+27 fuse_shapes bool
+28 fill_all_vias bool
+29 optimize_step bool
+30 extra_pad_thickness bool
+31 vrml_units common.types.Units
+32 vrml_model_dir string
+33 vrml_relative_paths bool
+message board.jobs.RunBoardJobExportDrill
+1 job_settings common.types.RunJobSettings
+2 format board.jobs.DrillFormat
+3 units common.types.Units
+4 origin board.jobs.DrillOrigin
+5 zeros_format board.jobs.DrillZerosFormat
+6 excellon board.jobs.ExcellonFormatOptions
+11 map_format board.jobs.DrillMapFormat
+12 gerber_precision board.jobs.DrillGerberPrecision
+13 ?gerber_generate_tenting bool
+14 report_format board.jobs.DrillReportFormat
+15 ?report_filename string
+message board.jobs.RunBoardJobExportDxf
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 plot_graphic_items_using_contours bool
+4 polygon_mode bool
+5 units common.types.Units
+6 page_mode board.jobs.BoardJobPaginationMode
+message board.jobs.RunBoardJobExportGencad
+1 job_settings common.types.RunJobSettings
+2 flip_bottom_pads bool
+3 use_individual_shapes bool
+4 store_origin_coords bool
+5 use_drill_origin bool
+6 use_unique_pins bool
+message board.jobs.RunBoardJobExportGerbers
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 use_board_plot_params bool
+4 create_gerber_job_file bool
+5 include_netlist_attributes bool
+6 use_x2_format bool
+7 disable_aperture_macros bool
+8 use_protel_file_extensions bool
+9 precision board.jobs.GerberPrecision
+message board.jobs.RunBoardJobExportIdf
+1 job_settings common.types.RunJobSettings
+2 units common.types.Units
+3 origin_mode board.jobs.IdfOriginMode
+4 user_origin common.types.Vector2
+5 include_unspecified bool
+6 include_dnp bool
+7 only_use_explicit_heights bool
+8 ?part_number_field string
+message board.jobs.RunBoardJobExportIpc2581
+1 job_settings common.types.RunJobSettings
+2 drawing_sheet string
+3 variant string
+4 units common.types.Units
+5 version board.jobs.Ipc2581Version
+6 ?precision int32
+7 compress bool
+8 internal_id_column string
+9 manufacturer_part_number_column string
+10 manufacturer_column string
+11 distributor_part_number_column string
+12 distributor_column string
+13 bom_revision string
+14 ?check_zones bool
+15 content board.jobs.FabExportContent
+16 ref_des board.jobs.Ipc2581RefDes
+message board.jobs.RunBoardJobExportIpcD356
+1 job_settings common.types.RunJobSettings
+message board.jobs.RunBoardJobExportODB
+1 job_settings common.types.RunJobSettings
+2 drawing_sheet string
+3 variant string
+4 units common.types.Units
+5 ?precision int32
+6 compression board.jobs.OdbCompression
+7 ?check_zones bool
+8 *variant_names string
+9 variant_packaging board.jobs.OdbVariantPackaging
+10 manufacturer_part_number_column string
+11 origin board.jobs.OdbOrigin
+12 product_name string
+13 content board.jobs.FabExportContent
+message board.jobs.RunBoardJobExportPdf
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 front_footprint_property_popups bool
+4 back_footprint_property_popups bool
+5 include_metadata bool
+6 single_document bool
+7 page_mode board.jobs.BoardJobPaginationMode
+8 background_color string
+message board.jobs.RunBoardJobExportPng
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 ?dpi int32
+4 antialiasing common.types.AntialiasingMode
+5 page_mode board.jobs.BoardJobPaginationMode
+6 ?plot_background_color bool
+message board.jobs.RunBoardJobExportPosition
+1 job_settings common.types.RunJobSettings
+2 ?use_drill_place_file_origin bool
+3 smd_only bool
+4 exclude_footprints_with_th bool
+5 exclude_dnp bool
+6 exclude_from_bom bool
+7 negate_bottom_x bool
+8 single_file bool
+9 naked_filename bool
+10 side board.jobs.PositionSide
+11 units common.types.Units
+12 format board.jobs.PositionFormat
+13 ?include_board_edge_for_gerber bool
+14 variant string
+message board.jobs.RunBoardJobExportPs
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 page_mode board.jobs.BoardJobPaginationMode
+4 track_width_correction double
+5 x_scale_adjust double
+6 y_scale_adjust double
+7 force_a4 bool
+8 use_global_settings bool
+message board.jobs.RunBoardJobExportRender
+1 job_settings common.types.RunJobSettings
+2 format board.jobs.RenderFormat
+3 quality board.jobs.RenderQuality
+4 background_style board.jobs.RenderBackgroundStyle
+5 width int32
+6 height int32
+7 appearance_preset string
+8 use_board_stackup_colors bool
+9 side board.jobs.RenderSide
+10 zoom double
+11 perspective bool
+12 rotation common.types.Vector3D
+13 pan common.types.Vector3D
+14 pivot common.types.Vector3D
+15 procedural_textures bool
+16 floor bool
+17 anti_alias bool
+18 post_process bool
+19 light_top_intensity common.types.Vector3D
+20 light_bottom_intensity common.types.Vector3D
+21 light_camera_intensity common.types.Vector3D
+22 light_side_intensity common.types.Vector3D
+23 light_side_elevation int32
+message board.jobs.RunBoardJobExportSpecctraDsn
+1 job_settings common.types.RunJobSettings
+message board.jobs.RunBoardJobExportStats
+1 job_settings common.types.RunJobSettings
+2 format board.jobs.StatsOutputFormat
+3 units common.types.Units
+4 exclude_footprints_without_pads bool
+5 subtract_holes_from_board_area bool
+6 subtract_holes_from_copper_areas bool
+message board.jobs.RunBoardJobExportSvg
+1 job_settings common.types.RunJobSettings
+2 plot_settings board.jobs.BoardPlotSettings
+3 fit_page_to_board bool
+4 precision uint32
+5 page_mode board.jobs.BoardJobPaginationMode
+message board.tasks.DrcTaskResult
+1 *violations board.DrcMarker
+2 ignored_count int32
+3 excluded_count int32
+message board.tasks.GetDrcTaskResult
+1 token common.tasks.TaskToken
+message board.tasks.StartDrcTask
+1 board common.types.DocumentSpecifier
+2 report_all_track_errors bool
+3 test_schematic_parity bool
+4 require_zones_filled bool
+message board.tasks.StartRefillZonesTask
+1 board common.types.DocumentSpecifier
+2 *zones common.types.KIID
+message board.types.AlignedDimensionAttributes
+1 start common.types.Vector2
+2 end common.types.Vector2
+3 height common.types.Distance
+4 extension_height common.types.Distance
+message board.types.Arc
+1 id common.types.KIID
+2 start common.types.Vector2
+3 mid common.types.Vector2
+4 end common.types.Vector2
+5 width common.types.Distance
+6 locked common.types.LockedState
+7 layer board.types.BoardLayer
+8 net board.types.Net
+9 parent common.types.KIID
+10 solder_mask board.types.SolderMaskOverrides
+11 *custom_properties common.types.CustomProperty
+message board.types.Barcode
+1 id common.types.KIID
+2 text string
+3 kind board.types.BarcodeKind
+4 error_correction board.types.BarcodeErrorCorrection
+5 position common.types.Vector2
+6 orientation common.types.Angle
+7 layer board.types.BoardLayer
+8 width common.types.Distance
+9 height common.types.Distance
+10 show_text bool
+11 text_height common.types.Distance
+12 knockout bool
+13 knockout_margin common.types.Vector2
+14 locked common.types.LockedState
+15 parent common.types.KIID
+16 *custom_properties common.types.CustomProperty
+message board.types.BoardGraphicShape
+1 shape common.types.GraphicShape
+2 layer board.types.BoardLayer
+3 net board.types.Net
+4 id common.types.KIID
+5 locked common.types.LockedState
+6 parent common.types.KIID
+7 solder_mask board.types.SolderMaskOverrides
+8 *custom_properties common.types.CustomProperty
+9 pad_custom_shape_options board.types.PadCustomShapeOptions
+message board.types.BoardText
+1 id common.types.KIID
+2 text common.types.Text
+3 layer board.types.BoardLayer
+4 knockout bool
+5 locked common.types.LockedState
+6 parent common.types.KIID
+7 *custom_properties common.types.CustomProperty
+message board.types.BoardTextBox
+1 id common.types.KIID
+2 textbox common.types.TextBox
+3 layer board.types.BoardLayer
+4 locked common.types.LockedState
+5 parent common.types.KIID
+6 knockout bool
+7 *custom_properties common.types.CustomProperty
+message board.types.CartesianGridItemAttributes
+1 extent common.types.Vector2
+2 spacing common.types.Vector2
+message board.types.CenterDimensionAttributes
+1 center common.types.Vector2
+2 end common.types.Vector2
+message board.types.ChamferedRectCorners
+1 top_left bool
+2 top_right bool
+3 bottom_left bool
+4 bottom_right bool
+message board.types.Constraint
+1 id common.types.KIID
+2 type board.types.ConstraintType
+3 *members board.types.ConstraintMember
+4 ?value double
+5 driving bool
+6 *custom_properties common.types.CustomProperty
+message board.types.ConstraintMember
+1 item common.types.KIID
+2 anchor board.types.ConstraintAnchor
+3 ?index int32
+message board.types.CopperZoneSettings
+1 connection board.types.ZoneConnectionSettings
+2 clearance common.types.Distance
+3 min_thickness common.types.Distance
+4 island_mode board.types.IslandRemovalMode
+5 min_island_area uint64
+6 fill_mode board.types.ZoneFillMode
+7 hatch_settings board.types.HatchFillSettings
+8 net board.types.Net
+9 teardrop board.types.ZoneTeardropSettings
+10 thieving_settings board.types.ThievingFillSettings
+11 corner_smoothing board.types.ZoneCornerSmoothingMode
+12 corner_radius common.types.Distance
+message board.types.Dimension
+1 id common.types.KIID
+2 locked common.types.LockedState
+3 layer board.types.BoardLayer
+4 text common.types.Text
+5 aligned board.types.AlignedDimensionAttributes dimension_style
+6 orthogonal board.types.OrthogonalDimensionAttributes dimension_style
+7 radial board.types.RadialDimensionAttributes dimension_style
+8 leader board.types.LeaderDimensionAttributes dimension_style
+9 center board.types.CenterDimensionAttributes dimension_style
+10 override_text_enabled bool
+11 override_text string
+12 prefix string
+13 suffix string
+14 unit board.types.DimensionUnit
+15 unit_format board.types.DimensionUnitFormat
+16 arrow_direction board.types.DimensionArrowDirection
+17 precision board.types.DimensionPrecision
+18 suppress_trailing_zeroes bool
+19 line_thickness common.types.Distance
+20 arrow_length common.types.Distance
+21 extension_offset common.types.Distance
+22 text_position board.types.DimensionTextPosition
+23 keep_text_aligned bool
+24 parent common.types.KIID
+25 *custom_properties common.types.CustomProperty
+message board.types.DrillChart
+1 table board.types.Table
+2 filter board.types.DrillChartFilter
+3 *columns board.types.DrillChartColumn
+4 units common.types.Units
+5 precision int32
+6 show_totals bool
+7 *row_shapes board.types.DrillChart.RowShapesEntry
+8 symbol_column int32
+9 *row_keys board.types.DrillChart.RowKeysEntry
+map board.types.DrillChart.RowKeysEntry
+1 key int32
+2 value string
+map board.types.DrillChart.RowShapesEntry
+1 key int32
+2 value int32
+message board.types.DrillChartColumn
+1 id board.types.DrillChartColumnId
+2 heading string
+3 align common.types.HorizontalAlignment
+4 width common.types.Distance
+message board.types.DrillChartFilter
+1 plated bool
+2 non_plated bool
+3 vias bool
+4 slots bool
+5 backdrills bool
+6 castellated bool
+message board.types.DrillMap
+1 id common.types.KIID
+2 layer board.types.BoardLayer
+3 position common.types.Vector2
+4 locked common.types.LockedState
+5 all_spans bool
+6 span board.types.DrillSpan
+7 outline_slots bool
+8 guide_cross bool
+9 symbol_size common.types.Distance
+message board.types.DrillProperties
+1 start_layer board.types.BoardLayer
+2 end_layer board.types.BoardLayer
+3 diameter common.types.Vector2
+4 shape board.types.DrillShape
+5 capped board.types.ViaDrillCappingMode
+6 filled board.types.ViaDrillFillingMode
+message board.types.DrillSpan
+1 start_layer board.types.BoardLayer
+2 end_layer board.types.BoardLayer
+3 is_backdrill bool
+4 is_non_plated bool
+message board.types.Field
+1 id board.types.FieldId
+2 name string
+3 text board.types.BoardText
+4 visible bool
+5 *custom_properties common.types.CustomProperty
+message board.types.FieldId
+1 id int32
+message board.types.Footprint
+1 id common.types.LibraryIdentifier
+2 anchor common.types.Vector2
+3 attributes board.types.FootprintAttributes
+4 overrides board.types.FootprintDesignRuleOverrides
+5 *net_ties board.types.NetTieDefinition
+6 *private_layers board.types.BoardLayer
+7 reference_field board.types.Field
+8 value_field board.types.Field
+9 datasheet_field board.types.Field
+10 description_field board.types.Field
+11 *items google.protobuf.Any
+12 jumpers board.types.JumperSettings
+message board.types.Footprint3DModel
+1 filename string
+2 scale common.types.Vector3D
+3 rotation common.types.Vector3D
+4 offset common.types.Vector3D
+5 visible bool
+6 opacity double
+message board.types.FootprintAttributes
+1 description string
+2 keywords string
+3 not_in_schematic bool
+4 exclude_from_position_files bool
+5 exclude_from_bill_of_materials bool
+6 exempt_from_courtyard_requirement bool
+7 do_not_populate bool
+8 mounting_style board.types.FootprintMountingStyle
+9 allow_soldermask_bridges bool
+10 exclude_from_simulation bool
+message board.types.FootprintDesignRuleOverrides
+1 solder_mask board.types.SolderMaskOverrides
+2 solder_paste board.types.SolderPasteOverrides
+3 copper_clearance common.types.Distance
+4 zone_connection board.types.ZoneConnectionStyle
+message board.types.FootprintInstance
+1 id common.types.KIID
+2 position common.types.Vector2
+3 orientation common.types.Angle
+4 layer board.types.BoardLayer
+5 locked common.types.LockedState
+6 definition board.types.Footprint
+7 reference_field board.types.Field
+8 value_field board.types.Field
+9 datasheet_field board.types.Field
+10 description_field board.types.Field
+11 attributes board.types.FootprintAttributes
+12 overrides board.types.FootprintDesignRuleOverrides
+13 symbol_path common.types.SheetPath
+14 symbol_sheet_name string
+15 symbol_sheet_filename string
+16 symbol_footprint_filters string
+17 parent common.types.KIID
+18 embedded_files common.types.EmbeddedFiles
+19 *custom_properties common.types.CustomProperty
+20 *variants board.types.FootprintVariant
+21 *symbol_units board.types.FootprintUnitInfo
+message board.types.FootprintUnitInfo
+1 name string
+2 *pin_numbers string
+message board.types.FootprintVariant
+1 name string
+2 do_not_populate bool
+3 exclude_from_bill_of_materials bool
+4 exclude_from_position_files bool
+5 exclude_from_simulation bool
+6 *fields board.types.FootprintVariant.FieldsEntry
+map board.types.FootprintVariant.FieldsEntry
+1 key string
+2 value string
+message board.types.GridCell
+1 i sint32
+2 j sint32
+message board.types.GridItem
+1 id common.types.KIID
+2 position common.types.Vector2
+3 orientation common.types.Angle
+4 cartesian board.types.CartesianGridItemAttributes geometry
+5 polar board.types.PolarGridItemAttributes geometry
+6 priority uint32
+7 tick_interval uint32
+8 affects board.types.GridItemAffects
+9 locked common.types.LockedState
+10 *custom_properties common.types.CustomProperty
+message board.types.GridItemAffects
+1 cursor bool
+2 routing bool
+3 placement bool
+message board.types.Group
+1 id common.types.KIID
+2 name string
+3 *items common.types.KIID
+4 parent common.types.KIID
+5 locked common.types.LockedState
+6 lib_id common.types.LibraryIdentifier
+7 *custom_properties common.types.CustomProperty
+message board.types.HatchFillSettings
+1 thickness common.types.Distance
+2 gap common.types.Distance
+3 orientation common.types.Angle
+4 hatch_smoothing_ratio double
+5 hatch_hole_min_area_ratio double
+6 border_mode board.types.ZoneHatchFillBorderMode
+message board.types.JumperGroup
+1 *pad_names string
+message board.types.JumperSettings
+1 duplicate_names_are_jumpered bool
+2 *groups board.types.JumperGroup
+message board.types.LeaderDimensionAttributes
+1 start common.types.Vector2
+2 end common.types.Vector2
+3 border_style board.types.DimensionTextBorderStyle
+message board.types.Net
+1 code board.types.NetCode
+2 name string
+message board.types.NetCode
+1 value int32
+message board.types.NetTieDefinition
+1 *pad_number string
+message board.types.OrthogonalDimensionAttributes
+1 start common.types.Vector2
+2 end common.types.Vector2
+3 height common.types.Distance
+4 extension_height common.types.Distance
+5 alignment common.types.AxisAlignment
+message board.types.Pad
+1 id common.types.KIID
+2 locked common.types.LockedState
+3 number string
+4 net board.types.Net
+5 type board.types.PadType
+6 pad_stack board.types.PadStack
+7 position common.types.Vector2
+8 copper_clearance_override common.types.Distance
+9 pad_to_die_length common.types.Distance
+10 symbol_pin board.types.SymbolPinInfo
+11 pad_to_die_delay common.types.Time
+12 sim_electrical_type board.types.PadSimElectricalType
+13 parent common.types.KIID
+14 teardrop board.types.PadTeardropSettings
+15 *zone_layer_overrides board.types.ZoneLayerOverrideEntry
+16 fab_property board.types.PadFabricationProperty
+17 *custom_properties common.types.CustomProperty
+message board.types.PadCustomShapeOptions
+1 is_number_box bool role
+2 is_thermal_spoke_template bool role
+message board.types.PadStack
+1 type board.types.PadStackType
+2 *layers board.types.BoardLayer
+3 drill board.types.DrillProperties
+4 unconnected_layer_removal board.types.UnconnectedLayerRemoval
+5 *copper_layers board.types.PadStackLayer
+6 angle common.types.Angle
+7 front_outer_layers board.types.PadStackOuterLayer
+8 back_outer_layers board.types.PadStackOuterLayer
+9 zone_settings board.types.ZoneConnectionSettings
+10 secondary_drill board.types.DrillProperties
+11 tertiary_drill board.types.DrillProperties
+12 front_post_machining board.types.PostMachiningProperties
+13 back_post_machining board.types.PostMachiningProperties
+message board.types.PadStackLayer
+1 layer board.types.BoardLayer
+2 shape board.types.PadStackShape
+3 size common.types.Vector2
+4 corner_rounding_ratio double
+5 chamfer_ratio double
+6 chamfered_corners board.types.ChamferedRectCorners
+7 *custom_shapes board.types.BoardGraphicShape
+8 custom_anchor_shape board.types.PadStackShape
+9 zone_settings board.types.ZoneConnectionSettings
+10 trapezoid_delta common.types.Vector2
+11 offset common.types.Vector2
+message board.types.PadStackOuterLayer
+1 solder_mask_mode board.types.SolderMaskMode
+2 solder_paste_mode board.types.SolderPasteMode
+3 solder_mask_settings board.types.SolderMaskOverrides
+4 solder_paste_settings board.types.SolderPasteOverrides
+5 plugging_mode board.types.ViaPluggingMode
+6 covering_mode board.types.ViaCoveringMode
+message board.types.PadTeardropSettings
+1 mode board.types.PadTeardropMode
+2 curved_edges bool
+3 allow_multiple_track_segments bool
+4 prefer_zone_connection bool
+5 max_length common.types.Distance
+6 max_width common.types.Distance
+7 best_length_ratio double
+8 best_width_ratio double
+9 max_track_width_ratio double
+message board.types.PolarGridItemAttributes
+1 radius_extent common.types.Distance
+2 radius_spacing common.types.Distance
+3 phi_extent common.types.Angle
+4 phi_spacing common.types.Angle
+message board.types.PostMachiningProperties
+1 mode board.types.ViaDrillPostMachiningMode
+2 size common.types.Distance
+3 depth common.types.Distance
+4 angle common.types.Angle
+message board.types.RadialDimensionAttributes
+1 center common.types.Vector2
+2 radius_point common.types.Vector2
+3 leader_length common.types.Distance
+message board.types.ReferenceImage
+1 id common.types.KIID
+2 layer board.types.BoardLayer
+3 position common.types.Vector2
+4 transform_origin_offset common.types.Vector2
+5 image_scale common.types.Ratio
+6 image_data bytes
+7 locked common.types.LockedState
+8 parent common.types.KIID
+9 *custom_properties common.types.CustomProperty
+message board.types.ReferencePoint
+1 id common.types.KIID
+2 layer board.types.BoardLayer
+3 position common.types.Vector2
+4 size common.types.Distance
+5 locked common.types.LockedState
+6 parent common.types.KIID
+7 *custom_properties common.types.CustomProperty
+message board.types.RuleAreaSettings
+1 keepout_copper bool
+2 keepout_vias bool
+3 keepout_tracks bool
+4 keepout_pads bool
+5 keepout_footprints bool
+6 placement_enabled bool
+7 placement_source_type board.types.PlacementRuleSourceType
+8 placement_source string
+message board.types.SolderMaskOverrides
+1 solder_mask_margin common.types.Distance
+2 expose_copper bool
+message board.types.SolderPasteOverrides
+1 solder_paste_margin common.types.Distance
+2 solder_paste_margin_ratio common.types.Ratio
+message board.types.SymbolPinInfo
+1 name string
+2 type common.types.ElectricalPinType
+3 no_connect bool
+message board.types.Table
+1 id common.types.KIID
+2 column_count int32
+3 *column_widths int32
+4 *row_heights int32
+5 layer board.types.BoardLayer
+6 locked common.types.LockedState
+7 *cells board.types.TableCell
+8 external_border board.types.TableStrokeMode
+9 header_separator board.types.TableStrokeMode
+10 border_stroke common.types.StrokeAttributes
+11 row_separators board.types.TableStrokeMode
+12 column_separators board.types.TableStrokeMode
+13 separators_stroke common.types.StrokeAttributes
+14 parent common.types.KIID
+15 *custom_properties common.types.CustomProperty
+message board.types.TableCell
+1 text_box board.types.BoardTextBox
+2 column_span int32
+3 row_span int32
+4 *custom_properties common.types.CustomProperty
+message board.types.ThermalSpokeSettings
+1 width common.types.Distance
+2 angle common.types.Angle
+3 gap common.types.Distance
+message board.types.ThievingFillSettings
+1 pattern board.types.ThievingPattern
+2 element_size common.types.Distance
+3 gap common.types.Distance
+4 line_width common.types.Distance
+5 stagger bool
+6 orientation common.types.Angle
+message board.types.TimeRange
+1 ?min_as int64
+2 ?opt_as int64
+3 ?max_as int64
+message board.types.Track
+1 id common.types.KIID
+2 start common.types.Vector2
+3 end common.types.Vector2
+4 width common.types.Distance
+5 locked common.types.LockedState
+6 layer board.types.BoardLayer
+7 net board.types.Net
+8 parent common.types.KIID
+9 solder_mask board.types.SolderMaskOverrides
+10 *custom_properties common.types.CustomProperty
+message board.types.TuningPattern
+1 id common.types.KIID
+2 layer board.types.BoardLayer
+3 origin common.types.Vector2
+4 end common.types.Vector2
+5 mode board.types.TuningPatternMode
+6 settings board.types.TuningPatternSettings
+7 target_mode board.types.TuningPatternTargetMode
+8 target_length common.types.MinOptMax target
+9 target_delay board.types.TimeRange target
+10 target_skew common.types.MinOptMax target
+11 target_skew_delay board.types.TimeRange target
+12 override_custom_rules bool
+13 state board.types.TuningPatternState
+14 locked common.types.LockedState
+15 parent common.types.KIID
+16 *members common.types.KIID
+17 *custom_properties common.types.CustomProperty
+message board.types.TuningPatternSettings
+1 initial_side board.types.TuningPatternMeanderSide
+2 corner_style board.types.TuningPatternCornerStyle
+3 corner_radius_percent int32
+4 single_sided bool
+5 max_amplitude common.types.Distance
+6 min_amplitude common.types.Distance
+7 min_spacing common.types.Distance
+message board.types.TuningPatternState
+1 status board.types.TuningPatternStatus
+2 ?tuning_value int64
+message board.types.Via
+1 id common.types.KIID
+2 position common.types.Vector2
+3 pad_stack board.types.PadStack
+4 locked common.types.LockedState
+5 net board.types.Net
+6 type board.types.ViaType
+7 parent common.types.KIID
+8 teardrop board.types.PadTeardropSettings
+9 *zone_layer_overrides board.types.ZoneLayerOverrideEntry
+10 is_free bool
+11 *custom_properties common.types.CustomProperty
+message board.types.ViaStack
+1 id common.types.KIID
+2 start_layer board.types.BoardLayer
+3 end_layer board.types.BoardLayer
+4 style board.types.ViaStackStyle
+5 pitch common.types.Distance
+6 filled bool
+7 capped bool
+8 via_size common.types.Distance
+9 via_drill common.types.Distance
+10 use_netclass bool
+11 ?preset_name string
+12 ?hops common.types.PolyLine
+13 net board.types.Net
+14 locked common.types.LockedState
+15 parent common.types.KIID
+16 *members common.types.KIID
+17 *custom_properties common.types.CustomProperty
+message board.types.ViaStitchArea
+1 id common.types.KIID
+2 layer board.types.BoardLayer
+3 outline common.types.PolySet
+4 pitch common.types.Distance
+5 layout board.types.ViaStitchLayout
+6 mode board.types.ViaStitchMode
+7 grid_settings board.types.ViaStitchGridSettings mode_specific_settings
+8 guard_settings board.types.ViaStitchGuardSettings mode_specific_settings
+9 net board.types.Net
+12 *excluded_positions common.types.Vector2
+13 via_template board.types.Via
+14 locked common.types.LockedState
+15 parent common.types.KIID
+16 *members common.types.KIID
+17 *custom_properties common.types.CustomProperty
+message board.types.ViaStitchGridSettings
+1 origin_offset common.types.Vector2
+2 ?seed uint32
+3 *excluded_cells board.types.GridCell
+message board.types.ViaStitchGuardSettings
+10 guarded_net board.types.Net
+message board.types.Zone
+1 id common.types.KIID
+2 type board.types.ZoneType
+3 *layers board.types.BoardLayer
+4 outline common.types.PolySet
+5 name string
+6 copper_settings board.types.CopperZoneSettings settings
+7 rule_area_settings board.types.RuleAreaSettings settings
+8 priority uint32
+9 filled bool
+10 *filled_polygons board.types.ZoneFilledPolygons
+11 border board.types.ZoneBorderSettings
+12 locked common.types.LockedState
+13 *layer_properties board.types.ZoneLayerProperties
+14 parent common.types.KIID
+15 *custom_properties common.types.CustomProperty
+message board.types.ZoneBorderSettings
+1 style board.types.ZoneBorderStyle
+2 pitch common.types.Distance
+message board.types.ZoneConnectionSettings
+1 zone_connection board.types.ZoneConnectionStyle
+2 thermal_spokes board.types.ThermalSpokeSettings
+message board.types.ZoneFilledPolygons
+1 layer board.types.BoardLayer
+2 shapes common.types.PolySet
+message board.types.ZoneLayerOverrideEntry
+1 layer board.types.BoardLayer
+2 override board.types.ZoneLayerOverride
+message board.types.ZoneLayerProperties
+1 layer board.types.BoardLayer
+2 hatching_offset common.types.Vector2
+message board.types.ZoneTeardropSettings
+1 type board.types.ZoneTeardropType
+message common.ApiRequest
+1 header common.ApiRequestHeader
+2 message google.protobuf.Any
+message common.ApiRequestHeader
+1 kicad_token string
+2 client_name string
+message common.ApiResponse
+1 header common.ApiResponseHeader
+2 status common.ApiResponseStatus
+3 message google.protobuf.Any
+message common.ApiResponseHeader
+1 kicad_token string
+message common.ApiResponseStatus
+1 status common.ApiStatusCode
+2 error_message string
+message common.commands.AddLibraryTableEntry
+1 entry common.types.LibraryTableEntry
+2 scope common.types.LibraryTableScope
+message common.commands.AddToSelection
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+message common.commands.AddVariant
+1 document common.types.DocumentSpecifier
+2 name string
+3 ?description string
+message common.commands.BackAnnotationResponse
+1 error_count uint32
+2 warning_count uint32
+3 change_count uint32
+4 report string
+message common.commands.BackAnnotationSettings
+1 dry_run bool
+2 update_footprints bool
+3 update_values bool
+4 update_net_names bool
+5 update_attributes bool
+6 update_other_fields bool
+7 prefer_unit_swaps bool
+8 prefer_pin_swaps bool
+9 reference_mode common.commands.BackAnnotationReferenceMode
+message common.commands.BeginCommit
+1 header common.types.ItemHeader
+message common.commands.BeginCommitResponse
+1 id common.types.KIID
+message common.commands.ClearSelection
+1 header common.types.ItemHeader
+message common.commands.CloseAllDocuments
+1 force bool
+message common.commands.CloseDocument
+1 document common.types.DocumentSpecifier
+message common.commands.CopyVariant
+1 document common.types.DocumentSpecifier
+2 old_name string
+3 new_name string
+4 ?new_description string
+message common.commands.CreateDocument
+1 type common.types.DocumentType
+2 path string
+message common.commands.CreateItems
+1 header common.types.ItemHeader
+2 *items google.protobuf.Any
+3 container common.types.KIID
+message common.commands.CreateItemsResponse
+1 header common.types.ItemHeader
+2 status common.types.ItemRequestStatus
+3 *created_items common.commands.ItemCreationResult
+message common.commands.CrossProbeAnnounce
+1 frame_type common.types.FrameType
+2 socket_path string
+3 api_token string
+message common.commands.CrossProbeAnnounceResponse
+1 status common.commands.CrossProbeStatus
+2 message string
+message common.commands.CurrentVariantResponse
+1 ?name string
+message common.commands.DeleteItems
+1 header common.types.ItemHeader
+2 *item_ids common.types.KIID
+message common.commands.DeleteItemsResponse
+1 header common.types.ItemHeader
+2 status common.types.ItemRequestStatus
+3 *deleted_items common.commands.ItemDeletionResult
+message common.commands.DeleteLibraryTableEntry
+1 type common.types.LibraryType
+2 nickname string
+3 scope common.types.LibraryTableScope
+message common.commands.DeleteVariant
+1 document common.types.DocumentSpecifier
+2 name string
+message common.commands.EndCommit
+1 id common.types.KIID
+2 action common.commands.CommitAction
+3 message string
+4 header common.types.ItemHeader
+message common.commands.EndCommitResponse
+message common.commands.ExpandTextVariables
+1 document common.types.DocumentSpecifier
+2 *text string
+3 expand_env_vars bool
+message common.commands.ExpandTextVariablesResponse
+1 *text string
+message common.commands.FocusOnItem
+1 focus_item common.commands.SelectionSpec
+message common.commands.FocusOnItemResponse
+1 status common.commands.CrossProbeStatus
+2 message string
+message common.commands.FocusOnItems
+1 document common.types.DocumentSpecifier
+2 *items common.types.KIID
+3 ?margin common.types.Distance
+message common.commands.FootprintSelectionSpec
+1 reference string
+message common.commands.ForwardAnnotationResponse
+1 error_count uint32
+2 warning_count uint32
+3 new_footprint_count uint32
+4 report string
+message common.commands.ForwardAnnotationSettings
+1 match_mode common.commands.AnnotationMatchMode
+2 dry_run bool
+3 delete_extra_footprints bool
+4 update_footprints bool
+5 transfer_groups bool
+6 override_locks bool
+7 update_fields bool
+8 remove_extra_fields bool
+message common.commands.GetBoundingBox
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+3 mode common.commands.BoundingBoxMode
+message common.commands.GetBoundingBoxResponse
+1 *items common.types.KIID
+2 *boxes common.types.Box2
+message common.commands.GetCurrentVariant
+1 document common.types.DocumentSpecifier
+message common.commands.GetDocumentModifiedState
+1 document common.types.DocumentSpecifier
+message common.commands.GetDocumentModifiedStateResponse
+1 state common.commands.DocumentModifiedState
+message common.commands.GetItems
+1 header common.types.ItemHeader
+2 *types common.types.KiCadObjectType
+message common.commands.GetItemsById
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+message common.commands.GetItemsFromLibrary
+1 type common.types.LibraryType
+2 document common.types.DocumentSpecifier
+3 *item_ids common.types.LibraryIdentifier
+message common.commands.GetItemsResponse
+1 header common.types.ItemHeader
+2 status common.types.ItemRequestStatus
+3 *items google.protobuf.Any
+message common.commands.GetKiCadBinaryPath
+1 binary_name string
+message common.commands.GetLibraryItems
+1 type common.types.LibraryType
+2 *nickname string
+message common.commands.GetLibraryStatuses
+1 *types common.types.LibraryType
+2 scope common.types.LibraryTableScope
+message common.commands.GetLibraryTable
+1 type common.types.LibraryType
+2 scope common.types.LibraryTableScope
+3 substituted bool
+message common.commands.GetNetClassAssignments
+1 project common.types.ProjectSpecifier
+message common.commands.GetNetClasses
+1 project common.types.ProjectSpecifier
+message common.commands.GetOpenDocuments
+1 type common.types.DocumentType
+message common.commands.GetOpenDocumentsResponse
+1 *documents common.types.DocumentSpecifier
+message common.commands.GetPageSettings
+1 document common.types.DocumentSpecifier
+message common.commands.GetPaths
+message common.commands.GetPathsResponse
+1 *paths common.commands.PathEntry
+message common.commands.GetPluginSettingsPath
+1 identifier string
+message common.commands.GetSelection
+1 header common.types.ItemHeader
+2 *types common.types.KiCadObjectType
+message common.commands.GetTextAsShapes
+1 *text common.commands.TextOrTextBox
+message common.commands.GetTextAsShapesResponse
+1 *text_with_shapes common.commands.TextWithShapes
+message common.commands.GetTextExtents
+1 text common.types.Text
+message common.commands.GetTextVariables
+1 document common.types.DocumentSpecifier
+message common.commands.GetTitleBlockInfo
+1 document common.types.DocumentSpecifier
+message common.commands.GetVariants
+1 document common.types.DocumentSpecifier
+message common.commands.GetVersion
+message common.commands.GetVersionResponse
+1 version common.types.KiCadVersion
+message common.commands.HighlightNets
+1 *net_name string
+message common.commands.HighlightNetsResponse
+1 status common.commands.CrossProbeStatus
+2 message string
+message common.commands.HitTest
+1 header common.types.ItemHeader
+2 id common.types.KIID
+3 position common.types.Vector2
+4 tolerance int32
+message common.commands.HitTestResponse
+1 result common.commands.HitTestResult
+message common.commands.ItemCreationResult
+1 status common.commands.ItemStatus
+2 item google.protobuf.Any
+message common.commands.ItemDeletionResult
+1 id common.types.KIID
+2 status common.commands.ItemDeletionStatus
+message common.commands.ItemStatus
+1 code common.commands.ItemStatusCode
+2 error_message string
+message common.commands.ItemUpdateResult
+1 status common.commands.ItemStatus
+2 item google.protobuf.Any
+message common.commands.LibraryItemsResponse
+1 *items common.types.LibraryIdentifier
+message common.commands.LibraryStatusResponse
+1 *libraries common.types.LibraryStatusEntry
+message common.commands.LibraryTableResponse
+1 table common.types.LibraryTable
+2 *rows common.types.LibraryTableEntry
+message common.commands.LoadAllLibraries
+1 *type common.types.LibraryType
+message common.commands.NetClassAssignmentsResponse
+1 *assignments common.project.NetClassAssignment
+2 *pattern_assignments common.project.NetClassPatternAssignment
+message common.commands.NetClassesResponse
+1 *net_classes common.project.NetClass
+message common.commands.OpenDocument
+1 type common.types.DocumentType
+2 path string
+message common.commands.OpenDocumentResponse
+1 document common.types.DocumentSpecifier
+message common.commands.OpenLibraryItem
+1 type common.types.DocumentType
+2 identifier common.types.LibraryIdentifier
+message common.commands.PadSelectionSpec
+1 reference string
+2 number string
+message common.commands.ParseAndCreateItemsFromString
+1 document common.types.DocumentSpecifier
+2 contents string
+message common.commands.PathEntry
+1 type common.types.PathType
+2 path string
+message common.commands.PathResponse
+1 path string
+message common.commands.Ping
+message common.commands.PlaceFromLibraryResponse
+1 header common.types.ItemHeader
+2 item google.protobuf.Any
+message common.commands.RefreshEditor
+1 frame common.types.FrameType
+message common.commands.ReloadLibrary
+1 type common.types.LibraryType
+2 scope common.types.LibraryTableScope
+3 *nickname string
+message common.commands.RemoveFromSelection
+1 header common.types.ItemHeader
+2 *items common.types.KIID
+message common.commands.RenameVariant
+1 document common.types.DocumentSpecifier
+2 old_name string
+3 new_name string
+message common.commands.RevertDocument
+1 document common.types.DocumentSpecifier
+message common.commands.RunAction
+1 action string
+message common.commands.RunActionResponse
+1 status common.commands.RunActionStatus
+message common.commands.SaveCopyOfDocument
+1 document common.types.DocumentSpecifier
+2 path string
+3 options common.commands.SaveOptions
+message common.commands.SaveDocument
+1 document common.types.DocumentSpecifier
+message common.commands.SaveDocumentToString
+1 document common.types.DocumentSpecifier
+message common.commands.SaveOptions
+1 overwrite bool
+2 include_project bool
+message common.commands.SaveSelectionToString
+message common.commands.SavedDocumentResponse
+1 document common.types.DocumentSpecifier
+2 contents string
+message common.commands.SavedSelectionResponse
+1 *ids common.types.KIID
+2 contents string
+message common.commands.SearchLibraries
+1 type common.types.LibraryType
+2 query string
+message common.commands.SearchLibrariesResponse
+1 *items common.types.LibraryIdentifier
+message common.commands.SelectionResponse
+1 *items google.protobuf.Any
+message common.commands.SelectionSpec
+1 footprint common.commands.FootprintSelectionSpec spec
+2 pad common.commands.PadSelectionSpec spec
+3 sheet_path common.types.SheetPath spec
+message common.commands.SetCurrentVariant
+1 document common.types.DocumentSpecifier
+2 ?name string
+message common.commands.SetNetClassAssignments
+1 project common.types.ProjectSpecifier
+2 merge_mode common.types.MapMergeMode
+3 *assignments common.project.NetClassAssignment
+4 *pattern_assignments common.project.NetClassPatternAssignment
+message common.commands.SetNetClasses
+1 *net_classes common.project.NetClass
+3 merge_mode common.types.MapMergeMode
+4 project common.types.ProjectSpecifier
+message common.commands.SetPageSettings
+1 document common.types.DocumentSpecifier
+2 page_settings common.types.PageSettings
+message common.commands.SetTextVariables
+1 document common.types.DocumentSpecifier
+2 variables common.project.TextVariables
+3 merge_mode common.types.MapMergeMode
+message common.commands.SetTitleBlockInfo
+1 document common.types.DocumentSpecifier
+2 title_block common.types.TitleBlockInfo
+message common.commands.SetVariantDescription
+1 document common.types.DocumentSpecifier
+2 name string
+3 description string
+message common.commands.StringResponse
+1 response string
+message common.commands.SyncSelection
+1 context common.commands.SyncSelectionContext
+2 mode common.commands.SyncSelectionMode
+3 focus_item common.commands.SelectionSpec
+4 *items common.commands.SelectionSpec
+message common.commands.SyncSelectionResponse
+1 status common.commands.CrossProbeStatus
+2 message string
+message common.commands.TextOrTextBox
+1 text common.types.Text inner
+2 textbox common.types.TextBox inner
+message common.commands.TextWithShapes
+1 text common.commands.TextOrTextBox
+2 shapes common.types.CompoundShape
+message common.commands.UpdateBoardFromSchematic
+1 board common.types.DocumentSpecifier
+2 schematic common.types.DocumentSpecifier
+3 settings common.commands.ForwardAnnotationSettings
+message common.commands.UpdateItems
+1 header common.types.ItemHeader
+2 *items google.protobuf.Any
+message common.commands.UpdateItemsResponse
+1 header common.types.ItemHeader
+2 status common.types.ItemRequestStatus
+3 *updated_items common.commands.ItemUpdateResult
+message common.commands.UpdateLibraryTableEntry
+1 entry common.types.LibraryTableEntry
+2 scope common.types.LibraryTableScope
+message common.commands.UpdateSchematicFromBoard
+1 schematic common.types.DocumentSpecifier
+2 board common.types.DocumentSpecifier
+3 settings common.commands.BackAnnotationSettings
+message common.commands.VariantsResponse
+1 document common.types.DocumentSpecifier
+2 *variants common.types.DesignVariant
+message common.project.NetClass
+1 name string
+2 ?priority int32
+3 ?board common.project.NetClassBoardSettings
+4 ?schematic common.project.NetClassSchematicSettings
+5 type common.project.NetClassType
+6 *constituents string
+message common.project.NetClassAssignment
+1 net string
+2 *netclasses string
+message common.project.NetClassBoardSettings
+1 ?clearance common.types.Distance
+2 ?track_width common.types.Distance
+3 ?diff_pair_track_width common.types.Distance
+4 ?diff_pair_gap common.types.Distance
+5 ?diff_pair_via_gap common.types.Distance
+6 ?via_stack board.types.PadStack
+7 ?microvia_stack board.types.PadStack
+8 ?color common.types.Color
+9 ?tuning_profile string
+message common.project.NetClassPatternAssignment
+1 pattern string
+2 netclass string
+message common.project.NetClassSchematicSettings
+1 ?wire_width common.types.Distance
+2 ?bus_width common.types.Distance
+3 ?color common.types.Color
+4 ?line_style common.types.StrokeLineStyle
+message common.project.TextVariables
+1 *variables common.project.TextVariables.VariablesEntry
+map common.project.TextVariables.VariablesEntry
+1 key string
+2 value string
+message common.tasks.GetTaskStatus
+1 token common.tasks.TaskToken
+message common.tasks.StartTaskResponse
+1 token common.tasks.TaskToken
+message common.tasks.TaskStatusResponse
+1 state common.tasks.TaskState
+2 error_message string
+message common.tasks.TaskToken
+1 value string
+message common.types.Angle
+1 value_degrees double
+message common.types.ArcStartMidEnd
+1 start common.types.Vector2
+2 mid common.types.Vector2
+3 end common.types.Vector2
+message common.types.Box2
+1 position common.types.Vector2
+2 size common.types.Vector2
+message common.types.Color
+1 r double
+2 g double
+3 b double
+4 a double
+message common.types.CommandStatusResponse
+1 status common.types.CommandStatus
+message common.types.CompoundShape
+1 *shapes common.types.GraphicShape
+message common.types.CustomProperty
+1 key string
+2 value string
+message common.types.DesignVariant
+1 name string
+2 description string
+message common.types.Distance
+1 value_nm int64
+message common.types.DocumentSpecifier
+1 type common.types.DocumentType
+2 lib_id common.types.LibraryIdentifier identifier
+3 sheet_path common.types.SheetPath identifier
+4 board_filename string identifier
+5 project common.types.ProjectSpecifier
+message common.types.EmbeddedFile
+1 name string
+2 type common.types.EmbeddedFileType
+3 data bytes
+4 data_hash string
+message common.types.EmbeddedFiles
+1 *files common.types.EmbeddedFile
+message common.types.GraphicArcAttributes
+1 start common.types.Vector2
+2 mid common.types.Vector2
+3 end common.types.Vector2
+message common.types.GraphicAttributes
+1 stroke common.types.StrokeAttributes
+2 fill common.types.GraphicFillAttributes
+message common.types.GraphicBezierAttributes
+1 start common.types.Vector2
+2 control1 common.types.Vector2
+3 control2 common.types.Vector2
+4 end common.types.Vector2
+message common.types.GraphicCircleAttributes
+1 center common.types.Vector2
+2 radius_point common.types.Vector2
+message common.types.GraphicEllipseArcAttributes
+1 center common.types.Vector2
+2 major_radius common.types.Distance
+3 minor_radius common.types.Distance
+4 rotation common.types.Angle
+5 start_angle common.types.Angle
+6 end_angle common.types.Angle
+message common.types.GraphicEllipseAttributes
+1 center common.types.Vector2
+2 major_radius common.types.Distance
+3 minor_radius common.types.Distance
+4 rotation common.types.Angle
+message common.types.GraphicFillAttributes
+1 fill_type common.types.GraphicFillType
+2 color common.types.Color
+message common.types.GraphicRectangleAttributes
+1 top_left common.types.Vector2
+2 bottom_right common.types.Vector2
+3 corner_radius common.types.Distance
+message common.types.GraphicSegmentAttributes
+1 start common.types.Vector2
+2 end common.types.Vector2
+message common.types.GraphicShape
+3 attributes common.types.GraphicAttributes
+4 segment common.types.GraphicSegmentAttributes geometry
+5 rectangle common.types.GraphicRectangleAttributes geometry
+6 arc common.types.GraphicArcAttributes geometry
+7 circle common.types.GraphicCircleAttributes geometry
+8 polygon common.types.PolySet geometry
+9 bezier common.types.GraphicBezierAttributes geometry
+10 ellipse common.types.GraphicEllipseAttributes geometry
+11 ellipse_arc common.types.GraphicEllipseArcAttributes geometry
+12 ?start_ending common.types.LineEnding
+13 ?end_ending common.types.LineEnding
+message common.types.ItemHeader
+1 document common.types.DocumentSpecifier
+2 container common.types.KIID
+3 field_mask google.protobuf.FieldMask
+message common.types.KIID
+1 value string
+message common.types.KiCadVersion
+1 major uint32
+2 minor uint32
+3 patch uint32
+4 full_version string
+message common.types.LibraryCommandStatus
+1 code common.types.LibraryCommandStatus.Code
+2 ?error_message string
+message common.types.LibraryIdentifier
+1 library_nickname string
+2 entry_name string
+message common.types.LibraryStatusEntry
+1 entry common.types.LibraryTableEntry
+2 status common.types.LibraryLoadStatus
+3 ?error_message string
+message common.types.LibraryTable
+1 path string
+2 scope common.types.LibraryTableScope
+3 valid bool
+4 ?error_message string
+message common.types.LibraryTableEntry
+1 nickname string
+2 uri string
+3 type common.types.LibraryType
+4 scope common.types.LibraryTableScope
+5 description string
+6 *options common.types.LibraryTableEntry.OptionsEntry
+7 disabled bool
+8 hidden bool
+9 writable bool
+map common.types.LibraryTableEntry.OptionsEntry
+1 key string
+2 value string
+message common.types.LibraryTableMutationResponse
+1 ?table common.types.LibraryTable
+message common.types.LineEnding
+1 style common.types.LineEndingStyle
+2 ?length common.types.Distance
+3 ?width common.types.Distance
+4 ?stroke common.types.StrokeAttributes
+message common.types.MinOptMax
+1 ?min int32
+2 ?opt int32
+3 ?max int32
+message common.types.PageSettings
+1 page_size common.types.PageSize
+2 user_page_size common.types.Vector2
+4 orientation common.types.PageOrientation
+5 drawing_sheet string
+message common.types.PolyLine
+1 *nodes common.types.PolyLineNode
+2 closed bool
+message common.types.PolyLineNode
+1 point common.types.Vector2 geometry
+2 arc common.types.ArcStartMidEnd geometry
+message common.types.PolySet
+1 *polygons common.types.PolygonWithHoles
+message common.types.PolygonWithHoles
+1 outline common.types.PolyLine
+2 *holes common.types.PolyLine
+message common.types.ProjectSpecifier
+1 name string
+2 path string
+message common.types.Ratio
+1 value double
+message common.types.RunJobResponse
+1 status common.types.JobStatus
+2 *output_path string
+3 message string
+message common.types.RunJobSettings
+1 document common.types.DocumentSpecifier
+2 output_path string
+message common.types.SheetPath
+1 *path common.types.KIID
+2 path_human_readable string
+message common.types.StrokeAttributes
+1 width common.types.Distance
+2 style common.types.StrokeLineStyle
+3 color common.types.Color
+message common.types.Text
+2 position common.types.Vector2
+3 attributes common.types.TextAttributes
+5 text string
+6 hyperlink string
+message common.types.TextAttributes
+1 font_name string
+2 horizontal_alignment common.types.HorizontalAlignment
+3 vertical_alignment common.types.VerticalAlignment
+4 angle common.types.Angle
+5 ?line_spacing double
+6 stroke_width common.types.Distance
+7 italic bool
+8 bold bool
+9 underlined bool
+10 visible bool
+11 mirrored bool
+12 multiline bool
+13 keep_upright bool
+14 size common.types.Vector2
+15 ?color common.types.Color
+message common.types.TextBox
+2 top_left common.types.Vector2
+3 bottom_right common.types.Vector2
+4 attributes common.types.TextAttributes
+6 text string
+8 border_enabled bool
+9 margin_left common.types.Distance
+10 margin_top common.types.Distance
+11 margin_right common.types.Distance
+12 margin_bottom common.types.Distance
+message common.types.Time
+1 value_as int64
+message common.types.TitleBlockInfo
+1 title string
+2 date string
+3 revision string
+4 company string
+5 comment1 string
+6 comment2 string
+7 comment3 string
+8 comment4 string
+9 comment5 string
+10 comment6 string
+11 comment7 string
+12 comment8 string
+13 comment9 string
+message common.types.Vector2
+1 x_nm int64
+2 y_nm int64
+message common.types.Vector3
+1 x_nm int64
+2 y_nm int64
+3 z_nm int64
+message common.types.Vector3D
+1 x_nm double
+2 y_nm double
+3 z_nm double
+message common.types.WizardBoolParameter
+1 value bool
+2 default bool
+message common.types.WizardEnumChoice
+1 identifier string
+2 label string
+message common.types.WizardEnumParameter
+1 value int32
+2 default int32
+3 *choices common.types.WizardEnumChoice
+message common.types.WizardGeneratedContent
+1 status common.types.WizardGenerationStatus
+2 content google.protobuf.Any
+3 error_message string
+message common.types.WizardInfo
+1 meta common.types.WizardMetaInfo
+2 *parameters common.types.WizardParameter
+message common.types.WizardIntParameter
+1 value int32
+2 default int32
+3 ?min int32
+4 ?max int32
+5 ?multiple int32
+message common.types.WizardMetaInfo
+1 identifier string
+2 name string
+3 description string
+4 *types_generated common.types.WizardContentType
+message common.types.WizardParameter
+1 identifier string
+2 name string
+3 description string
+4 category common.types.WizardParameterCategory
+5 type common.types.WizardParameterDataType
+6 int common.types.WizardIntParameter value
+7 real common.types.WizardRealParameter value
+8 bool common.types.WizardBoolParameter value
+9 string common.types.WizardStringParameter value
+10 enum common.types.WizardEnumParameter value
+message common.types.WizardParameterList
+1 *parameters common.types.WizardParameter
+message common.types.WizardRealParameter
+1 value double
+2 default double
+3 ?min double
+4 ?max double
+message common.types.WizardStringParameter
+1 value string
+2 default string
+3 ?validation_regex string
+message schematic.ErcExclusion
+1 marker schematic.ErcMarker
+2 comment string
+message schematic.ErcMarker
+1 error_type schematic.ErcErrorType
+2 position common.types.Vector2
+3 *items common.types.KIID
+4 ?sheet_specific_path common.types.SheetPath
+5 ?main_item_sheet_path common.types.SheetPath
+6 ?aux_item_sheet_path common.types.SheetPath
+7 ?child schematic.ErcSymbolChildReference
+8 description string
+9 severity common.types.RuleSeverity
+10 excluded bool
+message schematic.ErcSeveritySetting
+1 rule_type schematic.ErcErrorType
+2 severity common.types.RuleSeverity
+message schematic.ErcSymbolChildReference
+1 text_value string lookup
+message schematic.commands.GetSchematicHierarchy
+1 document common.types.DocumentSpecifier
+message schematic.commands.GetSchematicNetlist
+1 document common.types.DocumentSpecifier
+2 *types common.types.KiCadObjectType
+message schematic.commands.PlaceSymbolFromLibrary
+1 header common.types.ItemHeader
+2 lib_id common.types.LibraryIdentifier
+3 position common.types.Vector2
+4 ?orientation schematic.types.SchematicSymbolOrientation
+5 ?unit schematic.types.SchematicSymbolUnit
+6 ?reference string
+message schematic.commands.SchematicHierarchyResponse
+1 document common.types.DocumentSpecifier
+2 *top_level_sheets schematic.types.SheetInstance
+message schematic.commands.SchematicNetlistResponse
+1 document common.types.DocumentSpecifier
+2 *nets schematic.types.SchematicNet
+message schematic.jobs.BOMField
+1 name string
+2 label string
+3 group_by bool
+message schematic.jobs.BOMFieldSettings
+1 preset_name string
+2 *fields schematic.jobs.BOMField
+3 sort_field string
+4 sort_direction schematic.jobs.BOMSortDirection
+5 filter string
+6 filter_scope schematic.jobs.BOMFilterScope
+message schematic.jobs.BOMFormatSettings
+1 preset_name string
+2 field_delimiter string
+3 string_delimiter string
+4 ref_delimiter string
+5 ref_range_delimiter string
+6 keep_tabs bool
+7 keep_line_breaks bool
+8 include_byte_order_mark bool
+message schematic.jobs.RunSchematicJobExportBOM
+1 job_settings common.types.RunJobSettings
+2 format schematic.jobs.BOMFormatSettings
+3 fields schematic.jobs.BOMFieldSettings
+4 exclude_dnp bool
+5 group_symbols bool
+6 variant_name string
+message schematic.jobs.RunSchematicJobExportDxf
+1 job_settings common.types.RunJobSettings
+2 plot_settings schematic.jobs.SchematicPlotSettings
+message schematic.jobs.RunSchematicJobExportNetlist
+1 job_settings common.types.RunJobSettings
+2 format schematic.jobs.SchematicNetlistFormat
+3 variant_name string
+message schematic.jobs.RunSchematicJobExportPdf
+1 job_settings common.types.RunJobSettings
+2 plot_settings schematic.jobs.SchematicPlotSettings
+3 property_popups bool
+4 hierarchical_links bool
+5 include_metadata bool
+message schematic.jobs.RunSchematicJobExportPng
+1 job_settings common.types.RunJobSettings
+2 plot_settings schematic.jobs.SchematicPlotSettings
+3 ?dpi int32
+4 antialiasing common.types.AntialiasingMode
+5 ?plot_background_color bool
+message schematic.jobs.RunSchematicJobExportPs
+1 job_settings common.types.RunJobSettings
+2 plot_settings schematic.jobs.SchematicPlotSettings
+message schematic.jobs.RunSchematicJobExportSvg
+1 job_settings common.types.RunJobSettings
+2 plot_settings schematic.jobs.SchematicPlotSettings
+message schematic.jobs.SchematicPlotSettings
+1 drawing_sheet string
+2 default_font string
+3 variant string
+4 plot_all bool
+5 plot_drawing_sheet bool
+6 *plot_pages string
+7 show_hop_over bool
+8 black_and_white bool
+9 page_size schematic.jobs.SchematicJobPageSize
+10 use_background_color bool
+11 min_pen_width int32
+12 theme string
+13 sheet_mode schematic.jobs.SchematicJobSheetMode
+message schematic.tasks.ErcTaskResult
+1 *violations schematic.ErcMarker
+2 ignored_count int32
+3 excluded_count int32
+message schematic.tasks.GetErcTaskResult
+1 token common.tasks.TaskToken
+message schematic.tasks.StartErcTask
+1 document common.types.DocumentSpecifier
+message schematic.types.AssociatedFootprint
+1 footprint common.types.LibraryIdentifier
+2 map_name string
+message schematic.types.BusEntry
+1 id common.types.KIID
+2 position common.types.Vector2
+3 size common.types.Vector2
+4 stroke common.types.StrokeAttributes
+5 locked common.types.LockedState
+6 type schematic.types.BusEntryType
+7 *custom_properties common.types.CustomProperty
+message schematic.types.DirectiveLabel
+1 id common.types.KIID
+2 position common.types.Vector2
+3 text common.types.Text
+4 spin_style schematic.types.SchematicLabelSpinStyle
+5 shape schematic.types.SchematicLabelShape
+6 *fields schematic.types.SchematicField
+7 locked common.types.LockedState
+8 pin_length common.types.Distance
+9 symbol_size common.types.Distance
+10 fields_autoplaced bool
+11 *custom_properties common.types.CustomProperty
+message schematic.types.GlobalLabel
+1 id common.types.KIID
+2 position common.types.Vector2
+3 text common.types.Text
+4 spin_style schematic.types.SchematicLabelSpinStyle
+5 shape schematic.types.SchematicLabelShape
+6 *fields schematic.types.SchematicField
+7 locked common.types.LockedState
+8 intersheet_refs_field schematic.types.SchematicField
+9 fields_autoplaced bool
+10 *custom_properties common.types.CustomProperty
+message schematic.types.Group
+1 id common.types.KIID
+2 name string
+3 *items common.types.KIID
+4 locked common.types.LockedState
+5 *custom_properties common.types.CustomProperty
+message schematic.types.HierarchicalLabel
+1 id common.types.KIID
+2 position common.types.Vector2
+3 text common.types.Text
+4 spin_style schematic.types.SchematicLabelSpinStyle
+5 shape schematic.types.SchematicLabelShape
+6 *fields schematic.types.SchematicField
+7 locked common.types.LockedState
+8 fields_autoplaced bool
+9 *custom_properties common.types.CustomProperty
+message schematic.types.JumperGroup
+1 *pin_numbers string
+message schematic.types.JumperSettings
+1 duplicate_names_are_jumpered bool
+2 *groups schematic.types.JumperGroup
+message schematic.types.Junction
+1 id common.types.KIID
+2 position common.types.Vector2
+3 diameter common.types.Distance
+4 color common.types.Color
+5 locked common.types.LockedState
+6 *custom_properties common.types.CustomProperty
+message schematic.types.LocalLabel
+1 id common.types.KIID
+2 position common.types.Vector2
+3 text common.types.Text
+4 spin_style schematic.types.SchematicLabelSpinStyle
+5 *fields schematic.types.SchematicField
+6 locked common.types.LockedState
+7 fields_autoplaced bool
+8 *custom_properties common.types.CustomProperty
+message schematic.types.NoConnectMarker
+1 id common.types.KIID
+2 position common.types.Vector2
+3 size common.types.Distance
+4 locked common.types.LockedState
+5 *custom_properties common.types.CustomProperty
+message schematic.types.PinMap
+1 name string
+2 *entries schematic.types.PinMapEntry
+message schematic.types.PinMapEntry
+1 pin_number string
+2 pad_number string
+message schematic.types.PinMapInstanceOverride
+1 mode schematic.types.PinMapOverrideMode
+2 active_map_name string
+3 *edits schematic.types.PinMapEntry
+message schematic.types.SchematicBodyStyle
+1 name string
+message schematic.types.SchematicField
+2 name string
+3 text common.types.Text
+4 visible bool
+5 show_name bool
+6 allow_auto_place bool
+7 is_private bool
+8 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicGraphicShape
+1 shape common.types.GraphicShape
+2 id common.types.KIID
+3 locked common.types.LockedState
+4 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicImage
+1 id common.types.KIID
+2 position common.types.Vector2
+3 transform_origin_offset common.types.Vector2
+4 image_scale common.types.Ratio
+5 image_data bytes
+6 locked common.types.LockedState
+7 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicLine
+1 id common.types.KIID
+2 start common.types.Vector2
+3 end common.types.Vector2
+4 type schematic.types.SchematicLineType
+5 stroke common.types.StrokeAttributes
+6 locked common.types.LockedState
+7 start_ending common.types.LineEnding
+8 end_ending common.types.LineEnding
+9 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicNet
+1 name string
+2 *sheets schematic.types.SchematicNetSheetContents
+message schematic.types.SchematicNetSheetContents
+1 path common.types.SheetPath
+2 *items common.types.KIID
+message schematic.types.SchematicPin
+1 id common.types.KIID
+2 name string
+3 number string
+4 position common.types.Vector2
+5 length common.types.Distance
+6 orientation schematic.types.SchematicPinOrientation
+7 electrical_type common.types.ElectricalPinType
+8 shape schematic.types.SchematicPinShape
+9 visible bool
+10 name_text_size common.types.Distance
+11 number_text_size common.types.Distance
+12 *alternates schematic.types.SchematicPinAlternate
+13 ?active_alternate string
+14 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicPinAlternate
+1 name string
+2 shape schematic.types.SchematicPinShape
+3 electrical_type common.types.ElectricalPinType
+message schematic.types.SchematicRuleArea
+1 id common.types.KIID
+2 shape common.types.GraphicShape
+3 locked common.types.LockedState
+4 exclude_from_sim bool
+5 exclude_from_bom bool
+6 exclude_from_board bool
+7 dnp bool
+8 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicSymbol
+1 id common.types.LibraryIdentifier
+2 type schematic.types.SchematicSymbolType
+3 attributes schematic.types.SchematicSymbolAttributes
+4 reference_field schematic.types.SchematicField
+5 value_field schematic.types.SchematicField
+6 footprint_field schematic.types.SchematicField
+7 datasheet_field schematic.types.SchematicField
+8 description_field schematic.types.SchematicField
+9 *items schematic.types.SchematicSymbolChild
+10 unit_count uint32
+11 *body_style schematic.types.SchematicBodyStyle
+12 keywords string
+13 *footprint_filters string
+14 pin_maps schematic.types.SymbolPinMaps
+15 jumpers schematic.types.JumperSettings
+16 units_locked bool
+17 *unit_display_names schematic.types.SchematicUnitDisplayName
+18 embedded_fonts bool
+19 show_pin_numbers bool
+20 show_pin_names bool
+21 pin_name_offset common.types.Distance
+message schematic.types.SchematicSymbolAttributes
+1 exclude_from_simulation bool
+2 exclude_from_bill_of_materials bool
+3 exclude_from_board bool
+4 exclude_from_position_files bool
+5 do_not_populate bool
+message schematic.types.SchematicSymbolBodyStyle
+1 style int32
+message schematic.types.SchematicSymbolChild
+1 item google.protobuf.Any
+2 ?unit schematic.types.SchematicSymbolUnit
+3 ?body_style schematic.types.SchematicSymbolBodyStyle
+4 is_private bool
+message schematic.types.SchematicSymbolInstance
+1 id common.types.KIID
+2 path common.types.SheetPath
+3 position common.types.Vector2
+4 transform schematic.types.SchematicSymbolTransform
+5 locked common.types.LockedState
+6 definition schematic.types.SchematicSymbol
+7 reference_field schematic.types.SchematicField
+8 value_field schematic.types.SchematicField
+9 footprint_field schematic.types.SchematicField
+10 datasheet_field schematic.types.SchematicField
+11 description_field schematic.types.SchematicField
+12 attributes schematic.types.SchematicSymbolAttributes
+13 unit schematic.types.SchematicSymbolUnit
+14 ?body_style schematic.types.SchematicSymbolBodyStyle
+15 ?show_pin_names bool
+16 ?show_pin_numbers bool
+17 ?pin_name_offset common.types.Distance
+18 variants schematic.types.SchematicSymbolVariants
+19 *user_fields schematic.types.SchematicField
+20 pin_map_override schematic.types.PinMapInstanceOverride
+21 fields_autoplaced bool
+22 lib_id common.types.LibraryIdentifier
+23 passthrough schematic.types.SchematicPassthroughMode
+24 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicSymbolTransform
+1 orientation schematic.types.SchematicSymbolOrientation
+2 mirror_x bool
+3 mirror_y bool
+message schematic.types.SchematicSymbolUnit
+1 unit int32
+message schematic.types.SchematicSymbolVariant
+1 name string
+2 ?description string
+3 attributes schematic.types.SchematicSymbolAttributes
+4 *fields schematic.types.SchematicSymbolVariant.FieldsEntry
+5 ?symbol_override common.types.LibraryIdentifier
+6 ?pin_map_override schematic.types.PinMapInstanceOverride
+map schematic.types.SchematicSymbolVariant.FieldsEntry
+1 key string
+2 value string
+message schematic.types.SchematicSymbolVariants
+1 *variants schematic.types.SchematicSymbolVariant
+message schematic.types.SchematicTable
+1 id common.types.KIID
+2 column_count int32
+3 *column_widths common.types.Distance
+4 *row_heights common.types.Distance
+5 locked common.types.LockedState
+6 *cells schematic.types.SchematicTableCell
+7 external_border schematic.types.TableStrokeMode
+8 header_separator schematic.types.TableStrokeMode
+9 border_stroke common.types.StrokeAttributes
+10 row_separators schematic.types.TableStrokeMode
+11 column_separators schematic.types.TableStrokeMode
+12 separators_stroke common.types.StrokeAttributes
+13 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicTableCell
+1 text_box schematic.types.SchematicTextBox
+2 column_span int32
+3 row_span int32
+4 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicText
+1 id common.types.KIID
+2 text common.types.Text
+3 locked common.types.LockedState
+4 exclude_from_sim bool
+5 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicTextBox
+1 id common.types.KIID
+2 textbox common.types.TextBox
+3 graphic_attributes common.types.GraphicAttributes
+4 locked common.types.LockedState
+5 exclude_from_sim bool
+6 margin_left common.types.Distance
+7 margin_top common.types.Distance
+8 margin_right common.types.Distance
+9 margin_bottom common.types.Distance
+10 *custom_properties common.types.CustomProperty
+message schematic.types.SchematicUnitDisplayName
+1 unit int32
+2 name string
+message schematic.types.SheetInstance
+1 path common.types.SheetPath
+2 name string
+3 filename string
+4 page_number string
+5 *children schematic.types.SheetInstance
+message schematic.types.SheetPin
+1 id common.types.KIID
+2 position common.types.Vector2
+3 text common.types.Text
+4 spin_style schematic.types.SchematicLabelSpinStyle
+5 shape schematic.types.SchematicLabelShape
+6 side schematic.types.SheetSide
+7 locked common.types.LockedState
+message schematic.types.SheetSymbol
+1 id common.types.KIID
+2 position common.types.Vector2
+3 size common.types.Vector2
+4 border_stroke common.types.StrokeAttributes
+5 fill common.types.GraphicFillAttributes
+6 locked common.types.LockedState
+7 name_field schematic.types.SchematicField
+8 filename_field schematic.types.SchematicField
+9 *user_fields schematic.types.SchematicField
+10 *pins schematic.types.SheetPin
+11 exclude_from_sim bool
+12 exclude_from_bom bool
+13 exclude_from_board bool
+14 dnp bool
+15 path common.types.SheetPath
+16 page_number string
+17 fields_autoplaced bool
+18 *custom_properties common.types.CustomProperty
+19 variants schematic.types.SheetVariants
+message schematic.types.SheetVariant
+1 name string
+2 ?description string
+3 ?exclude_from_sim bool
+4 ?exclude_from_bom bool
+5 ?dnp bool
+6 *fields schematic.types.SheetVariant.FieldsEntry
+map schematic.types.SheetVariant.FieldsEntry
+1 key string
+2 value string
+message schematic.types.SheetVariants
+1 *variants schematic.types.SheetVariant
+message schematic.types.SymbolPinMaps
+1 *associated_footprints schematic.types.AssociatedFootprint
+2 *pin_maps schematic.types.PinMap
+enum board.BoardEdgeConnectorType
+0 BECT_UNKNOWN
+1 BECT_NONE
+2 BECT_PLAIN
+3 BECT_BEVELED
+enum board.BoardLayerClass
+0 BLC_UNKNOWN
+1 BLC_SILKSCREEN
+2 BLC_COPPER
+3 BLC_EDGES
+4 BLC_COURTYARD
+5 BLC_FABRICATION
+6 BLC_OTHER
+enum board.BoardStackupDielectricType
+0 BSDT_UNKNOWN
+1 BSDT_NONE
+2 BSDT_CORE
+3 BSDT_PREPREG
+enum board.BoardStackupLayerType
+0 BSLT_UNKNOWN
+1 BSLT_COPPER
+2 BSLT_DIELECTRIC
+3 BSLT_SILKSCREEN
+4 BSLT_SOLDERMASK
+5 BSLT_SOLDERPASTE
+7 BSLT_UNDEFINED
+enum board.CustomRuleConstraintOption
+0 CRCO_UNKNOWN
+1 CRCO_SKEW_WITHIN_DIFF_PAIRS
+2 CRCO_SPACE_DOMAIN
+3 CRCO_TIME_DOMAIN
+enum board.CustomRuleConstraintType
+0 CRCT_UNKNOWN
+1 CRCT_CLEARANCE
+2 CRCT_CREEPAGE
+3 CRCT_HOLE_CLEARANCE
+4 CRCT_HOLE_TO_HOLE
+5 CRCT_EDGE_CLEARANCE
+6 CRCT_HOLE_SIZE
+7 CRCT_COURTYARD_CLEARANCE
+8 CRCT_SILK_CLEARANCE
+9 CRCT_TEXT_HEIGHT
+10 CRCT_TEXT_THICKNESS
+11 CRCT_TRACK_WIDTH
+12 CRCT_TRACK_SEGMENT_LENGTH
+13 CRCT_ANNULAR_WIDTH
+14 CRCT_ZONE_CONNECTION
+15 CRCT_THERMAL_RELIEF_GAP
+16 CRCT_THERMAL_SPOKE_WIDTH
+17 CRCT_MIN_RESOLVED_SPOKES
+18 CRCT_SOLDER_MASK_EXPANSION
+19 CRCT_SOLDER_PASTE_ABS_MARGIN
+20 CRCT_SOLDER_PASTE_REL_MARGIN
+21 CRCT_DISALLOW
+22 CRCT_VIA_DIAMETER
+23 CRCT_LENGTH
+24 CRCT_SKEW
+25 CRCT_DIFF_PAIR_GAP
+26 CRCT_MAX_UNCOUPLED
+27 CRCT_DIFF_PAIR_INTRA_SKEW
+28 CRCT_VIA_COUNT
+29 CRCT_PHYSICAL_CLEARANCE
+30 CRCT_PHYSICAL_HOLE_CLEARANCE
+31 CRCT_ASSERTION
+32 CRCT_CONNECTION_WIDTH
+33 CRCT_TRACK_ANGLE
+34 CRCT_VIA_DANGLING
+35 CRCT_BRIDGED_MASK
+36 CRCT_SOLDER_MASK_SLIVER
+37 CRCT_NET_CHAIN_LENGTH
+38 CRCT_NET_CHAIN_STUB_LENGTH
+39 CRCT_NET_CHAIN_RETURN_PATH
+40 CRCT_MICROVIA_STACK_DEPTH
+41 CRCT_MICROVIA_ASPECT_RATIO
+enum board.CustomRuleDisallowType
+0 CRDT_UNKNOWN
+1 CRDT_THROUGH_VIAS
+2 CRDT_MICRO_VIAS
+3 CRDT_BLIND_VIAS
+4 CRDT_BURIED_VIAS
+5 CRDT_TRACKS
+6 CRDT_PADS
+7 CRDT_ZONES
+8 CRDT_TEXTS
+9 CRDT_GRAPHICS
+10 CRDT_HOLES
+11 CRDT_FOOTPRINTS
+enum board.CustomRuleLayerMode
+0 CRLM_UNKNOWN
+1 CRLM_OUTER
+2 CRLM_INNER
+enum board.DielectricModel
+0 DM_UNKNOWN
+1 DM_CONSTANT
+2 DM_DJORDJEVIC_SARKAR
+enum board.DrcErrorType
+0 DRCET_UNKNOWN
+1 DRCET_UNCONNECTED_ITEMS
+2 DRCET_SHORTING_ITEMS
+3 DRCET_ALLOWED_ITEMS
+4 DRCET_TEXT_ON_EDGECUTS
+5 DRCET_CLEARANCE
+6 DRCET_CREEPAGE
+7 DRCET_TRACKS_CROSSING
+8 DRCET_EDGE_CLEARANCE
+9 DRCET_ZONES_INTERSECT
+10 DRCET_ISOLATED_COPPER
+11 DRCET_STARVED_THERMAL
+12 DRCET_DANGLING_VIA
+13 DRCET_DANGLING_TRACK
+14 DRCET_DRILLED_HOLES_TOO_CLOSE
+15 DRCET_DRILLED_HOLES_COLOCATED
+16 DRCET_HOLE_CLEARANCE
+17 DRCET_CONNECTION_WIDTH
+18 DRCET_TRACK_WIDTH
+19 DRCET_TRACK_ANGLE
+20 DRCET_TRACK_SEGMENT_LENGTH
+21 DRCET_ANNULAR_WIDTH
+22 DRCET_DRILL_OUT_OF_RANGE
+23 DRCET_VIA_DIAMETER
+24 DRCET_PADSTACK
+25 DRCET_PADSTACK_INVALID
+26 DRCET_MICROVIA_DRILL_OUT_OF_RANGE
+27 DRCET_OVERLAPPING_FOOTPRINTS
+28 DRCET_MISSING_COURTYARD
+29 DRCET_MALFORMED_COURTYARD
+30 DRCET_PTH_IN_COURTYARD
+31 DRCET_NPTH_IN_COURTYARD
+32 DRCET_DISABLED_LAYER_ITEM
+33 DRCET_INVALID_OUTLINE
+34 DRCET_MISSING_FOOTPRINT
+35 DRCET_DUPLICATE_FOOTPRINT
+36 DRCET_NET_CONFLICT
+37 DRCET_EXTRA_FOOTPRINT
+38 DRCET_SCHEMATIC_PARITY
+39 DRCET_SCHEMATIC_FIELDS_PARITY
+40 DRCET_FOOTPRINT_FILTERS
+41 DRCET_LIB_FOOTPRINT_ISSUES
+42 DRCET_LIB_FOOTPRINT_MISMATCH
+43 DRCET_UNRESOLVED_VARIABLE
+44 DRCET_ASSERTION_FAILURE
+45 DRCET_GENERIC_WARNING
+46 DRCET_GENERIC_ERROR
+47 DRCET_COPPER_SLIVER
+48 DRCET_SILK_CLEARANCE
+49 DRCET_SILK_MASK_CLEARANCE
+50 DRCET_SILK_EDGE_CLEARANCE
+51 DRCET_SOLDERMASK_BRIDGE
+52 DRCET_TEXT_HEIGHT
+53 DRCET_TEXT_THICKNESS
+54 DRCET_LENGTH_OUT_OF_RANGE
+55 DRCET_SKEW_OUT_OF_RANGE
+56 DRCET_VIA_COUNT_OUT_OF_RANGE
+57 DRCET_DIFF_PAIR_GAP_OUT_OF_RANGE
+58 DRCET_DIFF_PAIR_UNCOUPLED_LENGTH_TOO_LONG
+59 DRCET_FOOTPRINT
+60 DRCET_FOOTPRINT_TYPE_MISMATCH
+61 DRCET_PAD_TH_WITH_NO_HOLE
+62 DRCET_MIRRORED_TEXT_ON_FRONT_LAYER
+63 DRCET_NONMIRRORED_TEXT_ON_BACK_LAYER
+64 DRCET_MISSING_TUNING_PROFILE
+65 DRCET_TUNING_PROFILE_IMPLICIT_RULES
+66 DRCET_TRACK_ON_POST_MACHINED_LAYER
+67 DRCET_TRACK_NOT_CENTERED_ON_VIA
+68 DRCET_FOOTPRINT_SCALED_WITH_PADS
+69 DRCET_NET_CHAIN_STUB_TOO_LONG
+70 DRCET_NET_CHAIN_RETURN_PATH_BREAK
+71 DRCET_NET_CHAIN_TUNING_PROFILES
+72 DRCET_MALFORMED_MICROVIA_STACK_SPAN
+73 DRCET_MICROVIA_STACK_NOT_FILLED
+74 DRCET_MICROVIA_STACK_DEPTH
+75 DRCET_MICROVIA_ASPECT_RATIO
+76 DRCET_MICROVIA_CROSSES_CORE
+77 DRCET_COPPER_OUTSIDE_BOARD
+enum board.TeardropTarget
+0 TDT_UNKNOWN
+1 TDT_ROUND
+2 TDT_RECT
+3 TDT_TRACK
+enum board.commands.BoardFlipDirection
+0 BFD_UNKNOWN
+1 BFD_LEFT_RIGHT
+2 BFD_TOP_BOTTOM
+enum board.commands.BoardFlipMode
+0 BFM_UNKNOWN
+1 BFM_NORMAL
+2 BFM_FLIPPED_X
+enum board.commands.BoardOriginType
+0 BOT_UNKNOWN
+1 BOT_GRID
+2 BOT_DRILL
+enum board.commands.CustomRulesStatus
+0 CRS_UNKNOWN
+1 CRS_NONE
+2 CRS_VALID
+3 CRS_INVALID
+enum board.commands.DrcSeverity
+0 DRS_UNKNOWN
+1 DRS_WARNING
+2 DRS_ERROR
+3 DRS_EXCLUSION
+4 DRS_IGNORE
+5 DRS_INFO
+6 DRS_ACTION
+7 DRS_DEBUG
+8 DRS_UNDEFINED
+enum board.commands.InactiveLayerDisplayMode
+0 ILDM_UNKNOWN
+1 ILDM_NORMAL
+2 ILDM_DIMMED
+3 ILDM_HIDDEN
+enum board.commands.NetColorDisplayMode
+0 NCDM_UNKNOWN
+1 NCDM_ALL
+2 NCDM_RATSNEST
+3 NCDM_OFF
+enum board.commands.NetlistMatchMode
+0 NMM_UNKNOWN
+1 NMM_UUID
+2 NMM_REFERENCE
+enum board.commands.PadstackPresence
+0 PSP_UNKNOWN
+1 PSP_PRESENT
+2 PSP_NOT_PRESENT
+enum board.commands.RatsnestDisplayMode
+0 RDM_UNKNOWN
+1 RDM_ALL_LAYERS
+2 RDM_VISIBLE_LAYERS
+enum board.jobs.Board3DFormat
+0 B3D_UNKNOWN
+1 B3D_STEP
+2 B3D_STEPZ
+3 B3D_BREP
+4 B3D_XAO
+5 B3D_GLB
+6 B3D_VRML
+7 B3D_PLY
+8 B3D_STL
+9 B3D_U3D
+10 B3D_PDF
+enum board.jobs.BoardJobPaginationMode
+0 BJPM_UNKNOWN
+1 BJPM_ALL_LAYERS_ONE_PAGE
+2 BJPM_EACH_LAYER_OWN_PAGE
+3 BJPM_EACH_LAYER_OWN_FILE
+enum board.jobs.DrillFormat
+0 DF_UNKNOWN
+1 DF_EXCELLON
+2 DF_GERBER
+enum board.jobs.DrillGerberPrecision
+0 DGP_UNKNOWN
+1 DGP_4_5
+2 DGP_4_6
+enum board.jobs.DrillMapFormat
+0 DMF_UNKNOWN
+1 DMF_POSTSCRIPT
+2 DMF_GERBER_X2
+3 DMF_DXF
+4 DMF_SVG
+5 DMF_PDF
+enum board.jobs.DrillOrigin
+0 DO_UNKNOWN
+1 DO_ABSOLUTE
+2 DO_PLOT
+enum board.jobs.DrillReportFormat
+0 DRF_UNKNOWN
+1 DRF_STANDARD
+enum board.jobs.DrillZerosFormat
+0 DZF_UNKNOWN
+1 DZF_DECIMAL
+2 DZF_SUPPRESS_LEADING
+3 DZF_SUPPRESS_TRAILING
+4 DZF_KEEP_ZEROS
+enum board.jobs.FabDataSet
+0 FDS_UNKNOWN
+1 FDS_USERDEF
+2 FDS_BOM
+3 FDS_STACKUP
+4 FDS_FABRICATION
+5 FDS_ASSEMBLY
+6 FDS_TEST
+7 FDS_STENCIL
+8 FDS_DFX
+enum board.jobs.FabNetNamePolicy
+0 FNNP_UNKNOWN
+1 FNNP_INCLUDE
+2 FNNP_ANONYMIZE
+enum board.jobs.GerberPrecision
+0 GP_UNKNOWN
+1 GP_5
+2 GP_6
+enum board.jobs.IdfOriginMode
+0 IOM_UNKNOWN
+1 IOM_BOARD_CENTER
+2 IOM_GRID_ORIGIN
+3 IOM_DRILL_ORIGIN
+4 IOM_USER
+enum board.jobs.Ipc2581RefDes
+0 IPC2581RD_UNKNOWN
+1 IPC2581RD_INCLUDE
+2 IPC2581RD_OMIT
+enum board.jobs.Ipc2581Version
+0 IPC2581V_UNKNOWN
+1 IPC2581V_B
+2 IPC2581V_C
+enum board.jobs.OdbCompression
+0 ODBC_UNKNOWN
+1 ODBC_NONE
+2 ODBC_ZIP
+3 ODBC_TGZ
+enum board.jobs.OdbOrigin
+0 ODBO_UNKNOWN
+1 ODBO_ABSOLUTE
+2 ODBO_AUX
+3 ODBO_GRID
+enum board.jobs.OdbVariantPackaging
+0 ODBVP_UNKNOWN
+1 ODBVP_SEPARATE
+2 ODBVP_COMBINED
+enum board.jobs.PlotDrillMarks
+0 PDM_UNKNOWN
+1 PDM_NONE
+2 PDM_SMALL
+3 PDM_FULL
+enum board.jobs.PositionFormat
+0 PF_UNKNOWN
+1 PF_ASCII
+2 PF_CSV
+3 PF_GERBER
+enum board.jobs.PositionSide
+0 PS_UNKNOWN
+1 PS_FRONT
+2 PS_BACK
+3 PS_BOTH
+enum board.jobs.RenderBackgroundStyle
+0 RBS_UNKNOWN
+1 RBS_DEFAULT
+2 RBS_TRANSPARENT
+3 RBS_OPAQUE
+enum board.jobs.RenderFormat
+0 RF_UNKNOWN
+1 RF_PNG
+2 RF_JPEG
+enum board.jobs.RenderQuality
+0 RQ_UNKNOWN
+1 RQ_BASIC
+2 RQ_HIGH
+3 RQ_USER
+4 RQ_JOB_SETTINGS
+enum board.jobs.RenderSide
+0 RS_UNKNOWN
+1 RS_TOP
+2 RS_BOTTOM
+3 RS_LEFT
+4 RS_RIGHT
+5 RS_FRONT
+6 RS_BACK
+enum board.jobs.StatsOutputFormat
+0 SOF_UNKNOWN
+1 SOF_REPORT
+2 SOF_JSON
+enum board.types.BarcodeErrorCorrection
+0 BEC_UNKNOWN
+1 BEC_L
+2 BEC_M
+3 BEC_Q
+4 BEC_H
+enum board.types.BarcodeKind
+0 BK_UNKNOWN
+1 BK_CODE_39
+2 BK_CODE_128
+3 BK_DATA_MATRIX
+4 BK_QR_CODE
+5 BK_MICRO_QR_CODE
+enum board.types.BoardLayer
+0 BL_UNKNOWN
+1 BL_UNDEFINED
+2 BL_UNSELECTED
+3 BL_F_Cu
+4 BL_In1_Cu
+5 BL_In2_Cu
+6 BL_In3_Cu
+7 BL_In4_Cu
+8 BL_In5_Cu
+9 BL_In6_Cu
+10 BL_In7_Cu
+11 BL_In8_Cu
+12 BL_In9_Cu
+13 BL_In10_Cu
+14 BL_In11_Cu
+15 BL_In12_Cu
+16 BL_In13_Cu
+17 BL_In14_Cu
+18 BL_In15_Cu
+19 BL_In16_Cu
+20 BL_In17_Cu
+21 BL_In18_Cu
+22 BL_In19_Cu
+23 BL_In20_Cu
+24 BL_In21_Cu
+25 BL_In22_Cu
+26 BL_In23_Cu
+27 BL_In24_Cu
+28 BL_In25_Cu
+29 BL_In26_Cu
+30 BL_In27_Cu
+31 BL_In28_Cu
+32 BL_In29_Cu
+33 BL_In30_Cu
+34 BL_B_Cu
+35 BL_B_Adhes
+36 BL_F_Adhes
+37 BL_B_Paste
+38 BL_F_Paste
+39 BL_B_SilkS
+40 BL_F_SilkS
+41 BL_B_Mask
+42 BL_F_Mask
+43 BL_Dwgs_User
+44 BL_Cmts_User
+45 BL_Eco1_User
+46 BL_Eco2_User
+47 BL_Edge_Cuts
+48 BL_Margin
+49 BL_B_CrtYd
+50 BL_F_CrtYd
+51 BL_B_Fab
+52 BL_F_Fab
+53 BL_User_1
+54 BL_User_2
+55 BL_User_3
+56 BL_User_4
+57 BL_User_5
+58 BL_User_6
+59 BL_User_7
+60 BL_User_8
+61 BL_User_9
+62 BL_Rescue
+63 BL_User_10
+64 BL_User_11
+65 BL_User_12
+66 BL_User_13
+67 BL_User_14
+68 BL_User_15
+69 BL_User_16
+70 BL_User_17
+71 BL_User_18
+72 BL_User_19
+73 BL_User_20
+74 BL_User_21
+75 BL_User_22
+76 BL_User_23
+77 BL_User_24
+78 BL_User_25
+79 BL_User_26
+80 BL_User_27
+81 BL_User_28
+82 BL_User_29
+83 BL_User_30
+84 BL_User_31
+85 BL_User_32
+86 BL_User_33
+87 BL_User_34
+88 BL_User_35
+89 BL_User_36
+90 BL_User_37
+91 BL_User_38
+92 BL_User_39
+93 BL_User_40
+94 BL_User_41
+95 BL_User_42
+96 BL_User_43
+97 BL_User_44
+98 BL_User_45
+enum board.types.ConstraintAnchor
+0 CA_UNKNOWN
+1 CA_WHOLE
+2 CA_START
+3 CA_END
+4 CA_MID
+5 CA_CENTER
+6 CA_RADIUS
+7 CA_VERTEX
+enum board.types.ConstraintType
+0 CT_UNKNOWN
+1 CT_COINCIDENT
+2 CT_HORIZONTAL
+3 CT_VERTICAL
+4 CT_PARALLEL
+5 CT_PERPENDICULAR
+6 CT_COLLINEAR
+7 CT_SYMMETRIC
+8 CT_EQUAL_LENGTH
+9 CT_EQUAL_RADIUS
+10 CT_POINT_ON_LINE
+11 CT_MIDPOINT
+12 CT_FIXED_POSITION
+13 CT_FIXED_LENGTH
+14 CT_CONCENTRIC
+15 CT_FIXED_RADIUS
+16 CT_ANGULAR_DIMENSION
+17 CT_TANGENT
+18 CT_ARC_ANGLE
+enum board.types.CustomPadShapeZoneFillStrategy
+0 CPSZ_UNKNOWN
+1 CPSZ_OUTLINE
+2 CPSZ_CONVEXHULL
+enum board.types.DimensionArrowDirection
+0 DAD_UNKNOWN
+1 DAD_INWARD
+2 DAD_OUTWARD
+enum board.types.DimensionPrecision
+0 DP_UNKNOWN
+1 DP_FIXED_0
+2 DP_FIXED_1
+3 DP_FIXED_2
+4 DP_FIXED_3
+5 DP_FIXED_4
+6 DP_FIXED_5
+7 DP_SCALED_IN_2
+8 DP_SCALED_IN_3
+9 DP_SCALED_IN_4
+10 DP_SCALED_IN_5
+enum board.types.DimensionTextBorderStyle
+0 DTBS_UNKNOWN
+1 DTBS_NONE
+2 DTBS_RECTANGLE
+3 DTBS_CIRCLE
+4 DTBS_ROUNDRECT
+enum board.types.DimensionTextPosition
+0 DTP_UNKNOWN
+1 DTP_OUTSIDE
+2 DTP_INLINE
+3 DTP_MANUAL
+enum board.types.DimensionUnit
+0 DU_UNKNOWN
+1 DU_INCHES
+2 DU_MILS
+3 DU_MILLIMETERS
+4 DU_AUTOMATIC
+enum board.types.DimensionUnitFormat
+0 DUF_UNKNOWN
+1 DUF_NO_SUFFIX
+2 DUF_BARE_SUFFIX
+3 DUF_PAREN_SUFFIX
+enum board.types.DrillChartAlign
+0 DCA_UNKNOWN
+1 DCA_LEFT
+2 DCA_CENTER
+3 DCA_RIGHT
+enum board.types.DrillChartColumnId
+0 DCC_UNKNOWN
+1 DCC_SYMBOL
+2 DCC_DRILL_DIAMETER
+3 DCC_SLOT_SIZE
+4 DCC_PLATING
+5 DCC_OPERATION_COUNT
+6 DCC_SITE_COUNT
+7 DCC_LAYER_SPAN
+8 DCC_OPERATION
+9 DCC_PROTECTION
+10 DCC_BACKDRILL_STUB
+11 DCC_ASPECT_RATIO
+12 DCC_DESCRIPTION
+enum board.types.DrillShape
+0 DS_UNKNOWN
+1 DS_CIRCLE
+2 DS_OBLONG
+3 DS_UNDEFINED
+enum board.types.FootprintMountingStyle
+0 FMS_UNKNOWN
+1 FMS_THROUGH_HOLE
+2 FMS_SMD
+3 FMS_UNSPECIFIED
+enum board.types.IslandRemovalMode
+0 IRM_UNKNOWN
+1 IRM_ALWAYS
+2 IRM_NEVER
+3 IRM_AREA
+enum board.types.PadFabricationProperty
+0 PFP_UNKNOWN
+1 PFP_NONE
+2 PFP_BGA
+3 PFP_FIDUCIAL_GLOBAL
+4 PFP_FIDUCIAL_LOCAL
+5 PFP_TESTPOINT
+6 PFP_HEATSINK
+7 PFP_CASTELLATED
+8 PFP_MECHANICAL
+9 PFP_PRESSFIT
+enum board.types.PadSimElectricalType
+0 PSET_NONE
+1 PSET_SOURCE
+2 PSET_SINK
+enum board.types.PadStackShape
+0 PSS_UNKNOWN
+1 PSS_CIRCLE
+2 PSS_RECTANGLE
+3 PSS_OVAL
+4 PSS_TRAPEZOID
+5 PSS_ROUNDRECT
+6 PSS_CHAMFEREDRECT
+7 PSS_CUSTOM
+enum board.types.PadStackType
+0 PST_UNKNOWN
+1 PST_NORMAL
+2 PST_FRONT_INNER_BACK
+3 PST_CUSTOM
+enum board.types.PadTeardropMode
+0 PTM_UNKNOWN
+1 PTM_DISABLED
+2 PTM_ENABLED
+enum board.types.PadType
+0 PT_UNKNOWN
+1 PT_PTH
+2 PT_SMD
+3 PT_EDGE_CONNECTOR
+4 PT_NPTH
+enum board.types.PlacementRuleSourceType
+0 PRST_UNKNOWN
+1 PRST_SHEET_NAME
+2 PRST_COMPONENT_CLASS
+3 PRST_GROUP
+4 PRST_DESIGN_BLOCK
+enum board.types.SolderMaskMode
+0 SMM_UNKNOWN
+1 SMM_MASKED
+2 SMM_UNMASKED
+3 SMM_FROM_DESIGN_RULES
+enum board.types.SolderPasteMode
+0 SPM_UNKNOWN
+1 SPM_PASTE
+2 SPM_NO_PASTE
+3 SPM_FROM_DESIGN_RULES
+enum board.types.TableStrokeMode
+0 TSM_UNKNOWN
+1 TSM_DISABLED
+2 TSM_ENABLED
+enum board.types.ThievingPattern
+0 TP_UNKNOWN
+1 TP_DOTS
+2 TP_SQUARES
+3 TP_CROSSHATCH
+enum board.types.TuningPatternCornerStyle
+0 TPCS_UNKNOWN
+1 TPCS_CHAMFERED
+2 TPCS_ROUNDED
+enum board.types.TuningPatternMeanderSide
+0 TPMS_UNKNOWN
+1 TPMS_DEFAULT
+2 TPMS_LEFT
+3 TPMS_RIGHT
+enum board.types.TuningPatternMode
+0 TPM_UNKNOWN
+1 TPM_SINGLE
+2 TPM_DIFF_PAIR
+3 TPM_DIFF_PAIR_SKEW
+enum board.types.TuningPatternStatus
+0 TPS_UNKNOWN
+1 TPS_TOO_SHORT
+2 TPS_TOO_LONG
+3 TPS_TUNED
+enum board.types.TuningPatternTargetMode
+0 TPTM_UNKNOWN
+1 TPTM_LENGTH
+2 TPTM_TIME_DOMAIN
+enum board.types.UnconnectedLayerRemoval
+0 ULR_UNKNOWN
+1 ULR_KEEP
+2 ULR_REMOVE
+3 ULR_REMOVE_EXCEPT_START_AND_END
+4 ULR_START_END_ONLY
+enum board.types.ViaCoveringMode
+0 VCM_UNKNOWN
+1 VCM_COVERED
+2 VCM_UNCOVERED
+3 VCM_FROM_DESIGN_RULES
+enum board.types.ViaDrillCappingMode
+0 VDCM_UNKNOWN
+1 VDCM_CAPPED
+2 VDCM_UNCAPPED
+3 VDCM_FROM_DESIGN_RULES
+enum board.types.ViaDrillFillingMode
+0 VDFM_UNKNOWN
+1 VDFM_FILLED
+2 VDFM_UNFILLED
+3 VDFM_FROM_DESIGN_RULES
+enum board.types.ViaDrillPostMachiningMode
+0 VDPM_UNKNOWN
+1 VDPM_NOT_POST_MACHINED
+2 VDPM_COUNTERBORE
+3 VDPM_COUNTERSINK
+enum board.types.ViaPluggingMode
+0 VPM_UNKNOWN
+1 VPM_PLUGGED
+2 VPM_UNPLUGGED
+3 VPM_FROM_DESIGN_RULES
+enum board.types.ViaStackStyle
+0 VSK_UNKNOWN
+1 VSK_STACKED
+2 VSK_STAGGERED
+enum board.types.ViaStitchLayout
+0 VSL_UNKNOWN
+1 VSL_PLAIN
+2 VSL_STAGGERED
+3 VSL_POISSON
+enum board.types.ViaStitchMode
+0 VSM_UNKNOWN
+1 VSM_STITCH
+2 VSM_GUARD
+enum board.types.ViaType
+0 VT_UNKNOWN
+1 VT_THROUGH
+2 VT_BLIND_BURIED
+3 VT_MICRO
+4 VT_BLIND
+5 VT_BURIED
+enum board.types.ZoneBorderStyle
+0 ZBS_UNKNOWN
+1 ZBS_SOLID
+2 ZBS_DIAGONAL_FULL
+3 ZBS_DIAGONAL_EDGE
+4 ZBS_INVISIBLE
+enum board.types.ZoneConnectionStyle
+0 ZCS_UNKNOWN
+1 ZCS_INHERITED
+2 ZCS_NONE
+3 ZCS_THERMAL
+4 ZCS_FULL
+5 ZCS_PTH_THERMAL
+enum board.types.ZoneCornerSmoothingMode
+0 ZCSM_UNKNOWN
+1 ZCSM_NONE
+2 ZCSM_CHAMFER
+3 ZCSM_FILLET
+enum board.types.ZoneFillMode
+0 ZFM_UNKNOWN
+1 ZFM_SOLID
+2 ZFM_HATCHED
+3 ZFM_COPPER_THIEVING
+enum board.types.ZoneHatchFillBorderMode
+0 ZHFBM_UNKNOWN
+1 ZHFBM_USE_MIN_ZONE_THICKNESS
+2 ZHFBM_USE_HATCH_THICKNESS
+enum board.types.ZoneHatchSmoothing
+0 ZHS_UNKNOWN
+1 ZHS_NONE
+2 ZHS_FILLET
+3 ZHS_ARC_LOW_DEF
+4 ZHS_ARC_HIGH_DEF
+enum board.types.ZoneLayerOverride
+0 ZLO_UNKNOWN
+1 ZLO_NONE
+2 ZLO_FORCE_FLASHED
+3 ZLO_FORCE_NO_ZONE_CONNECTION
+enum board.types.ZoneTeardropType
+0 ZTDT_UNKNOWN
+1 ZTDT_NONE
+2 ZTDT_UNSPECIFIED
+3 ZTDT_VIA_PAD
+4 ZTDT_TRACK_END
+enum board.types.ZoneType
+0 ZT_UNKNOWN
+1 ZT_COPPER
+2 ZT_GRAPHICAL
+3 ZT_RULE_AREA
+4 ZT_TEARDROP
+enum common.ApiStatusCode
+0 AS_UNKNOWN
+1 AS_OK
+2 AS_TIMEOUT
+3 AS_BAD_REQUEST
+4 AS_NOT_READY
+5 AS_UNHANDLED
+6 AS_TOKEN_MISMATCH
+7 AS_BUSY
+8 AS_UNIMPLEMENTED
+9 AS_INTERNAL_ERROR
+enum common.commands.AnnotationMatchMode
+0 AMM_UNKNOWN
+1 AMM_UUID
+2 AMM_REFERENCE
+enum common.commands.BackAnnotationReferenceMode
+0 BARM_UNKNOWN
+1 BARM_UPDATE_REFERENCES
+2 BARM_RELINK_FOOTPRINTS
+enum common.commands.BoundingBoxMode
+0 BBM_UNKNOWN
+1 BBM_ITEM_ONLY
+2 BBM_ITEM_AND_CHILD_TEXT
+enum common.commands.CommitAction
+0 CMA_UNKNOWN
+1 CMA_COMMIT
+2 CMA_DROP
+enum common.commands.CrossProbeStatus
+0 CPS_UNSPECIFIED
+1 CPS_OK
+2 CPS_NOT_FOUND
+3 CPS_INVALID
+4 CPS_DISABLED
+enum common.commands.DocumentModifiedState
+0 DMS_UNKNOWN
+1 DMS_UNMODIFIED
+2 DMS_MODIFIED
+enum common.commands.HitTestResult
+0 HTR_UNKNOWN
+1 HTR_NO_HIT
+2 HTR_HIT
+enum common.commands.ItemDeletionStatus
+0 IDS_UNKNOWN
+1 IDS_OK
+2 IDS_NONEXISTENT
+3 IDS_IMMUTABLE
+enum common.commands.ItemStatusCode
+0 ISC_UNKNOWN
+1 ISC_OK
+2 ISC_INVALID_TYPE
+3 ISC_EXISTING
+4 ISC_NONEXISTENT
+5 ISC_IMMUTABLE
+7 ISC_INVALID_DATA
+enum common.commands.RunActionStatus
+0 RAS_UNKNOWN
+1 RAS_OK
+2 RAS_INVALID
+3 RAS_FRAME_NOT_OPEN
+enum common.commands.SyncSelectionContext
+0 SSC_UNKNOWN
+1 SSC_IMPLICIT
+2 SSC_EXPLICIT
+enum common.commands.SyncSelectionMode
+0 SSM_UNKNOWN
+1 SSM_ITEMS_ONLY
+2 SSM_ITEMS_AND_NETS
+enum common.project.NetClassType
+0 NCT_UNKNOWN
+1 NCT_EXPLICIT
+2 NCT_IMPLICIT
+enum common.tasks.TaskState
+0 TS_UNKNOWN
+1 TS_RUNNING
+2 TS_COMPLETED
+3 TS_FAILED
+4 TS_CANCELLED
+enum common.types.AntialiasingMode
+0 AAM_UNKNOWN
+1 AAM_NONE
+2 AAM_STANDARD
+enum common.types.AxisAlignment
+0 AA_UNKNOWN
+1 AA_X_AXIS
+2 AA_Y_AXIS
+enum common.types.CommandStatus
+0 CS_UNKNOWN
+1 CS_OK
+2 CS_FAILED
+enum common.types.DocumentType
+0 DOCTYPE_UNKNOWN
+1 DOCTYPE_SCHEMATIC
+2 DOCTYPE_SYMBOL
+3 DOCTYPE_PCB
+4 DOCTYPE_FOOTPRINT
+5 DOCTYPE_DRAWING_SHEET
+6 DOCTYPE_PROJECT
+enum common.types.ElectricalPinType
+0 EPT_UNKNOWN
+1 EPT_INPUT
+2 EPT_OUTPUT
+3 EPT_BIDIRECTIONAL
+4 EPT_TRISTATE
+5 EPT_PASSIVE
+6 EPT_FREE
+7 EPT_UNSPECIFIED
+8 EPT_POWER_INPUT
+9 EPT_POWER_OUTPUT
+10 EPT_OPEN_COLLECTOR
+11 EPT_OPEN_EMITTER
+12 EPT_NO_CONNECT
+enum common.types.EmbeddedFileType
+0 EFT_UNKNOWN
+1 EFT_OTHER
+2 EFT_FONT
+3 EFT_MODEL
+4 EFT_WORKSHEET
+5 EFT_DATASHEET
+enum common.types.FrameType
+0 FT_UNKNOWN
+1 FT_PROJECT_MANAGER
+2 FT_SCHEMATIC_EDITOR
+3 FT_PCB_EDITOR
+4 FT_SPICE_SIMULATOR
+5 FT_SYMBOL_EDITOR
+6 FT_FOOTPRINT_EDITOR
+7 FT_DRAWING_SHEET_EDITOR
+enum common.types.GeneratedContentType
+0 GCT_UNKNOWN
+1 GCT_SYMBOL
+2 GCT_FOOTPRINT
+enum common.types.GeneratorParameterCategory
+0 GPC_UNKNOWN
+1 GPC_PACKAGE
+2 GPC_PADS
+3 GPC_3DMODEL
+4 GPC_METADATA
+5 GPC_RULES
+enum common.types.GeneratorParameterDataType
+0 GPDT_UNKNOWN
+1 GPDT_DISTANCE
+2 GPDT_AREA
+3 GPDT_VOLUME
+4 GPDT_TIME
+5 GPDT_ANGLE
+6 GPDT_STRING
+7 GPDT_INTEGER
+8 GPDT_REAL
+enum common.types.GraphicFillType
+0 GFT_UNKNOWN
+1 GFT_UNFILLED
+2 GFT_FILLED
+3 GFT_FILLED_WITH_COLOR
+4 GFT_FILLED_WITH_BACKGROUND_BODY_COLOR
+5 GFT_HATCH
+6 GFT_REVERSE_HATCH
+7 GFT_CROSS_HATCH
+enum common.types.HorizontalAlignment
+0 HA_UNKNOWN
+1 HA_LEFT
+2 HA_CENTER
+3 HA_RIGHT
+4 HA_INDETERMINATE
+enum common.types.ItemRequestStatus
+0 IRS_UNKNOWN
+1 IRS_OK
+2 IRS_DOCUMENT_NOT_FOUND
+3 IRS_FIELD_MASK_INVALID
+enum common.types.JobStatus
+0 JS_UNSPECIFIED
+1 JS_SUCCESS
+2 JS_WARNING
+3 JS_ERROR
+enum common.types.KiCadObjectType
+0 KOT_UNKNOWN
+1 KOT_PCB_FOOTPRINT
+2 KOT_PCB_PAD
+3 KOT_PCB_SHAPE
+4 KOT_PCB_REFERENCE_IMAGE
+5 KOT_PCB_FIELD
+6 KOT_PCB_GENERATOR
+7 KOT_PCB_TEXT
+8 KOT_PCB_TEXTBOX
+9 KOT_PCB_TABLE
+10 KOT_PCB_TABLECELL
+11 KOT_PCB_TRACE
+12 KOT_PCB_VIA
+13 KOT_PCB_ARC
+14 KOT_PCB_MARKER
+15 KOT_PCB_DIMENSION
+16 KOT_PCB_ZONE
+17 KOT_PCB_GROUP
+18 KOT_SCH_MARKER
+19 KOT_SCH_JUNCTION
+20 KOT_SCH_NO_CONNECT
+21 KOT_SCH_BUS_WIRE_ENTRY
+22 KOT_SCH_BUS_BUS_ENTRY
+23 KOT_SCH_LINE
+24 KOT_SCH_SHAPE
+25 KOT_SCH_BITMAP
+26 KOT_SCH_TEXTBOX
+27 KOT_SCH_TEXT
+28 KOT_SCH_TABLE
+29 KOT_SCH_TABLECELL
+30 KOT_SCH_LABEL
+31 KOT_SCH_GLOBAL_LABEL
+32 KOT_SCH_HIER_LABEL
+33 KOT_SCH_DIRECTIVE_LABEL
+34 KOT_SCH_FIELD
+35 KOT_SCH_SYMBOL
+36 KOT_SCH_SHEET_PIN
+37 KOT_SCH_SHEET
+38 KOT_SCH_PIN
+39 KOT_LIB_SYMBOL
+45 KOT_WSG_LINE
+46 KOT_WSG_RECT
+47 KOT_WSG_POLY
+48 KOT_WSG_TEXT
+49 KOT_WSG_BITMAP
+50 KOT_WSG_PAGE
+51 KOT_SCH_GROUP
+52 KOT_PCB_BARCODE
+53 KOT_PCB_CONSTRAINT
+54 KOT_PCB_GRIDITEM
+55 KOT_SCH_RULE_AREA
+56 KOT_PCB_POINT
+57 KOT_PCB_DRILL_CHART
+58 KOT_PCB_DRILL_MAP
+enum common.types.LibraryCommandStatus.Code
+0 LCS_UNKNOWN
+1 LCS_OK
+2 LCS_NOT_FOUND
+3 LCS_READ_ONLY
+4 LCS_ALREADY_EXISTS
+5 LCS_ERROR
+enum common.types.LibraryLoadStatus
+0 LLS_UNKNOWN
+1 LLS_INVALID
+2 LLS_LOADING
+3 LLS_LOADED
+4 LLS_ERROR
+enum common.types.LibraryTableScope
+0 LTS_UNKNOWN
+1 LTS_GLOBAL
+2 LTS_PROJECT
+3 LTS_BOTH
+enum common.types.LibraryType
+0 LT_UNKNOWN
+1 LT_SYMBOL
+2 LT_FOOTPRINT
+3 LT_DESIGN_BLOCK
+enum common.types.LineEndingStyle
+0 LES_UNKNOWN
+1 LES_NONE
+2 LES_ARROW
+3 LES_CIRCLE
+4 LES_SQUARE
+5 LES_ARROW_OPEN
+enum common.types.LockedState
+0 LS_UNKNOWN
+1 LS_UNLOCKED
+2 LS_LOCKED
+enum common.types.MapMergeMode
+0 MMM_UNKNOWN
+1 MMM_MERGE
+2 MMM_REPLACE
+enum common.types.PageOrientation
+0 PO_UNKNOWN
+1 PO_LANDSCAPE
+2 PO_PORTRAIT
+enum common.types.PageSize
+0 PS_UNKNOWN
+1 PS_A5
+2 PS_A4
+3 PS_A3
+4 PS_A2
+5 PS_A1
+6 PS_A0
+7 PS_ANSI_A
+8 PS_ANSI_B
+9 PS_ANSI_C
+10 PS_ANSI_D
+11 PS_ANSI_E
+12 PS_GERBER
+13 PS_US_LETTER
+14 PS_US_LEGAL
+15 PS_US_LEDGER
+16 PS_USER
+enum common.types.PathType
+0 PATH_UNKNOWN
+2 PATH_USER_PLUGINS
+3 PATH_USER_TEMPLATES
+11 PATH_USER_SETTINGS
+15 PATH_STOCK_SYMBOLS
+16 PATH_STOCK_FOOTPRINTS
+17 PATH_STOCK_DESIGN_BLOCKS
+18 PATH_STOCK_3DMODELS
+23 PATH_STOCK_TEMPLATES
+enum common.types.RuleSeverity
+0 RS_UNKNOWN
+1 RS_WARNING
+2 RS_ERROR
+3 RS_EXCLUSION
+4 RS_IGNORE
+5 RS_INFO
+6 RS_ACTION
+7 RS_DEBUG
+8 RS_UNDEFINED
+enum common.types.StrokeLineStyle
+0 SLS_UNKNOWN
+1 SLS_DEFAULT
+2 SLS_SOLID
+3 SLS_DASH
+4 SLS_DOT
+5 SLS_DASHDOT
+6 SLS_DASHDOTDOT
+enum common.types.Units
+0 U_UNKNOWN
+1 U_INCH
+2 U_MM
+3 U_MILS
+4 U_METERS
+5 U_TENTHS
+enum common.types.VerticalAlignment
+0 VA_UNKNOWN
+1 VA_TOP
+2 VA_CENTER
+3 VA_BOTTOM
+4 VA_INDETERMINATE
+enum common.types.WizardContentType
+0 WCT_UNKNOWN
+1 WCT_SYMBOL
+2 WCT_FOOTPRINT
+enum common.types.WizardGenerationStatus
+0 WGS_UNKNOWN
+1 WGS_OK
+2 WGS_ERROR
+enum common.types.WizardParameterCategory
+0 WPC_UNKNOWN
+1 WPC_PACKAGE
+2 WPC_PADS
+3 WPC_3DMODEL
+4 WPC_METADATA
+5 WPC_RULES
+enum common.types.WizardParameterDataType
+0 WPDT_UNKNOWN
+1 WPDT_DISTANCE
+2 WPDT_AREA
+3 WPDT_VOLUME
+4 WPDT_TIME
+5 WPDT_ANGLE
+6 WPDT_STRING
+7 WPDT_INTEGER
+8 WPDT_REAL
+9 WPDT_BOOL
+10 WPDT_ENUM
+enum schematic.ErcErrorType
+0 ERCET_UNKNOWN
+1 ERCET_DUPLICATE_SHEET_NAME
+2 ERCET_ENDPOINT_OFF_GRID
+3 ERCET_PIN_NOT_CONNECTED
+4 ERCET_PIN_NOT_DRIVEN
+5 ERCET_POWERPIN_NOT_DRIVEN
+6 ERCET_HIERARCHICAL_LABEL
+7 ERCET_NOCONNECT_CONNECTED
+8 ERCET_NOCONNECT_NOT_CONNECTED
+9 ERCET_LABEL_NOT_CONNECTED
+10 ERCET_SIMILAR_LABELS
+11 ERCET_SIMILAR_POWER
+12 ERCET_SIMILAR_LABEL_AND_POWER
+13 ERCET_SINGLE_GLOBAL_LABEL
+14 ERCET_SAME_LOCAL_GLOBAL_LABEL
+15 ERCET_SAME_LOCAL_GLOBAL_POWER
+16 ERCET_DIFFERENT_UNIT_FP
+17 ERCET_MISSING_POWER_INPUT_PIN
+18 ERCET_MISSING_INPUT_PIN
+19 ERCET_MISSING_BIDI_PIN
+20 ERCET_MISSING_UNIT
+21 ERCET_DIFFERENT_UNIT_NET
+22 ERCET_BUS_ALIAS_CONFLICT
+23 ERCET_DRIVER_CONFLICT
+24 ERCET_BUS_ENTRY_CONFLICT
+25 ERCET_BUS_TO_BUS_CONFLICT
+26 ERCET_BUS_TO_NET_CONFLICT
+27 ERCET_GROUND_PIN_NOT_GROUND
+28 ERCET_LABEL_SINGLE_PIN
+29 ERCET_UNRESOLVED_VARIABLE
+30 ERCET_UNDEFINED_NETCLASS
+31 ERCET_SIMULATION_MODEL
+32 ERCET_WIRE_DANGLING
+33 ERCET_LIB_SYMBOL_ISSUES
+34 ERCET_LIB_SYMBOL_MISMATCH
+35 ERCET_FOOTPRINT_LINK_ISSUES
+36 ERCET_FOOTPRINT_FILTERS
+37 ERCET_UNANNOTATED
+38 ERCET_EXTRA_UNITS
+39 ERCET_DIFFERENT_UNIT_VALUE
+40 ERCET_DUPLICATE_REFERENCE
+41 ERCET_BUS_ENTRY_NEEDED
+42 ERCET_FOUR_WAY_JUNCTION
+43 ERCET_LABEL_MULTIPLE_WIRES
+44 ERCET_UNCONNECTED_WIRE_ENDPOINT
+45 ERCET_STACKED_PIN_SYNTAX
+46 ERCET_PIN_MAP_BAD_PAD
+47 ERCET_PIN_MAP_UNMAPPED_PIN
+48 ERCET_PIN_MAP_DUPLICATE_PAD
+49 ERCET_PIN_MAP_STALE_PIN
+50 ERCET_EMPTY_LABEL_NAME
+51 ERCET_VARIANT_SYMBOL_INVALID
+52 ERCET_VARIANT_SYMBOL_INCOMPATIBLE
+53 ERCET_DUPLICATE_PIN_ERROR
+54 ERCET_PIN_TO_PIN_WARNING
+55 ERCET_PIN_TO_PIN_ERROR
+56 ERCET_ANNOTATION_ACTION
+57 ERCET_GENERIC_WARNING
+58 ERCET_GENERIC_ERROR
+59 ERCET_FIELD_NAME_WHITESPACE
+60 ERCET_WIRED_IMPLICIT_POWER
+61 ERCET_EMPTY_POWER_VALUE
+62 ERCET_DUPLICATE_SHEET_SUFFIX
+63 ERCET_REF_SUFFIX_MISMATCH
+enum schematic.jobs.BOMFilterScope
+0 BFS_REFERENCE
+1 BFS_VISIBLE
+2 BFS_ALL
+enum schematic.jobs.BOMSortDirection
+0 BSD_UNKNOWN
+1 BSD_ASCENDING
+2 BSD_DESCENDING
+enum schematic.jobs.SchematicJobPageSize
+0 SJPS_UNKNOWN
+1 SJPS_AUTO
+2 SJPS_A4
+3 SJPS_A
+enum schematic.jobs.SchematicJobSheetMode
+0 SJSM_UNKNOWN
+1 SJSM_ALL_SHEETS
+2 SJSM_SINGLE_SHEET
+enum schematic.jobs.SchematicNetlistFormat
+0 SNF_UNKNOWN
+1 SNF_KICAD_XML
+2 SNF_KICAD_SEXPR
+3 SNF_ORCAD_PCB2
+4 SNF_CADSTAR
+5 SNF_SPICE
+6 SNF_SPICE_MODEL
+7 SNF_PADS
+8 SNF_ALLEGRO
+enum schematic.types.BusEntryType
+0 BET_UNKNOWN
+1 BET_WIRE_TO_BUS
+2 BET_BUS_TO_BUS
+enum schematic.types.PinMapOverrideMode
+0 PMOM_UNKNOWN
+1 PMOM_USE_LIBRARY_DEFAULT
+2 PMOM_USE_NAMED_MAP
+3 PMOM_FORCE_IDENTITY
+4 PMOM_DELEGATE_TO_UNIT_1
+enum schematic.types.SchematicLabelShape
+0 SLSH_UNKNOWN
+1 SLSH_INPUT
+2 SLSH_OUTPUT
+3 SLSH_BIDI
+4 SLSH_TRISTATE
+5 SLSH_PASSIVE
+6 SLSH_DOT
+7 SLSH_CIRCLE
+8 SLSH_DIAMOND
+9 SLSH_RECTANGLE
+enum schematic.types.SchematicLabelSpinStyle
+0 SLSS_UNKNOWN
+1 SLSS_LEFT
+2 SLSS_UP
+3 SLSS_RIGHT
+4 SLSS_BOTTOM
+enum schematic.types.SchematicLayer
+0 SL_UNKNOWN
+enum schematic.types.SchematicLineType
+0 SLT_UNKNOWN
+1 SLT_WIRE
+2 SLT_BUS
+3 SLT_GRAPHIC
+enum schematic.types.SchematicPassthroughMode
+0 SPM_UNKNOWN
+1 SPM_DEFAULT
+2 SPM_BLOCK
+3 SPM_FORCE
+enum schematic.types.SchematicPinOrientation
+0 SPO_UNKNOWN
+1 SPO_RIGHT
+2 SPO_LEFT
+3 SPO_UP
+4 SPO_DOWN
+enum schematic.types.SchematicPinShape
+0 SPS_UNKNOWN
+1 SPS_LINE
+2 SPS_INVERTED
+3 SPS_CLOCK
+4 SPS_INVERTED_CLOCK
+5 SPS_INPUT_LOW
+6 SPS_CLOCK_LOW
+7 SPS_OUTPUT_LOW
+8 SPS_FALLING_EDGE_CLOCK
+9 SPS_NONLOGIC
+enum schematic.types.SchematicSymbolOrientation
+0 SSO_UNKNOWN
+1 SSO_0
+2 SSO_90
+3 SSO_180
+4 SSO_270
+enum schematic.types.SchematicSymbolType
+0 SST_UNKNOWN
+1 SST_NORMAL
+2 SST_GLOBAL_POWER
+3 SST_LOCAL_POWER
+enum schematic.types.SheetSide
+0 SHS_UNKNOWN
+1 SHS_LEFT
+2 SHS_RIGHT
+3 SHS_TOP
+4 SHS_BOTTOM
+enum schematic.types.TableStrokeMode
+0 TSM_UNKNOWN
+1 TSM_DISABLED
+2 TSM_ENABLED
