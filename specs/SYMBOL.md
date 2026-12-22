@@ -13,7 +13,8 @@ hold for the symbols embedded in a schematic.
 - **1.4** `Description`, and `ki_description` of older files, is also stored as `description`, `Datasheet` as `datasheet`.
 - **1.5** Private drawings and texts are skipped. Texts of the body become fields without a name; hidden ones are
   dropped. Texts and text boxes of units after the first are not kept.
-- **1.6** Up to version 20230121, an arc of more than 180 degrees is drawn the short way round.
+- **1.6** Up to version 20230121, an arc of more than 181 degrees is drawn the short way round. Half a turn follows its middle point,
+  which rounding can put a little beyond.
 
 ## KT-SYMBOL-2 Derived symbols
 

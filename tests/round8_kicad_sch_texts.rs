@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use ecad_model::geometry::Shape;
 use ecad_model::schematic::Sheet;
 use ecad_model::{Design, Diagnostic};
 
@@ -145,4 +146,35 @@ fn a_page_size_that_is_not_positive_is_ignored() {
         assert_eq!(sheet.paper.is_some(), expected.is_some(), "{size}");
         assert_eq!(diagnostics.len(), usize::from(expected.is_none()), "{size}");
     }
+}
+
+/// The middle of the first arc of an old library, in degrees.
+fn middle_of_arc(points: &str) -> f64 {
+    let text = format!(
+        r#"(kicad_symbol_lib (version 20211014) (symbol "L" (symbol "L_0_1" (arc {points}))))"#
+    );
+    let design = kicad_tools::read_symbol_library("a.kicad_sym", &text).unwrap();
+    let Shape::Arc {
+        start_angle, sweep, ..
+    } = design.symbols[0].graphics[0].shape
+    else {
+        panic!("not an arc")
+    };
+    (start_angle + sweep / 2.0).rem_euclid(360.0)
+}
+
+/// KS8-7: rounding does not turn a half circle to its other side.
+#[test]
+fn half_circles_of_old_libraries_keep_their_side() {
+    for mid in ["0.6349", "0.635", "0.6351"] {
+        let middle = middle_of_arc(&format!("(start 0 0.635) (mid {mid} 0) (end 0 -0.635)"));
+        assert!(!(1.0..=359.0).contains(&middle), "{mid}: {middle}");
+    }
+    // Exact to 1 nm, turned by 30 degrees.
+    let middle =
+        middle_of_arc("(start 1.0795 1.599956) (mid 1.599956 1.4605) (end 1.4605 0.940044)");
+    assert!((0.0..90.0).contains(&middle), "{middle}");
+    // Clearly more than half a turn still goes the short way round.
+    let middle = middle_of_arc("(start 0 0.635) (mid 0.9 0) (end 0 -0.635)");
+    assert!((middle - 180.0).abs() < 1.0, "{middle}");
 }

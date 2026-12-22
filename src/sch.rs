@@ -2885,6 +2885,9 @@ const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
 const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
 pub(crate) const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
+/// Library arcs over this many degrees are redrawn; the degree above half a turn allows for a
+/// middle point rounded to 0.1 µm or 0.1 mil.
+const LEGACY_ARC_OVER: f64 = 181.0;
 /// Up to this format, sheet graphic lines of the default style were dashed.
 const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
 /// Up to this format, embedded images were sized at 300 pixels per inch.
@@ -3094,7 +3097,8 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
     match n.head()? {
         // KiCad 6 libraries (up to 20230121) may carry the midpoint of an arc on the wrong
         // side: KiCad 7+ draws such an arc of more than 180° the short way between the same
-        // ends.
+        // ends. For half a turn neither way is shorter, and rounded coordinates give a little
+        // more than 180°, so the middle point decides there.
         "arc" if lib && version <= LEGACY_ARC_FIX_UNTIL && n.child("mid").is_some() => {
             match common::shape(n)? {
                 Shape::Arc {
@@ -3102,7 +3106,7 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
                     radius,
                     start_angle,
                     sweep,
-                } if sweep.abs() > 180.0 => Some(Shape::Arc {
+                } if sweep.abs() > LEGACY_ARC_OVER => Some(Shape::Arc {
                     center,
                     radius,
                     start_angle,
