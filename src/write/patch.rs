@@ -760,6 +760,7 @@ mod tests {
     fn a_description_is_not_written_twice() {
         let mut b = board(FOOTPRINT);
         let properties = &mut b.components[0].properties;
+        assert_eq!(properties["description"], "old");
         properties.insert("description".into(), "new".into());
         let new = update_footprint(FOOTPRINT, &b).unwrap();
         assert_eq!(new.matches("(descr ").count(), 1);

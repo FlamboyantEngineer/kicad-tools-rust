@@ -237,7 +237,16 @@ fn footprint_design<'n>(
         reader.layers = LayerMap::new(copper_count);
         reader.board.copper_layer_count = copper_count;
         reader.read_footprint(footprint);
-        design.footprints.push(reader.finish());
+        let mut board = reader.finish();
+        // What a library browser shows of a footprint is `descr`, not a field.
+        if let Some(c) = board.components.first_mut() {
+            for (head, key) in [("descr", "description"), ("tags", "tags")] {
+                if let Some(text) = footprint.value(head).filter(|t| !t.is_empty()) {
+                    c.properties.insert(key.to_owned(), text.to_owned());
+                }
+            }
+        }
+        design.footprints.push(board);
     }
     crate::embedded::resolve_footprints(root, footprints, &mut design.footprints);
     design
