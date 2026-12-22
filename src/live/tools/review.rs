@@ -7,10 +7,10 @@ use serde_json::{Value as Json, json};
 
 use super::super::geometry::point;
 use super::super::proto::Message;
-use super::super::{ApiError, Schematic, item_id, nm, to_mm};
+use super::super::{ApiError, Document, Schematic, item_id, nm, to_mm};
 use super::items::{row, types};
 use super::schematic::body;
-use super::{Args, Effect, Entry, Toolbox, at, invalid, is_board, page, revision, sheet};
+use super::{Args, Effect, Entry, Toolbox, at, digest, invalid, is_board, page, sheet};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
@@ -39,36 +39,54 @@ pub(super) const TOOLS: &[Entry] = &[
     },
 ];
 
+/// The items of a design by sheet and id: their content, and the row about each.
+pub(super) type Items = BTreeMap<String, (String, Json)>;
+
 /// The designs [`changes`] was asked about, by revision.
-pub(super) type Snapshots = Mutex<Vec<(String, BTreeMap<String, (String, Json)>)>>;
+pub(super) type Snapshots = Mutex<Vec<(String, Items)>>;
 
 const REMEMBERED: usize = 8;
 
-fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let document = kicad.document(args)?;
-    let now = revision(&document)?;
+/// The items of the document, zones without their fills.
+pub(super) fn read_items(document: &Document) -> Result<Items, ApiError> {
     let mut items = BTreeMap::new();
     let mut add = |found: Vec<Message>, sheet: Option<&str>| {
-        for item in found {
+        for mut item in found {
             let mut about = row(&item);
             if let Some(sheet) = sheet {
                 about["sheet"] = json!(sheet);
+            }
+            if item.kind() == "Zone" {
+                item.clear("filled_polygons").clear("filled");
             }
             let key = format!("{}{}", sheet.unwrap_or_default(), item_id(&item));
             items.insert(key, (item.to_json().to_string(), about));
         }
     };
-    if is_board(&document) {
+    if is_board(document) {
         add(document.items(&types(&[], true)?)?, None);
     } else {
-        let schematic = Schematic::new(&document);
+        let schematic = Schematic::new(document);
         for sheet in schematic.sheets()? {
-            add(
-                schematic.on(&sheet).items(&types(&[], false)?)?,
-                Some(&sheet.names),
-            );
+            let found = schematic.on(&sheet).items(&types(&[], false)?)?;
+            add(found, Some(&sheet.names));
         }
     }
+    Ok(items)
+}
+
+pub(super) fn revision_of(items: &Items) -> String {
+    let mut all = String::new();
+    for (key, (text, _)) in items {
+        all.extend([key.as_str(), text.as_str()]);
+    }
+    digest(all.as_bytes())
+}
+
+fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let document = kicad.document(args)?;
+    let items = read_items(&document)?;
+    let now = revision_of(&items);
     let mut known = kicad
         .snapshots
         .lock()
@@ -105,7 +123,7 @@ fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 /// The box of a symbol's drawing, a sheet, or about that of a label's text, in millimetres.
-fn extent(item: &Message) -> Option<[f64; 4]> {
+pub(super) fn extent(item: &Message) -> Option<[f64; 4]> {
     let at = |f: &str| item.message(f).map(point).unwrap_or_default();
     let [x, y] = at("position");
     let area = match item.kind() {

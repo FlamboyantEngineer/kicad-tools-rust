@@ -62,6 +62,8 @@ Linux: the board editor with its window, boards and schematics without one. Name
 
 - **8.1** `export` runs any job message (`board.jobs.*`, `schematic.jobs.*`) on the open document and returns the files KiCad names.
 - **8.2** A job that fails is an error with KiCad's text; one with warnings returns them.
+- **8.3** Without a window, 11.0.0-rc1 exports a board or schematic as it was when it was opened, without later changes, saved or not.
+  With a window it exports what is open. The tools work around this (KT-TOOLS-5.3).
 
 ## KT-LIVE-9 Tests
 

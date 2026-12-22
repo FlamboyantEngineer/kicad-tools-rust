@@ -10,7 +10,8 @@ without a window.
 | Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `add_zones`, `refill_zones`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
 | Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb` |
 | Settings | `get_settings`, `update_settings`, `update_net_classes` |
-| Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint` |
+| Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint`, `find_library_uses`, `manage_library`, `manage_library_items`, `restore_library_backup`, `compare_footprints` |
+| Pictures and models | `capture_image`, `measure_3d_models` |
 
 ## KT-TOOLS-1 The tools
 
@@ -29,8 +30,8 @@ without a window.
 - **2.1** An editing tool makes one undo step, or changes nothing when any part fails. `description` names the step.
 - **2.2** With `dry_run` it reports and changes nothing. Changes of existing items are then not sent: 11.0.0-rc1 crashes at the next save
   after a dropped change of a footprint that is in a group.
-- **2.3** `get_session` gives a revision of each document, made from its content. An edit with an `expected_revision` that is no longer the
-  document's is refused.
+- **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, so refilling keeps it.
+  An edit with an `expected_revision` that is no longer the document's is refused.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them.
 
 ## KT-TOOLS-3 Board
@@ -72,10 +73,48 @@ without a window.
 
 - **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked.
 - **5.2** `update_settings` changes the members given and leaves the others.
+- **5.3** Exports and pictures show changes that are not saved. For a KiCad without a window, whose exports miss them (KT-LIVE-8.3), a
+  copy of the design in a temporary folder is opened in a second one and exported from. It needs `kicad-cli`. A sheet that is named
+  by an absolute path outside the project has to be saved first.
 
 ## KT-TOOLS-6 Tests
 
 - **6.1** `tests/live.rs` runs the tools against a KiCad 11 without a window, when asked for as in KT-LIVE-9.
+
+## KT-TOOLS-7 Changing libraries
+
+The tools change the files themselves, because 11.0.0-rc1 has no command for it. The open project is the one of the open documents;
+`projects` names others that follow.
+
+- **7.1** `find_library_uses` lists where a library or an item is used: symbols on sheets and their copies in the file, footprint fields of
+  symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are.
+- **7.2** `manage_library` creates, adds, renames, moves, removes and deletes libraries and points a table row elsewhere.
+  `manage_library_items` copies, moves, renames and deletes symbols and footprints. A derived symbol only goes
+  where the one it is derived from is.
+- **7.3** What moves or is renamed takes its uses along: table rows, sheets, boards and footprint fields (KT-TABLE-3).
+- **7.4** Refused, before anything is written: a name that is taken, KiCad's own libraries, a design with unsaved changes that has to
+  change, one that another program has open, deleting what is used without `ignore_uses`, and files outside the folder that holds the
+  project's folder without `outside`.
+- **7.5** `dry_run` makes the same checks and reports the files that would change.
+- **7.6** All files change or none: when one cannot be written, those before it are put back. The old files are first copied to
+  `library-backups` in the project's folder.
+- **7.7** `restore_library_backup` puts them back byte for byte. It refuses when a file changed since, without `force`, and makes a backup
+  itself.
+- **7.8** Afterwards KiCad reads the changed designs and libraries again, which ends their undo history. 11.0.0-rc1 reads a changed
+  table only when the project is opened again; the answer says so.
+- **7.9** `compare_footprints` compares footprints of the same names in two libraries. Ids, the program's version, the order of items and
+  the spelling of numbers do not count.
+
+## KT-TOOLS-8 Pictures and 3D models
+
+- **8.1** `capture_image` draws a board, a sheet or one footprint as SVG, cut to a region or to the items given, or a board or a footprint
+  in 3D as PNG. `image` is the file, in a folder of its own in the system's temporary folder. The caller deletes that folder.
+- **8.2** `region` is the part shown, in millimetres of the document, so that a place in the picture can be found on the board.
+- **8.3** One footprint is drawn on a board of its own with the settings and layers of the open one, in a second KiCad without a window.
+- **8.4** `measure_3d_models` gives the size and area of each model of a footprint, its lowest and highest point, and those over each region
+  asked for. Heights count from where KiCad seats parts on the footprint's side, away from the board. The numbers come from KiCad's
+  own export, so they include offset, rotation and scale.
+- **8.5** A model whose file is missing or cannot be read is listed in `not_measured`.
 
 ## Not covered
 

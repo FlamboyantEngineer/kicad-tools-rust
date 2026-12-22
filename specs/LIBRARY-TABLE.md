@@ -10,8 +10,8 @@
   table stays.
 - **1.4** A nickname that is listed gives `None`, also when its URI differs. Nothing is changed.
 - **1.5** Without a text a new table of version 7 is made.
-- **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller. Rows cannot be changed
-  or removed.
+- **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller.
+- **1.7** `change_table_row` gives a row another nickname or URI, or takes it out with its line. The rest of the table stays.
 
 ## KT-TABLE-2 Libraries
 
@@ -25,3 +25,13 @@
   gives `LibraryError::Exists`, an empty one `NoName`. The Value field and the places that use the symbol keep the old name.
 - **2.5** Changes inside a symbol follow [WRITE-SYMBOL.md](WRITE-SYMBOL.md) (KT-WSYM-5), inside a footprint
   [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) (KT-WFOOT-7).
+- **2.6** `copy_symbol` puts a symbol into another library, or the same one under another name. The library has to have the symbol it is
+  derived from, and must not be of an older format. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
+  repeats the name.
+
+## KT-TABLE-3 Uses
+
+- **3.1** `links` lists the library ids in a sheet, board or symbol library: the symbols placed, the copies of symbols a sheet
+  keeps, footprint fields, and the footprints on a board.
+- **3.2** `relink` changes them by a function from the old id to the new one and leaves the rest of the text. A sheet's copy of a symbol
+  gets the new name in its units and its Value too, so that KiCad's check finds no mismatch.

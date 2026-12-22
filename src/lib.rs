@@ -51,6 +51,7 @@ mod embedded;
 pub mod ipc;
 mod json;
 pub mod library;
+mod links;
 #[cfg(all(feature = "live", not(target_family = "wasm")))]
 pub mod live;
 pub mod pcb;
