@@ -1,5 +1,7 @@
 //! What boards and schematics have in common: items, undo steps, the selection, saving and exports.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,6 +33,11 @@ pub fn vector(x: f64, y: f64) -> Message {
 /// A `common.types.KIID`.
 pub fn id(value: &str) -> Message {
     Message::new("common.types.KIID").with("value", value)
+}
+
+/// An identifier to compare: KiCad takes them in capitals too and answers in small letters.
+pub(super) fn same_id(id: &str) -> String {
+    id.to_ascii_lowercase()
 }
 
 /// The identifier of an item. Fields and charts keep it in a part of theirs.
@@ -273,9 +280,9 @@ impl Document {
                     message: result.text("id.value").into(),
                 });
             }
-            done.push(result.text("id.value").to_owned());
+            done.push(same_id(result.text("id.value")));
         }
-        match ids.iter().position(|i| !done.iter().any(|d| d == i)) {
+        match ids.iter().position(|i| !done.contains(&same_id(i))) {
             None => Ok(()),
             Some(index) => Err(ApiError::Rejected {
                 index,
@@ -678,9 +685,11 @@ impl Document {
         }
     }
 
-    /// Changes items by JSON, for programs that edit any property: `changes` has one object per item,
-    /// with its `id` as text and the members to change as in [`Message::merge_json`]. Use inside
-    /// [`Document::commit`].
+    /// Changes items by JSON, for programs that edit any property: `changes` has one object per change,
+    /// with its item's `id` as text and the members to change as in [`Message::merge_json`]. Several
+    /// changes of one item add up. Use inside [`Document::commit`].
+    ///
+    /// Returns each changed item once, in the order in which `changes` names them first.
     ///
     /// # Errors
     /// When an item is not there or a member does not fit, before anything is sent; or as
@@ -694,22 +703,31 @@ impl Document {
     /// # Errors
     /// As [`Document::patch`].
     pub fn patched(&self, changes: &[(&str, serde_json::Value)]) -> Result<Vec<Message>, ApiError> {
-        let ids: Vec<_> = changes.iter().map(|c| c.0).collect();
-        let mut items = self.items_by_id(&ids)?;
-        let mut out = Vec::new();
+        // KiCad keeps only the last version of an item, so each goes out once with all its changes.
+        let mut places = HashMap::new();
+        let mut ids = Vec::new();
+        for (id, _) in changes {
+            if let Entry::Vacant(place) = places.entry(same_id(id)) {
+                place.insert(ids.len());
+                ids.push(*id);
+            }
+        }
+        let mut out = vec![None; ids.len()];
+        for item in self.items_by_id(&ids)? {
+            if let Some(place) = places.get(&same_id(item_id(&item))) {
+                out[*place].get_or_insert(item);
+            }
+        }
         for (id, change) in changes {
-            let item = items.iter_mut().find(|i| item_id(i) == *id);
+            let item = places.get(&same_id(id)).and_then(|p| out[*p].as_mut());
             let item = item.ok_or_else(|| ApiError::Invalid(format!("there is no item {id}")))?;
-            let mut changed = item.clone();
-            changed
-                .merge_json(change)
+            item.merge_json(change)
                 .map_err(|e| ApiError::Invalid(e.to_string()))?;
-            if item_id(&changed) != *id {
+            if same_id(item_id(item)) != same_id(id) {
                 return Err(ApiError::Invalid(format!("{id} cannot get another id")));
             }
-            out.push(changed);
         }
-        Ok(out)
+        Ok(out.into_iter().flatten().collect())
     }
 
     /// The document's text variables replaced in `texts`.
