@@ -178,3 +178,82 @@ fn half_circles_of_old_libraries_keep_their_side() {
     let middle = middle_of_arc("(start 0 0.635) (mid 0.9 0) (end 0 -0.635)");
     assert!((middle - 180.0).abs() < 1.0, "{middle}");
 }
+
+/// KS8-14: names of files before version 20210606 agree with those of the board.
+#[test]
+fn old_overbars_are_converted() {
+    let lib = r#"(symbol "P:VCC" (power) (symbol "VCC_1_1"
+        (pin power_in line (at 0 0 90) (length 0) (name "~{X}") (number "1"))))
+      (symbol "D:R" (symbol "R_1_1" (pin input line (at 0 0 0) (length 1) (name "~OE~") (number "~1")
+        (alternate "~WE~" input line))))"#;
+    let body = r#"(label "~CS~" (at 1 1 0)) (text "~A~ b" (at 1 1 0)) (bus_alias "B" (members "~RD~"))
+      (sheet (at 1 1) (size 5 5) (uuid "A") (property "Sheet name" "~S~" (at 0 0 0))
+        (property "Sheet file" "" (at 0 0 0)) (pin "~IN~" input (at 1 2 180)))
+      (symbol (lib_id "P:VCC") (at 9 9 0) (unit 1) (uuid "V") (property "Value" "x" (at 0 0 0)))
+      (symbol (lib_id "D:R") (at 1 1 0) (unit 1) (uuid "S") (property "Value" "~" (at 0 0 0))
+        (property "Datasheet" "http://x/~me/~you" (at 0 0 0)))
+      (symbol (lib_id "D:R") (at 1 1 0) (unit 1) (uuid "T") (pin "~1" (alternate "~WE~")))
+      (symbol_instances (path "/V" (reference "PWR") (unit 1) (value "~EN~") (footprint "")))"#;
+    let (sheet, _) = one(&doc(20_201_015, "U", lib, body));
+    let board = r#"(kicad_pcb (version 20201116) (net 1 "~CS~"))"#;
+    let board = kicad_tools::read_board("b.kicad_pcb", board)
+        .unwrap()
+        .board
+        .unwrap();
+    assert_eq!(board.nets[0].name, "~{CS}");
+    let labels: Vec<_> = sheet.labels.iter().map(|l| l.text.text.as_str()).collect();
+    assert_eq!(labels, ["~{CS}", "~{EN}"]);
+    assert_eq!(texts(&sheet), ["~{A} b"]);
+    assert_eq!(sheet.bus_aliases["B"], ["~{RD}"]);
+    let child = &sheet.sheet_symbols[0];
+    assert_eq!(
+        (child.name.as_str(), child.pins[0].text.text.as_str()),
+        ("~{S}", "~{IN}")
+    );
+    let [power, first, second] = &sheet.symbols[..] else {
+        panic!("three symbols")
+    };
+    assert_eq!(
+        (power.value.as_str(), power.pins[0].name.as_str()),
+        ("~{EN}", "~{X}")
+    );
+    assert_eq!(
+        (first.value.as_str(), first.properties["Datasheet"].as_str()),
+        ("", "http://x/~me/~you")
+    );
+    assert_eq!(
+        (first.pins[0].name.as_str(), first.pins[0].number.as_str()),
+        ("~{OE}", "~1")
+    );
+    assert_eq!(second.pins[0].name, "~{WE}");
+    // The later notation is left alone.
+    let (sheet, _) = one(&doc(20_210_606, "U", "", r#"(label "~CS~" (at 1 1 0))"#));
+    assert_eq!(sheet.labels[0].text.text, "~CS~");
+}
+
+/// KS8-14: changing an old library in place still finds its pins, and keeps their spelling.
+#[test]
+fn old_overbars_survive_a_change_in_place() {
+    let library = r#"(kicad_symbol_lib (version 20201005) (generator x)
+  (symbol "U" (property "Value" "~U~" (id 1) (at 0 0 0) (effects (font (size 1.27 1.27))))
+    (symbol "U_1_1"
+      (pin input line (at 0 0 0) (length 2.54) (name "~CS~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin input line (at 0 5 0) (length 2.54) (name "~RD~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))))
+)
+"#;
+    let read = |text: &str| {
+        let design = kicad_tools::read_symbol_library("l.kicad_sym", text).unwrap();
+        design.symbols.into_iter().next().unwrap()
+    };
+    let mut symbol = read(library);
+    assert_eq!(
+        (symbol.value.as_str(), symbol.pins[0].name.as_str()),
+        ("~{U}", "~{CS}")
+    );
+    let update = kicad_tools::library::update_symbol;
+    assert_eq!(update(library, "U", &symbol).unwrap(), library);
+    symbol.pins[0].name = "~{WR}".into();
+    let new = update(library, "U", &symbol).unwrap();
+    assert_eq!(new, library.replace("~CS~", "~{WR}"));
+    assert_eq!(read(&new).pins, symbol.pins);
+}

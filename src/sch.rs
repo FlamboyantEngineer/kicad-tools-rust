@@ -224,6 +224,7 @@ fn read_sheet_raw(
 
 /// The KiCad 6 root `symbol_instances` list of a file.
 fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
+    let version = file_version(root);
     root.child("symbol_instances")
         .into_iter()
         .flat_map(|si| si.children("path"))
@@ -234,7 +235,11 @@ fn legacy_instances(root: &Node) -> Vec<LegacyInstance> {
                 unit: p.number("unit").filter(|u| *u >= 1.0).map(|u| u as u32),
                 // These lists predate format 20250318: `~` means "empty" (KiCad applies only
                 // non-empty instance values).
-                value: legacy_empty(p.value("value")),
+                value: legacy_empty(
+                    p.value("value")
+                        .map(|v| new_overbars(v, version))
+                        .as_deref(),
+                ),
                 footprint: legacy_empty(p.value("footprint")),
             })
         })
@@ -1094,11 +1099,11 @@ impl<'s> SheetReader<'_, 's> {
                                     .iter()
                                     .skip(1)
                                     .filter_map(Node::as_str)
-                                    .map(common::unescape_text)
+                                    .map(|m| common::unescape_text(&new_overbars(m, self.version)))
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let name = common::unescape_text(name);
+                        let name = common::unescape_text(&new_overbars(name, self.version));
                         self.sheet.bus_aliases.insert(name, members);
                     }
                 }
@@ -1328,8 +1333,9 @@ impl<'s> SheetReader<'_, 's> {
             let t = sch_text(p, v, self.version);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
-                    name = common::unescape_text(v);
-                    name_text = Some(t);
+                    let v = new_overbars(v, self.version);
+                    name = common::unescape_text(&v);
+                    name_text = Some(sch_text(p, &v, self.version));
                 }
                 Some("Sheetfile" | "Sheet file") => {
                     file_name = v.to_owned();
@@ -1350,7 +1356,8 @@ impl<'s> SheetReader<'_, 's> {
                     .filter(|s| *s != LabelShape::PowerCircle)
                     .unwrap_or(LabelShape::Passive);
                 // KiCad gives the side of the sheet the pin sits on; the label extends inwards.
-                let mut text = sch_text(p, p.arg_str(0).unwrap_or(""), self.version);
+                let name = new_overbars(p.arg_str(0).unwrap_or(""), self.version);
+                let mut text = sch_text(p, &name, self.version);
                 text.rotation = normalize_degrees(text.rotation + 180.0);
                 NetLabel {
                     kind: LabelKind::SheetPin,
@@ -1489,11 +1496,18 @@ impl<'s> SheetReader<'_, 's> {
     /// meant "empty".
     fn property<'n>(&self, p: &'n Node) -> Option<(bool, &'n str, String)> {
         let (private, key, value) = property_parts(p)?;
-        Some((private, key, self.tilde(value)))
+        // The value can name a net; other fields can hold a `~` of a path or address.
+        let value = if key == "Value" {
+            self.tilde(&new_overbars(value, self.version))
+        } else {
+            self.tilde(value)
+        };
+        Some((private, key, value))
     }
 
     /// The text KiCad reads for a name or value: `~` is empty in files older than 20250318.
     fn tilde(&self, s: &str) -> String {
+        // A lone `~` is no overbar.
         if self.version < LITERAL_TILDE && s == "~" {
             String::new()
         } else {
@@ -1863,7 +1877,7 @@ impl<'s> SheetReader<'_, 's> {
                                 show_names,
                                 show_numbers,
                                 name_offset,
-                                literal_tilde: self.version >= LITERAL_TILDE,
+                                version: self.version,
                             },
                             &selection.alternates,
                         );
@@ -1874,7 +1888,8 @@ impl<'s> SheetReader<'_, 's> {
                     // Private items are shown in the symbol editor only.
                     _ if private => {}
                     "text" => {
-                        let mut t = sch_text(item, item.arg_str(0).unwrap_or(""), self.version);
+                        let text = new_overbars(item.arg_str(0).unwrap_or(""), self.version);
+                        let mut t = sch_text(item, &text, self.version);
                         // Library text angles are tenths of a degree.
                         t.rotation /= 10.0;
                         t.position = xf.apply(t.position);
@@ -2079,8 +2094,8 @@ struct PinOptions {
     show_names: bool,
     show_numbers: bool,
     name_offset: Coord,
-    /// `~` is a literal name (format 20250318 and later), not "empty".
-    literal_tilde: bool,
+    /// The file's format: `~` is a literal name from [`LITERAL_TILDE`] on, not "empty".
+    version: u32,
 }
 
 fn pin_electrical(token: &str) -> PinElectrical {
@@ -2138,7 +2153,7 @@ fn read_pin(
     let body = xf.apply(Point::new(lib_end.x, -lib_end.y));
     let text = |node: Option<&Node>| {
         let s = node.and_then(|x| x.arg_str(0)).unwrap_or("");
-        if !options.literal_tilde && s == "~" {
+        if options.version < LITERAL_TILDE && s == "~" {
             String::new()
         } else {
             s.to_owned()
@@ -2159,6 +2174,9 @@ fn read_pin(
         name = chosen.to_owned();
         electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
         decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
+    }
+    if let std::borrow::Cow::Owned(new) = new_overbars(&name, options.version) {
+        name = new;
     }
     let pin_text = |node: Option<&Node>| {
         node.map_or((mm(1.27), true), |x| {
@@ -2988,7 +3006,8 @@ fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Dia
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
 /// `mirror` justification are ignored).
 fn sheet_text(n: &Node, version: u32) -> Text {
-    let mut t = sch_text(n, n.arg_str(0).unwrap_or(""), version);
+    let text = new_overbars(n.arg_str(0).unwrap_or(""), version);
+    let mut t = sch_text(n, &text, version);
     t.visible = true;
     t
 }
@@ -3016,6 +3035,18 @@ fn sch_text(n: &Node, content: &str, version: u32) -> Text {
     let mut t = common::text(n, content, u64::from(version));
     t.style.mirrored = false;
     t
+}
+
+/// Before this format, `~CS~` drew an overbar over `CS`; from it on, `~{CS}` does.
+const FIRST_NEW_OVERBARS: u32 = 20_210_606;
+
+/// `text` with the overbars of a file older than [`FIRST_NEW_OVERBARS`] in the later notation.
+fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
+    if version < FIRST_NEW_OVERBARS && text.contains('~') {
+        common::convert_overbars(text).into()
+    } else {
+        text.into()
+    }
 }
 
 /// Whether a label's field holds the pages the label appears on, which KiCad fills in itself.
