@@ -140,10 +140,18 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
             })
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
-        other => Err(Error::NotKicad {
-            expected: "kicad_pcb, footprint, kicad_sch or kicad_symbol_lib",
-            found: other.to_owned(),
-        }),
+        other => {
+            let mut found = other.to_owned();
+            if found.is_empty() {
+                // An empty or unbalanced text is a syntax error, as for the other readers.
+                sexpr::parse(text)?;
+                found = sexpr::first_word(text);
+            }
+            Err(Error::NotKicad {
+                expected: "kicad_pcb, footprint, kicad_sch or kicad_symbol_lib",
+                found,
+            })
+        }
     }
 }
 

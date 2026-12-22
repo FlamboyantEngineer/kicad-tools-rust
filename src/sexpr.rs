@@ -129,6 +129,17 @@ pub(crate) fn root_keyword(input: &str) -> &str {
     atom(input, &mut pos)
 }
 
+/// The first word of a text that is not a list, cut at 40 characters: it says what the text is.
+/// Empty for a list.
+pub(crate) fn first_word(input: &str) -> String {
+    let text = &input[first_token(input)..];
+    if text.starts_with('(') {
+        return String::new();
+    }
+    let word = text.split_whitespace().next().unwrap_or("");
+    word.chars().take(40).collect()
+}
+
 /// The items directly inside the root list with their byte ranges in `input`. For editing a file while leaving the rest of its
 /// text alone.
 ///
