@@ -32,7 +32,7 @@ KiCad refuses a library with a token it does not know, so each form is written f
 
 - **2.1** An arc over 180 degrees (up to version 20230121) or over 359 degrees (later) is written as two, and one of 360 degrees or more as
   a circle.
-- **2.2** Before version 20210606 the overbars of pin names and of the value are written as `~CS~`, later as `~{CS}`. A text with a bar that
+- **2.2** Before version 20210606 the overbars of pin names, body texts and the value are written as `~CS~`, later as `~{CS}`. A text with a bar that
   has no such form stays as it is and is reported.
 
 ## KT-WSYM-3 Content

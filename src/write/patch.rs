@@ -1034,7 +1034,10 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         let mut new_unit = String::new();
         for (i, j) in align(old.1, new.1, |a, b| a == b, &tests) {
             let Some(i) = i else {
-                let new_pin = write(&new.1[j.unwrap_or_default()], false);
+                let pin = &new.1[j.unwrap_or_default()];
+                // One that moved and changed its number is still not one without text sizes.
+                let zero = |p: &Pin| p.name == pin.name && p.name_size.min(p.number_size) == 0;
+                let new_pin = write(pin, old.1.iter().any(zero));
                 let body = bodies.iter().find(|(_, _, u)| *u == (old.0, 1));
                 let Some((r, _, _)) = body else {
                     new_unit += &new_pin;

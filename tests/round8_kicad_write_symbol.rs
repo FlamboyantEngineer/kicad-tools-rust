@@ -384,6 +384,12 @@ fn a_pin_text_of_size_zero_stays() {
     s.pins[1].name_size = 0;
     let new = update_symbol(&text, "A", &s).unwrap();
     assert_eq!(a(&new).pins, s.pins);
+    // Moved and numbered anew at once.
+    s = a(&text);
+    s.pins[0].position.x = mm(1.0);
+    s.pins[0].number = "7".into();
+    let new = update_symbol(&text, "A", &s).unwrap();
+    assert!(a(&new).pins.contains(&s.pins[0]), "{new}");
     // A pin made in code without a size gets the default one.
     s.pins = vec![Pin::default()];
     let new = put_symbol(None, &s, false).unwrap();

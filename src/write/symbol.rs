@@ -529,7 +529,7 @@ impl Writer<'_> {
         let _ = writeln!(
             o,
             "\t\t\t(text {} (at {} {}) {effects})",
-            quote(&t.text),
+            quote(&self.overbars(&t.text)),
             xy(t.position),
             num(t.rotation.rem_euclid(360.0) * 10.0),
         );
