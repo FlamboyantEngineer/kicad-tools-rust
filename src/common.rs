@@ -308,7 +308,7 @@ pub const BOLD_STROKE_MULTIPLIER: f64 = 1.6;
 /// `thickness` becomes the pen KiCad draws: from
 /// [`BOLD_BASE_WIDTH_FROM`] on, a bold stroke-font text stores its base width, drawn
 /// [`BOLD_STROKE_MULTIPLIER`] times wider; older files store the drawn width. An explicit pen
-/// is then clamped to a quarter of the smaller text size.
+/// is then clamped to a quarter of the smaller text size. 1 nm or less is "automatic": 0.
 pub fn effects(node: &Node, version: u64) -> (TextStyle, bool) {
     let mut style = TextStyle {
         height: mm(1.27),
@@ -361,9 +361,10 @@ pub fn effects(node: &Node, version: u64) -> (TextStyle, bool) {
 }
 
 /// Turns a written text `thickness` into the pen KiCad draws; see [`effects`]. A thickness of
-/// 1 nm or less is "automatic" and stays as it is.
+/// 1 nm or less is "automatic", which the model writes as 0.
 fn text_pen(style: &mut TextStyle, version: u64) {
     if style.thickness <= 1 {
+        style.thickness = 0;
         return;
     }
     let stroke_font = style.font.as_deref().is_none_or(|f| f == "KiCad Font");
@@ -925,6 +926,16 @@ mod tests {
         assert_eq!(s.end_ending, None);
         line_endings(&n, &mut s, true);
         assert!(s.start_ending.is_none() && s.end_ending.is_some());
+    }
+
+    /// DS8-14: "automatic" is 0 in the model, however the file writes it.
+    #[test]
+    fn an_automatic_pen_is_zero() {
+        for thickness in ["0", "0.000001", "-1"] {
+            let text = format!("(t (effects (font (size 1 1) (thickness {thickness}) bold)))");
+            let n = parse(&text).unwrap();
+            assert_eq!(effects(&n, 20_261_130).0.thickness, 0, "{thickness}");
+        }
     }
 
     #[test]
