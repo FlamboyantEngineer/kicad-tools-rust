@@ -4,6 +4,26 @@
 //! its exact spelling, including entries this crate does not understand. A footprint library is
 //! a `.pretty` directory with one file per footprint, so [`crate::write::footprint`] is enough
 //! for it.
+//!
+//! ```
+//! use kicad_tools::library::{LibraryKind, TableRow, put_symbol, put_table_row, symbol_names};
+//!
+//! let path = "docs/samples/parts.kicad_sym";
+//! let parts = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
+//! // A new library with one symbol, then a second symbol in the same library.
+//! let library = put_symbol(None, &parts.symbols[0], false)?;
+//! let library = put_symbol(Some(&library), &parts.symbols[1], false)?;
+//! assert_eq!(symbol_names(&library)?.len(), 2);
+//!
+//! // List it in the project's `sym-lib-table`.
+//! let row = TableRow {
+//!     name: "parts".into(),
+//!     uri: "${KIPRJMOD}/parts.kicad_sym".into(),
+//! };
+//! let table = put_table_row(None, LibraryKind::Symbol, &row)?.expect("a new row");
+//! assert!(put_table_row(Some(&table), LibraryKind::Symbol, &row)?.is_none());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::fmt::Write as _;
 

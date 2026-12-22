@@ -1,16 +1,49 @@
-//! Reads KiCad files into the format-neutral [`ecad_model`].
+//! Reads KiCad files into the format-neutral [`ecad_model`], and writes footprints and symbols
+//! from it.
 //!
-//! - [`read_board`]: `.kicad_pcb` boards;
-//! - [`read_footprint`]: `.kicad_mod` footprints, [`read_footprints`] for library files with
-//!   several;
-//! - [`read_schematic`]: `.kicad_sch` schematics, following hierarchical sheets;
-//! - [`read_symbol_library`]: `.kicad_sym` symbol libraries;
-//! - [`write::footprint`] and [`write::symbol`]: write a footprint or symbol back from the model;
-//! - [`library`]: adds symbols to libraries and libraries to a project's tables;
+//! Every reader returns an [`ecad_model::Design`]. Which parts of it are filled depends on the file:
+//!
+//! | Function | File | Fills |
+//! | --- | --- | --- |
+//! | [`read_project`], [`read_project_with`] | `.kicad_pro` and the files beside it | `schematic`, `board`, `variants` |
+//! | [`read_board`] | `.kicad_pcb` | `board` |
+//! | [`read_schematic`], [`read_schematic_with`] | `.kicad_sch` and its child sheets | `schematic` |
+//! | [`read_schematic_sheet`] | One `.kicad_sch` | A [`sch::SheetRead`] instead of a `Design` |
+//! | [`read_footprint`], [`read_footprints`] | `.kicad_mod` with one, or with several footprints | `footprints`, one board each |
+//! | [`read_symbol_library`] | `.kicad_sym` | `symbols` |
+//! | [`read_any`] | Any single file above | As its reader |
+//!
+//! ```
+//! let design = kicad_tools::read_project("docs/samples/sensor-module.kicad_pro".as_ref())?;
+//! assert!(design.diagnostics.is_empty());
+//! let board = design.board.expect("a board");
+//! assert!(board.net_by_name("+3V3").is_some());
+//! let sheets = design.schematic.expect("a schematic").sheets;
+//! assert!(sheets[0].symbols.iter().any(|symbol| symbol.designator == "U1"));
+//! # Ok::<(), kicad_tools::Error>(())
+//! ```
+//!
+//! Only a file that is not KiCad's, or not well-formed, is an [`Error`]. What a reader does not know
+//! or the model cannot hold is left out and listed in `Design::diagnostics`.
+//!
+//! # Writing
+//!
+//! - [`write`](mod@write): a footprint file, or one symbol, as text;
+//! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
 //!
+//! These functions return text and never write files.
+//!
+//! # Lower level
+//!
+//! [`sexpr`] parses the files, [`common`] converts what boards and schematics share, and [`pcb`] and
+//! [`sch`] hold the readers. They are public for tools that need a detail the model has no place for.
+//!
+//! # Versions
+//!
 //! KiCad 6 and later files are supported, including KiCad 9 and 10 net and layer spellings;
-//! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis.
+//! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis. The folder `specs` of
+//! the repository specifies every reader and writer.
 
 pub mod common;
 mod embedded;
@@ -28,6 +61,11 @@ use std::fmt;
 
 pub use pcb::{read_board, read_footprint, read_footprints};
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
+
+/// Compiles and runs the examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
 
 /// Why a file could not be read.
 #[derive(Debug)]
@@ -73,6 +111,15 @@ impl From<sexpr::ParseError> for Error {
 /// # Errors
 ///
 /// Fails when the text is not a KiCad board, footprint, schematic or symbol library.
+///
+/// # Examples
+///
+/// ```
+/// let path = "docs/samples/parts.kicad_sym";
+/// let design = kicad_tools::read_any(path, &std::fs::read_to_string(path)?)?;
+/// assert!(design.symbols.iter().any(|symbol| symbol.lib_id == "SENSOR-QFN16"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error> {
     match sexpr::root_keyword(text) {
         "kicad_pcb" => read_board(file_name, text),
@@ -106,7 +153,16 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
 ///
 /// # Errors
 ///
-/// Fails when neither a schematic nor a board can be read.
+/// Fails when there is neither a schematic nor a board, or when the root sheet or the board is
+/// present but is not a well-formed KiCad file.
+///
+/// # Examples
+///
+/// ```
+/// let design = kicad_tools::read_project("docs/samples/sensor-module.kicad_pro".as_ref())?;
+/// assert!(design.board.is_some() && design.schematic.is_some());
+/// # Ok::<(), kicad_tools::Error>(())
+/// ```
 pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error> {
     let dir = path
         .parent()
@@ -132,7 +188,25 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
 ///
 /// # Errors
 ///
-/// Fails when neither a schematic nor a board can be read, or one is not a KiCad file.
+/// Fails when there is neither a schematic nor a board, or when the first root sheet or the board is
+/// present but is not a well-formed KiCad file.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// let files = HashMap::from([(
+///     "demo.kicad_pcb",
+///     r#"(kicad_pcb (version 20241229) (generator "pcbnew"))"#,
+/// )]);
+/// let design = kicad_tools::read_project_with("demo.kicad_pro", |path| {
+///     files.get(path).map(|text| (*text).to_owned())
+/// })?;
+/// assert!(design.board.is_some());
+/// assert_eq!(design.diagnostics[0].code, "kicad.project.no-schematic");
+/// # Ok::<(), kicad_tools::Error>(())
+/// ```
 pub fn read_project_with(
     name: &str,
     mut load: impl FnMut(&str) -> Option<String>,

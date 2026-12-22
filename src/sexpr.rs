@@ -3,6 +3,17 @@
 //! KiCad writes lists `( … )`, bare atoms (keywords and numbers) and double-quoted strings with
 //! backslash escapes. This module turns a file into a tree of [`Node`]s and offers the lookups the
 //! board and schematic readers need.
+//!
+//! ```
+//! let root = kicad_tools::sexpr::parse("(net 1 \"GND\" (pad (at 1.5 -2)))").unwrap();
+//! assert!(root.is("net"));
+//! assert_eq!(root.arg_str(1), Some("GND"));
+//! let pad = root.child("pad").unwrap();
+//! assert_eq!(pad.child("at").unwrap().arg_f64(1), Some(-2.0));
+//! ```
+//!
+//! Use it for what the model has no place for. Numbers keep KiCad's units and Y-down axis here;
+//! [`crate::common`] converts them.
 
 use std::borrow::Cow;
 use std::fmt;

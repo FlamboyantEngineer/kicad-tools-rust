@@ -1,0 +1,39 @@
+# A running KiCad
+
+The module `ipc` needs the feature `ipc` and a native target. It adds no dependency. It has been tested against a stand-in for
+KiCad, not against KiCad itself.
+
+## KT-IPC-1 Order
+
+- **1.1** Call `prepare` before changing a library, write the files, then call `Prepared::reload`. `ipc` does not write files.
+
+## KT-IPC-2 Finding KiCad
+
+- **2.1** Sockets: the one `KICAD_API_SOCKET` names, else every `api*.sock` in the folder `kicad` of the temporary folder (`/tmp/kicad` on
+  macOS), on Linux also in the Flatpak's. On Windows, named pipes of that path.
+- **2.2** A socket that is missing, refuses, or belongs to another user is skipped.
+- **2.3** Running programs named `kicad`, `eeschema` or `pcbnew` are counted. When more run than answer, the result is `IpcError::NoApi`.
+- **2.4** When no KiCad runs, `prepare` succeeds and `reload` does nothing.
+
+## KT-IPC-3 What prepare checks
+
+- **3.1** A KiCad older than 11 gives `TooOld` with its version.
+- **3.2** The global and project tables are searched for the library. A location with a variable KiCad did not expand matches when the
+  rest of the path does. When only the file name matches, the library is checked and loaded again too, but it does not count
+  as listed.
+- **3.3** An item of the library open in an editor with unsaved changes gives `Unsaved`; one whose state KiCad does not tell gives
+  `Unknown`. Both name the item.
+
+## KT-IPC-4 Reload
+
+- **4.1** `reload` asks KiCad to load the library again in every table that lists it. KiCad loads in the background, so the change shows a
+  moment later.
+- **4.2** `kicad_lists_it` is true when KiCad runs and every instance lists the library for certain. Otherwise the project has to be opened
+  again to show it.
+- **4.3** KiCad has no command to change its library tables. A new library is listed with `library::put_table_row`.
+
+## KT-IPC-5 Connection
+
+- **5.1** Messages are Protocol Buffers over NNG's request and reply protocol. An answer may take 5 seconds and have 64 MiB. After a failure
+  the connection is not used again.
+- **5.2** Any refusal or broken connection gives `Failed` with the reason.

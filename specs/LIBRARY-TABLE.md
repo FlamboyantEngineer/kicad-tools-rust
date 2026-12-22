@@ -1,0 +1,21 @@
+# Library tables
+
+## KT-TABLE-1 Tables
+
+- **1.1** `LibraryKind::Symbol` is the table `sym-lib-table` with the root `sym_lib_table`; `LibraryKind::Footprint` is `fp-lib-table` with
+  `fp_lib_table`. Another root gives `LibraryError::WrongFile`.
+- **1.2** `table_rows` gives the name and URI of each `lib`, in file order. Variables such as `${KIPRJMOD}` stay as written. Type,
+  options, description and the disabled and hidden flags are not returned.
+- **1.3** `put_table_row` adds a row of type `KiCad` with empty options and description before the closing parenthesis. The rest of the
+  table stays.
+- **1.4** A nickname that is listed gives `None`, also when its URI differs. Nothing is changed.
+- **1.5** Without a text a new table of version 7 is made.
+- **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller. Rows cannot be changed or
+  removed.
+
+## KT-TABLE-2 Libraries
+
+- **2.1** `symbol_names` lists the symbols of a `.kicad_sym` in file order, derived ones included.
+- **2.2** A footprint library is a folder `<name>.pretty` with one `.kicad_mod` per footprint. Save the text of `write::footprint` there as
+  `<footprint name>.kicad_mod`.
+- **2.3** Symbols cannot be removed or renamed.

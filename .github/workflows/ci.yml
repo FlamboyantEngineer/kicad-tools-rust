@@ -57,6 +57,11 @@ jobs:
           ::: test --locked --features ipc
           ::: check --locked --features ipc --target x86_64-pc-windows-gnu
           ::: check --locked --target wasm32-unknown-unknown
+      - name: Build the API documentation
+        working-directory: kicad-tools-rust
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: python3 scripts/clean-build.py doc --locked --no-deps --all-features
       - name: Check the declared minimum Rust version
         working-directory: kicad-tools-rust
         run: |
