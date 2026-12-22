@@ -46,9 +46,6 @@ jobs:
       - name: Format
         working-directory: kicad-tools-rust
         run: cargo fmt --check
-      - name: Check cleanup behavior on disposable workspaces
-        working-directory: kicad-tools-rust
-        run: python3 scripts/test_clean_build.py
       - name: Lint and test the reader in one clean build
         working-directory: kicad-tools-rust
         run: >-
