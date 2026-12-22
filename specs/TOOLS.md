@@ -103,11 +103,9 @@ without a window.
   through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates.
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
-  sheet, the old files are put back.
-- **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
   sheet, the old files are put back. The files are backed up and changed as in 7.6, and the reply names the backup. Refused before anything
   is written: a file outside the project's folder, and one that has no place for every symbol KiCad shows on its sheet.
-- **4.10** `get_design_changes` compares the items with those of one of its last eight answers.
+- **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
 - **4.11** A new sheet's name is not empty, has no slash, and is not that of another sheet below the same parent.
 - **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
   is an error.
@@ -120,11 +118,10 @@ without a window.
   before the first change.
 - **5.3** Exports and pictures show changes that are not saved. For a KiCad without a window, whose exports miss them (KT-LIVE-8.3), a
   copy of the design in a temporary folder is opened in a second one and exported from. It needs `kicad-cli`. A sheet that is named
-  by an absolute path outside the project has to be saved first.
-- **5.4** `update_net_classes` checks all names and numbers before it changes anything. The reply lists nets and patterns that are still
-  assigned to a class it deleted.
   by an absolute path outside the project has to be saved first. The copy names its sheets by their places in the copy, also those named
   by `${KIPRJMOD}` or their whole path.
+- **5.4** `update_net_classes` checks all names and numbers before it changes anything. The reply lists nets and patterns that are still
+  assigned to a class it deleted.
 
 ## KT-TOOLS-6 Tests
 

@@ -254,7 +254,7 @@ fn old_overbars_survive_a_change_in_place() {
     assert_eq!(update(library, "U", &symbol).unwrap(), library);
     symbol.pins[0].name = "~{WR}".into();
     let new = update(library, "U", &symbol).unwrap();
-    assert_eq!(new, library.replace("~CS~", "~{WR}"));
+    assert_eq!(new, library.replace("~CS~", "~WR~"));
     assert_eq!(read(&new).pins, symbol.pins);
 }
 
