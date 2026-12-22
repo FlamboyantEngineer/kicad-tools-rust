@@ -1,0 +1,15 @@
+{
+  "meta": { "filename": "sensor-module.kicad_pro", "version": 3 },
+  "net_settings": {
+    "classes": [
+      { "name": "Default", "clearance": 0.15, "track_width": 0.2 },
+      { "name": "Power", "clearance": 0.15, "track_width": 0.4 }
+    ],
+    "netclass_patterns": [
+      { "netclass": "Power", "pattern": "+3V3" },
+      { "netclass": "Power", "pattern": "VIN" },
+      { "netclass": "Power", "pattern": "GND" }
+    ]
+  },
+  "text_variables": { "ORGANIZATION": "KiCad Tools Rust" }
+}
