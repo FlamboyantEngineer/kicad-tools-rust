@@ -79,8 +79,10 @@ pcb-viewer-rust.
   filled again afterwards.
 - **10.2** Afterwards KiCad has what the plan says, and what the user changed meanwhile.
 - **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net. A class
-  below the minimums of the board setup gets those. Custom rules are not read. What is locked has no id.
-- **10.4** A burst for a board that has changed is refused. Everything is looked up before the first change, so that
+  below the minimums of the board setup gets those. Custom rules are not read. What is locked, itself or by its group,
+  has no id.
+- **10.4** A burst for a board that has changed is refused as `Changed`, also when the only change is that an item it needs
+  was deleted or locked, so that `run` merges again. Everything is looked up before the first change, so that
   a burst that cannot be made leaves no trace.
 - **10.5** The errors that count for taking a burst back are those about copper, holes and parts in each other's way. Open
   connections and findings about looks do not count.
