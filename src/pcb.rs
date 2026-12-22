@@ -1283,6 +1283,22 @@ impl<'d> BoardReader<'d> {
                     // directly drawn text, including KiCad 5 overbars.
                     *field = common::unescape_text(&self.overbars(c.arg_str(1).unwrap_or("")));
                 }
+                // The library's own text. A `Description` field that is filled in goes first.
+                "descr" => {
+                    if let Some(text) = c.arg_str(0).filter(|t| !t.is_empty()) {
+                        component
+                            .properties
+                            .entry("description".to_owned())
+                            .or_insert_with(|| text.to_owned());
+                    }
+                }
+                "tags" => {
+                    if let Some(text) = c.arg_str(0).filter(|t| !t.is_empty()) {
+                        component
+                            .properties
+                            .insert("tags".to_owned(), text.to_owned());
+                    }
+                }
                 "attr" => {
                     component.board_only |= c.has_atom("board_only");
                     // KiCad 5's `virtual` excluded the part from the BOM and position files.
@@ -1520,14 +1536,7 @@ impl<'d> BoardReader<'d> {
                 .filter(|l| !copper_layers.contains(l))
                 .collect();
             if !unlisted.is_empty() {
-                let land = drill.as_ref().map_or(
-                    PadCopper {
-                        shape: PadShape::Circle,
-                        size: Size::default(),
-                        offset: Point::ZERO,
-                    },
-                    hole_land,
-                );
+                let land = bare_land(drill.as_ref());
                 layer_overrides.retain(|(l, _)| !unlisted.contains(l));
                 layer_overrides.extend(unlisted.into_iter().map(|l| (l, land.clone())));
             }
@@ -2586,7 +2595,7 @@ impl Connections {
 
 /// Even-odd point-in-polygon test including the boundary. A segment ending on
 /// the pad edge must connect regardless of which edge it approaches.
-fn point_in_ring(ring: &[Point], p: Point) -> bool {
+pub(crate) fn point_in_ring(ring: &[Point], p: Point) -> bool {
     if ring.len() < 3 {
         return false;
     }
@@ -2605,6 +2614,18 @@ fn point_in_ring(ring: &[Point], p: Point) -> bool {
         }
     }
     inside
+}
+
+/// What a pad has on a copper layer it does not list: its hole, or nothing without one.
+pub(crate) fn bare_land(drill: Option<&Drill>) -> PadCopper {
+    drill.map_or(
+        PadCopper {
+            shape: PadShape::Circle,
+            size: Size::default(),
+            offset: Point::ZERO,
+        },
+        hole_land,
+    )
 }
 
 /// Copper the size of a hole, centred on it: a land without annular ring, as KiCad leaves a

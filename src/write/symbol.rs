@@ -1,72 +1,109 @@
 //! Writes library symbols.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use ecad_model::geometry::{Coord, Dash, Fill, HAlign, Point, Shape, VAlign};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel};
+use ecad_model::geometry::{Contour, Coord, Fill, LineEndingStyle, Point, Shape, TextStyle};
+use ecad_model::schematic::{
+    BoxMargins, Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol,
+    SchTextBox, SimModel,
+};
 
-use super::{contour_points, mm, num, quote};
+use super::{
+    Unmodelled, Written, color, contour_points, effects, flag, mm, num, on_circle, quote, stroke,
+};
+use crate::common;
+use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE};
 
 /// The symbol library version written: KiCad 9.
 pub const SYMBOL_VERSION: u32 = 20_241_209;
-/// From this version (KiCad 8) flags are written as `(hide yes)`.
-const YES_NO_FLAGS: u32 = 20_231_120;
+
+// Library format versions that changed a spelling. KiCad refuses a whole library over one
+// token it does not know, so each is written only from its version on.
+
+/// KiCad 7: fields have no `(id n)`, texts have colors and font faces, and there are text boxes
+/// and shown field names.
+const KICAD_7: u32 = 20_220_914;
+/// The description is a field; before, it is the property `ki_description`.
+const DESCRIPTION_FIELD: u32 = 20_230_620;
+/// KiCad 8: `(hide yes)`, `(bold yes)` and `(italic yes)` in `effects`, and `exclude_from_sim`.
+const EFFECTS_FLAGS: u32 = 20_231_120;
+/// `(hide yes)` for pins, `pin_names` and `pin_numbers` too. KiCad 8 accepts only `hide` there.
+const SYMBOL_FLAGS: u32 = 20_241_004;
+/// KiCad 9: text boxes have margins.
+const TEXT_BOX_MARGINS: u32 = 20_241_209;
+/// Rectangles have a corner radius.
+const RECTANGLE_RADIUS: u32 = 20_250_829;
+/// KiCad 10: `(hide yes)` and `(show_name yes)` beside the `effects` of a field.
+const FIELD_FLAGS: u32 = 20_251_024;
+/// Ellipses.
+const ELLIPSES: u32 = 20_260_508;
+/// Line endings.
+const LINE_ENDINGS: u32 = 20_260_710;
+
+/// KiCad's default text size, 50 mil.
+const TEXT_SIZE: Coord = 1_270_000;
+/// KiCad's unit of length in schematics.
+const UNIT: Coord = 100;
+
+/// The name of a library symbol, without the `library:` before it.
+pub(crate) fn base_name(symbol: &SchSymbol) -> &str {
+    let id = symbol.lib_id.as_str();
+    id.rsplit_once(':').map_or(id, |(_, name)| name)
+}
 
 /// Writes `symbol` with all its units as one `(symbol …)` entry of a `.kicad_sym` library, in
-/// the spelling of library format `version` (see [`SYMBOL_VERSION`]).
+/// the spelling of library format `version` (see [`SYMBOL_VERSION`]). Use [`symbol_with_report`]
+/// to learn what the text does not hold.
 ///
 /// The symbol is as [`crate::read_symbol_library`] reads it: at the origin, unrotated, its name
 /// in `lib_id` (a `library:` prefix is dropped). Fields keep their place; properties without a
-/// field are written hidden.
+/// field are written hidden, except the reference and the value.
 ///
 /// A simulation model becomes the `Sim.*` fields. The caller saves its text as the file they
 /// name, relative to the project. It is not embedded in the symbol: KiCad 9 to 11 find a file
 /// inside a symbol in the model dialog, but not when they simulate.
 pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
-    let name = symbol
-        .lib_id
-        .rsplit_once(':')
-        .map_or(symbol.lib_id.as_str(), |(_, n)| n);
-    let modern = version >= YES_NO_FLAGS;
-    let mut o = String::new();
-    let _ = writeln!(o, "\t(symbol {}", quote(name));
-    if symbol.power {
-        o.push_str("\t\t(power)\n");
+    symbol_with_report(symbol, version).text
+}
+
+/// [`symbol`], with a list of what was left out: what KiCad has no form for, or not yet in
+/// `version`.
+///
+/// Stacked pins are written one by one, and shapes the version lacks as short straight edges.
+/// What [`crate::read_symbol_library`] itself does not keep is not listed: alternate pin
+/// functions, body styles after the first, texts of units after the first, private items, pin
+/// maps and embedded files. [`crate::library::put_symbol`] keeps those of a symbol it replaces.
+pub fn symbol_with_report(symbol: &SchSymbol, version: u32) -> Written {
+    symbol_keeping(symbol, version, &Unmodelled::default(), Vec::new())
+}
+
+/// [`symbol_with_report`] for a symbol that takes the place of one that held `kept`; `lost` is
+/// what is already known to be left out.
+pub(crate) fn symbol_keeping(
+    symbol: &SchSymbol,
+    version: u32,
+    kept: &Unmodelled,
+    lost: Vec<String>,
+) -> Written {
+    let name = base_name(symbol);
+    let mut w = Writer {
+        version,
+        kept,
+        lost,
+        o: String::new(),
+    };
+    if name.is_empty() {
+        w.lost.push("the name, which is empty".to_owned());
     }
-    let mut pins = symbol
-        .pins
-        .iter()
-        .chain(symbol.other_units.iter().flat_map(|u| &u.pins));
-    let first = pins.clone().next();
-    if pins.clone().next().is_some() && pins.clone().all(|p| !p.show_number) {
-        o.push_str(if modern {
-            "\t\t(pin_numbers (hide yes))\n"
-        } else {
-            "\t\t(pin_numbers hide)\n"
-        });
+    if !symbol.images.is_empty() {
+        w.lost.push(format!("{} images", symbol.images.len()));
     }
-    if let Some(p) = first {
-        let _ = write!(o, "\t\t(pin_names (offset {})", mm(p.name_offset));
-        if pins.all(|p| !p.show_name) {
-            o.push_str(if modern { " (hide yes)" } else { " hide" });
-        }
-        o.push_str(")\n");
+    let _ = writeln!(w.o, "\t(symbol {}", quote(name));
+    let has = |head: &str| kept.lists.iter().any(|(h, _)| h == head);
+    if symbol.power && !has("power") {
+        w.o.push_str("\t\t(power)\n");
     }
-    let yes_no = |b: bool| if b { "yes" } else { "no" };
-    if modern {
-        o.push_str("\t\t(exclude_from_sim no)\n");
-    }
-    let _ = writeln!(
-        o,
-        "\t\t(in_bom {})\n\t\t(on_board {})",
-        yes_no(!symbol.exclude_from_bom),
-        yes_no(!symbol.exclude_from_board)
-    );
-    let fields = symbol
-        .simulation
-        .as_ref()
-        .map_or_else(Vec::new, simulation_fields);
-    properties(&mut o, symbol, &fields, modern);
     let mut units = vec![(symbol.unit.max(1), &symbol.graphics, &symbol.pins)];
     units.extend(
         symbol
@@ -74,19 +111,578 @@ pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
             .iter()
             .map(|u| (u.unit, &u.graphics, &u.pins)),
     );
-    units.sort_by_key(|u| u.0);
-    for (unit, graphics, pins) in units {
-        let _ = writeln!(o, "\t\t(symbol {}", quote(&format!("{name}_{unit}_1")));
+    let pins: Vec<&Pin> = units.iter().flat_map(|u| u.2).collect();
+    let hide = flag("hide", version < SYMBOL_FLAGS);
+    let hidden = Hidden {
+        names: pins.iter().all(|p| !p.show_name),
+        numbers: pins.iter().all(|p| !p.show_number),
+    };
+    if let Some(p) = pins.first() {
+        if hidden.numbers {
+            let _ = writeln!(w.o, "\t\t(pin_numbers{hide})");
+        }
+        let hide = if hidden.names { hide.as_str() } else { "" };
+        let _ = writeln!(w.o, "\t\t(pin_names (offset {}){hide})", mm(p.name_offset));
+    }
+    if version >= EFFECTS_FLAGS && !has("exclude_from_sim") {
+        w.o.push_str("\t\t(exclude_from_sim no)\n");
+    }
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    let _ = writeln!(
+        w.o,
+        "\t\t(in_bom {})\n\t\t(on_board {})",
+        yes_no(!symbol.exclude_from_bom),
+        yes_no(!symbol.exclude_from_board)
+    );
+    // Embedded files and fonts follow the body, as in KiCad's own files.
+    let (last, first): (Vec<_>, Vec<_>) = kept
+        .lists
+        .iter()
+        .partition(|(head, _)| head.starts_with("embedded_"));
+    for (_, list) in first {
+        let _ = writeln!(w.o, "\t\t{list}");
+    }
+    w.fields(symbol);
+
+    let mut bodies: BTreeMap<(u32, u32), String> = BTreeMap::new();
+    let mut used = vec![false; kept.pins.len()];
+    for (i, (unit, graphics, pins)) in units.into_iter().enumerate() {
+        let body = bodies.entry((unit, 1)).or_default();
         for g in graphics {
-            graphic(&mut o, g);
+            w.graphic(body, g);
+        }
+        if i == 0 {
+            for f in symbol.fields.iter().filter(|f| f.name.is_empty()) {
+                w.text(body, f);
+            }
+            for b in &symbol.text_boxes {
+                w.text_box(body, b);
+            }
         }
         for p in pins {
-            pin(&mut o, p, modern);
+            w.pin(body, p, unit, hidden, &mut used);
         }
-        o.push_str("\t\t)\n");
+    }
+    for (old, _) in kept.pins.iter().zip(&used).filter(|(_, used)| !**used) {
+        w.lost.push(format!(
+            "the alternate functions or settings of pin {}",
+            old.numbers.join(", ")
+        ));
+    }
+    for (&key, items) in &kept.bodies {
+        let body = bodies.entry(key).or_default();
+        for item in items {
+            let _ = writeln!(body, "\t\t\t{item}");
+        }
+    }
+    let Writer { mut o, lost, .. } = w;
+    for ((unit, style), body) in bodies {
+        let name = quote(&format!("{name}_{unit}_{style}"));
+        let _ = writeln!(o, "\t\t(symbol {name}\n{body}\t\t)");
+    }
+    for (_, list) in last {
+        let _ = writeln!(o, "\t\t{list}");
     }
     o.push_str("\t)\n");
+    Written {
+        text: o,
+        left_out: lost,
+    }
+}
+
+/// Which pin texts the symbol hides for all its pins.
+#[derive(Clone, Copy)]
+struct Hidden {
+    names: bool,
+    numbers: bool,
+}
+
+struct Writer<'a> {
+    version: u32,
+    kept: &'a Unmodelled<'a>,
+    lost: Vec<String>,
+    o: String,
+}
+
+impl Writer<'_> {
+    /// The fields every symbol has, in KiCad's order, then the rest in the symbol's.
+    fn fields(&mut self, symbol: &SchSymbol) {
+        let simulation = symbol
+            .simulation
+            .as_ref()
+            .map_or_else(Vec::new, simulation_fields);
+        let property = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| symbol.properties.get(*k).filter(|v| !v.is_empty()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let description = property(&["Description", "description", "ki_description"]);
+        let standard = [
+            ("Reference", FieldRole::Reference, symbol.designator.clone()),
+            ("Value", FieldRole::Value, symbol.value.clone()),
+            (
+                "Footprint",
+                FieldRole::Footprint,
+                symbol.footprint.clone().unwrap_or_default(),
+            ),
+            (
+                "Datasheet",
+                FieldRole::Datasheet,
+                property(&["Datasheet", "datasheet"]),
+            ),
+            ("Description", FieldRole::Other, description.clone()),
+        ];
+        let described = self.version >= DESCRIPTION_FIELD;
+        let standard = &standard[..if described { 5 } else { 4 }];
+        let mut written: Vec<&str> = vec!["description", "datasheet"];
+        for (i, (key, role, value)) in standard.iter().enumerate() {
+            let named = symbol.fields.iter().find(|f| f.name == *key);
+            let field = named.or_else(|| {
+                // The same field under another tool's name.
+                let same = |f: &&Field| *role != FieldRole::Other && f.role == *role;
+                symbol.fields.iter().find(same)
+            });
+            written.push(key);
+            written.extend(field.map(|f| f.name.as_str()));
+            // The reference and the value show unless the symbol hides them.
+            let place = match i {
+                0 => Some(Point::new(0, TEXT_SIZE)),
+                1 => Some(Point::new(0, -TEXT_SIZE)),
+                _ => None,
+            };
+            self.field(i, key, value, field, place);
+        }
+        let mut id = standard.len();
+        let names = symbol.fields.iter().map(|f| f.name.as_str());
+        for key in names.chain(symbol.properties.keys().map(String::as_str)) {
+            // A model given here replaces the fields of an earlier one.
+            if key.is_empty()
+                || written.contains(&key)
+                || (key.starts_with("Sim.") && !simulation.is_empty())
+            {
+                continue;
+            }
+            written.push(key);
+            let field = symbol.fields.iter().find(|f| f.name == key);
+            let value = symbol
+                .properties
+                .get(key)
+                .or(field.map(|f| &f.text.text))
+                .cloned()
+                .unwrap_or_default();
+            if key == "ki_description" {
+                if described {
+                    continue;
+                }
+            } else if key == "Description" && !described {
+                // Then a field like any other, if the symbol has both.
+                if !symbol.properties.contains_key("ki_description") {
+                    continue;
+                }
+            } else if let Some((name, _, main)) = standard
+                .iter()
+                .find(|(name, ..)| name.eq_ignore_ascii_case(key))
+            {
+                // KiCad takes it for the standard field.
+                if !value.is_empty() && value != *main {
+                    self.lost
+                        .push(format!("the field {key:?}, which KiCad takes for {name}"));
+                }
+                continue;
+            }
+            self.field(id, key, &value, field, None);
+            id += 1;
+        }
+        if !described && !description.is_empty() && !written.contains(&"ki_description") {
+            self.field(id, "ki_description", &description, None, None);
+            id += 1;
+        }
+        for (key, value) in &simulation {
+            let field = symbol.fields.iter().find(|f| f.name == *key);
+            self.field(id, key, value, field, None);
+            id += 1;
+        }
+        for old in &self.kept.fields {
+            let key = old.name.as_str();
+            let replaced = !simulation.is_empty() && key.starts_with("Sim.");
+            if !old.value.is_empty() && !written.contains(&key) && !replaced {
+                self.lost.push(format!("the field {key:?}"));
+            }
+        }
+    }
+
+    /// A field; without a [`Field`] it is hidden at the origin, or shown at `place`.
+    fn field(
+        &mut self,
+        id: usize,
+        key: &str,
+        value: &str,
+        field: Option<&Field>,
+        place: Option<Point>,
+    ) {
+        let plain = TextStyle::default();
+        let (at, rotation, visible, style) = field.map_or(
+            (place.unwrap_or(Point::ZERO), 0.0, place.is_some(), &plain),
+            |f| {
+                let t = &f.text;
+                (t.position, t.rotation, t.visible, &t.style)
+            },
+        );
+        let beside = self.version >= FIELD_FLAGS;
+        let mut settings = String::new();
+        if self.version < KICAD_7 {
+            let _ = write!(settings, " (id {id})");
+        }
+        let _ = write!(settings, " (at {} {})", xy(at), num(rotation));
+        if field.is_some_and(|f| f.show_name) {
+            if self.version < KICAD_7 {
+                self.lost
+                    .push(format!("that the field {key:?} shows its name"));
+            } else {
+                settings.push_str(if beside {
+                    " (show_name yes)"
+                } else {
+                    " (show_name)"
+                });
+            }
+        }
+        let old = self.kept.fields.iter().find(|f| f.name == key);
+        let private = old.is_some_and(|f| f.private);
+        let mut tail = String::new();
+        if !visible && !old.is_some_and(|f| f.private && f.shown) {
+            let hide = flag("hide", self.version < EFFECTS_FLAGS);
+            if beside { &mut settings } else { &mut tail }.push_str(&hide);
+        }
+        for list in old.iter().flat_map(|f| &f.lists) {
+            let _ = write!(settings, " {list}");
+        }
+        let private = if private { "private " } else { "" };
+        let effects = self.effects(style, &tail, key);
+        let _ = writeln!(
+            self.o,
+            "\t\t(property {private}{} {}\n\t\t\t{}\n\t\t\t{effects}\n\t\t)",
+            quote(key),
+            quote(value),
+            settings.trim_start()
+        );
+    }
+
+    fn effects(&mut self, style: &TextStyle, tail: &str, text: &str) -> String {
+        let mut style = TextStyle {
+            mirrored: false,
+            thickness: common::stored_pen(style, self.version),
+            ..style.clone()
+        };
+        if self.version < KICAD_7 {
+            let spaced = (style.effective_line_spacing() - 1.0).abs() > 1e-9;
+            if style.color.is_some() || style.font.is_some() || spaced {
+                self.lost
+                    .push(format!("the color, font or line spacing of {text:?}"));
+            }
+            style.color = None;
+            style.font = None;
+            style.line_spacing = 1.0;
+        }
+        effects(&style, TEXT_SIZE, self.version < EFFECTS_FLAGS, tail)
+    }
+
+    /// A text of the body, which the reader keeps as a field without a name.
+    fn text(&mut self, o: &mut String, f: &Field) {
+        let t = &f.text;
+        if !t.visible {
+            self.lost.push(format!("the hidden text {:?}", t.text));
+            return;
+        }
+        let effects = self.effects(&t.style, "", &t.text);
+        // Unlike all other angles in the file, this one is in tenths of a degree.
+        let _ = writeln!(
+            o,
+            "\t\t\t(text {} (at {} {}) {effects})",
+            quote(&t.text),
+            xy(t.position),
+            num(t.rotation.rem_euclid(360.0) * 10.0),
+        );
+    }
+
+    fn text_box(&mut self, o: &mut String, b: &SchTextBox) {
+        let text = &b.text.text;
+        if self.version < KICAD_7 {
+            self.lost.push(format!("the text box {text:?}"));
+            return;
+        }
+        let m = &b.margins;
+        let margins = if self.version >= TEXT_BOX_MARGINS {
+            let sides = [m.left, m.top, m.right, m.bottom].map(mm);
+            format!(" (margins {})", sides.join(" "))
+        } else {
+            // KiCad 7 and 8 have a fixed one.
+            let fixed = BoxMargins::uniform((b.text.style.height as f64 * 0.8).round() as Coord);
+            if *m != fixed {
+                self.lost
+                    .push(format!("the margins of the text box {text:?}"));
+            }
+            String::new()
+        };
+        let effects = self.effects(&b.text.style, "", text);
+        let _ = writeln!(
+            o,
+            "\t\t\t(text_box {} (at {} {}) (size {} {}){margins} {} {} {effects})",
+            quote(text),
+            xy(Point::new(b.min.x, b.max.y)),
+            num(b.text.rotation),
+            mm(b.max.x - b.min.x),
+            mm(b.min.y - b.max.y),
+            stroke(&b.stroke, width(b.stroke.width)),
+            fill(b.fill),
+        );
+    }
+
+    fn graphic(&mut self, o: &mut String, g: &SchGraphic) {
+        let mut ends = String::new();
+        if g.stroke.has_endings() && common::is_open(&g.shape) {
+            if self.version >= LINE_ENDINGS {
+                ends = endings(g);
+            } else {
+                self.lost.push("the line endings of a drawing".to_owned());
+            }
+        }
+        let tail = format!(
+            "{}{ends} {}",
+            stroke(&g.stroke, width(g.stroke.width)),
+            fill(g.fill)
+        );
+        let polyline = |points: &[Point]| format!("(polyline {} {tail})", pts(points));
+        let closed = |outline: &Contour| {
+            let mut points = contour_points(outline);
+            points.extend(points.first().copied());
+            polyline(&points)
+        };
+        let line = match &g.shape {
+            Shape::Rect {
+                min,
+                max,
+                corner_radius,
+            } => {
+                let radius = match *corner_radius {
+                    r if r <= 0 => String::new(),
+                    r if self.version >= RECTANGLE_RADIUS => format!(" (radius {})", mm(r)),
+                    r => {
+                        let outline = closed(&Contour::rounded_rect(*min, *max, r));
+                        let _ = writeln!(o, "\t\t\t{outline}");
+                        return;
+                    }
+                };
+                format!(
+                    "(rectangle (start {}) (end {}){radius} {tail})",
+                    xy(*min),
+                    xy(*max)
+                )
+            }
+            Shape::Circle { center, radius } => format!(
+                "(circle (center {}) (radius {}) {tail})",
+                xy(*center),
+                mm(*radius)
+            ),
+            Shape::Line { start, end } => polyline(&[*start, *end]),
+            Shape::Polyline { points } => polyline(points),
+            Shape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } => {
+                // KiCad 7 and newer draw a longer arc of an old library the short way round, and
+                // no arc has its two ends in one place.
+                let most = if self.version <= LEGACY_ARC_FIX_UNTIL {
+                    180.0
+                } else {
+                    359.0
+                };
+                let parts = if sweep.abs() > most { 2 } else { 1 };
+                let sweep = sweep / f64::from(parts);
+                let arcs = (0..parts).map(|i| {
+                    let start = start_angle + sweep * f64::from(i);
+                    let at = |a: f64| xy(on_circle(*center, *radius, a));
+                    format!(
+                        "(arc (start {}) (mid {}) (end {}) {tail})",
+                        at(start),
+                        at(start + sweep / 2.0),
+                        at(start + sweep)
+                    )
+                });
+                arcs.collect::<Vec<_>>().join("\n\t\t\t")
+            }
+            Shape::Polygon(poly) => {
+                if !poly.holes.is_empty() {
+                    self.lost.push("the holes of a polygon".to_owned());
+                }
+                closed(&poly.outline)
+            }
+            Shape::Bezier { points } => format!("(bezier {} {tail})", pts(points)),
+            Shape::Ellipse {
+                center,
+                radius_x,
+                radius_y,
+                rotation,
+            } => {
+                if self.version >= ELLIPSES {
+                    // KiCad turns it clockwise.
+                    format!(
+                        "(ellipse (center {}) (major_radius {}) (minor_radius {}) \
+                         (rotation_angle {}) {tail})",
+                        xy(*center),
+                        mm(*radius_x),
+                        mm(*radius_y),
+                        num((-rotation).rem_euclid(360.0))
+                    )
+                } else {
+                    let radii = (*radius_x, *radius_y);
+                    let turn = (0.0, 360.0);
+                    let points = common::ellipse_arc_points(*center, radii, *rotation, turn, 1.0);
+                    polyline(&points)
+                }
+            }
+        };
+        let _ = writeln!(o, "\t\t\t{line}");
+    }
+
+    fn pin(&mut self, o: &mut String, p: &Pin, unit: u32, hidden: Hidden, used: &mut [bool]) {
+        let number = &p.number;
+        // KiCad reads whole quarter turns only.
+        let direction = (p.direction / 90.0).round() * 90.0;
+        if (p.direction - direction).abs() > 0.01 {
+            self.lost.push(format!("the slant of pin {number}"));
+        }
+        if p.hidden_net.is_some() {
+            self.lost
+                .push(format!("the net pin {number} joins while hidden"));
+        }
+        let size = |s: Coord| mm(if s > 0 { s } else { TEXT_SIZE });
+        let text = |s: Coord, shown: bool| {
+            let hide = if shown {
+                String::new()
+            } else {
+                flag("hide", self.version < EFFECTS_FLAGS)
+            };
+            format!("(effects (font (size {s} {s})){hide})", s = size(s))
+        };
+        let hide = if p.hidden {
+            flag("hide", self.version < SYMBOL_FLAGS)
+        } else {
+            String::new()
+        };
+        let name = match p.name.as_str() {
+            "" if self.version < LITERAL_TILDE => "~",
+            name => name,
+        };
+        let _ = write!(
+            o,
+            "\t\t\t(pin {} {} (at {} {}) (length {}){hide}\n\t\t\t\t(name {} {})\n\t\t\t\t(number {} {})\n",
+            electrical(p.electrical),
+            decoration(p.decoration),
+            xy(p.position),
+            num(direction.rem_euclid(360.0)),
+            mm(p.length),
+            quote(name),
+            text(p.name_size, p.show_name || hidden.names),
+            quote(number),
+            text(p.number_size, p.show_number || hidden.numbers),
+        );
+        let old = self.kept.pins.iter().enumerate();
+        let old = old
+            .filter(|(_, old)| (old.unit == 0 || old.unit == unit) && old.numbers.contains(number))
+            .min_by_key(|(_, old)| old.position != p.position);
+        if let Some((i, old)) = old {
+            used[i] = true;
+            for list in &old.lists {
+                let _ = writeln!(o, "\t\t\t\t{list}");
+            }
+        }
+        o.push_str("\t\t\t)\n");
+    }
+}
+
+fn xy(p: Point) -> String {
+    format!("{} {}", mm(p.x), mm(p.y))
+}
+
+fn pts(points: &[Point]) -> String {
+    let list: Vec<String> = points.iter().map(|p| format!("(xy {})", xy(*p))).collect();
+    format!("(pts {})", list.join(" "))
+}
+
+/// The width of a stroke. Any negative one means none, but has to survive KiCad's rounding.
+fn width(width: Coord) -> Coord {
+    if width < 0 { width.min(-UNIT) } else { width }
+}
+
+fn fill(fill: Fill) -> String {
+    let (word, color) = match fill {
+        Fill::None => ("none", String::new()),
+        Fill::Outline => ("outline", String::new()),
+        Fill::Background => ("background", String::new()),
+        Fill::Color(c) => ("color", color(c)),
+    };
+    format!("(fill (type {word}){color})")
+}
+
+fn endings(g: &SchGraphic) -> String {
+    let mut o = String::new();
+    for (word, ending) in [
+        ("start_shape", g.stroke.start_ending),
+        ("end_shape", g.stroke.end_ending),
+    ] {
+        let Some(e) = ending else { continue };
+        let style = match e.style {
+            LineEndingStyle::Arrow => "arrow",
+            LineEndingStyle::OpenArrow => "arrow_open",
+            LineEndingStyle::Circle => "circle",
+            LineEndingStyle::Square => "square",
+        };
+        let _ = write!(o, " ({word} {style}");
+        for (word, size) in [("length", e.length), ("width", e.width)] {
+            if size > 0 {
+                let _ = write!(o, " ({word} {})", mm(size));
+            }
+        }
+        if e.stroke_width > 0 {
+            let _ = write!(o, " (stroke (width {}) (type solid))", mm(e.stroke_width));
+        }
+        o.push(')');
+    }
     o
+}
+
+fn electrical(kind: PinElectrical) -> &'static str {
+    match kind {
+        PinElectrical::Input => "input",
+        PinElectrical::Output => "output",
+        PinElectrical::Bidirectional => "bidirectional",
+        PinElectrical::TriState => "tri_state",
+        PinElectrical::Passive => "passive",
+        PinElectrical::Unspecified => "unspecified",
+        PinElectrical::PowerIn => "power_in",
+        PinElectrical::PowerOut => "power_out",
+        PinElectrical::OpenCollector => "open_collector",
+        PinElectrical::OpenEmitter => "open_emitter",
+        PinElectrical::NoConnect => "no_connect",
+        PinElectrical::Free => "free",
+    }
+}
+
+fn decoration(shape: PinDecoration) -> &'static str {
+    match shape {
+        PinDecoration::Line => "line",
+        PinDecoration::Inverted => "inverted",
+        PinDecoration::Clock => "clock",
+        PinDecoration::InvertedClock => "inverted_clock",
+        PinDecoration::InputLow => "input_low",
+        PinDecoration::OutputLow => "output_low",
+        PinDecoration::FallingEdgeClock => "edge_clock_high",
+        PinDecoration::ClockLow => "clock_low",
+        PinDecoration::NonLogic => "non_logic",
+    }
 }
 
 /// The fields KiCad's simulator reads a model from.
@@ -115,238 +711,11 @@ fn simulation_fields(m: &SimModel) -> Vec<(&'static str, String)> {
     fields
 }
 
-/// The fields every symbol has, in KiCad's order, then the rest by name.
-fn properties(
-    o: &mut String,
-    symbol: &SchSymbol,
-    simulation: &[(&'static str, String)],
-    modern: bool,
-) {
-    let value = |key: &str| -> String {
-        if let Some((_, v)) = simulation.iter().find(|(k, _)| *k == key) {
-            return v.clone();
-        }
-        let own = symbol.properties.get(key).cloned();
-        match key {
-            "Reference" => symbol.designator.clone(),
-            "Value" => symbol.value.clone(),
-            "Footprint" => symbol.footprint.clone().unwrap_or_default(),
-            "Datasheet" | "Description" => own
-                .or_else(|| symbol.properties.get(&key.to_ascii_lowercase()).cloned())
-                .unwrap_or_default(),
-            _ => own.unwrap_or_default(),
-        }
-    };
-    let standard = [
-        "Reference",
-        "Value",
-        "Footprint",
-        "Datasheet",
-        "Description",
-    ];
-    let rest = symbol
-        .properties
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !standard.contains(k) && !matches!(*k, "description" | "datasheet"))
-        // A model given here replaces the fields of an earlier one.
-        .filter(|k| simulation.is_empty() || !k.starts_with("Sim."))
-        .chain(simulation.iter().map(|(k, _)| *k));
-    for key in standard.into_iter().chain(rest) {
-        let field = symbol.fields.iter().find(|f| f.name == key);
-        let (at, rotation, visible) = field.map_or((Point::ZERO, 0.0, false), |f| {
-            (f.text.position, f.text.rotation, f.text.visible)
-        });
-        let size = field.map_or(1_270_000, |f| match f.text.style.height {
-            h if h > 0 => h,
-            _ => 1_270_000,
-        });
-        let mut justify = Vec::new();
-        if let Some(f) = field {
-            match f.text.style.h_align {
-                HAlign::Left => justify.push("left"),
-                HAlign::Right => justify.push("right"),
-                HAlign::Center => {}
-            }
-            match f.text.style.v_align {
-                VAlign::Top => justify.push("top"),
-                VAlign::Bottom => justify.push("bottom"),
-                VAlign::Middle => {}
-            }
-        }
-        let justify = if justify.is_empty() {
-            String::new()
-        } else {
-            format!(" (justify {})", justify.join(" "))
-        };
-        let hide = match (visible, modern) {
-            (true, _) => "",
-            (false, true) => " (hide yes)",
-            (false, false) => " hide",
-        };
-        let _ = writeln!(
-            o,
-            "\t\t(property {} {}\n\t\t\t(at {} {} {})\n\t\t\t(effects (font (size {s} {s})){justify}{hide})\n\t\t)",
-            quote(key),
-            quote(&value(key)),
-            mm(at.x),
-            mm(at.y),
-            num(rotation),
-            s = mm(size),
-        );
-    }
-}
-
-fn at(p: Point) -> String {
-    format!("{} {}", mm(p.x), mm(p.y))
-}
-
-fn graphic(o: &mut String, g: &SchGraphic) {
-    let dash = match g.stroke.dash {
-        Dash::Solid => "solid",
-        Dash::Dash => "dash",
-        Dash::Dot => "dot",
-        Dash::DashDot => "dash_dot",
-        Dash::DashDotDot => "dash_dot_dot",
-    };
-    let fill = match g.fill {
-        Fill::None => "none",
-        Fill::Outline => "outline",
-        Fill::Background => "background",
-        Fill::Color(_) => "color",
-    };
-    let color = match g.fill {
-        Fill::Color(c) => format!(
-            " (color {} {} {} {})",
-            c.r,
-            c.g,
-            c.b,
-            num(f64::from(c.a) / 255.0)
-        ),
-        _ => String::new(),
-    };
-    let tail = format!(
-        "(stroke (width {}) (type {dash})) (fill (type {fill}){color})",
-        mm(g.stroke.width)
-    );
-    let points = |points: &[Point]| {
-        points
-            .iter()
-            .map(|p| format!("(xy {})", at(*p)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let line = match &g.shape {
-        Shape::Rect { min, max, .. } => {
-            format!("(rectangle (start {}) (end {}) {tail})", at(*min), at(*max))
-        }
-        Shape::Circle { center, radius } => format!(
-            "(circle (center {}) (radius {}) {tail})",
-            at(*center),
-            mm(*radius)
-        ),
-        Shape::Line { start, end } => {
-            format!("(polyline (pts {}) {tail})", points(&[*start, *end]))
-        }
-        Shape::Polyline { points: p } => format!("(polyline (pts {}) {tail})", points(p)),
-        Shape::Arc {
-            center,
-            radius,
-            start_angle,
-            sweep,
-        } => {
-            let on = |a: f64| {
-                let (s, c) = a.to_radians().sin_cos();
-                at(Point::from_f64(
-                    center.x as f64 + *radius as f64 * c,
-                    center.y as f64 + *radius as f64 * s,
-                ))
-            };
-            format!(
-                "(arc (start {}) (mid {}) (end {}) {tail})",
-                on(*start_angle),
-                on(start_angle + sweep / 2.0),
-                on(start_angle + sweep)
-            )
-        }
-        Shape::Polygon(poly) => {
-            let mut p = contour_points(&poly.outline);
-            p.extend(p.first().copied());
-            format!("(polyline (pts {}) {tail})", points(&p))
-        }
-        Shape::Bezier { points: p } => {
-            format!("(bezier (pts {}) {tail})", points(p))
-        }
-        Shape::Ellipse {
-            center,
-            radius_x,
-            radius_y,
-            rotation,
-        } => {
-            let p: Vec<Point> = (0..=36)
-                .map(|i| {
-                    let (s, c) = f64::from(i * 10).to_radians().sin_cos();
-                    let p = Point::from_f64(*radius_x as f64 * c, *radius_y as f64 * s);
-                    p.rotated(Point::ZERO, *rotation) + *center
-                })
-                .collect();
-            format!("(polyline (pts {}) {tail})", points(&p))
-        }
-    };
-    let _ = writeln!(o, "\t\t\t{line}");
-}
-
-fn pin(o: &mut String, p: &Pin, modern: bool) {
-    let electrical = match p.electrical {
-        PinElectrical::Input => "input",
-        PinElectrical::Output => "output",
-        PinElectrical::Bidirectional => "bidirectional",
-        PinElectrical::TriState => "tri_state",
-        PinElectrical::Passive => "passive",
-        PinElectrical::Unspecified => "unspecified",
-        PinElectrical::PowerIn => "power_in",
-        PinElectrical::PowerOut => "power_out",
-        PinElectrical::OpenCollector => "open_collector",
-        PinElectrical::OpenEmitter => "open_emitter",
-        PinElectrical::NoConnect => "no_connect",
-        PinElectrical::Free => "free",
-    };
-    let shape = match p.decoration {
-        PinDecoration::Line => "line",
-        PinDecoration::Inverted => "inverted",
-        PinDecoration::Clock => "clock",
-        PinDecoration::InvertedClock => "inverted_clock",
-        PinDecoration::InputLow => "input_low",
-        PinDecoration::OutputLow => "output_low",
-        PinDecoration::FallingEdgeClock => "edge_clock_high",
-        PinDecoration::ClockLow => "clock_low",
-        PinDecoration::NonLogic => "non_logic",
-    };
-    let size = |s: Coord| mm(if s > 0 { s } else { 1_270_000 });
-    let hide = match (p.hidden, modern) {
-        (false, _) => "",
-        (true, true) => " (hide yes)",
-        (true, false) => " hide",
-    };
-    let name = if p.name.is_empty() { "~" } else { &p.name };
-    let _ = writeln!(
-        o,
-        "\t\t\t(pin {electrical} {shape} (at {} {}) (length {}){hide}\n\t\t\t\t(name {} (effects (font (size {n} {n}))))\n\t\t\t\t(number {} (effects (font (size {m} {m}))))\n\t\t\t)",
-        at(p.position),
-        num(p.direction.rem_euclid(360.0)),
-        mm(p.length),
-        quote(name),
-        quote(&p.number),
-        n = size(p.name_size),
-        m = size(p.number_size),
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ecad_model::geometry::{Stroke, Text, TextStyle};
-    use ecad_model::schematic::{Field, FieldRole, UnitBody};
+    use ecad_model::geometry::{HAlign, Stroke, Text};
+    use ecad_model::schematic::UnitBody;
 
     fn sample() -> SchSymbol {
         let pin = |number: &str, name: &str, y: Coord| Pin {

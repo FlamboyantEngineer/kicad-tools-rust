@@ -54,7 +54,7 @@ pub fn parse(input: &str) -> Result<Node<'_>, ParseError> {
             message: "empty input".into(),
         });
     }
-    parse_node(input, bytes, &mut pos)
+    parse_node(input, bytes, &mut pos, 0)
 }
 
 /// Keep byte offsets relative to the original file, including an optional UTF-8 BOM.
@@ -90,22 +90,22 @@ pub(crate) fn root_keyword(input: &str) -> &str {
 pub(crate) fn root_lists(input: &str) -> Result<RootLists<'_>, ParseError> {
     let bytes = input.as_bytes();
     let mut pos = first_token(input);
-    let Node::List(_) = parse(input)? else {
+    if bytes.get(pos) != Some(&b'(') {
+        parse(input)?;
         return Err(ParseError {
             offset: pos,
             message: "expected a list".into(),
         });
-    };
+    }
     pos += 1;
     let mut lists = Vec::new();
     loop {
         skip_ws(bytes, &mut pos);
-        // The input parsed, so the root list ends before the input does.
-        if bytes[pos] == b')' {
+        if bytes.get(pos) == Some(&b')') {
             return Ok(RootLists { lists, end: pos });
         }
         let start = pos;
-        let node = parse_node(input, bytes, &mut pos)?;
+        let node = parse_node(input, bytes, &mut pos, 1)?;
         if matches!(node, Node::List(_)) {
             lists.push((start..pos, node));
         }
@@ -164,7 +164,13 @@ fn starts_line(bytes: &[u8], pos: usize) -> bool {
 /// recursive drop of a hostile tree from overflowing the stack.
 const MAX_DEPTH: usize = 1_000;
 
-fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<'a>, ParseError> {
+/// Parses the node at `pos`, which lies inside `depth` lists.
+fn parse_node<'a>(
+    input: &'a str,
+    bytes: &[u8],
+    pos: &mut usize,
+    depth: usize,
+) -> Result<Node<'a>, ParseError> {
     // An explicit stack keeps deep files from overflowing the call stack.
     let mut stack: Vec<Vec<Node<'a>>> = Vec::new();
     loop {
@@ -177,7 +183,7 @@ fn parse_node<'a>(input: &'a str, bytes: &[u8], pos: &mut usize) -> Result<Node<
         }
         let node = match bytes[*pos] {
             b'(' => {
-                if stack.len() >= MAX_DEPTH {
+                if depth + stack.len() >= MAX_DEPTH {
                     return Err(ParseError {
                         offset: *pos,
                         message: format!("lists nested deeper than {MAX_DEPTH} levels"),

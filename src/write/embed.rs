@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
-use super::quote;
+use super::{WriteError, quote};
 
 /// Characters of base64 text per line, as KiCad wraps them.
 const LINE: usize = 76;
@@ -13,14 +13,14 @@ const LINE: usize = 76;
 const SEED: u64 = 0xABBA_2345;
 
 /// Appends the `(embedded_files …)` table holding `models` as `(name, contents)`.
-pub(super) fn write_models(o: &mut String, models: &[(String, Vec<u8>)]) {
+pub(super) fn write_models(o: &mut String, models: &[(String, &[u8])]) -> Result<(), WriteError> {
     if models.is_empty() {
-        return;
+        return Ok(());
     }
     o.push_str("\t(embedded_files\n");
     for (name, data) in models {
         let data = padded(name, data);
-        let text = STANDARD.encode(frame(&data));
+        let text = STANDARD.encode(frame(&data).ok_or_else(|| WriteError::Model(name.clone()))?);
         let _ = write!(
             o,
             "\t\t(file\n\t\t\t(name {})\n\t\t\t(type model)\n\t\t\t(data |",
@@ -40,6 +40,7 @@ pub(super) fn write_models(o: &mut String, models: &[(String, Vec<u8>)]) {
         );
     }
     o.push_str("\t)\n");
+    Ok(())
 }
 
 /// STEP text filled up with line ends to whole 16-byte blocks. KiCad 9 and later versions hash
@@ -57,23 +58,36 @@ fn padded<'a>(name: &str, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
 }
 
 /// One Zstandard frame that states its content size, which KiCad needs to allocate the output.
-fn frame(data: &[u8]) -> Vec<u8> {
-    let plain = compress_to_vec(data, CompressionLevel::Fastest);
-    // The encoder writes the magic number, a descriptor without a content size and the window
-    // size. Declare an eight-byte size and put it after the window size.
-    let (&descriptor, window) = (&plain[4], plain[5]);
-    debug_assert_eq!(
-        descriptor & 0b1110_0011,
-        0,
-        "no size, dictionary or segment"
-    );
-    let mut out = Vec::with_capacity(plain.len() + 8);
-    out.extend_from_slice(&plain[..4]);
-    out.push(descriptor | 0b1100_0000);
-    out.push(window);
-    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    out.extend_from_slice(&plain[6..]);
-    out
+fn frame(data: &[u8]) -> Option<Vec<u8>> {
+    with_size(
+        compress_to_vec(data, CompressionLevel::Fastest),
+        data.len() as u64,
+    )
+}
+
+/// `frame` with its content size in the header. The encoder leaves the size out: it writes the
+/// magic number, a descriptor and the window size. A frame that states a size already is kept,
+/// and one with another header is refused, because an inserted size would corrupt it.
+fn with_size(frame: Vec<u8>, size: u64) -> Option<Vec<u8>> {
+    /// Descriptor bits: the width of the content size, or a single segment, which has one.
+    const SIZED: u8 = 0b1110_0000;
+    /// Descriptor bits: a dictionary follows the window size.
+    const DICTIONARY: u8 = 0b0000_0011;
+    let [0x28, 0xb5, 0x2f, 0xfd, descriptor, window, ref blocks @ ..] = *frame else {
+        return None;
+    };
+    if descriptor & SIZED != 0 {
+        return Some(frame);
+    }
+    if descriptor & DICTIONARY != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(frame.len() + 8);
+    out.extend_from_slice(&frame[..4]);
+    out.extend_from_slice(&[descriptor | 0b1100_0000, window]);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(blocks);
+    Some(out)
 }
 
 /// `MurmurHash3` (x64, 128 bits) of `data` with KiCad's seed, in upper-case hexadecimal.
@@ -133,13 +147,18 @@ mod tests {
             (0..=255).collect(),
             b"ISO-10303-21;".to_vec(),
         ] {
-            let f = frame(&data);
+            let f = frame(&data).unwrap();
             assert_eq!(f[6..14], (data.len() as u64).to_le_bytes());
             let mut out = Vec::new();
             let mut d = ruzstd::decoding::StreamingDecoder::new(f.as_slice()).unwrap();
             std::io::Read::read_to_end(&mut d, &mut out).unwrap();
             assert_eq!(out, data);
+            // An encoder that states the size itself is left alone.
+            assert_eq!(with_size(f.clone(), 1), Some(f));
         }
+        let dictionary = [0x28, 0xb5, 0x2f, 0xfd, 1, 0, 7, 1, 0, 0].to_vec();
+        assert_eq!(with_size(dictionary, 1), None);
+        assert_eq!(with_size(vec![0; 10], 1), None);
     }
 
     #[test]

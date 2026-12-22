@@ -384,6 +384,21 @@ fn text_pen(style: &mut TextStyle, version: u64) {
         .max(0);
 }
 
+/// The `thickness` a file of format `version` stores for the pen of `style`; undoes
+/// [`text_pen`].
+pub(crate) fn stored_pen(style: &TextStyle, version: u32) -> Coord {
+    let stroke_font = style.font.as_deref().is_none_or(|f| f == "KiCad Font");
+    if u64::from(version) >= BOLD_BASE_WIDTH_FROM
+        && style.bold
+        && stroke_font
+        && style.thickness > 1
+    {
+        (style.thickness as f64 / BOLD_STROKE_MULTIPLIER).round() as Coord
+    } else {
+        style.thickness
+    }
+}
+
 /// Builds a [`Text`] from a node with `(at)` and `(effects)`, for a file of format `version`.
 pub fn text(node: &Node, content: &str, version: u64) -> Text {
     let (position, rotation) = at(node);
@@ -500,6 +515,33 @@ impl LayerMap {
                 .collect();
         }
         self.layer(name).into_iter().collect()
+    }
+}
+
+/// KiCad's name of a layer, the inverse of [`LayerMap::layer`]. Layers KiCad does not have go to
+/// `Dwgs.User` (keep-outs and drill drawings) or to one of the 45 `User.N` layers.
+pub fn layer_name(l: Layer) -> String {
+    let side = |s: Side, name: &str| {
+        let prefix = if s == Side::Top { 'F' } else { 'B' };
+        format!("{prefix}.{name}")
+    };
+    match l {
+        Layer::TOP_COPPER => "F.Cu".into(),
+        Layer::BOTTOM_COPPER => "B.Cu".into(),
+        Layer::Copper(n) => format!("In{n}.Cu"),
+        Layer::Silkscreen(s) => side(s, "SilkS"),
+        Layer::SolderMask(s) => side(s, "Mask"),
+        Layer::SolderPaste(s) => side(s, "Paste"),
+        Layer::Adhesive(s) => side(s, "Adhes"),
+        Layer::Courtyard(s) => side(s, "CrtYd"),
+        Layer::Fabrication(s) => side(s, "Fab"),
+        Layer::BoardOutline => "Edge.Cuts".into(),
+        Layer::Mechanical(0) => "Margin".into(),
+        Layer::User(0) | Layer::KeepOut | Layer::Drill => "Dwgs.User".into(),
+        Layer::User(1) => "Cmts.User".into(),
+        Layer::User(2) => "Eco1.User".into(),
+        Layer::User(3) => "Eco2.User".into(),
+        Layer::Mechanical(n) | Layer::User(n) => format!("User.{}", n.min(45)),
     }
 }
 

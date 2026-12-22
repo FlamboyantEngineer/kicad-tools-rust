@@ -9,16 +9,23 @@ use std::fmt::Write as _;
 
 use ecad_model::schematic::SchSymbol;
 
-use crate::sexpr::{ParseError, root_lists};
-use crate::write::{self, SYMBOL_VERSION, quote};
+use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
+use crate::write::{self, SYMBOL_VERSION, Unmodelled, Written, quote};
 
 /// Why a library or table could not be changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryError {
     /// The text is not well-formed.
     Syntax(ParseError),
-    /// The text is another kind of file; holds the expected root keyword.
-    WrongFile(&'static str),
+    /// The text is another kind of file.
+    WrongFile {
+        /// The expected root keyword.
+        expected: &'static str,
+        /// The root keyword found.
+        found: String,
+    },
+    /// The symbol has no name.
+    NoName,
     /// The library already has a symbol of this name.
     Exists(String),
 }
@@ -27,7 +34,10 @@ impl std::fmt::Display for LibraryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Syntax(e) => e.fmt(f),
-            Self::WrongFile(expected) => write!(f, "the file is not a {expected}"),
+            Self::WrongFile { expected, found } => {
+                write!(f, "expected a `{expected}` document, found `{found}`")
+            }
+            Self::NoName => f.write_str("the symbol has no name"),
             Self::Exists(name) => write!(f, "the library already has a symbol named {name}"),
         }
     }
@@ -43,28 +53,49 @@ impl From<ParseError> for LibraryError {
 
 /// Adds `symbol` to the `.kicad_sym` library `text`, or to a new library when there is none.
 ///
-/// A symbol of the same name is replaced when `replace` is set.
+/// A symbol of the same name is replaced when `replace` is set. What it holds and [`SchSymbol`]
+/// has no place for stays: alternate functions and settings of the pins that are still there,
+/// further body styles (if the pins are the same), texts of units after the first, private
+/// items, pin maps, embedded files and settings this crate does not know. All else is the new
+/// symbol's, so a field that only the old symbol has is gone. Use [`put_symbol_with_report`] to
+/// learn of it.
 ///
 /// # Errors
-/// When `text` is not a symbol library, or the name is taken and `replace` is not set.
+/// When `text` is not a symbol library, the symbol has no name, or the name is taken and
+/// `replace` is not set.
 pub fn put_symbol(
     text: Option<&str>,
     symbol: &SchSymbol,
     replace: bool,
 ) -> Result<String, LibraryError> {
+    put_symbol_with_report(text, symbol, replace).map(|w| w.text)
+}
+
+/// [`put_symbol`], with a list of what the library does not hold: of `symbol` (see
+/// [`write::symbol_with_report`]), and of the fields and unmodelled parts of the symbol it
+/// replaces.
+///
+/// # Errors
+/// The same as [`put_symbol`].
+pub fn put_symbol_with_report(
+    text: Option<&str>,
+    symbol: &SchSymbol,
+    replace: bool,
+) -> Result<Written, LibraryError> {
+    let name = write::base_name(symbol);
+    if name.is_empty() {
+        return Err(LibraryError::NoName);
+    }
     let Some(text) = text else {
-        let mut o = format!("(kicad_symbol_lib\n\t(version {SYMBOL_VERSION})\n");
-        o.push_str("\t(generator \"kicad-tools\")\n\t(generator_version \"9.0\")\n");
-        o.push_str(&write::symbol(symbol, SYMBOL_VERSION));
-        o.push_str(")\n");
-        return Ok(o);
+        let mut w = write::symbol_with_report(symbol, SYMBOL_VERSION);
+        w.text = format!(
+            "(kicad_symbol_lib\n\t(version {SYMBOL_VERSION})\n\t(generator \"kicad-tools\")\n\
+             \t(generator_version \"9.0\")\n{})\n",
+            w.text
+        );
+        return Ok(w);
     };
-    expect_root(text, "kicad_symbol_lib")?;
-    let root = root_lists(text)?;
-    let name = symbol
-        .lib_id
-        .rsplit_once(':')
-        .map_or(symbol.lib_id.as_str(), |(_, n)| n);
+    let root = read_root(text, "kicad_symbol_lib")?;
     let version = root
         .lists
         .iter()
@@ -72,21 +103,24 @@ pub fn put_symbol(
         .and_then(|(_, n)| n.arg_str(0))
         .and_then(|v| v.parse().ok())
         .unwrap_or(SYMBOL_VERSION);
-    let entry = write::symbol(symbol, version);
-    let old = root
-        .lists
-        .iter()
-        .find(|(_, n)| n.is("symbol") && n.arg_str(0) == Some(name));
-    match old {
-        Some(_) if !replace => Err(LibraryError::Exists(name.to_owned())),
-        Some((range, _)) => Ok(format!(
-            "{}{}{}",
-            &text[..range.start],
-            entry.trim(),
-            &text[range.end..]
-        )),
-        None => Ok(insert(text, root.end, &entry)),
+    let Some((range, _)) = write::find_symbol(&root, name) else {
+        let mut w = write::symbol_with_report(symbol, version);
+        w.text = insert(text, root.end, &w.text);
+        return Ok(w);
+    };
+    if !replace {
+        return Err(LibraryError::Exists(name.to_owned()));
     }
+    let mut lost = Vec::new();
+    let kept = Unmodelled::of(text, &root, symbol, &mut lost)?;
+    let mut w = write::symbol_keeping(symbol, version, &kept, lost);
+    w.text = format!(
+        "{}{}{}",
+        &text[..range.start],
+        w.text.trim(),
+        &text[range.end..]
+    );
+    Ok(w)
 }
 
 /// The names of the symbols in the `.kicad_sym` library `text`, in file order.
@@ -94,8 +128,7 @@ pub fn put_symbol(
 /// # Errors
 /// When `text` is not a symbol library.
 pub fn symbol_names(text: &str) -> Result<Vec<String>, LibraryError> {
-    expect_root(text, "kicad_symbol_lib")?;
-    Ok(root_lists(text)?
+    Ok(read_root(text, "kicad_symbol_lib")?
         .lists
         .iter()
         .filter(|(_, n)| n.is("symbol"))
@@ -143,16 +176,15 @@ pub struct TableRow {
 /// # Errors
 /// When `text` is not a table of this kind.
 pub fn table_rows(text: &str, kind: LibraryKind) -> Result<Vec<TableRow>, LibraryError> {
-    expect_root(text, kind.root())?;
-    Ok(root_lists(text)?
-        .lists
-        .iter()
-        .filter(|(_, n)| n.is("lib"))
-        .map(|(_, n)| TableRow {
-            name: n.value("name").unwrap_or_default().to_owned(),
-            uri: n.value("uri").unwrap_or_default().to_owned(),
-        })
-        .collect())
+    Ok(rows(&read_root(text, kind.root())?).collect())
+}
+
+fn rows(table: &RootLists) -> impl Iterator<Item = TableRow> {
+    let rows = table.lists.iter().filter(|(_, n)| n.is("lib"));
+    rows.map(|(_, n)| TableRow {
+        name: n.value("name").unwrap_or_default().to_owned(),
+        uri: n.value("uri").unwrap_or_default().to_owned(),
+    })
 }
 
 /// Adds a KiCad library to the table `text`, or to a new table when there is none. Returns
@@ -175,10 +207,11 @@ pub fn put_table_row(
     let Some(text) = text else {
         return Ok(Some(format!("({}\n  (version 7)\n{entry})\n", kind.root())));
     };
-    if table_rows(text, kind)?.iter().any(|r| r.name == row.name) {
+    let table = read_root(text, kind.root())?;
+    if rows(&table).any(|r| r.name == row.name) {
         return Ok(None);
     }
-    Ok(Some(insert(text, root_lists(text)?.end, &entry)))
+    Ok(Some(insert(text, table.end, &entry)))
 }
 
 /// `entry` put on lines of its own before the closing parenthesis at `end`.
@@ -188,12 +221,16 @@ fn insert(text: &str, end: usize, entry: &str) -> String {
     format!("{head}{gap}{entry}{}", &text[end..])
 }
 
-fn expect_root(text: &str, expected: &'static str) -> Result<(), LibraryError> {
-    if crate::sexpr::root_keyword(text) == expected {
-        Ok(())
-    } else {
-        Err(LibraryError::WrongFile(expected))
+/// The lists of a file whose root is `expected`.
+fn read_root<'t>(text: &'t str, expected: &'static str) -> Result<RootLists<'t>, LibraryError> {
+    let found = root_keyword(text);
+    if found == expected {
+        return Ok(root_lists(text)?);
     }
+    Err(LibraryError::WrongFile {
+        expected,
+        found: found.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -277,7 +314,14 @@ mod tests {
     fn refuses_other_files() {
         assert_eq!(
             put_symbol(Some("(kicad_pcb)"), &named("A", ""), false),
-            Err(LibraryError::WrongFile("kicad_symbol_lib"))
+            Err(LibraryError::WrongFile {
+                expected: "kicad_symbol_lib",
+                found: "kicad_pcb".into()
+            })
+        );
+        assert_eq!(
+            put_symbol(None, &named("Lib:", ""), false),
+            Err(LibraryError::NoName)
         );
         assert!(matches!(
             put_symbol(Some("(kicad_symbol_lib (symbol"), &named("A", ""), false),
@@ -303,7 +347,10 @@ mod tests {
         assert_eq!(table_rows(&both, kind).unwrap().len(), 2);
         assert_eq!(
             table_rows(&both, LibraryKind::Symbol),
-            Err(LibraryError::WrongFile("sym_lib_table"))
+            Err(LibraryError::WrongFile {
+                expected: "sym_lib_table",
+                found: "fp_lib_table".into()
+            })
         );
     }
 }

@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::{Diagnostic, Node, common, sub_symbol_unit};
 
-pub(super) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)> {
+pub(crate) fn property_parts<'a>(p: &'a Node) -> Option<(bool, &'a str, &'a str)> {
     let private = matches!(p.arg(0), Some(Node::Atom("private")));
     let first = usize::from(private);
     Some((private, p.arg_str(first)?, p.arg_str(first + 1)?))
@@ -149,6 +149,12 @@ impl<'s> SymbolLibrary<'s> {
             }
         }
         lib
+    }
+
+    /// The definition of `name` without what it inherits.
+    pub fn own(&self, name: &str) -> Option<SymbolDefinition<'s>> {
+        let node = self.nodes.get(name)?;
+        Some(SymbolDefinition::derive(node, None, self.standalone))
     }
 
     pub fn resolve(
