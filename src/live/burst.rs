@@ -277,7 +277,7 @@ impl BurstBoard {
             let mut footprint = (*items[id.as_str()]).clone();
             // Both count counterclockwise as seen from the top, but not from the same start on the bottom.
             let angle = footprint.number("orientation.value_degrees") + rotation - part.rotation;
-            geometry::place(&mut footprint, [position.x, -position.y], Some(angle));
+            geometry::try_place(&mut footprint, [position.x, -position.y], Some(angle))?;
             out.update.push(footprint);
         }
         Ok(out)

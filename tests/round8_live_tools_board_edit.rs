@@ -661,6 +661,22 @@ fn a_look_that_is_not_taken_back_is_an_error() {
     }
 }
 
+/// KT-TOOLS-2.5, KT-LIVE-5.2: the API has no form for a text box at 45 degrees, so it would be left behind
+/// or change its shape.
+#[test]
+fn a_footprint_that_cannot_turn_whole_is_refused() {
+    let mut world = board();
+    let text_box = m("board.types.BoardTextBox").with("textbox.top_left", vector(9.0, 9.0));
+    let text_box = text_box.with("textbox.bottom_right", vector(11.0, 10.0));
+    world.items[0].push("definition.items", text_box.pack());
+    let kicad = KiCad::new(world);
+    let turn = |angle: f64| json!({"changes": [{"reference": "U1", "angle": angle}]});
+    let error = kicad.refusal("edit_footprints", turn(45.0));
+    assert!(error.contains("U1: it cannot move with its"), "{error}");
+    assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
+    kicad.call("edit_footprints", &turn(90.0)).unwrap();
+}
+
 /// KT-TOOLS-2.5
 #[test]
 fn edit_items_looks_at_everything_first() {

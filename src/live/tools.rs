@@ -338,40 +338,19 @@ fn tried<T>(
     document: &Document,
     change: impl FnOnce() -> Result<T, ApiError>,
 ) -> Result<T, ApiError> {
-    /// The open step. It is dropped after a panic as well.
-    struct Open<'a>(&'a Document, Option<Message>);
-    impl Open<'_> {
-        fn take_back(&mut self) -> Result<(), ApiError> {
-            let Some(step) = self.1.take() else {
-                return Ok(());
-            };
-            let mut command = Message::new("common.commands.EndCommit").with("action", "CMA_DROP");
-            if step.has("value") {
-                command.set("id", step);
-            }
-            self.0.call(command).map(drop)
-        }
-    }
-    impl Drop for Open<'_> {
-        fn drop(&mut self) {
-            let _ = self.take_back();
-        }
-    }
-
-    let reply = document.call(Message::new("common.commands.BeginCommit"))?;
-    let step = reply.message("id").cloned();
-    let step = step.unwrap_or_else(|| Message::new("common.types.KIID"));
-    let mut open = Open(document, Some(step));
-    let result = change();
-    open.take_back().map_err(|e| {
-        let why = result.as_ref().err().map(|e| format!(" after: {e}"));
-        ApiError::NoAnswer(format!(
-            "changes made only to look at them could not be taken back{}: {e}; they are in the document, \
-             in an undo step that is still open",
-            why.unwrap_or_default()
+    let mut seen = None;
+    let dropped = document.commit("Look", |_| {
+        seen = Some(change()?);
+        // An error is what makes `commit` take the changes back.
+        Err::<(), _>(invalid(
+            "changes made only to look at them could not be taken back",
         ))
-    })?;
-    result
+    });
+    match (seen, dropped) {
+        (_, Err(open @ ApiError::StepOpen { .. })) | (None, Err(open)) => Err(open),
+        (Some(seen), _) => Ok(seen),
+        (None, Ok(())) => Err(invalid("KiCad made nothing to look at")),
+    }
 }
 
 /// Adds items inside an [`edit_step`] and gives a row about each. In a dry run they have no id.

@@ -230,7 +230,8 @@ impl Schematic {
             .with("board", board.spec().clone())
             .with("schematic", self.spec().clone())
             .try_with("settings", settings.clone())?;
-        self.client().call_within(&command, super::document::LONG)
+        let fields = ["error_count", "warning_count", "change_count", "report"];
+        self.client().call_long_for(&command, &fields)
     }
 }
 

@@ -15,7 +15,7 @@ use super::files::{inside, plain, real};
 use super::items::{field_text, project_path, row, rows};
 use super::{
     Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, sheet, step,
-    update,
+    tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -149,7 +149,7 @@ pub(super) const TOOLS: &[Entry] = &[
 ];
 
 /// The largest place or length, in mm: KiCad keeps nanometres in 32 bits.
-const MAX_LENGTH: f64 = 2_147.483_647;
+const MAX_LENGTH: f64 = 2_147.483_637;
 
 /// A place or length in mm that KiCad can hold.
 pub(super) fn length(args: &Args, key: &str) -> Result<Option<f64>, ApiError> {
@@ -574,19 +574,11 @@ fn template(
 ) -> Result<Message, ApiError> {
     let (library, name) = library_id(id)?;
     load_libraries(schematic.client(), LibraryType::Symbol);
-    let mut symbol = None;
-    let dropped = schematic.commit("Look at a symbol", |_| {
-        symbol = Some(schematic.place(library, name, place, angle, unit, None)?);
-        Err::<(), _>(invalid("only looked"))
-    });
-    match (symbol, dropped) {
-        (Some(mut symbol), _) => {
-            symbol.clear("id");
-            Ok(symbol)
-        }
-        (None, Err(e)) => Err(e),
-        (None, Ok(())) => Err(invalid("KiCad placed no symbol")),
-    }
+    let mut symbol = tried(schematic, || {
+        schematic.place(library, name, place, angle, unit, None)
+    })?;
+    symbol.clear("id");
+    Ok(symbol)
 }
 
 /// Mirrors a symbol and where its fields are.
@@ -1864,7 +1856,7 @@ fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         angle: 0.0,
         shift,
     };
-    super::super::geometry::transform(&mut symbol, &motion);
+    super::super::geometry::try_transform(&mut symbol, &motion)?;
     symbol.clear("id").clear("path").clear("page_number");
     symbol
         .set("name_field.text.text", name)

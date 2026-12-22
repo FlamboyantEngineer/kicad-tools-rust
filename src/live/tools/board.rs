@@ -538,6 +538,16 @@ fn flip_over(
         .collect())
 }
 
+/// Puts a footprint at a place with everything in it, or says which one cannot go there whole.
+pub(super) fn put_at(
+    footprint: &mut Message,
+    place: [i64; 2],
+    angle: Option<f64>,
+) -> Result<(), ApiError> {
+    let moved = geometry::try_place(footprint, place, angle);
+    moved.map_err(|e| invalid(format!("{}: {e}", reference(footprint))))
+}
+
 /// Makes one change on a footprint. The models it removes are taken out of `left`.
 fn change_footprint(
     board: &Board,
@@ -557,7 +567,7 @@ fn change_footprint(
     let now = footprint.number("orientation.value_degrees");
     let angle = change.number("angle")?.unwrap_or(now) + change.number("turn")?.unwrap_or(0.0);
     if place != [x, y] || (angle - now).abs() > 1e-9 {
-        geometry::place(footprint, place, Some(angle));
+        put_at(footprint, place, Some(angle))?;
     }
     if let Some(locked) = change.flag("locked")? {
         footprint.set("locked", lock(locked));
@@ -999,7 +1009,7 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             item.set("locked", lock(locked));
         }
         if shift != [0, 0] {
-            geometry::transform(&mut item, &motion);
+            geometry::try_transform(&mut item, &motion)?;
             for end in ["position", "start", "mid", "end"] {
                 if item.has_field(end) {
                     on_document(end, item.message(end).map(point).unwrap_or_default())?;
@@ -1457,6 +1467,8 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 return Err(invalid(format!("{} is locked", reference(other))));
             }
             on_document(&format!("the place of {}", reference(other)), to)?;
+            // Looked at before anything is sent.
+            put_at(&mut other.clone(), to, Some(turned))?;
             if turns {
                 flip.push(item_id(other));
             }
@@ -1504,7 +1516,7 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             };
             let mut copy = item.clone();
             copy.clear("id").clear("parent");
-            geometry::transform(&mut copy, &motion);
+            geometry::try_transform(&mut copy, &motion)?;
             if let Some(to) = to {
                 let field = if is_zone {
                     "copper_settings.net"
@@ -1540,7 +1552,7 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let mut items = Vec::new();
         for (footprint, to, angle) in moved {
             let mut footprint = flipped.remove(item_id(&footprint)).unwrap_or(footprint);
-            geometry::place(&mut footprint, to, Some(angle));
+            put_at(&mut footprint, to, Some(angle))?;
             items.push(footprint);
         }
         // Before the change of footprints: see [`update`] on dropping one.

@@ -144,6 +144,7 @@ struct World {
     log: Vec<Message>,
     before: Option<Box<World>>,
     board_busy: bool,
+    refuse_drop: bool,
 }
 type W = Arc<Mutex<World>>;
 
@@ -346,6 +347,9 @@ fn answer(w: &mut World, c: &Message) -> Result<Message, &'static str> {
             m("common.commands.BeginCommitResponse").with("id.value", "step")
         }
         "EndCommit" => {
+            if w.refuse_drop && c.enumeration("action") == "CMA_DROP" {
+                return Err("AS_BUSY");
+            }
             if c.enumeration("action") == "CMA_DROP"
                 && let Some(b) = w.before.take()
             {
@@ -1691,4 +1695,22 @@ fn reuse_puts_the_files_back() {
             .is_err()
     );
     assert_eq!((d.get("p.kicad_sch"), d.get("a.kicad_sch")), (p, a));
+}
+
+/// KT-TOOLS-2.2, KT-LIVE-4.2: a symbol is placed to look at it first. When KiCad keeps it, nothing more is
+/// placed, and the call says that it is there.
+#[test]
+fn a_symbol_that_stays_after_a_look_is_told() {
+    let mut world = library();
+    world.refuse_drop = true;
+    let (tools, _) = kicad(world);
+    let one = json!({"library_id": "Device:R", "x": 10.16, "y": 10.16});
+    let error = tools
+        .call("place_symbols", &json!({"symbols": [one]}))
+        .unwrap_err();
+    assert!(
+        matches!(error, kicad_tools::live::ApiError::StepOpen { .. }),
+        "{error}"
+    );
+    assert!(error.is_uncertain());
 }

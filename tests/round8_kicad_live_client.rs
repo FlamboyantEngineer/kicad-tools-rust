@@ -412,6 +412,9 @@ fn an_answer_of_another_kind_is_an_error() {
                 )
                 .map(drop),
             board.design().map(drop),
+            schematic
+                .update_from_board(&board, &m("common.commands.BackAnnotationSettings"))
+                .map(drop),
             board.nets(&[]).map(drop),
             board.items_by_net(&[], &[]).map(drop),
             board.items_by_class(&[], &[]).map(drop),

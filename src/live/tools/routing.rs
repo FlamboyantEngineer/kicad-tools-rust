@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use super::super::geometry::{self, Motion, point};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
-use super::board::{named, net_filter, parts, reference, wanted_nets};
+use super::board::{named, net_filter, parts, put_at, reference, wanted_nets};
 use super::items::{field_text, is_on, layer_name, net_of, row, rows};
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
@@ -536,20 +536,20 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         match item.kind() {
             "FootprintInstance" => {
                 let to = on(geometry::position(&item).unwrap_or_default())?;
-                geometry::place(&mut item, to, None);
+                put_at(&mut item, to, None)?;
             }
             "Via" => {
                 let now = geometry::position(&item).unwrap_or_default();
                 let to = on(now)?;
                 let shift = [to[0] - now[0], to[1] - now[1]];
-                geometry::transform(
+                geometry::try_transform(
                     &mut item,
                     &Motion {
                         center: [0, 0],
                         angle: 0.0,
                         shift,
                     },
-                );
+                )?;
             }
             _ => {
                 let [start, end] = ends(&item);
