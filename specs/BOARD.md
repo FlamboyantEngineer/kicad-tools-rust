@@ -13,8 +13,8 @@
 - **1.4** Stack-up entries keep name, layer, material, thickness, color, permittivity and loss tangent. Paste
   layers are left out. Sublayer thicknesses are added; permittivity and loss tangent are their
   thickness-weighted mean, or the plain mean when a thickness is missing.
-- **1.5** Mask and silkscreen colors come from the stack-up, the top one first. Colors are KiCad's names,
-  `#RRGGBB` or `#RRGGBBAA`; other names give no color. `copper_finish` becomes the finish.
+- **1.5** Mask and silkscreen colors come from the stack-up, the top one first. Colors are `#RRGGBB`,
+  `#RRGGBBAA` or one of the names in KT-BOARD-9; other names give no color. `copper_finish` becomes the finish.
 
 ## KT-BOARD-2 Nets
 
@@ -113,3 +113,26 @@ dimension; a line of no length is left out.
   character, and one pen and one text width more. Across, it is 1.17 times the text height and pen, and 2 pens
   less for `aligned`, 2 more for `orthogonal` and `radial`, and 4 more for `leader`. An automatic pen counts as an
   eighth of the smaller text size.
+
+## KT-BOARD-9 Color names
+
+- **9.1** The names are values of the file format and are read in any case. The RGB values are this library's own
+  choice, a plausible lacquer or ink for each name. They are not the colors KiCad renders.
+
+  | Name | RGB |
+  | --- | --- |
+  | Black | 24, 24, 26 |
+  | White | 240, 240, 236 |
+  | Red | 168, 28, 36 |
+  | Light Red | 205, 72, 70 |
+  | Red/Orange | 214, 78, 30 |
+  | Yellow | 222, 184, 32 |
+  | Light Green | 110, 178, 70 |
+  | Green | 24, 98, 56 |
+  | Saturated Green | 0, 132, 48 |
+  | Green/Blue | 14, 102, 110 |
+  | Light Blue 1 | 74, 128, 186 |
+  | Light Blue 2 | 104, 156, 208 |
+  | Blue | 26, 68, 148 |
+  | Purple | 74, 36, 112 |
+  | Light Purple | 138, 92, 172 |

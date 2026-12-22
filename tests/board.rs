@@ -222,8 +222,8 @@ fn stackup_preserves_side_specific_coatings_and_finish_without_type_labels() {
     );
     assert_eq!(board.stackup[1].color, Some(Color::rgba(16, 32, 48, 128)));
     assert_eq!(board.stackup[2].thickness, mm(0.01));
-    assert_eq!(board.mask_color, Some(Color::rgb(2, 59, 162)));
-    assert_eq!(board.silkscreen_color, Some(Color::rgb(245, 245, 245)));
+    assert_eq!(board.mask_color, Some(Color::rgb(26, 68, 148)));
+    assert_eq!(board.silkscreen_color, Some(Color::rgb(240, 240, 236)));
 }
 
 #[test]

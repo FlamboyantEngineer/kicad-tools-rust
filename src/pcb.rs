@@ -3181,6 +3181,26 @@ fn read_model(m: &Node) -> Option<Model3d> {
     Some(model)
 }
 
+/// The colors of KT-BOARD-9.1 by their lower-case names. The names are values of the file
+/// format; the RGB values are this library's own, a plausible lacquer or ink for each name.
+const NAMED_COLORS: [(&str, Color); 15] = [
+    ("black", Color::rgb(24, 24, 26)),
+    ("white", Color::rgb(240, 240, 236)),
+    ("red", Color::rgb(168, 28, 36)),
+    ("light red", Color::rgb(205, 72, 70)),
+    ("red/orange", Color::rgb(214, 78, 30)),
+    ("yellow", Color::rgb(222, 184, 32)),
+    ("light green", Color::rgb(110, 178, 70)),
+    ("green", Color::rgb(24, 98, 56)),
+    ("saturated green", Color::rgb(0, 132, 48)),
+    ("green/blue", Color::rgb(14, 102, 110)),
+    ("light blue 1", Color::rgb(74, 128, 186)),
+    ("light blue 2", Color::rgb(104, 156, 208)),
+    ("blue", Color::rgb(26, 68, 148)),
+    ("purple", Color::rgb(74, 36, 112)),
+    ("light purple", Color::rgb(138, 92, 172)),
+];
+
 fn named_color(name: &str) -> Option<Color> {
     if let Some(hex) = name.strip_prefix('#') {
         let v = u32::from_str_radix(hex, 16).ok()?;
@@ -3190,25 +3210,10 @@ fn named_color(name: &str) -> Option<Color> {
             _ => return None,
         });
     }
-    // KiCad's stack-up color names.
-    Some(match name.to_ascii_lowercase().as_str() {
-        "green" => Color::rgb(20, 51, 36),
-        "light green" => Color::rgb(91, 168, 12),
-        "saturated green" => Color::rgb(13, 104, 11),
-        "red" => Color::rgb(181, 19, 21),
-        "light red" => Color::rgb(210, 40, 14),
-        "red/orange" => Color::rgb(239, 53, 41),
-        "blue" => Color::rgb(2, 59, 162),
-        "light blue 1" => Color::rgb(54, 79, 116),
-        "light blue 2" => Color::rgb(61, 85, 130),
-        "green/blue" => Color::rgb(21, 70, 80),
-        "black" => Color::rgb(11, 11, 11),
-        "white" => Color::rgb(245, 245, 245),
-        "purple" => Color::rgb(32, 2, 53),
-        "light purple" => Color::rgb(119, 31, 91),
-        "yellow" => Color::rgb(194, 195, 0),
-        _ => return None,
-    })
+    NAMED_COLORS
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|&(_, color)| color)
 }
 
 #[cfg(test)]

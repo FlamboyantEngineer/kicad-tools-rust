@@ -13,8 +13,8 @@ The pictures in `docs/images` are drawn from `docs/samples` with
 
 ## Data
 
-`src/pcb.rs` maps the names of KiCad's solder mask and silkscreen colors to RGB values. The
-code describes them as KiCad's own; their source is not recorded.
+The names of solder mask and silkscreen colors in `src/pcb.rs` are values of KiCad's file format. The RGB
+values beside them are this library's own (KT-BOARD-9 in [specs/BOARD.md](specs/BOARD.md)).
 
 ## Dependencies
 

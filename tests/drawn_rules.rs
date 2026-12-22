@@ -1,9 +1,9 @@
 //! What the reader draws for items whose file entry leaves the drawing to the program:
-//! dimensions (KT-BOARD-8), directive labels (KT-SCH-2.4) and overbars of old files
-//! (KT-MAP-4.5). Drawings are compared as sets of strokes, so the tests pin what
+//! dimensions (KT-BOARD-8), directive labels (KT-SCH-2.4), overbars of old files (KT-MAP-4.5)
+//! and color names (KT-BOARD-9). Drawings are compared as sets of strokes, so the tests pin what
 //! is seen, not the order or the grouping of the lines.
 
-use ecad_model::geometry::{Fill, Point, Shape};
+use ecad_model::geometry::{Color, Fill, Point, Shape};
 use ecad_model::schematic::SchGraphic;
 
 type Xy = (f64, f64);
@@ -454,4 +454,34 @@ fn overbars_of_old_files_become_braces() {
             .unwrap();
         assert_eq!(board.texts[0].text.text, new, "{old}");
     }
+}
+
+fn mask_color(name: &str) -> Option<Color> {
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (setup (stackup (layer "F.Mask" (color "{name}")))))"#
+    );
+    let design = kicad_tools::read_board("t.kicad_pcb", &text).unwrap();
+    design.board.unwrap().mask_color
+}
+
+/// KT-BOARD-9.1: the names in the specification's table give the colors beside them.
+#[test]
+fn color_names_give_the_colors_of_the_specification() {
+    let specification = include_str!("../specs/BOARD.md");
+    let table = specification.split("## KT-BOARD-9").nth(1).unwrap();
+    let mut names = 0;
+    for row in table.lines().filter(|l| l.trim_start().starts_with('|')) {
+        let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+        let rgb: Vec<u8> = cells[2]
+            .split(", ")
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        let [r, g, b] = rgb[..] else { continue };
+        names += 1;
+        let color = Some(Color::rgb(r, g, b));
+        assert_eq!(mask_color(cells[1]), color, "{}", cells[1]);
+        assert_eq!(mask_color(&cells[1].to_uppercase()), color, "{}", cells[1]);
+    }
+    assert_eq!(names, 15);
+    assert_eq!(mask_color("Mauve"), None);
 }
