@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use ecad_model::Design;
 
+use super::document::checked_vector;
 use super::proto::Message;
-use super::{ApiError, Document, vector};
+use super::{ApiError, Document};
 use crate::sch::resolve_path;
 
 /// An open schematic: all its sheets, or one after [`Schematic::on`]. Its items, undo steps, selection
@@ -89,7 +90,8 @@ impl Schematic {
                 add(child, depth + 1, out);
             }
         }
-        let reply = self.call(Message::new("schematic.commands.GetSchematicHierarchy"))?;
+        let command = Message::new("schematic.commands.GetSchematicHierarchy");
+        let reply = self.call_for(command, &["top_level_sheets.children.path.path"])?;
         let mut out = Vec::new();
         for sheet in reply.messages("top_level_sheets") {
             add(sheet, 0, &mut out);
@@ -104,7 +106,13 @@ impl Schematic {
     /// As [`Client::call`](super::Client::call).
     pub fn nets(&self, types: &[&str]) -> Result<Vec<Net>, ApiError> {
         let command = Message::new("schematic.commands.GetSchematicNetlist");
-        let reply = self.call_long(command.with_all("types", types.to_vec()))?;
+        let command = command.try_with_all("types", types)?;
+        let fields = [
+            "nets.name",
+            "nets.sheets.path.path",
+            "nets.sheets.items.value",
+        ];
+        let reply = self.call_long_for(command, &fields)?;
         Ok(reply
             .messages("nets")
             .map(|net| Net {
@@ -183,7 +191,7 @@ impl Schematic {
     /// The library has to be loaded.
     ///
     /// # Errors
-    /// For another angle, or as [`Client::call`](super::Client::call).
+    /// For another angle or a place that is none, or as [`Client::call`](super::Client::call).
     pub fn place(
         &self,
         library: &str,
@@ -196,13 +204,13 @@ impl Schematic {
         let mut command = Message::new("schematic.commands.PlaceSymbolFromLibrary")
             .with("lib_id.library_nickname", library)
             .with("lib_id.entry_name", name)
-            .with("position", vector(at[0], at[1]))
+            .with("position", checked_vector(at)?)
             .with("orientation", orientation(angle)?)
             .with("unit.unit", i64::from(unit));
         if let Some(reference) = reference {
             command.set("reference", reference);
         }
-        let reply = self.call(command)?;
+        let reply = self.call_for(command, &["item"])?;
         let item = reply.message("item").and_then(Message::unpack);
         item.ok_or_else(|| ApiError::Invalid("KiCad placed no symbol".into()))
     }
@@ -221,7 +229,7 @@ impl Schematic {
         let command = Message::new("common.commands.UpdateSchematicFromBoard")
             .with("board", board.spec().clone())
             .with("schematic", self.spec().clone())
-            .with("settings", settings.clone());
+            .try_with("settings", settings.clone())?;
         self.client().call_within(&command, super::document::LONG)
     }
 }

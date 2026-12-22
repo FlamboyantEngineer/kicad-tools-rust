@@ -1,7 +1,8 @@
 //! The symbol and footprint libraries of a running KiCad.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use super::client::{deadline, is_over};
 use super::proto::Message;
 use super::{ApiError, Client, Document};
 
@@ -51,6 +52,9 @@ fn command(name: &str) -> Message {
     Message::new(&format!("common.commands.{name}"))
 }
 
+/// What [`done`] reads.
+const DONE: &[&str] = &["code", "error_message"];
+
 /// Fails when a library command was not carried out.
 fn done(reply: &Message) -> Result<(), ApiError> {
     let status = reply.enumeration("code");
@@ -62,6 +66,9 @@ fn done(reply: &Message) -> Result<(), ApiError> {
         message: reply.text("error_message").into(),
     })
 }
+
+/// What [`names`] reads.
+const NAMES: &[&str] = &["items.library_nickname", "items.entry_name"];
 
 fn names(reply: &Message) -> Vec<(String, String)> {
     reply
@@ -88,7 +95,7 @@ impl Client {
             .with_all("types", kinds.iter().map(|k| k.name()))
             .with("scope", scope.name());
         Ok(self
-            .call(&command)?
+            .call_for(&command, &["libraries.status"])?
             .messages("libraries")
             .cloned()
             .collect())
@@ -109,7 +116,8 @@ impl Client {
             .with("type", kind.name())
             .with("scope", scope.name())
             .with("substituted", expanded);
-        Ok(self.call(&command)?.messages("rows").cloned().collect())
+        let reply = self.call_for(&command, &["rows"])?;
+        Ok(reply.messages("rows").cloned().collect())
     }
 
     /// Loads every library and waits for it. Only a KiCad without a window needs it; the editors do it themselves.
@@ -118,7 +126,7 @@ impl Client {
     /// As [`Client::call`].
     pub fn load_libraries(&self, kinds: &[LibraryType]) -> Result<(), ApiError> {
         let command = command("LoadAllLibraries").with_all("type", kinds.iter().map(|k| k.name()));
-        done(&self.call_within(&command, super::document::LONG)?)?;
+        done(&self.call_long_for(&command, DONE)?)?;
         self.wait_for_libraries(kinds, super::document::LONG)
             .map(drop)
     }
@@ -137,7 +145,7 @@ impl Client {
             .with("type", kind.name())
             .with("scope", scope.name())
             .with_all("nickname", names.to_vec());
-        done(&self.call_within(&command, super::document::LONG)?)
+        done(&self.call_long_for(&command, DONE)?)
     }
 
     /// Waits until no library is loading, and returns them.
@@ -149,14 +157,14 @@ impl Client {
         kinds: &[LibraryType],
         limit: Duration,
     ) -> Result<Vec<Message>, ApiError> {
-        let end = Instant::now() + limit;
+        let end = deadline(limit);
         loop {
             let libraries = self.libraries(kinds, LibraryScope::Both)?;
             let loading = |l: &Message| l.enumeration("status") == "LLS_LOADING";
             if !libraries.iter().any(loading) {
                 return Ok(libraries);
             }
-            if Instant::now() >= end {
+            if is_over(end) {
                 return Err(ApiError::NoAnswer("libraries are still loading".into()));
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -175,7 +183,7 @@ impl Client {
         let command = command("GetLibraryItems")
             .with("type", kind.name())
             .with_all("nickname", libraries.to_vec());
-        Ok(names(&self.call(&command)?))
+        Ok(names(&self.call_for(&command, NAMES)?))
     }
 
     /// Finds items as KiCad's chooser does, best first.
@@ -190,7 +198,7 @@ impl Client {
         let command = command("SearchLibraries")
             .with("type", kind.name())
             .with("query", query);
-        Ok(names(&self.call(&command)?))
+        Ok(names(&self.call_for(&command, NAMES)?))
     }
 
     /// Definitions from libraries, as `schematic.types.SchematicSymbol` or `board.types.Footprint`.
@@ -217,7 +225,7 @@ impl Client {
         if let Some(document) = document {
             command.set("document", document.spec().clone());
         }
-        let found = Document::found(&self.call(&command)?)?;
+        let found = Document::found(&self.call_for(&command, super::document::FOUND)?)?;
         if found.len() == items.len() {
             Ok(found)
         } else {

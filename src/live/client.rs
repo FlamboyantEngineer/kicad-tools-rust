@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,15 @@ pub enum ApiError {
     },
     /// The answer or the input makes no sense.
     Invalid(String),
+    /// A change failed, and KiCad did not confirm that it dropped the undo step
+    /// ([`Document::commit`]): what was changed until then may still be there, and later changes
+    /// may join it. Undo in KiCad, or load the file again.
+    StepOpen {
+        /// Why the change failed.
+        cause: Box<ApiError>,
+        /// Why the step could not be dropped.
+        drop: Box<ApiError>,
+    },
 }
 
 impl ApiError {
@@ -58,7 +68,7 @@ impl ApiError {
 
     /// Whether a change may have been made although the command failed.
     pub fn is_uncertain(&self) -> bool {
-        matches!(self, Self::NoAnswer(_))
+        matches!(self, Self::NoAnswer(_) | Self::StepOpen { .. })
     }
 }
 
@@ -86,6 +96,11 @@ impl fmt::Display for ApiError {
                 message,
             } => write!(f, "KiCad rejected item {index}: {status} {message}"),
             Self::Invalid(why) => f.write_str(why),
+            Self::StepOpen { cause, drop } => write!(
+                f,
+                "{cause}. The changes made until then could not be dropped ({drop}): undo them in \
+                 KiCad or load the file again"
+            ),
         }
     }
 }
@@ -95,7 +110,8 @@ impl std::error::Error for ApiError {}
 /// How to connect.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The name KiCad logs for this program.
+    /// The name KiCad logs for this program. KiCad allows one open undo step for each name, so the
+    /// number of the process and of the [`Client`] in it are added.
     pub name: String,
     /// The instance's token. KiCad gives plugins it starts one in `KICAD_API_TOKEN`; empty accepts
     /// whichever instance answers.
@@ -131,14 +147,40 @@ pub struct Version {
     pub full: String,
 }
 
-/// A connection to one running KiCad. Clones share it, and commands run one after the other.
+/// A connection to one running KiCad. Clones share it, and commands run one after the other. Clones
+/// also share the undo step [`Document::commit`] opens: only one of them can have one at a time.
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 
 struct Inner {
     socket: PathBuf,
     options: Options,
+    /// The name sent. No other client has it.
+    name: String,
     state: Mutex<State>,
+}
+
+/// When a wait of `limit` ends. `None` is never: the limit is beyond what the clock can count.
+pub(super) fn deadline(limit: Duration) -> Option<Instant> {
+    Instant::now().checked_add(limit)
+}
+
+/// Whether [`deadline`] has passed.
+pub(super) fn is_over(end: Option<Instant>) -> bool {
+    end.is_some_and(|end| Instant::now() >= end)
+}
+
+/// Checks that KiCad's answer to `command` has the fields that will be read. A later KiCad may answer
+/// with another message, and reading a field a message does not have panics.
+fn has_fields(command: &Message, reply: Message, fields: &[&str]) -> Result<Message, ApiError> {
+    if fields.iter().all(|f| reply.has_field(f)) {
+        return Ok(reply);
+    }
+    Err(ApiError::Invalid(format!(
+        "KiCad answered {} with {}, which this version cannot read",
+        command.name(),
+        reply.name()
+    )))
 }
 
 struct State {
@@ -183,14 +225,22 @@ impl Client {
     /// # Errors
     /// When it is older than KiCad 11, does not answer or belongs to an instance with another token.
     pub fn open(socket: &Path, options: Options) -> Result<Self, ApiError> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
         let socket = match socket.to_str().and_then(|s| s.strip_prefix("ipc://")) {
             Some(path) => PathBuf::from(path),
             None => socket.to_owned(),
         };
         let token = options.token.clone();
+        let name = format!(
+            "{} {}-{}",
+            options.name,
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
         let client = Self(Arc::new(Inner {
             socket,
             options,
+            name,
             state: Mutex::new(State {
                 session: None,
                 token,
@@ -221,30 +271,49 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn call_within(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
-        let end = Instant::now() + self.0.options.busy_wait;
+        let end = deadline(self.0.options.busy_wait);
         loop {
             match self.call_once(command, limit) {
-                Err(e) if e.is_busy() && Instant::now() < end => std::thread::sleep(BUSY_PAUSE),
+                Err(e) if e.is_busy() && !is_over(end) => std::thread::sleep(BUSY_PAUSE),
                 other => return other,
             }
         }
+    }
+
+    /// [`Client::call`] for an answer of which `fields` are read.
+    pub(super) fn call_for(&self, command: &Message, fields: &[&str]) -> Result<Message, ApiError> {
+        has_fields(command, self.call(command)?, fields)
+    }
+
+    /// [`Client::call_for`] for what may take long.
+    pub(super) fn call_long_for(
+        &self,
+        command: &Message,
+        fields: &[&str],
+    ) -> Result<Message, ApiError> {
+        let reply = self.call_within(command, super::document::LONG)?;
+        has_fields(command, reply, fields)
     }
 
     fn call_once(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
         let state = self.0.state.lock();
         let mut state = state.unwrap_or_else(PoisonError::into_inner);
         if state.session.as_ref().is_none_or(Session::is_dead) {
-            let not_running = |e: std::io::Error| ApiError::NotRunning(e.to_string());
+            // Nothing was sent, so asking again repeats nothing.
+            let not_running = |e: std::io::Error| match e.kind() {
+                std::io::ErrorKind::WouldBlock => ApiError::Refused {
+                    status: "AS_BUSY".into(),
+                    message: e.to_string(),
+                },
+                _ => ApiError::NotRunning(e.to_string()),
+            };
             let stream = ipc::open(&self.0.socket).map_err(not_running)?;
             let session = Session::start(stream, self.0.options.timeout.min(limit));
             state.session = Some(session.map_err(not_running)?);
         }
         let request = Message::new("common.ApiRequest")
             .with("header.kicad_token", state.token.as_str())
-            .with(
-                "header.client_name",
-                format!("{} {}", self.0.options.name, std::process::id()),
-            )
+            .with("header.client_name", self.0.name.as_str())
             .with("message", command.pack());
         let Some(session) = state.session.as_mut() else {
             unreachable!("connected above")
@@ -278,7 +347,8 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn version(&self) -> Result<Version, ApiError> {
-        let v = self.call(&Message::new("common.commands.GetVersion"))?;
+        let command = Message::new("common.commands.GetVersion");
+        let v = self.call_for(&command, &["version.full_version"])?;
         let part = |name: &str| u32::try_from(v.int(name)).unwrap_or_default();
         Ok(Version {
             major: part("version.major"),
@@ -293,8 +363,8 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn documents(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
-        let command = Message::new("common.commands.GetOpenDocuments").with("type", kind);
-        match self.call(&command) {
+        let command = Message::new("common.commands.GetOpenDocuments").try_with("type", kind)?;
+        match self.call_for(&command, &["documents.type"]) {
             Ok(reply) => Ok(reply
                 .messages("documents")
                 .map(|d| Document::new(self.clone(), d.clone()))
@@ -316,7 +386,7 @@ impl Client {
         Ok(Board::new(found.swap_remove(0)))
     }
 
-    /// The open schematic, all its sheets..
+    /// The open schematic, all its sheets.
     ///
     /// # Errors
     /// When none is open, or as [`Client::call`].
@@ -348,9 +418,9 @@ impl Client {
 
     fn document_command(&self, name: &str, path: &Path, kind: &str) -> Result<Document, ApiError> {
         let command = Message::new(&format!("common.commands.{name}"))
-            .with("type", kind)
-            .with("path", path.to_string_lossy().into_owned());
-        let reply = self.call_within(&command, super::document::LONG)?;
+            .try_with("type", kind)?
+            .with("path", super::document::full(path)?);
+        let reply = self.call_long_for(&command, &["document.type"])?;
         let spec = reply.message("document").cloned();
         let spec = spec.ok_or_else(|| ApiError::Invalid("KiCad opened no document".into()))?;
         Ok(Document::new(self.clone(), spec))
@@ -364,7 +434,8 @@ impl Client {
     /// As [`Client::call`].
     pub fn run_action(&self, action: &str) -> Result<String, ApiError> {
         let command = Message::new("common.commands.RunAction").with("action", action);
-        Ok(self.call(&command)?.enumeration("status"))
+        let reply = self.call_for(&command, &["status"])?;
+        Ok(reply.enumeration("status"))
     }
 
     /// Redraws an editor, such as `FT_PCB_EDITOR`.
@@ -372,7 +443,7 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn refresh(&self, frame: &str) -> Result<(), ApiError> {
-        let command = Message::new("common.commands.RefreshEditor").with("frame", frame);
+        let command = Message::new("common.commands.RefreshEditor").try_with("frame", frame)?;
         self.call(&command).map(drop)
     }
 
@@ -382,7 +453,7 @@ impl Client {
     /// As [`Client::call`].
     pub fn program(&self, name: &str) -> Result<PathBuf, ApiError> {
         let command = Message::new("common.commands.GetKiCadBinaryPath").with("binary_name", name);
-        Ok(self.call(&command)?.text("path").into())
+        Ok(self.call_for(&command, &["path"])?.text("path").into())
     }
 
     /// The folder for a plugin's settings.
@@ -391,7 +462,7 @@ impl Client {
     /// As [`Client::call`].
     pub fn plugin_settings(&self, identifier: &str) -> Result<PathBuf, ApiError> {
         let command = Message::new("common.commands.GetPluginSettingsPath");
-        let reply = self.call(&command.with("identifier", identifier))?;
+        let reply = self.call_for(&command.with("identifier", identifier), &["response"])?;
         Ok(reply.text("response").into())
     }
 
@@ -400,7 +471,8 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn paths(&self) -> Result<Vec<(String, PathBuf)>, ApiError> {
-        let reply = self.call(&Message::new("common.commands.GetPaths"))?;
+        let command = Message::new("common.commands.GetPaths");
+        let reply = self.call_for(&command, &["paths.type", "paths.path"])?;
         Ok(reply
             .messages("paths")
             .map(|p| (p.enumeration("type"), p.text("path").into()))
@@ -412,7 +484,8 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub fn text_extents(&self, text: &Message) -> Result<Message, ApiError> {
-        self.call(&Message::new("common.commands.GetTextExtents").with("text", text.clone()))
+        let command = Message::new("common.commands.GetTextExtents");
+        self.call(&command.try_with("text", text.clone())?)
     }
 
     /// Texts and text boxes (`common.types.Text`, `common.types.TextBox`) as the shapes KiCad draws, one
@@ -428,12 +501,10 @@ impl Client {
             } else {
                 "text"
             };
-            command.push(
-                "text",
-                Message::new("common.commands.TextOrTextBox").with(field, text.clone()),
-            );
+            let text = Message::new("common.commands.TextOrTextBox").try_with(field, text.clone());
+            command.push("text", text?);
         }
-        let reply = self.call(&command)?;
+        let reply = self.call_for(&command, &["text_with_shapes.shapes"])?;
         Ok(reply
             .messages("text_with_shapes")
             .filter_map(|t| t.message("shapes").cloned())

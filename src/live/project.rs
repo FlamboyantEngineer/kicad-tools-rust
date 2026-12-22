@@ -46,7 +46,8 @@ impl Project {
     /// # Errors
     /// As [`Client::call`].
     pub fn net_classes(&self) -> Result<Vec<Message>, ApiError> {
-        let reply = self.client.call(&self.command("GetNetClasses"))?;
+        let command = self.command("GetNetClasses");
+        let reply = self.client.call_for(&command, &["net_classes"])?;
         Ok(reply.messages("net_classes").cloned().collect())
     }
 
@@ -58,7 +59,7 @@ impl Project {
         let command = self
             .command("SetNetClasses")
             .with("merge_mode", merge_mode(replace))
-            .with_all("net_classes", classes.to_vec());
+            .try_with_all("net_classes", classes.to_vec())?;
         self.client.call(&command).map(drop)
     }
 
@@ -67,7 +68,8 @@ impl Project {
     /// # Errors
     /// As [`Client::call`].
     pub fn class_assignments(&self) -> Result<Message, ApiError> {
-        self.client.call(&self.command("GetNetClassAssignments"))
+        let command = self.command("GetNetClassAssignments");
+        self.client.call_for(&command, &["assignments"])
     }
 
     /// Puts nets, and patterns of net names, in classes: beside what is assigned, or instead of it.
@@ -107,7 +109,9 @@ impl Project {
     /// # Errors
     /// As [`Client::call`].
     pub fn text_variables(&self) -> Result<Vec<(String, String)>, ApiError> {
-        let reply = self.client.call(&self.command("GetTextVariables"))?;
+        let command = self.command("GetTextVariables");
+        let fields = ["variables.key", "variables.value"];
+        let reply = self.client.call_for(&command, &fields)?;
         Ok(reply
             .messages("variables")
             .map(|v| (v.text("key").to_owned(), v.text("value").to_owned()))

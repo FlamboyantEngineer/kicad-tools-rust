@@ -13,7 +13,12 @@ use super::{ApiError, Client, Project};
 /// How long exports, checks and loading may take.
 pub(super) const LONG: Duration = Duration::from_mins(10);
 
-/// Millimetres as KiCad's nanometres.
+/// What [`Document::found`] reads.
+pub(super) const FOUND: &[&str] = &["status", "items"];
+
+/// Millimetres as KiCad's nanometres. What is no number gives 0, and what is beyond the range of
+/// the result its end; [`Board::move_footprints`](super::Board::move_footprints) and the other
+/// commands that take millimetres refuse both.
 pub fn nm(mm: f64) -> i64 {
     (mm * 1e6).round() as i64
 }
@@ -23,7 +28,52 @@ pub fn to_mm(nm: i64) -> f64 {
     nm as f64 / 1e6
 }
 
-/// A position or size in millimetres as a `common.types.Vector2`.
+/// KiCad's board and this library's readers end here, in millimetres from the origin.
+const REACH: f64 = 2_147.483_637;
+
+/// [`nm`] for a coordinate from outside.
+pub(super) fn checked_nm(mm: f64) -> Result<i64, ApiError> {
+    if mm.abs() <= REACH {
+        return Ok(nm(mm));
+    }
+    Err(ApiError::Invalid(format!(
+        "{mm} mm is no place in a document: it reaches from -{REACH} to {REACH} mm"
+    )))
+}
+
+/// [`vector`] for a place from outside.
+pub(super) fn checked_vector([x, y]: [f64; 2]) -> Result<Message, ApiError> {
+    Ok(Message::new("common.types.Vector2")
+        .with("x_nm", checked_nm(x)?)
+        .with("y_nm", checked_nm(y)?))
+}
+
+/// An angle in degrees from outside.
+pub(super) fn checked_angle(degrees: f64) -> Result<f64, ApiError> {
+    if degrees.is_finite() {
+        return Ok(degrees);
+    }
+    Err(ApiError::Invalid(format!("{degrees} is no angle")))
+}
+
+/// A path as KiCad needs it: relative ones start at this program's folder, not at KiCad's.
+pub(super) fn full(path: &Path) -> Result<String, ApiError> {
+    let full = std::path::absolute(path).map_err(|e| ApiError::Invalid(e.to_string()))?;
+    full.into_os_string().into_string().map_err(|path| {
+        ApiError::Invalid(format!(
+            "{} is not valid Unicode",
+            Path::new(&path).display()
+        ))
+    })
+}
+
+/// An identifier to compare: KiCad takes them in capitals too and answers in small letters.
+pub(super) fn same_id(id: &str) -> String {
+    id.to_ascii_lowercase()
+}
+
+/// A position or size in millimetres as a `common.types.Vector2`; [`nm`] says what becomes of numbers
+/// that are none.
 pub fn vector(x: f64, y: f64) -> Message {
     Message::new("common.types.Vector2")
         .with("x_nm", nm(x))
@@ -33,11 +83,6 @@ pub fn vector(x: f64, y: f64) -> Message {
 /// A `common.types.KIID`.
 pub fn id(value: &str) -> Message {
     Message::new("common.types.KIID").with("value", value)
-}
-
-/// An identifier to compare: KiCad takes them in capitals too and answers in small letters.
-pub(super) fn same_id(id: &str) -> String {
-    id.to_ascii_lowercase()
 }
 
 /// The identifier of an item. Fields and charts keep it in a part of theirs.
@@ -96,15 +141,15 @@ impl Document {
         self.spec.text("project.name")
     }
 
-    /// The document's file. A library item has none.
+    /// The document's file. A library item has none, nor has a schematic without a project.
     pub fn path(&self) -> Option<PathBuf> {
-        let name = match self.spec.enumeration("type").as_str() {
-            "DOCTYPE_PCB" => self.spec.text("board_filename").to_owned(),
-            "DOCTYPE_SCHEMATIC" => format!("{}.kicad_sch", self.project_name()),
-            "DOCTYPE_PROJECT" => format!("{}.kicad_pro", self.project_name()),
+        let (name, extension) = match self.spec.enumeration("type").as_str() {
+            "DOCTYPE_PCB" => (self.spec.text("board_filename"), ""),
+            "DOCTYPE_SCHEMATIC" => (self.project_name(), ".kicad_sch"),
+            "DOCTYPE_PROJECT" => (self.project_name(), ".kicad_pro"),
             _ => return None,
         };
-        (!name.is_empty()).then(|| self.folder().join(name))
+        (!name.is_empty()).then(|| self.folder().join(format!("{name}{extension}")))
     }
 
     /// The settings of the document's project.
@@ -120,8 +165,18 @@ impl Document {
         self.client.call(&self.address(command)?)
     }
 
-    pub(super) fn call_long(&self, command: Message) -> Result<Message, ApiError> {
-        self.client.call_within(&self.address(command)?, LONG)
+    /// [`Document::call`] for an answer of which `fields` are read.
+    pub(super) fn call_for(&self, command: Message, fields: &[&str]) -> Result<Message, ApiError> {
+        self.client.call_for(&self.address(command)?, fields)
+    }
+
+    /// [`Document::call_for`] for what may take long.
+    pub(super) fn call_long_for(
+        &self,
+        command: Message,
+        fields: &[&str],
+    ) -> Result<Message, ApiError> {
+        self.client.call_long_for(&self.address(command)?, fields)
     }
 
     fn address(&self, command: Message) -> Result<Message, ApiError> {
@@ -171,8 +226,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn items(&self, types: &[&str]) -> Result<Vec<Message>, ApiError> {
-        let command = Self::command("GetItems").with_all("types", types.to_vec());
-        Self::found(&self.call(command)?)
+        let command = Self::command("GetItems").try_with_all("types", types)?;
+        Self::found(&self.call_for(command, FOUND)?)
     }
 
     /// The items with these identifiers.
@@ -181,7 +236,7 @@ impl Document {
     /// As [`Client::call`].
     pub fn items_by_id(&self, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
         let command = Self::with_ids(Self::command("GetItemsById"), "items", ids);
-        Self::found(&self.call(command)?)
+        Self::found(&self.call_for(command, FOUND)?)
     }
 
     /// Adds items and returns them as KiCad stored them.
@@ -209,7 +264,7 @@ impl Document {
         if let Some(container) = container {
             command.set("container", id(container));
         }
-        Self::accepted(&self.call(command)?, "created_items", items.len())
+        self.accepted(command, "created_items", Some(items.len()))
     }
 
     /// Changes items, matched by identifier, to what is given, and returns them as KiCad stored them.
@@ -221,15 +276,21 @@ impl Document {
             return Ok(Vec::new());
         }
         let command = Self::command("UpdateItems").with_all("items", items.to_vec());
-        Self::accepted(&self.call(command)?, "updated_items", items.len())
+        self.accepted(command, "updated_items", Some(items.len()))
     }
 
-    /// Checks the status of every item in an answer.
+    /// Sends a command and checks the status of every item in `field` of the answer, which has to be
+    /// `expected` ones if that is known.
     pub(super) fn accepted(
-        reply: &Message,
+        &self,
+        command: Message,
         field: &str,
-        expected: usize,
+        expected: Option<usize>,
     ) -> Result<Vec<Message>, ApiError> {
+        let status = format!("{field}.status.code");
+        let item = format!("{field}.item");
+        let reply = self.call_for(command, &["status", &status, &item])?;
+        let expected = expected.unwrap_or_else(|| reply.messages(field).count());
         let status = reply.enumeration("status");
         if status != "IRS_OK" {
             return Err(ApiError::Refused {
@@ -269,7 +330,8 @@ impl Document {
             return Ok(());
         }
         let command = Self::with_ids(Self::command("DeleteItems"), "item_ids", ids);
-        let reply = self.call(command)?;
+        let fields = ["deleted_items.status", "deleted_items.id.value"];
+        let reply = self.call_for(command, &fields)?;
         let mut done = Vec::new();
         for (index, result) in reply.messages("deleted_items").enumerate() {
             let status = result.enumeration("status");
@@ -292,48 +354,91 @@ impl Document {
         }
     }
 
-    /// Makes the changes in `change` one step of KiCad's undo named `title`. An error drops them all.
-    /// KiCad's window shows them at the end.
+    /// Makes the changes in `change` one step of KiCad's undo named `title`. An error or a panic drops
+    /// them all. KiCad's window shows them at the end.
+    ///
+    /// KiCad allows one open step for each [`Client`] and its clones, so only one thread can be here.
     ///
     /// # Errors
     /// The error of `change`, or KiCad's. When the last command itself gets no answer
-    /// ([`ApiError::is_uncertain`]), the step may be there.
+    /// ([`ApiError::is_uncertain`]), the step may be there. [`ApiError::StepOpen`] when KiCad did not
+    /// confirm that it dropped the step.
     pub fn commit<T>(
         &self,
         title: &str,
         change: impl FnOnce(&Self) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
         /// Drops the step when `change` panics: KiCad would keep it open and refuse the next one.
-        struct Open<'a>(&'a Document, Option<Message>, &'a str, bool);
+        struct Open<'a> {
+            document: &'a Document,
+            step: Option<Message>,
+            title: &'a str,
+            pending: bool,
+        }
         impl Open<'_> {
             fn end(&mut self, action: &str) -> Result<(), ApiError> {
-                self.3 = false;
+                self.pending = false;
                 let mut command = Document::command("EndCommit")
                     .with("action", action)
-                    .with("message", self.2);
-                if let Some(step) = &self.1 {
+                    .with("message", self.title);
+                if let Some(step) = &self.step {
                     command.set("id", step.clone());
                 }
-                self.0.call(command).map(drop)
+                self.document.call(command).map(drop)
+            }
+
+            /// Drops the step because of `cause`, and returns what to tell the caller.
+            fn cancel(&mut self, cause: ApiError) -> ApiError {
+                match self.end("CMA_DROP") {
+                    Ok(()) => cause,
+                    Err(drop) => ApiError::StepOpen {
+                        cause: Box::new(cause),
+                        drop: Box::new(drop),
+                    },
+                }
             }
         }
         impl Drop for Open<'_> {
             fn drop(&mut self) {
-                if self.3 {
+                if self.pending {
                     let _ = self.end("CMA_DROP");
                 }
             }
         }
 
-        let reply = self.call(Self::command("BeginCommit"))?;
-        let mut open = Open(self, reply.message("id").cloned(), title, true);
-        let done = change(self)?;
-        if let Err(e) = open.end("CMA_COMMIT") {
-            // An open step would swallow later changes.
-            open.3 = !e.is_uncertain();
-            return Err(e);
+        let mut open = Open {
+            document: self,
+            step: None,
+            title,
+            pending: false,
+        };
+        match self.call_for(Self::command("BeginCommit"), &["id.value"]) {
+            Ok(reply) => open.step = reply.message("id").cloned(),
+            // KiCad opens the step once it gets to the command, or has opened it.
+            Err(e @ (ApiError::NoAnswer(_) | ApiError::Invalid(_))) => {
+                return Err(match open.cancel(e) {
+                    // There is no step to drop.
+                    ApiError::StepOpen { cause, drop }
+                        if matches!(*drop, ApiError::Refused { .. }) && !drop.is_busy() =>
+                    {
+                        *cause
+                    }
+                    e => e,
+                });
+            }
+            Err(e) => return Err(e),
         }
-        Ok(done)
+        open.pending = true;
+        let done = match change(self) {
+            Ok(done) => done,
+            Err(e) => return Err(open.cancel(e)),
+        };
+        match open.end("CMA_COMMIT") {
+            Ok(()) => Ok(done),
+            Err(e) if e.is_uncertain() => Err(e),
+            // An open step would swallow later changes.
+            Err(e) => Err(open.cancel(e)),
+        }
     }
 
     /// Adds what `text` holds in KiCad's file format, as pasting does, and returns the new items.
@@ -342,9 +447,7 @@ impl Document {
     /// As [`Document::create`].
     pub fn paste(&self, text: &str) -> Result<Vec<Message>, ApiError> {
         let command = Self::command("ParseAndCreateItemsFromString").with("contents", text);
-        let reply = self.call(command)?;
-        let count = reply.messages("created_items").count();
-        Self::accepted(&reply, "created_items", count)
+        self.accepted(command, "created_items", None)
     }
 
     /// The boxes around items as `[left, top, right, bottom]` in millimetres, by identifier. Items KiCad
@@ -363,14 +466,15 @@ impl Document {
             "BBM_ITEM_ONLY"
         };
         let command = Self::command("GetBoundingBox").with("mode", mode);
-        let reply = self.call(Self::with_ids(command, "items", ids))?;
+        let fields = ["items.value", "boxes.position.x_nm", "boxes.size.x_nm"];
+        let reply = self.call_for(Self::with_ids(command, "items", ids), &fields)?;
         Ok(reply
             .messages("items")
             .zip(reply.messages("boxes"))
             .map(|(item, b)| {
                 let (x, y) = (b.int("position.x_nm"), b.int("position.y_nm"));
                 let (w, h) = (b.int("size.x_nm"), b.int("size.y_nm"));
-                let edges = [x, y, x + w, y + h].map(to_mm);
+                let edges = [x, y, x.saturating_add(w), y.saturating_add(h)].map(to_mm);
                 (item.text("value").to_owned(), edges)
             })
             .collect())
@@ -379,13 +483,13 @@ impl Document {
     /// Whether a point in millimetres hits an item.
     ///
     /// # Errors
-    /// As [`Client::call`].
+    /// For a point that is none, or as [`Client::call`].
     pub fn hit(&self, item: &str, x: f64, y: f64, tolerance: f64) -> Result<bool, ApiError> {
         let command = Self::command("HitTest")
             .with("id", id(item))
-            .with("position", vector(x, y))
-            .with("tolerance", nm(tolerance));
-        Ok(self.call(command)?.enumeration("result") == "HTR_HIT")
+            .with("position", checked_vector([x, y])?)
+            .with("tolerance", checked_nm(tolerance)?);
+        Ok(self.call_for(command, &["result"])?.enumeration("result") == "HTR_HIT")
     }
 
     // ---- Selection ----
@@ -395,8 +499,11 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn selection(&self, types: &[&str]) -> Result<Vec<Message>, ApiError> {
-        let command = Self::command("GetSelection").with_all("types", types.to_vec());
-        Ok(Self::unpacked(&self.call(command)?, "items"))
+        let command = Self::command("GetSelection").try_with_all("types", types)?;
+        Ok(Self::unpacked(
+            &self.call_for(command, &["items"])?,
+            "items",
+        ))
     }
 
     /// Selects items beside those selected, and returns the selection.
@@ -405,7 +512,10 @@ impl Document {
     /// As [`Client::call`].
     pub fn select(&self, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
         let command = Self::with_ids(Self::command("AddToSelection"), "items", ids);
-        Ok(Self::unpacked(&self.call(command)?, "items"))
+        Ok(Self::unpacked(
+            &self.call_for(command, &["items"])?,
+            "items",
+        ))
     }
 
     /// Takes items out of the selection, and returns the rest.
@@ -414,7 +524,10 @@ impl Document {
     /// As [`Client::call`].
     pub fn deselect(&self, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
         let command = Self::with_ids(Self::command("RemoveFromSelection"), "items", ids);
-        Ok(Self::unpacked(&self.call(command)?, "items"))
+        Ok(Self::unpacked(
+            &self.call_for(command, &["items"])?,
+            "items",
+        ))
     }
 
     /// Selects nothing.
@@ -442,7 +555,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn to_text(&self) -> Result<String, ApiError> {
-        let reply = self.call_long(Self::command("SaveDocumentToString"))?;
+        let command = Self::command("SaveDocumentToString");
+        let reply = self.call_long_for(command, &["contents"])?;
         Ok(reply.text("contents").to_owned())
     }
 
@@ -451,7 +565,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn is_modified(&self) -> Result<Option<bool>, ApiError> {
-        let reply = self.call(Self::command("GetDocumentModifiedState"))?;
+        let command = Self::command("GetDocumentModifiedState");
+        let reply = self.call_for(command, &["state"])?;
         Ok(match reply.enumeration("state").as_str() {
             "DMS_MODIFIED" => Some(true),
             "DMS_UNMODIFIED" => Some(false),
@@ -464,7 +579,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn save(&self) -> Result<(), ApiError> {
-        self.call_long(Self::command("SaveDocument")).map(drop)
+        self.call_long_for(Self::command("SaveDocument"), &[])
+            .map(drop)
     }
 
     /// Saves a copy; the open document keeps its name and its unsaved changes.
@@ -477,12 +593,11 @@ impl Document {
         overwrite: bool,
         with_project: bool,
     ) -> Result<(), ApiError> {
-        let path = std::path::absolute(path).map_err(|e| ApiError::Invalid(e.to_string()))?;
         let command = Self::command("SaveCopyOfDocument")
-            .with("path", path.to_string_lossy().into_owned())
+            .with("path", full(path)?)
             .with("options.overwrite", overwrite)
             .with("options.include_project", with_project);
-        self.call_long(command).map(drop)
+        self.call_long_for(command, &[]).map(drop)
     }
 
     /// Loads the file again. Unsaved changes and the undo history are gone.
@@ -490,7 +605,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn revert(&self) -> Result<(), ApiError> {
-        self.call_long(Self::command("RevertDocument")).map(drop)
+        self.call_long_for(Self::command("RevertDocument"), &[])
+            .map(drop)
     }
 
     /// Closes the document. Only a KiCad without a window can.
@@ -508,7 +624,7 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn title_block(&self) -> Result<Message, ApiError> {
-        self.call(Self::command("GetTitleBlockInfo"))
+        self.call_for(Self::command("GetTitleBlockInfo"), &["title"])
     }
 
     /// Changes the title block.
@@ -517,7 +633,7 @@ impl Document {
     /// As [`Client::call`].
     pub fn set_title_block(&self, title_block: &Message) -> Result<(), ApiError> {
         let command = Self::command("SetTitleBlockInfo");
-        self.call(command.with("title_block", title_block.clone()))
+        self.call(command.try_with("title_block", title_block.clone())?)
             .map(drop)
     }
 
@@ -526,7 +642,7 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn page(&self) -> Result<Message, ApiError> {
-        self.call(Self::command("GetPageSettings"))
+        self.call_for(Self::command("GetPageSettings"), &["page_size"])
     }
 
     /// Changes the page and returns it.
@@ -535,7 +651,7 @@ impl Document {
     /// As [`Client::call`].
     pub fn set_page(&self, page: &Message) -> Result<Message, ApiError> {
         let command = Self::command("SetPageSettings");
-        self.call(command.with("page_settings", page.clone()))
+        self.call(command.try_with("page_settings", page.clone())?)
     }
 
     // ---- Variants ----
@@ -545,7 +661,8 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn variants(&self) -> Result<Vec<(String, String)>, ApiError> {
-        let reply = self.call(Self::command("GetVariants"))?;
+        let fields = ["variants.name", "variants.description"];
+        let reply = self.call_for(Self::command("GetVariants"), &fields)?;
         Ok(reply
             .messages("variants")
             .map(|v| (v.text("name").to_owned(), v.text("description").to_owned()))
@@ -604,7 +721,7 @@ impl Document {
     /// # Errors
     /// As [`Client::call`].
     pub fn current_variant(&self) -> Result<Option<String>, ApiError> {
-        let reply = self.call(Self::command("GetCurrentVariant"))?;
+        let reply = self.call_for(Self::command("GetCurrentVariant"), &["name"])?;
         Ok(reply.has("name").then(|| reply.text("name").to_owned()))
     }
 
@@ -632,12 +749,11 @@ impl Document {
         if !job.has_field("job_settings") {
             return Err(ApiError::Invalid(format!("{} is no export", job.name())));
         }
-        let output = std::path::absolute(output).map_err(|e| ApiError::Invalid(e.to_string()))?;
-        let job = job.with("job_settings.document", self.spec.clone()).with(
-            "job_settings.output_path",
-            output.to_string_lossy().into_owned(),
-        );
-        let reply = self.client.call_within(&job, LONG)?;
+        let job = job
+            .with("job_settings.document", self.spec.clone())
+            .with("job_settings.output_path", full(output)?);
+        let fields = ["status", "message", "output_path"];
+        let reply = self.client.call_long_for(&job, &fields)?;
         let status = reply.enumeration("status");
         let message = reply.text("message").to_owned();
         if status == "JS_ERROR" {
@@ -660,13 +776,13 @@ impl Document {
     /// Starts a task of KiCad and waits for it. Returns the token its result is asked for with.
     pub(super) fn task(&self, start: Message) -> Result<Message, ApiError> {
         let end = std::time::Instant::now() + LONG;
-        let reply = self.call_long(start)?;
+        let reply = self.call_long_for(start, &["token.value"])?;
         let token = reply.message("token").cloned();
         let token = token.ok_or_else(|| ApiError::Invalid("KiCad started no task".into()))?;
         let ask = Message::new("common.tasks.GetTaskStatus").with("token", token.clone());
         let mut pause = Duration::from_millis(20);
         loop {
-            let reply = self.client.call_within(&ask, LONG)?;
+            let reply = (self.client).call_long_for(&ask, &["state", "error_message"])?;
             let state = reply.enumeration("state");
             match state.as_str() {
                 "TS_COMPLETED" => return Ok(token),
@@ -736,7 +852,7 @@ impl Document {
     /// As [`Client::call`].
     pub fn expand(&self, texts: &[&str]) -> Result<Vec<String>, ApiError> {
         let command = Self::command("ExpandTextVariables").with_all("text", texts.to_vec());
-        let reply = self.call(command)?;
+        let reply = self.call_for(command, &["text"])?;
         Ok(reply.texts("text").into_iter().map(str::to_owned).collect())
     }
 

@@ -63,6 +63,9 @@
 | Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
 | Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
 | Sheet files of one project | 64 nested folders, 65,536 files, 256 MiB of text (`MAX_SHEET_FOLDERS`, `MAX_SHEET_FILES`, `MAX_SHEET_BYTES`) | Sheet not read, `kicad.sch.instance-limit` |
+| Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live` (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
+| Connections given up that cannot be closed (Windows) | 8 (`ipc::MAX_ABANDONED`) | `IpcError::NoApi`, `AS_BUSY` |
+| Messages inside packed messages | 64 levels as JSON (`proto::MAX_DEPTH`), 16 when moved (`geometry::MAX_NESTED`) | Stays packed; not moved, an error |
 
 ## KT-LIMIT-4 Not supported
 

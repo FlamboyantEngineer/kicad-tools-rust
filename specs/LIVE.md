@@ -11,7 +11,8 @@ Linux: the board editor with its window, boards and schematics without one. Name
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
   view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
 - **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
-  crashed program left open does not block the next one.
+  crashed program left open does not block the next one, and with a number for each `Client`, so that two of one program do
+  not share a step. The clones of a `Client` do.
 
 ## KT-LIVE-2 Commands
 
@@ -22,21 +23,28 @@ Linux: the board editor with its window, boards and schematics without one. Name
   for which `is_uncertain` is true: the change may have been made. It is never repeated. The next command connects again.
 - **2.4** A command KiCad does not have, or whose editor is not open, gives an error for which `is_unsupported` is true. 11.0.0-rc1 has no
   handler for `set_stackup`, text variables, `library_table`, `search_libraries` and `refresh`.
+- **2.5** Names of layers, item types and other enumerations given to a command are checked before it is sent; a wrong one is `Invalid`.
+  A value KiCad gave as a number, because this version has no name for it, is accepted. An answer of another type than expected is
+  `Invalid` too.
+- **2.6** Relative paths start at the program's folder, not at KiCad's. A path that is not valid Unicode is `Invalid`.
 
 ## KT-LIVE-3 Reading
 
 - **3.1** Items are messages with KiCad's field names, lengths in nanometres and Y down. `Message::to_json` and `from_json` use
   the JSON form of Protocol Buffers.
 - **3.2** `Board::design` and `Schematic::design` give the open document with its unsaved changes as `read_board` and `read_project`
-  give a file. The schematic's sheets come from KiCad, the project's settings from disk.
+  give a file. The schematic's sheets come from KiCad, the project's settings from disk. Sheets may be named from their parent's
+  folder, from `${KIPRJMOD}` or by a full path. One that KiCad does not give is missing with a diagnostic, never read from disk.
 - **3.3** `Schematic` commands reach all sheets. After `on(sheet)` they are limited to that sheet, and new items go there.
 
 ## KT-LIVE-4 Changing
 
 - **4.1** `commit` makes all changes in its closure one undo step with the given title.
 - **4.2** When the closure or KiCad fails, the step is dropped and the document is as before, also after a
-  panic.
+  panic and when KiCad's answer to the begin of the step did not arrive. When KiCad does not confirm the drop, the error is
+  `StepOpen` with both reasons: changes may be left. After a panic nobody is told.
 - **4.3** An item KiCad does not take gives `Rejected` with its place in the list. `patch` checks every item before it sends any.
+  Several changes of one item add up, and the item is sent and returned once. Identifiers compare without case.
 - **4.4** Two faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
   window it stops answering when a second unit of a part placed in the same session is changed; after opening the file again it does not.
 
@@ -44,10 +52,16 @@ Linux: the board editor with its window, boards and schematics without one. Name
 
 - **5.1** `move_footprints` moves pads, drawings, texts, dimensions, tables and zone fills with the footprint. A zone's outline and
   the shapes of a pad are in their own coordinates and stay.
-- **5.2** Quarter turns are exact. At other angles a rectangle becomes a polygon, and places are rounded to a nanometre.
+- **5.2** Quarter turns are exact, from any angle. At other angles a rectangle becomes a polygon, its round corners arcs, and places are
+  rounded to a nanometre. The API has no form for a text box, a table or a dimension along an axis at other angles: a footprint with one
+  is an error, and nothing moves. Whether KiCad takes polygons with arcs and how it counts the height of a dimension was not tried.
 - **5.3** A locked footprint is an error, and nothing moves.
 - **5.4** `update_from_schematic` does what Update PCB from Schematic does. KiCad needs both documents open in the same instance.
   `dry_run` reports and changes nothing.
+- **5.5** A footprint named twice makes both moves and is sent and returned once.
+- **5.6** Millimetres that are no number or beyond ±2,147.483637, and angles that are no number, are an error before anything is sent.
+- **5.7** A footprint with a part of a type this version does not know is an error, and nothing moves: the part would stay behind.
+  `geometry::try_transform` and `try_place` give this error and that of 5.2; `transform` and `place` move what they can.
 
 ## KT-LIVE-6 Checks
 
