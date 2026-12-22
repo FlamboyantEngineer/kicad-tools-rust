@@ -171,13 +171,7 @@ pub fn put_symbol_with_report(
         return Ok(w);
     };
     let root = read_root(text, "kicad_symbol_lib")?;
-    let version = root
-        .lists
-        .iter()
-        .find(|(_, n)| n.is("version"))
-        .and_then(|(_, n)| n.arg_str(0))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(write::NEWEST);
+    let version = version(&root);
     let Some((range, _)) = write::find_symbol(&root, name) else {
         let mut w = write::symbol_with_report(symbol, version);
         w.text = insert(text, root.end, &w.text);
@@ -447,6 +441,15 @@ pub(crate) fn wrong_file(text: &str, expected: &'static str) -> LibraryError {
         expected,
         found: root_keyword(text).to_owned(),
     }
+}
+
+/// The version of a library. One without a version, or with one that is no number, has the newest rules,
+/// as for the reader.
+pub(crate) fn version(root: &RootLists<'_>) -> u32 {
+    let stated = root.lists.iter().find(|(_, n)| n.is("version"));
+    stated
+        .and_then(|(_, n)| n.arg_str(0)?.parse().ok())
+        .unwrap_or(write::NEWEST)
 }
 
 /// The lists of a file whose root is `expected`.

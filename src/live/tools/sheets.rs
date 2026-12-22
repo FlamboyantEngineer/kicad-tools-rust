@@ -807,7 +807,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             .ok_or_else(|| invalid("KiCad does not list the new sheet"))
     });
     if let Err(e) = read_again {
-        let back = restore(&folder, &backup, true)
+        let back = restore(&folder, &backup, true, false)
             .and_then(|old| old.apply(&folder, &format!("restore {backup}")));
         let _ = schematic.revert();
         return Err(match back {

@@ -20,6 +20,8 @@ pub(super) const BACKUPS: &str = "library-backups";
 pub(super) struct Changes {
     files: BTreeMap<PathBuf, Option<Vec<u8>>>,
     folders: BTreeSet<PathBuf>,
+    /// Folders to remove at the end when they are empty.
+    gone: BTreeSet<PathBuf>,
     /// What the files on disk were when they were read: `None` for one that was not there.
     seen: RefCell<BTreeMap<PathBuf, Option<String>>>,
 }
@@ -105,6 +107,31 @@ impl Changes {
         self.folders.insert(path.to_owned());
     }
 
+    /// Removes a folder after the files, when nothing is left in it.
+    pub(super) fn remove_folder(&mut self, path: &Path) {
+        self.gone.insert(path.to_owned());
+    }
+
+    /// The folders to make and to remove.
+    pub(super) fn all_folders(&self) -> impl Iterator<Item = &PathBuf> {
+        self.folders.iter().chain(&self.gone)
+    }
+
+    /// Takes over the folders of other changes, at the places `real` gives.
+    pub(super) fn follow(&mut self, other: &Self, real: impl Fn(&Path) -> PathBuf) {
+        let at = |all: &BTreeSet<PathBuf>| all.iter().map(|f| real(f)).collect();
+        self.folders = at(&other.folders);
+        self.gone = at(&other.gone);
+    }
+
+    /// Takes over what `path` was when `other` read it, for the same file by the name `to`.
+    pub(super) fn follow_file(&mut self, other: &Self, path: &Path, to: &Path) {
+        if let Some(seen) = other.seen.borrow().get(path) {
+            let mut known = self.seen.borrow_mut();
+            known.entry(to.to_owned()).or_insert_with(|| seen.clone());
+        }
+    }
+
     /// Whether there is a file or folder, or will be.
     pub(super) fn exists(&self, path: &Path) -> bool {
         match self.files.get(path) {
@@ -136,7 +163,14 @@ impl Changes {
         };
         let folders = self.folders.iter();
         let folders = folders.map(|f| json!({ "file": f, "change": "added" }));
-        self.files.iter().map(what).chain(folders).collect()
+        let gone = self.gone.iter().filter(|f| f.exists());
+        let gone = gone.map(|f| json!({ "file": f, "change": "deleted" }));
+        self.files
+            .iter()
+            .map(what)
+            .chain(folders)
+            .chain(gone)
+            .collect()
     }
 
     /// Makes the changes and returns the name of the backup of what was there. When one fails, those
@@ -216,6 +250,10 @@ impl Changes {
             };
             return Err(invalid(format!("{}: {e}; {undone}", path.display())));
         }
+        // The deepest first; one that is not empty stays.
+        for folder in self.gone.iter().rev() {
+            let _ = fs::remove_dir(folder);
+        }
         // A library folder goes with its last footprint.
         for (path, new) in &self.files {
             if let (None, Some(folder)) = (new, path.parent())
@@ -240,6 +278,13 @@ impl Changes {
         before: &[(PathBuf, Option<Vec<u8>>)],
     ) -> Result<(), ApiError> {
         let project = plain(project);
+        let named = |path: &Path| {
+            let path = plain(path);
+            match path.strip_prefix(&project) {
+                Ok(within) => (within.to_owned(), false),
+                Err(_) => (path, true),
+            }
+        };
         let mut entries = Vec::new();
         for (i, ((path, new), (_, old))) in self.files.iter().zip(before).enumerate() {
             let kept = old.as_ref().map(|_| i.to_string());
@@ -247,15 +292,33 @@ impl Changes {
                 let to = backup.join(kept);
                 fs::write(&to, old).map_err(|e| failed(&to, &e))?;
             }
-            let plain = plain(path);
-            let (path, outside) = match plain.strip_prefix(&project) {
-                Ok(within) => (within, false),
-                Err(_) => (&*plain, true),
-            };
+            let (path, outside) = named(path);
             entries.push(json!({ "path": path, "outside": outside, "before": kept,
                 "after": new.as_deref().map(digest) }));
         }
-        let about = json!({ "title": title, "time": seconds, "files": entries });
+        // The folders that the changes make, and those they remove.
+        let mut made: Vec<_> = Vec::new();
+        for folder in &self.folders {
+            new_folders(folder, &mut made);
+        }
+        for (new, (target, _)) in self.files.values().zip(before) {
+            if let (Some(_), Some(folder)) = (new, target.parent()) {
+                new_folders(folder, &mut made);
+            }
+        }
+        made.sort();
+        made.dedup();
+        let made = made.iter().map(|f| (f, true));
+        let gone = self.gone.iter().filter(|f| f.is_dir()).map(|f| (f, false));
+        let folders: Vec<_> = made
+            .chain(gone)
+            .map(|(folder, made)| {
+                let (path, outside) = named(folder);
+                json!({ "path": path, "outside": outside, "made": made })
+            })
+            .collect();
+        let about =
+            json!({ "title": title, "time": seconds, "files": entries, "folders": folders });
         let to = backup.join("backup.json");
         fs::write(&to, format!("{about:#}\n")).map_err(|e| failed(&to, &e))
     }
@@ -380,9 +443,14 @@ fn place(project: &Path, file: &Json) -> Result<(PathBuf, bool), ApiError> {
 }
 
 /// The changes that bring back the files of a backup. A file that is no longer as the change left it
-/// is an error, unless `force`; so is one outside the project's folder, which in a project that was
-/// copied belongs to the first one.
-pub(super) fn restore(project: &Path, name: &str, force: bool) -> Result<Changes, ApiError> {
+/// is an error, unless `force`. So is one outside the project's folder, which in a project that was
+/// copied belongs to the first one, unless `force` or `outside`.
+pub(super) fn restore(
+    project: &Path,
+    name: &str,
+    force: bool,
+    outside: bool,
+) -> Result<Changes, ApiError> {
     let known = backups(project);
     if !known.iter().any(|b| b["backup"] == name) {
         return Err(invalid(format!("there is no backup {name}")));
@@ -390,16 +458,20 @@ pub(super) fn restore(project: &Path, name: &str, force: bool) -> Result<Changes
     let backup = project.join(BACKUPS).join(name);
     let about = about(&backup)?;
     let mut changes = Changes::default();
+    let allowed = |path: &Path, within: bool| {
+        if within || force || outside {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "{} is outside {}, or this project was copied or moved after that backup: outside brings \
+             back the old file there all the same",
+            path.display(),
+            project.display()
+        )))
+    };
     for file in about["files"].as_array().into_iter().flatten() {
         let (path, within) = place(project, file)?;
-        if !within && !force {
-            return Err(invalid(format!(
-                "{} is outside {}, or this project was copied or moved after that backup: force \
-                 brings back the old file there all the same",
-                path.display(),
-                project.display()
-            )));
-        }
+        allowed(&path, within)?;
         let now = changes.bytes(&path)?;
         let left = file["after"].as_str();
         if !force && now.as_deref().map(digest).as_deref() != left {
@@ -420,6 +492,15 @@ pub(super) fn restore(project: &Path, name: &str, force: bool) -> Result<Changes
                 let old = old.ok_or_else(|| invalid(format!("{} is missing", from.display())))?;
                 changes.write(&path, old);
             }
+        }
+    }
+    for folder in about["folders"].as_array().into_iter().flatten() {
+        let (path, within) = place(project, folder)?;
+        allowed(&path, within)?;
+        if folder["made"] == true {
+            changes.remove_folder(&path);
+        } else if !path.exists() {
+            changes.folder(&path);
         }
     }
     Ok(changes)
@@ -466,9 +547,9 @@ mod tests {
         assert_eq!(backups(&folder.0)[0]["of"], "first");
 
         fs::write(at("a"), "newer").unwrap();
-        assert!(restore(&folder.0, &id, false).is_err());
-        assert!(restore(&folder.0, "../x", true).is_err());
-        let back = restore(&folder.0, &id, true).unwrap();
+        assert!(restore(&folder.0, &id, false, false).is_err());
+        assert!(restore(&folder.0, "../x", true, false).is_err());
+        let back = restore(&folder.0, &id, true, false).unwrap();
         let second = back.apply(&folder.0, "back").unwrap();
         assert_eq!(fs::read(at("a")).unwrap(), b"old");
         assert_eq!(fs::read(at("l.pretty/f")).unwrap(), b"print");
@@ -509,14 +590,14 @@ mod tests {
         for file in ["a", &format!("{kept}/0"), &format!("{kept}/backup.json")] {
             fs::copy(at("first").join(file), at("second").join(file)).unwrap();
         }
-        let back = restore(&at("second"), &id, false).unwrap();
+        let back = restore(&at("second"), &id, false, false).unwrap();
         back.apply(&at("second"), "back").unwrap();
         assert_eq!(
             (text("first/a"), text("second/a")),
             ("new".into(), "old".into())
         );
         fs::rename(at("first"), at("moved")).unwrap();
-        let back = restore(&at("moved"), &id, false).unwrap();
+        let back = restore(&at("moved"), &id, false, false).unwrap();
         back.apply(&at("moved"), "back").unwrap();
         assert_eq!(text("moved/a"), "old");
         assert!(!at("first").exists());
@@ -536,7 +617,7 @@ mod tests {
             let files = json!([{ "path": path, "before": before, "after": null }]);
             let about = json!({ "title": "t", "time": 1, "files": files });
             fs::write(at("p/library-backups/1-0/backup.json"), about.to_string()).unwrap();
-            restore(&at("p"), "1-0", force)
+            restore(&at("p"), "1-0", force, false)
         };
         for path in [far.as_str(), &dots] {
             assert!(open(path, "0", false).is_err(), "{path}");
@@ -631,8 +712,8 @@ mod tests {
         assert!(is_link("p/lib"));
         assert_eq!(fs::read(at("shared")).unwrap(), b"new");
         // Another project may use what the link leads to.
-        assert!(restore(&at("p"), &id, false).is_err());
-        let back = restore(&at("p"), &id, true).unwrap();
+        assert!(restore(&at("p"), &id, false, false).is_err());
+        let back = restore(&at("p"), &id, true, false).unwrap();
         back.apply(&at("p"), "back").unwrap();
         assert!(is_link("p/lib"));
         assert_eq!(fs::read(at("shared")).unwrap(), b"old");

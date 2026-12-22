@@ -68,7 +68,7 @@ impl Edits {
 }
 
 /// `range` with the blanks before it, up to the end of the line above.
-fn with_line(text: &str, range: &Range<usize>) -> Range<usize> {
+pub(crate) fn with_line(text: &str, range: &Range<usize>) -> Range<usize> {
     let head = text[..range.start].trim_end_matches([' ', '\t']);
     let Some(above) = head.strip_suffix('\n') else {
         return range.clone();

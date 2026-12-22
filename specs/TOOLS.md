@@ -143,7 +143,7 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   where the one it is derived from is; another symbol by that name is an error. When the same call takes the parent along under a new name,
   the derived symbol follows it. A folder with a file for each symbol, as KiCad 10 has them, can be copied from and not changed.
 - **7.3** What moves or is renamed takes its uses along: table rows, sheets, boards and footprint fields (KT-TABLE-3). `notes` names what
-  keeps the old name: sheets that were not found, boards of KiCad 5, and global symbols when the global table does not list the library.
+  keeps the old name: sheets that were not found, and global symbols when the global table does not list the library.
 - **7.4** Refused, before anything is written: a name that is taken, KiCad's own libraries, a design with unsaved changes that has to
   change or that uses what is moved or renamed, one that another program has open, a read-only file, files and folders outside the folder
   that holds the project's folder without `outside`, and without `ignore_uses` removing or deleting what is used in the files or in the open
@@ -153,8 +153,9 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   `library-backups` in the project's folder. Each file is written beside the old one under a free name and then takes its place. A link stays a
   link, and the file it leads to changes. Nothing is written when a file is read-only, or changed after it was read.
 - **7.7** `restore_library_backup` puts them back byte for byte. It refuses when a file changed since, without `force`, and makes a backup
-  itself. A backup names the project's files from its folder, so that it stays right in a project that was moved or copied. Without `force`
-  it changes nothing outside that folder, by name or through a link.
+  itself. A backup names the project's files from its folder, so that it stays right in a project that was moved or copied. Without
+  `outside` or `force` it changes nothing outside that folder, by name or through a link. Folders that the change made go when nothing
+  is left in them, and those it removed come back.
 - **7.8** Afterwards KiCad reads the changed designs and libraries again, which ends their undo history. 11.0.0-rc1 reads a changed
   table only when the project is opened again; the answer says so.
 - **7.9** `compare_footprints` compares footprints of the same names in two libraries. Ids, the program's version, the order of items and

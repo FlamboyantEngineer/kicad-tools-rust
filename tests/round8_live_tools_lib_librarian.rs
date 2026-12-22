@@ -663,8 +663,7 @@ fn a_board_of_kicad_5_counts() {
     let done = c
         .call(tool, items("move", "footprint", "fp:X", "fp:Z"))
         .unwrap();
-    let said = done["notes"].to_string().contains("b.kicad_pcb");
-    assert!(said || c.read("old/b.kicad_pcb").contains("fp:Z"), "{done}");
+    assert!(c.read("old/b.kicad_pcb").contains("fp:Z"), "{done}");
 }
 
 /// KT-TOOLS-7.13
@@ -794,4 +793,45 @@ fn many_items_are_deleted_in_one_search() {
     };
     let (one, all) = (delete(1), delete(200));
     assert!(all < one * 40, "one item {one:?}, 200 items {all:?}");
+}
+
+/// KT-TOOLS-7.7: a library without footprints is a folder and no file, which comes and goes too.
+#[test]
+fn a_restore_takes_back_folders() {
+    let c = Case::new("folders");
+    let restore = |backup: &Json| {
+        let back = json!({"backup": backup});
+        c.call("restore_library_backup", back).unwrap()["backup"].clone()
+    };
+    let make = with(manage("create", "e"), &json!({"path": "libs/e.pretty"}));
+    let made = c.call("manage_library", make.clone()).unwrap();
+    let undone = restore(&made["backup"]);
+    assert!(!c.at("libs").exists());
+    restore(&undone);
+    assert!(c.at("libs/e.pretty").is_dir());
+    // What is in it by now stays, and so do its folders.
+    c.put("libs/e.pretty/X.kicad_mod", print("X"));
+    restore(&made["backup"]);
+    assert!(c.at("libs/e.pretty/X.kicad_mod").exists());
+}
+
+/// KT-TOOLS-7.7: `outside` allows the place, and still looks whether the file changed since.
+#[test]
+fn a_restore_outside_needs_no_force() {
+    let c = Case::new("restore-outside");
+    let far = c.root.join("far/new.kicad_sym");
+    let make = with(
+        json!({"action": "create", "kind": "symbol", "library": "far", "path": text(&far)}),
+        &json!({"outside": true}),
+    );
+    let made = c.call("manage_library", make).unwrap();
+    let back = json!({"backup": made["backup"]});
+    refused(&c, "restore_library_backup", back.clone(), "outside brings");
+    let back = with(back, &json!({"outside": true}));
+    let library = std::fs::read_to_string(&far).unwrap();
+    std::fs::write(&far, format!("{library}\n")).unwrap();
+    refused(&c, "restore_library_backup", back.clone(), "changed after");
+    std::fs::write(&far, library).unwrap();
+    c.call("restore_library_backup", back).unwrap();
+    assert!(!far.exists() && !far.parent().unwrap().exists());
 }

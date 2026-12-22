@@ -71,11 +71,11 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "restore_library_backup",
-        description: "Bring back the files that manage_library or manage_library_items changed. Without backup, lists the backups. A restore is backed up too.",
+        description: "Bring back the files that manage_library, manage_library_items or reuse_sheet changed. Without backup, lists the backups. A restore is backed up too.",
         effect: Effect::Writes,
         properties: r#"
             "backup": {"type": "string", "description": "The backup such a tool gave."},
-            "force": {"type": "boolean", "description": "Also when files changed since. Default false."},
+            "force": {"type": "boolean", "description": "Also when files changed since, or lie outside the project's folder. Default false."},
             "outside": {"type": "boolean", "description": "Allow changes to files outside the folder that holds the project's folder. Default false."},
             "dry_run": {"type": "boolean", "description": "Report what would change, and change nothing. Default false."}"#,
         required: &[],
@@ -85,7 +85,8 @@ pub(super) const TOOLS: &[Entry] = &[
                 return Ok(json!({ "backups": backups(&place.folder) }));
             };
             let force = args.flag("force")?.unwrap_or(false);
-            let changes = restore(&place.folder, backup, force)?;
+            let outside = args.flag("outside")?.unwrap_or(false);
+            let changes = restore(&place.folder, backup, force, outside)?;
             let title = format!("restore {backup}");
             place.finish(args, changes, &title, json!({}), &Folders::default())
         },
@@ -612,7 +613,7 @@ impl Place {
                 if !known.contains_key(&file) {
                     let links = changes.text(&file).map_err(|e| e.to_string());
                     let links = links.and_then(|text| {
-                        let links = links_of(&text.unwrap_or_default());
+                        let links = library::links(&text.unwrap_or_default());
                         links.map_err(|e| format!("{}: {e}", file.display()))
                     });
                     let links = links.unwrap_or_else(|why| {
@@ -772,7 +773,6 @@ impl Place {
                     }
                     changed => changed.map_err(|e| invalid(format!("{}: {e}", file.display())))?,
                 };
-                let old = modules(changed.as_deref().unwrap_or(&text));
                 if let Some(changed) = changed {
                     changes.write(&file, changed);
                     changed_files.insert(file.clone());
@@ -783,17 +783,11 @@ impl Place {
                         file.display()
                     ));
                 }
-                if old.iter().any(|l| ask(l.kind, &l.id).is_some()) {
-                    notes.insert(format!(
-                        "{} keeps the old name: it is a board of KiCad 5",
-                        file.display()
-                    ));
-                }
             }
             for file in shared.iter().filter(|_| context.project.is_some()) {
                 left.set(false);
                 let text = changes.text(file)?.unwrap_or_default();
-                let mut links = links_of(&text).unwrap_or_default().into_iter();
+                let mut links = library::links(&text).unwrap_or_default().into_iter();
                 if links.any(|l| ask(l.kind, &l.id).is_some() || left.get()) {
                     notes.insert(format!(
                         "{} keeps the old name: the global table does not list the library",
@@ -926,28 +920,27 @@ impl Place {
         let mut notes = out["notes"].take().as_array().cloned().unwrap_or_default();
         notes.extend(more.into_iter().map(Json::from));
         if let Some(made) = &folders.made {
-            let made = real(made);
-            self.allowed(args, &made)?;
-            changes.folder(&made);
+            changes.folder(&real(made));
         }
         let gone = folders.gone.as_deref().map(real);
         if let Some(gone) = &gone {
-            self.allowed(args, gone)?;
+            changes.remove_folder(gone);
+        }
+        for folder in changes.all_folders() {
+            self.allowed(args, folder)?;
         }
         let open = self.check(args, &changes)?;
         out["files"] = changes.summary();
-        if let (Some(gone), Some(files)) = (&gone, out["files"].as_array_mut()) {
-            files.push(json!({ "file": shown(gone), "change": "deleted" }));
-        }
         let applied = args.flag("dry_run")? != Some(true);
         out["applied"] = json!(applied);
         if applied {
             let touched: BTreeSet<_> = changes.paths().cloned().collect();
             out["backup"] = json!(changes.apply(&self.folder, title)?);
-            if let Some(gone) = gone
-                && let Err(e) = std::fs::remove_dir(&gone)
-            {
-                notes.push(json!(format!("{} is still there: {e}", gone.display())));
+            if let Some(gone) = gone.filter(|g| g.exists()) {
+                notes.push(json!(format!(
+                    "{} is still there: it is not empty",
+                    gone.display()
+                )));
             }
             if touched.iter().any(|p| {
                 p.file_name()
@@ -1129,9 +1122,11 @@ fn without_links(changes: Changes) -> Result<(Changes, Vec<String>), ApiError> {
             )));
         }
         moved |= to != *path;
+        out.follow_file(&changes, path, &to);
         done.insert(to, new);
     }
-    // What was read is known to the first ones.
+    out.follow(&changes, real);
+    moved |= !out.all_folders().eq(changes.all_folders());
     Ok((if moved { out } else { changes }, notes))
 }
 
@@ -1190,36 +1185,6 @@ pub(super) fn sheet_names(text: &str) -> Option<Vec<(Range<usize>, String)>> {
         }
     }
     Some(out)
-}
-
-/// The library items a file names.
-fn links_of(text: &str) -> Result<Vec<Link>, LibraryError> {
-    let mut out = library::links(text)?;
-    out.extend(modules(text));
-    Ok(out)
-}
-
-/// The footprints of a board of KiCad 5, which had another name for them.
-fn modules(text: &str) -> Vec<Link> {
-    if root_keyword(text) != "kicad_pcb" || !text.contains("(module") {
-        return Vec::new();
-    }
-    let lists = root_lists(text).map(|r| r.lists).unwrap_or_default();
-    let modules = lists.iter().filter(|(_, n)| n.is("module"));
-    let link = |node: &Node| {
-        let mut texts = node.children("fp_text");
-        let reference = texts.find(|t| t.arg_str(0) == Some("reference"));
-        let id = node.arg_str(0).filter(|id| id.contains(':'))?;
-        Some(Link {
-            kind: LibraryKind::Footprint,
-            id: id.to_owned(),
-            owner: reference
-                .and_then(|r| r.arg_str(1))
-                .unwrap_or_default()
-                .into(),
-        })
-    };
-    modules.filter_map(|(_, n)| link(n)).collect()
 }
 
 /// The entries of a folder that are not hidden, saved copies or links to folders.
