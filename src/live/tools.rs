@@ -1,0 +1,515 @@
+//! The open board and schematic as tools for an agent: a name, a description and a JSON schema for
+//! each, and [`Toolbox::call`] to run one. A server for the Model Context Protocol, or a program
+//! that talks to a language model, passes them on as they are.
+//!
+//! Lengths are millimetres with Y down and angles are degrees, as KiCad's editors show them. Every
+//! tool that edits makes one undo step, and takes `dry_run` to say what it would do.
+//!
+//! ```no_run
+//! use kicad_tools::live::tools::{Toolbox, tools};
+//! use serde_json::json;
+//!
+//! for tool in tools() {
+//!     println!("{}: {}", tool.name, tool.description);
+//! }
+//! let kicad = Toolbox::connect()?;
+//! kicad.call("edit_footprints", &json!({"changes": [{"reference": "U1", "x": 40, "y": 25}]}))?;
+//! # Ok::<(), kicad_tools::live::ApiError>(())
+//! ```
+
+mod board;
+mod items;
+mod library;
+mod schematic;
+mod settings;
+
+use serde_json::{Map, Value as Json, json};
+
+use super::proto::Message;
+use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet};
+
+/// One tool.
+#[derive(Debug, Clone)]
+pub struct Tool {
+    /// Its name.
+    pub name: &'static str,
+    /// What it does, for the agent.
+    pub description: &'static str,
+    /// What it may change.
+    pub effect: Effect,
+    /// The JSON schema of its arguments.
+    pub schema: Json,
+}
+
+/// What a tool may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing in the design. The view and selection count as nothing.
+    Reads,
+    /// The open document, in one step of KiCad's undo.
+    Edits,
+    /// Files, or settings that KiCad's undo does not cover.
+    Writes,
+}
+
+/// A tool with its code.
+struct Entry {
+    name: &'static str,
+    description: &'static str,
+    effect: Effect,
+    /// The properties of the arguments' schema, as the inside of a JSON object.
+    properties: &'static str,
+    required: &'static [&'static str],
+    run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
+}
+
+const GROUPS: [&[Entry]; 5] = [
+    items::TOOLS,
+    board::TOOLS,
+    schematic::TOOLS,
+    settings::TOOLS,
+    library::TOOLS,
+];
+
+/// What every tool that edits takes besides its own arguments.
+const EDIT: &str = r#"
+    "description": {"type": "string", "description": "The name of the undo step."},
+    "dry_run": {"type": "boolean", "description": "Report what would change, and change nothing. Default false."},
+    "expected_revision": {"type": "string", "description": "The revision get_session gave. The edit is refused when the document has changed since."}"#;
+
+/// Every tool.
+///
+/// # Panics
+/// Never: a test reads every schema.
+pub fn tools() -> Vec<Tool> {
+    let entries = GROUPS.iter().copied().flatten();
+    entries
+        .map(|e| {
+            let mut properties = object(e.properties);
+            if e.effect == Effect::Edits {
+                properties.extend(object(EDIT));
+            }
+            Tool {
+                name: e.name,
+                description: e.description,
+                effect: e.effect,
+                schema: json!({
+                    "type": "object",
+                    "properties": properties,
+                    "required": e.required,
+                    "additionalProperties": false,
+                }),
+            }
+        })
+        .collect()
+}
+
+fn object(inside: &str) -> Map<String, Json> {
+    serde_json::from_str(&format!("{{{inside}}}")).expect("the schemas in this module are JSON")
+}
+
+/// The tools with the running KiCad they work on. The board and the schematic may be open in one
+/// instance or two.
+#[derive(Debug, Clone)]
+pub struct Toolbox {
+    clients: Vec<Client>,
+}
+
+impl Toolbox {
+    /// Uses every running KiCad 11 that answers.
+    ///
+    /// # Errors
+    /// When none answers.
+    pub fn connect() -> Result<Self, ApiError> {
+        let clients = Client::connect_all(&Options::default());
+        if clients.is_empty() {
+            // For the reason.
+            return Client::connect().map(|c| Self { clients: vec![c] });
+        }
+        Ok(Self { clients })
+    }
+
+    /// Uses these instances, such as the one of a [`Server`](super::Server).
+    pub fn new(clients: Vec<Client>) -> Self {
+        Self { clients }
+    }
+
+    /// Runs a tool.
+    ///
+    /// # Errors
+    /// When there is no such tool, an argument does not fit, or KiCad refuses. The text is for the
+    /// agent. After [`ApiError::is_uncertain`] it has to look before it tries again.
+    pub fn call(&self, name: &str, arguments: &Json) -> Result<Json, ApiError> {
+        let mut entries = GROUPS.iter().copied().flatten();
+        let Some(tool) = entries.find(|e| e.name == name) else {
+            return Err(invalid(format!("there is no tool {name}")));
+        };
+        let empty = Map::new();
+        let map = match arguments {
+            Json::Null => &empty,
+            Json::Object(map) => map,
+            _ => return Err(invalid("the arguments are not an object")),
+        };
+        let known = object(tool.properties);
+        for key in map.keys() {
+            let of_edits = tool.effect == Effect::Edits && object(EDIT).contains_key(key);
+            if !known.contains_key(key) && !of_edits {
+                return Err(invalid(format!("{name} takes no argument {key}")));
+            }
+        }
+        if let Some(missing) = tool.required.iter().find(|r| !map.contains_key(**r)) {
+            return Err(invalid(format!("{name} needs the argument {missing}")));
+        }
+        (tool.run)(self, &Args(map))
+    }
+
+    fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        let mut found = Vec::new();
+        for client in &self.clients {
+            found.extend(client.documents(kind)?);
+        }
+        Ok(found)
+    }
+
+    fn board(&self) -> Result<Board, ApiError> {
+        let mut found = self.find("DOCTYPE_PCB")?;
+        match found.len() {
+            1 => Ok(Board::new(found.remove(0))),
+            0 => Err(ApiError::NotRunning("no board is open".into())),
+            _ => Err(invalid("more than one board is open; close the others")),
+        }
+    }
+
+    fn schematic(&self) -> Result<Schematic, ApiError> {
+        let mut found = self.find("DOCTYPE_SCHEMATIC")?;
+        found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
+        match found.len() {
+            1 => Ok(Schematic::new(&found[0])),
+            0 => Err(ApiError::NotRunning("no schematic is open".into())),
+            _ => Err(invalid("more than one schematic is open; close the others")),
+        }
+    }
+
+    /// The document an argument `document` names: `pcb` or `schematic`; without it, the only open
+    /// one.
+    fn document(&self, args: &Args) -> Result<Document, ApiError> {
+        match args.text("document")? {
+            Some("pcb") => Ok((*self.board()?).clone()),
+            Some("schematic") => Ok((*self.schematic()?).clone()),
+            Some(_) => Err(invalid("document is pcb or schematic")),
+            None => match (self.board(), self.schematic()) {
+                (Ok(_), Ok(_)) => Err(invalid(
+                    "a board and a schematic are open: name one with document",
+                )),
+                (Ok(board), Err(_)) => Ok((*board).clone()),
+                (Err(_), Ok(schematic)) => Ok((*schematic).clone()),
+                (Err(e), Err(_)) => Err(e),
+            },
+        }
+    }
+}
+
+fn invalid(why: impl Into<String>) -> ApiError {
+    ApiError::Invalid(why.into())
+}
+
+/// Whether a document is a board.
+fn is_board(document: &Document) -> bool {
+    document.spec().enumeration("type") == "DOCTYPE_PCB"
+}
+
+/// A number that is the same as long as the document is.
+fn revision(document: &Document) -> Result<String, ApiError> {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut add = |text: &str| {
+        for byte in text.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    if is_board(document) {
+        add(&document.to_text()?);
+    } else {
+        for (path, text) in Schematic::new(document).files()? {
+            add(&path.to_string_lossy());
+            add(&text);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+/// Makes the changes of `change` one undo step, or drops them in a dry run, and says which.
+fn step(
+    document: &Document,
+    args: &Args,
+    title: &str,
+    change: impl FnOnce() -> Result<Json, ApiError>,
+) -> Result<Json, ApiError> {
+    if let Some(expected) = args.text("expected_revision")? {
+        let now = revision(document)?;
+        if now != expected {
+            return Err(invalid(format!(
+                "the document has changed since revision {expected}: read it again; it is {now} now"
+            )));
+        }
+    }
+    let title = args.text("description")?.unwrap_or(title);
+    let dry_run = args.flag("dry_run")?.unwrap_or(false);
+    let mut result = None;
+    let done = document.commit(title, |_| {
+        result = Some(change()?);
+        if dry_run {
+            Err(invalid("dry run"))
+        } else {
+            Ok(())
+        }
+    });
+    let result = match (result, done) {
+        (Some(result), Ok(())) => result,
+        (Some(result), Err(_)) if dry_run => result,
+        (_, Err(e)) => return Err(e),
+        (None, Ok(())) => Json::Null,
+    };
+    let mut out = json!({ "applied": !dry_run });
+    if let (Some(out), Json::Object(result)) = (out.as_object_mut(), result) {
+        out.extend(result);
+    }
+    Ok(out)
+}
+
+/// Changes items inside a [`step`]. A dry run sends nothing: when a change of a footprint in a group
+/// is dropped, KiCad 11.0.0-rc1 crashes at the next save.
+fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<Message>, ApiError> {
+    if args.flag("dry_run")? == Some(true) {
+        return Ok(items);
+    }
+    document.update(&items)
+}
+
+/// `Device:R` as its two parts.
+fn library_id(id: &str) -> Result<(&str, &str), ApiError> {
+    let parts = id
+        .split_once(':')
+        .filter(|(l, n)| !l.is_empty() && !n.is_empty());
+    parts.ok_or_else(|| invalid(format!("{id} names no library: write it like Device:R")))
+}
+
+/// Has a KiCad without a window load its libraries; asking again is cheap. An editor loads them
+/// itself and refuses. What is missing afterwards shows in the command that needs it.
+fn load_libraries(client: &Client, kind: LibraryType) {
+    let _ = client.load_libraries(&[kind]);
+}
+
+/// The part of a list `offset` and `limit` ask for.
+fn page(args: &Args, name: &str, rows: Vec<Json>, usual: usize) -> Result<Json, ApiError> {
+    let total = rows.len();
+    let count = |key: &str, usual: usize| {
+        let given = args.number(key)?;
+        Ok::<_, ApiError>(given.map_or(usual, |n| n.max(0.0) as usize))
+    };
+    let (offset, limit) = (count("offset", 0)?, count("limit", usual)?.max(1));
+    let rows: Vec<_> = rows.into_iter().skip(offset).take(limit).collect();
+    let next = offset + rows.len();
+    let mut out = json!({ "total": total, name: rows });
+    if next < total {
+        out["next_offset"] = json!(next);
+    }
+    Ok(out)
+}
+
+/// Whether `text` fits a pattern with `*` and `?`, or holds it when it has neither; case does not
+/// count.
+fn fits(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
+    if !pattern.contains(['*', '?']) {
+        return text.contains(&pattern);
+    }
+    let (p, t): (Vec<_>, Vec<_>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut i, mut j) = (0, 0);
+    // The last star, and where in the text its part ends for now.
+    let mut star = None;
+    while j < t.len() {
+        if p.get(i) == Some(&'*') {
+            star = Some((i, j));
+            i += 1;
+        } else if p.get(i).is_some_and(|c| *c == '?' || *c == t[j]) {
+            i += 1;
+            j += 1;
+        } else if let Some((at, end)) = star {
+            star = Some((at, end + 1));
+            i = at + 1;
+            j = end + 1;
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|c| *c == '*')
+}
+
+/// The arguments of a call, or one object in them.
+struct Args<'a>(&'a Map<String, Json>);
+
+impl<'a> Args<'a> {
+    fn get(&self, key: &str) -> Option<&'a Json> {
+        self.0.get(key).filter(|v| !v.is_null())
+    }
+
+    fn typed<T>(
+        &self,
+        key: &str,
+        what: &str,
+        read: impl FnOnce(&'a Json) -> Option<T>,
+    ) -> Result<Option<T>, ApiError> {
+        self.get(key)
+            .map(|v| read(v).ok_or_else(|| invalid(format!("{key} is not {what}"))))
+            .transpose()
+    }
+
+    fn text(&self, key: &str) -> Result<Option<&'a str>, ApiError> {
+        self.typed(key, "a text", Json::as_str)
+    }
+
+    fn needs_text(&self, key: &str) -> Result<&'a str, ApiError> {
+        let text = self.text(key)?;
+        text.ok_or_else(|| invalid(format!("{key} is missing")))
+    }
+
+    fn number(&self, key: &str) -> Result<Option<f64>, ApiError> {
+        self.typed(key, "a number", Json::as_f64)
+    }
+
+    fn flag(&self, key: &str) -> Result<Option<bool>, ApiError> {
+        self.typed(key, "true or false", Json::as_bool)
+    }
+
+    /// A list of texts; one text alone is a list of one.
+    fn texts(&self, key: &str) -> Result<Vec<&'a str>, ApiError> {
+        let read = |v: &'a Json| match v {
+            Json::String(s) => Some(vec![s.as_str()]),
+            _ => v.as_array()?.iter().map(Json::as_str).collect(),
+        };
+        Ok(self
+            .typed(key, "a list of texts", read)?
+            .unwrap_or_default())
+    }
+
+    fn objects(&self, key: &str) -> Result<Vec<Args<'a>>, ApiError> {
+        let read = |v: &'a Json| {
+            let list = v.as_array()?.iter();
+            list.map(|o| o.as_object().map(Args)).collect()
+        };
+        Ok(self
+            .typed(key, "a list of objects", read)?
+            .unwrap_or_default())
+    }
+
+    fn object(&self, key: &str) -> Result<Option<Args<'a>>, ApiError> {
+        self.typed(key, "an object", |v| v.as_object().map(Args))
+    }
+
+    /// `[x, y]` in millimetres.
+    fn point(&self, key: &str) -> Result<Option<[f64; 2]>, ApiError> {
+        self.typed(key, "a point [x, y]", point)
+    }
+
+    fn points(&self, key: &str) -> Result<Vec<[f64; 2]>, ApiError> {
+        let read = |v: &Json| v.as_array()?.iter().map(point).collect();
+        let points = self.typed(key, "a list of points [x, y]", read)?;
+        Ok(points.unwrap_or_default())
+    }
+
+    /// `[left, top, right, bottom]` in millimetres.
+    fn region(&self, key: &str) -> Result<Option<[f64; 4]>, ApiError> {
+        self.typed(key, "a region [left, top, right, bottom]", |v| {
+            let n: Vec<_> = v
+                .as_array()?
+                .iter()
+                .map(Json::as_f64)
+                .collect::<Option<_>>()?;
+            let [a, b, c, d] = n[..] else { return None };
+            Some([a.min(c), b.min(d), a.max(c), b.max(d)])
+        })
+    }
+}
+
+fn point(v: &Json) -> Option<[f64; 2]> {
+    match v.as_array()?.as_slice() {
+        [x, y] => Some([x.as_f64()?, y.as_f64()?]),
+        _ => None,
+    }
+}
+
+/// Millimetres without the noise of a conversion.
+fn mm(nm: i64) -> Json {
+    json!(super::to_mm(nm))
+}
+
+/// A point in millimetres.
+fn at([x, y]: [i64; 2]) -> Json {
+    json!([super::to_mm(x), super::to_mm(y)])
+}
+
+/// The sheet with this path of identifiers or of names, or this name.
+fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet, ApiError> {
+    let sheets = schematic.sheets()?;
+    let wanted = name.trim_end_matches('/');
+    let root = name == "/";
+    let mut found = sheets.iter().filter(|s| {
+        s.path == name
+            || s.names.trim_end_matches('/') == wanted && (root || !wanted.is_empty())
+            || s.name == name
+    });
+    match (found.next(), found.next()) {
+        (Some(sheet), None) => Ok(sheet.clone()),
+        (Some(_), Some(_)) => Err(invalid(format!(
+            "more than one sheet is named {name}: give its path"
+        ))),
+        (None, _) => {
+            let names: Vec<_> = sheets.iter().map(|s| s.names.as_str()).collect();
+            Err(invalid(format!(
+                "there is no sheet {name}; the sheets are {}",
+                names.join(" ")
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-TOOLS-1.1
+    #[test]
+    fn every_tool_has_a_name_of_its_own_and_a_schema() {
+        let all = tools();
+        let names: std::collections::BTreeSet<_> = all.iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), all.len());
+        for tool in all {
+            let properties = tool.schema["properties"].as_object().unwrap();
+            for name in tool.schema["required"].as_array().unwrap() {
+                assert!(properties.contains_key(name.as_str().unwrap()), "{name}");
+            }
+            for (key, property) in properties {
+                let typed = property.get("type").is_some() || property.get("enum").is_some();
+                assert!(typed, "{}.{key}", tool.name);
+            }
+        }
+    }
+
+    /// KT-TOOLS-1.2
+    #[test]
+    fn arguments_are_checked_before_kicad_is_asked() {
+        let kicad = Toolbox::new(Vec::new());
+        let error = |name: &str, args: Json| kicad.call(name, &args).unwrap_err().to_string();
+        assert!(error("nothing", json!({})).contains("no tool"));
+        assert!(error("get_items", json!({})).contains("needs the argument ids"));
+        assert!(error("get_session", json!({"x": 1})).contains("no argument x"));
+        assert!(error("get_session", json!([])).contains("not an object"));
+    }
+
+    #[test]
+    fn patterns() {
+        assert!(fits("r*", "R12") && fits("*NET?", "a net1") && fits("12", "R123"));
+        assert!(!fits("r?", "R12") && !fits("r*", "CR1"));
+        assert!(!fits(&"*a".repeat(30), &format!("{}b", "a".repeat(200))));
+    }
+}

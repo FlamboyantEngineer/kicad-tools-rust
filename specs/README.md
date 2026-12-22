@@ -19,6 +19,7 @@ requirement and its tests in the same pull request.
 | [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, removing and renaming symbols | `src/library.rs`, `src/write/patch.rs` |
 | [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
 | [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/live.rs` (needs KiCad) |
+| [TOOLS.md](TOOLS.md) | The open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/live.rs` |
 | [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/diagnostics.rs`, `tests/input_integrity.rs` |
 
 Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A

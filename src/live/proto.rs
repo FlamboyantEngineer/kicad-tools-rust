@@ -405,9 +405,17 @@ impl Message {
         self.name().rsplit('.').next().unwrap_or_default()
     }
 
-    /// Whether the message has a field of that name.
-    pub fn has_field(&self, name: &str) -> bool {
-        self.schema().by_name(name).is_some()
+    /// Whether messages of this type can have a value at `path`.
+    pub fn has_field(&self, path: &str) -> bool {
+        let mut ty = Some(self.schema());
+        path.split('.').all(|name| {
+            let field = ty.and_then(|t| t.by_name(name));
+            ty = match field.map(|f| f.kind) {
+                Some(Kind::Message(t)) => Some(&schema().types[t]),
+                _ => None,
+            };
+            field.is_some()
+        })
     }
 
     fn field(&self, name: &str) -> &'static Field {

@@ -296,33 +296,37 @@ impl Document {
         title: &str,
         change: impl FnOnce(&Self) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
-        let reply = self.call(Self::command("BeginCommit"))?;
-        let step = reply.message("id").cloned();
-        let end = |action: &str| {
-            let mut command = Self::command("EndCommit")
-                .with("action", action)
-                .with("message", title);
-            if let Some(step) = &step {
-                command.set("id", step.clone());
-            }
-            self.call(command)
-        };
-        match change(self) {
-            Ok(done) => {
-                if let Err(e) = end("CMA_COMMIT") {
-                    if !e.is_uncertain() {
-                        // An open step would swallow later changes.
-                        let _ = end("CMA_DROP");
-                    }
-                    return Err(e);
+        /// Drops the step when `change` panics: KiCad would keep it open and refuse the next one.
+        struct Open<'a>(&'a Document, Option<Message>, &'a str, bool);
+        impl Open<'_> {
+            fn end(&mut self, action: &str) -> Result<(), ApiError> {
+                self.3 = false;
+                let mut command = Document::command("EndCommit")
+                    .with("action", action)
+                    .with("message", self.2);
+                if let Some(step) = &self.1 {
+                    command.set("id", step.clone());
                 }
-                Ok(done)
-            }
-            Err(e) => {
-                let _ = end("CMA_DROP");
-                Err(e)
+                self.0.call(command).map(drop)
             }
         }
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                if self.3 {
+                    let _ = self.end("CMA_DROP");
+                }
+            }
+        }
+
+        let reply = self.call(Self::command("BeginCommit"))?;
+        let mut open = Open(self, reply.message("id").cloned(), title, true);
+        let done = change(self)?;
+        if let Err(e) = open.end("CMA_COMMIT") {
+            // An open step would swallow later changes.
+            open.3 = !e.is_uncertain();
+            return Err(e);
+        }
+        Ok(done)
     }
 
     /// Adds what `text` holds in KiCad's file format, as pasting does, and returns the new items.
@@ -682,6 +686,14 @@ impl Document {
     /// When an item is not there or a member does not fit, before anything is sent; or as
     /// [`Document::update`].
     pub fn patch(&self, changes: &[(&str, serde_json::Value)]) -> Result<Vec<Message>, ApiError> {
+        self.update(&self.patched(changes)?)
+    }
+
+    /// The items as [`Document::patch`] would send them.
+    ///
+    /// # Errors
+    /// As [`Document::patch`].
+    pub fn patched(&self, changes: &[(&str, serde_json::Value)]) -> Result<Vec<Message>, ApiError> {
         let ids: Vec<_> = changes.iter().map(|c| c.0).collect();
         let mut items = self.items_by_id(&ids)?;
         let mut out = Vec::new();
@@ -697,7 +709,7 @@ impl Document {
             }
             out.push(changed);
         }
-        self.update(&out)
+        Ok(out)
     }
 
     /// The document's text variables replaced in `texts`.

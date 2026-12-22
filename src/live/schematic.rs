@@ -30,6 +30,8 @@ pub struct Sheet {
     pub path: String,
     /// The sheet's name.
     pub name: String,
+    /// The names from the root down, `/` for the root and `/Power/` below it.
+    pub names: String,
     /// The sheet's file, as its parent names it.
     pub file: String,
     /// The page number.
@@ -76,6 +78,7 @@ impl Schematic {
             out.push(Sheet {
                 path: path_text(&spec),
                 name: sheet.text("name").into(),
+                names: spec.text("path_human_readable").into(),
                 file: sheet.text("filename").into(),
                 page: sheet.text("page_number").into(),
                 depth,

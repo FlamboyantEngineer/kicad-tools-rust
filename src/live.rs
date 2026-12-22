@@ -34,6 +34,7 @@ mod project;
 pub mod proto;
 mod schematic;
 mod server;
+pub mod tools;
 
 pub use board::{Board, ImportOptions, ImportReport};
 pub use checks::{Check, Diagnostic, Severity};
