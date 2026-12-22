@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     kicad.reload()?;
     let state = match (kicad.kicad_is_open(), kicad.kicad_lists_it()) {
         (false, _) => "is not running",
-        (true, true) => "loaded the library again",
+        (true, true) => "is loading the library again",
         (true, false) => "does not list the library; open the project again to see it",
     };
     println!("added {}; KiCad {state}", symbol.lib_id);
