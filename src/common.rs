@@ -405,22 +405,43 @@ pub fn text(node: &Node, content: &str, version: u64) -> Text {
     }
 }
 
-/// KiCad escapes some characters in names as `{slash}`, `{dblquote}` and so on.
+/// The escapes of [`unescape_text`] and their characters.
+const ESCAPES: [(&str, char); 11] = [
+    ("{slash}", '/'),
+    ("{backslash}", '\\'),
+    ("{dblquote}", '"'),
+    ("{quote}", '\''),
+    ("{lt}", '<'),
+    ("{gt}", '>'),
+    ("{colon}", ':'),
+    ("{space}", ' '),
+    ("{tab}", '\t'),
+    ("{return}", '\n'),
+    ("{brace}", '{'),
+];
+
+/// KiCad escapes some characters in names as `{slash}`, `{dblquote}` and so on. After a `$` the
+/// same letters are a text variable, `${slash}`, and stay as written.
 pub fn unescape_text(s: &str) -> String {
-    if !s.contains('{') {
-        return s.to_owned();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('{') {
+        let (before, at) = rest.split_at(i);
+        out.push_str(before);
+        if let Some((name, c)) = ESCAPES.iter().find(|(name, _)| at.starts_with(name)) {
+            if before.ends_with('$') {
+                out.push_str(name);
+            } else {
+                out.push(*c);
+            }
+            rest = &at[name.len()..];
+        } else {
+            out.push('{');
+            rest = &at[1..];
+        }
     }
-    s.replace("{slash}", "/")
-        .replace("{backslash}", "\\")
-        .replace("{dblquote}", "\"")
-        .replace("{quote}", "'")
-        .replace("{lt}", "<")
-        .replace("{gt}", ">")
-        .replace("{colon}", ":")
-        .replace("{space}", " ")
-        .replace("{tab}", "\t")
-        .replace("{return}", "\n")
-        .replace("{brace}", "{")
+    out.push_str(rest);
+    out
 }
 
 /// Maps KiCad layer names onto model layers. The copper layer count decides which `In*.Cu`
