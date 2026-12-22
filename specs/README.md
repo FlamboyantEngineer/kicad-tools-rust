@@ -14,11 +14,11 @@ requirement and its tests in the same pull request.
 | [SYMBOL.md](SYMBOL.md) | `.kicad_sym` and embedded library symbols, pins, pin maps | `tests/schematic.rs`, `tests/schematic_round6.rs` |
 | [PROJECT.md](PROJECT.md) | `.kicad_pro`, `.kicad_dru`, `.kicad_prl`, hierarchy, instances, variants, text variables | `tests/project.rs`, `tests/schematic.rs` |
 | [EMBEDDED.md](EMBEDDED.md) | Files stored inside boards and footprints | `tests/models.rs`, `src/write/embed.rs` |
-| [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) | Writing `.kicad_mod` | `tests/write_roundtrip.rs`, `src/write.rs` |
-| [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs` |
-| [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table` | `src/library.rs` |
+| [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) | Writing `.kicad_mod`, changing in place | `tests/write_roundtrip.rs`, `src/write.rs`, `src/write/patch.rs` |
+| [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing, changing in place | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs`, `src/write/patch.rs` |
+| [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, removing and renaming symbols | `src/library.rs`, `src/write/patch.rs` |
 | [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
-| [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/input_integrity.rs`, `tests/board.rs` |
+| [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/diagnostics.rs`, `tests/input_integrity.rs` |
 
 Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A
 *version* is the `YYYYMMDD` number a KiCad file states. Lengths are millimetres unless said otherwise.

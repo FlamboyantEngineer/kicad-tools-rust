@@ -1,9 +1,22 @@
 //! Changes symbol libraries and library tables in place.
 //!
 //! Every function takes the text of a file and returns its new text; what is not changed keeps
-//! its exact spelling, including entries this crate does not understand. A footprint library is
-//! a `.pretty` directory with one file per footprint, so [`crate::write::footprint`] is enough
-//! for it.
+//! its exact spelling, including entries this crate does not understand.
+//!
+//! | To | Use |
+//! | --- | --- |
+//! | Add a symbol, or write one anew | [`put_symbol`], [`put_symbol_with_report`] |
+//! | Change, rename or remove a symbol | [`update_symbol`], [`remove_symbol`] |
+//! | Change a footprint | [`update_footprint`] |
+//! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
+//! | Add a library to a table | [`put_table_row`] |
+//!
+//! A footprint library is a `.pretty` directory with one file per footprint: save the text of
+//! [`crate::write::footprint`] there to add one, and delete the file to remove one.
+//!
+//! [`put_symbol`] with `replace` writes the whole symbol in this crate's words and carries over
+//! what it can. [`update_symbol`] and [`update_footprint`] compare what the reader gave with the
+//! changed copy and touch only the difference; a change that does not fit the file is an error.
 //!
 //! ```
 //! use kicad_tools::library::{LibraryKind, TableRow, put_symbol, put_table_row, symbol_names};
@@ -22,6 +35,26 @@
 //! };
 //! let table = put_table_row(None, LibraryKind::Symbol, &row)?.expect("a new row");
 //! assert!(put_table_row(Some(&table), LibraryKind::Symbol, &row)?.is_none());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Changing one pin and one pad in place:
+//!
+//! ```
+//! use kicad_tools::library::{update_footprint, update_symbol};
+//!
+//! let text = std::fs::read_to_string("docs/samples/parts.kicad_sym")?;
+//! let mut symbol = kicad_tools::read_symbol_library("", &text)?.symbols.remove(0);
+//! symbol.pins[0].name = "IN".into();
+//! let changed = update_symbol(&text, &symbol.lib_id.clone(), &symbol)?;
+//! assert_eq!(kicad_tools::read_symbol_library("", &changed)?.symbols[0].pins, symbol.pins);
+//!
+//! let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+//! let text = std::fs::read_to_string(path)?;
+//! let mut board = kicad_tools::read_footprint(path, &text)?.footprints.remove(0);
+//! board.pads[0].size.width += 50_000;
+//! let changed = update_footprint(&text, &board)?;
+//! assert_eq!(changed.lines().count(), text.lines().count());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -162,9 +195,14 @@ pub fn put_symbol_with_report(
 /// rectangles that stay the same keep their text, and so does everything this crate does not
 /// read. A new `lib_id` renames the symbol, also for the symbols derived from it.
 ///
+/// The value, designator and footprint are taken from their own members, not from `properties`.
+/// An item that all units share has to change in each of them. What
+/// [`write::symbol_with_report`] leaves out is not written here either.
+///
 /// # Errors
-/// When there is no such symbol, the new name is taken, or the change is to a drawing other than
-/// pins and rectangles, to the pins of a derived symbol or to a symbol with an alternate body.
+/// When there is no such symbol, the new name is empty or taken, or the change is to a drawing
+/// other than pins and rectangles, to the pins of a derived symbol or of one with an alternate
+/// body. Also when the changed file would not read as `after`; so an `Ok` holds the change.
 pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
     read_root(text, "kicad_symbol_lib")?;
     write::patch::symbol(text, name, after)
@@ -178,7 +216,7 @@ pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
     let root = read_root(text, "kicad_symbol_lib")?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
     let (range, _) = symbols()
-        .find(|(_, n)| n.arg_str(0) == Some(name))
+        .rfind(|(_, n)| n.arg_str(0) == Some(name))
         .ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
     if let Some((_, n)) = symbols().find(|(_, n)| n.value("extends") == Some(name)) {
         return Err(LibraryError::Unsupported(format!(
@@ -191,11 +229,15 @@ pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
 
 /// Changes the footprint in the `.kicad_mod` file `text` into the one `after` holds, a changed
 /// copy of what [`crate::read_footprint`] reads. Only what differs is written, as in
-/// [`update_symbol`]. New embedded 3D models are stored in the file.
+/// [`update_symbol`]. New embedded 3D models are stored in the file, whose version stays.
+///
+/// The text of a field follows its entry in `properties`. What [`write::footprint_with_report`]
+/// leaves out is not written here either.
 ///
 /// # Errors
-/// When `text` is not one footprint, or something changed that the reader and the file do not
-/// hold alike, such as the lines of an outline the reader joins.
+/// When `text` is not one footprint, `after` has no component or a pad KiCad cannot express, or
+/// something changed that the reader and the file do not hold alike, such as the lines of a text
+/// box. Also when the changed file would not read as `after`.
 pub fn update_footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
     write::patch::footprint(text, after)
 }

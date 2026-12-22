@@ -4,9 +4,10 @@
 //! is changed in the original text; the rest of the text stays as it is, whether this crate
 //! understands it or not.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ecad_model::board::Board;
+use ecad_model::board::{Board, TextRole};
 use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
@@ -68,10 +69,16 @@ impl Edits {
 /// `range` with the blanks before it, up to the end of the line above.
 fn with_line(text: &str, range: &Range<usize>) -> Range<usize> {
     let head = text[..range.start].trim_end_matches([' ', '\t']);
-    let start = head.strip_suffix('\n').map_or(range.start, |h| {
-        h.strip_suffix('\r').map_or(h.len(), str::len)
-    });
-    start..range.end
+    let Some(above) = head.strip_suffix('\n') else {
+        return range.clone();
+    };
+    let above = above.strip_suffix('\r').unwrap_or(above);
+    let line = above.rsplit('\n').next().unwrap_or(above);
+    if line.trim_start().starts_with('#') {
+        // What follows would become part of the comment.
+        return range.clone();
+    }
+    above.len()..range.end
 }
 
 /// `text` without what is at `range`.
@@ -130,124 +137,384 @@ fn align<T>(
     out
 }
 
-fn atoms<'n, 'a>(n: &'n Node<'a>) -> impl Iterator<Item = &'n Node<'a>> {
-    n.items().iter().filter(|c| !matches!(c, Node::List(_)))
+type Item<'a> = (Range<usize>, Node<'a>);
+
+/// Tells whether an atom of a file is one the reader does not take over, so that a change has to
+/// leave it. `more` is set when the file has more atoms than this crate wrote in their place.
+fn unread(head: &str, atom: &Node<'_>, more: bool, leaf: bool) -> bool {
+    let text = atom.as_str().unwrap_or("");
+    match head {
+        "attr" => !matches!(
+            text,
+            "smd" | "through_hole" | "virtual" | "board_only" | "exclude_from_bom" | "dnp"
+        ),
+        // A pad can also be on drawing layers.
+        "layers" => ![".Cu", ".Mask", ".Paste"].iter().any(|k| text.ends_with(k)),
+        "at" => text == "unlocked",
+        // A flag of a larger item, such as `locked`.
+        _ => {
+            let word = |c: char| c.is_ascii_lowercase() || c == '_';
+            more && !leaf && matches!(atom, Node::Atom(t) if t.chars().all(word))
+        }
+    }
+}
+
+/// Two atoms with the same meaning: `1.0` is `1`, and a word is the same with quotes.
+fn same_atom(x: &Node<'_>, y: &Node<'_>) -> bool {
+    x.as_str() == y.as_str()
+        || matches!((x, y), (Node::Atom(_), Node::Atom(_)))
+            && x.as_f64()
+                .zip(y.as_f64())
+                .is_some_and(|(x, y)| (x - y).abs() <= TOLERANCE)
+}
+
+/// What the atoms of the list `original` become when those of `before` change to those of
+/// `after`.
+fn patch_atoms(
+    (original, ol): (&str, &RootLists<'_>),
+    bl: &RootLists<'_>,
+    (after, al): (&str, &RootLists<'_>),
+    edits: &mut Edits,
+) -> Result<(), LibraryError> {
+    let (b, a) = (&bl.atoms[..], &al.atoms[..]);
+    let head = ol.atoms.first().and_then(|(_, n)| n.as_str()).unwrap_or("");
+    let leaf = ol.lists.is_empty();
+    let more = ol.atoms.len() > b.len();
+    let of_before = |n: &Node<'_>| b.iter().any(|(_, x)| same_atom(x, n));
+    let o: Vec<&Item<'_>> = ol
+        .atoms
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, n))| *i == 0 || of_before(n) || !unread(head, n, more, leaf))
+        .map(|(_, item)| item)
+        .collect();
+    let from = b
+        .iter()
+        .zip(a)
+        .take_while(|((_, b), (_, a))| b == a)
+        .count();
+    let tail = b[from..].iter().rev().zip(a[from..].iter().rev());
+    let tail = tail.take_while(|((_, b), (_, a))| b == a).count();
+    let known = o.len() == b.len()
+        && (!leaf
+            || o.iter()
+                .zip(b)
+                .skip(1)
+                .all(|((_, o), (_, b))| same_atom(o, b)));
+    // A list of plain values that is spelled in another way gets all the new ones.
+    let (old, new) = if known {
+        (&o[from..b.len() - tail], &a[from..a.len() - tail])
+    } else if leaf {
+        (&o[1..], &a[1..])
+    } else {
+        return Err(Unmatched(head.to_owned()).into());
+    };
+    let spelled = |item: &Item<'_>| after[item.0.clone()].to_owned();
+    for (r, new) in old.iter().map(|(r, _)| r).zip(new) {
+        edits.put(r, spelled(new))?;
+    }
+    for (r, _) in old.iter().skip(new.len()) {
+        let blank = original[..r.start].trim_end().len();
+        edits.put(&(blank..r.end), String::new())?;
+    }
+    if new.len() > old.len() {
+        let before_new = if known { from.saturating_sub(1) } else { 0 };
+        let last = old.last().copied().or(o.get(before_new).copied());
+        let at = last.map_or(ol.end, |(r, _)| r.end);
+        let more = new[old.len()..]
+            .iter()
+            .fold(String::new(), |text, n| text + " " + &spelled(n));
+        edits.put(&(at..at), more)?;
+    }
+    Ok(())
+}
+
+/// The name a list goes by among others of its kind.
+fn name_of<'n>(n: &'n Node<'_>) -> Option<&'n str> {
+    match n.head() {
+        Some("file") => n.value("name"),
+        Some("property") => crate::sch::property_parts(n).map(|(_, name, _)| name),
+        _ => n.arg_str(0),
+    }
+}
+
+/// The reference and the value of a footprint, which KiCad 7 and older write as `fp_text`.
+fn old_field(n: &Node<'_>) -> bool {
+    n.is("fp_text") && matches!(n.arg_str(0), Some("reference" | "value"))
+}
+
+/// `(property "Reference" …)` as `(fp_text reference …)`.
+fn as_old_field(property: &str) -> String {
+    for (key, old) in [("Reference", "reference"), ("Value", "value")] {
+        if let Some(rest) = property.strip_prefix(&format!("(property \"{key}\"")) {
+            return format!("(fp_text {old}{rest}");
+        }
+    }
+    property.to_owned()
+}
+
+/// A new field of an old library with a number that no other field has.
+fn with_free_id(property: &str, others: &[&Item<'_>]) -> Result<String, ParseError> {
+    let lists = root_lists(property)?.lists;
+    let Some((r, _)) = lists.iter().find(|(_, n)| n.is("id")) else {
+        return Ok(property.to_owned());
+    };
+    let ids = others
+        .iter()
+        .filter_map(|(_, n)| n.value("id")?.parse::<u32>().ok());
+    let id = ids.max().map_or(0, |id| id.saturating_add(1));
+    Ok(format!(
+        "{}(id {id}){}",
+        &property[..r.start],
+        &property[r.end..]
+    ))
 }
 
 /// Applies to the list `original` what changed from `before` to `after`.
-fn patch(original: &str, before: &str, after: &str) -> Result<String, Unmatched> {
-    let node = |t| crate::sexpr::parse(t);
-    let (o, b, a) = (node(original)?, node(before)?, node(after)?);
-    if b == a {
-        return Ok(original.to_owned());
-    }
+fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryError> {
     let (ol, bl, al) = (
         root_lists(original)?,
         root_lists(before)?,
         root_lists(after)?,
     );
+    let nodes = |l: &[Item<'_>], m: &[Item<'_>]| {
+        l.len() == m.len() && l.iter().zip(m).all(|((_, x), (_, y))| x == y)
+    };
+    let same_atoms = nodes(&bl.atoms, &al.atoms);
+    if same_atoms && nodes(&bl.lists, &al.lists) {
+        return Ok(original.to_owned());
+    }
+    // The order of points counts, and the data of a file is one piece.
+    if al
+        .atoms
+        .first()
+        .is_some_and(|(_, n)| matches!(n.as_str(), Some("pts" | "data")))
+    {
+        return Ok(after.trim().to_owned());
+    }
     let mut edits = Edits::default();
-    if !atoms(&b).eq(atoms(&a)) {
-        let trailing = |n: &Node<'_>| {
-            let lists = n.items().iter();
-            lists
-                .skip_while(|c| !matches!(c, Node::List(_)))
-                .any(|c| !matches!(c, Node::List(_)))
-        };
-        if bl.lists.is_empty() && al.lists.is_empty() || trailing(&o) || trailing(&a) {
-            return Ok(after.trim().to_owned());
-        }
-        let head = |text: &str, l: &RootLists<'_>| {
-            let start = text.find('(').map_or(0, |i| i + 1);
-            let end = l.lists.first().map_or(l.end, |(r, _)| r.start);
-            start..start + text[start..end].trim_end().len()
-        };
-        let new = after[head(after, &al)].to_owned();
-        edits.0.push((head(original, &ol), new));
+    if !same_atoms {
+        patch_atoms((original, &ol), &bl, (after, &al), &mut edits)?;
     }
     let mut heads: Vec<&str> = Vec::new();
     for (_, n) in bl.lists.iter().chain(&al.lists) {
         let h = n.head().unwrap_or("");
-        if !heads.contains(&h) {
+        // The number of a field in an old library says nothing.
+        if h != "id" && !heads.contains(&h) {
             heads.push(h);
         }
     }
     for h in heads {
-        let of = |l: &'_ RootLists<'_>| -> Vec<Range<usize>> {
-            let lists = l.lists.iter().filter(|(_, n)| n.head().unwrap_or("") == h);
-            lists.map(|(r, _)| r.clone()).collect()
-        };
-        let (os, bs, as_) = (of(&ol), of(&bl), of(&al));
+        fn of<'l, 'a>(l: &'l RootLists<'a>, h: &str) -> Vec<&'l Item<'a>> {
+            let lists = l.lists.iter();
+            let lists = lists.filter(|(_, n)| n.head().unwrap_or("") == h && !old_field(n));
+            lists.collect()
+        }
+        let (os, bs, as_) = (of(&ol, h), of(&bl, h), of(&al, h));
         // Named items are found by name; the rest have to be the same number of them.
         let named = matches!(h, "property" | "file");
-        let name = |t: &str| -> Option<String> {
-            let n = crate::sexpr::parse(t).ok()?;
-            let n = match h {
-                "file" => n.value("name"),
-                _ => n.arg_str(0),
-            };
-            n.map(str::to_owned)
-        };
-        let bt: Vec<&str> = bs.iter().map(|r| &before[r.clone()]).collect();
-        let at: Vec<&str> = as_.iter().map(|r| &after[r.clone()]).collect();
-        let same = |x: &&str, y: &&str| crate::sexpr::parse(x) == crate::sexpr::parse(y);
-        let place = |t: &str| {
-            let n = crate::sexpr::parse(t).ok()?;
+        let place = |n: &Node<'_>| {
             let at = n.child("at")?;
             Some((at.arg_f64(0)?, at.arg_f64(1)?))
         };
         // A pad with another number at the same place is that pad renumbered.
         let numbered = matches!(h, "pad" | "pin");
         let changes = align(
-            &bt,
-            &at,
-            same,
-            &[&|x, y| name(x) == name(y), &|x, y| {
-                !named && (!numbered || place(x) == place(y))
+            &bs,
+            &as_,
+            |x, y| x.1 == y.1,
+            &[&|x, y| name_of(&x.1) == name_of(&y.1), &|x, y| {
+                !named && (!numbered || place(&x.1) == place(&y.1))
             }],
         );
         for (i, j) in changes {
+            let new = j.map(|j| &after[as_[j].0.clone()]);
+            let old = i.map(|i| &before[bs[i].0.clone()]);
             let at_original = match i {
                 // What the reader leaves out can be in the file all the same.
-                None if bs.is_empty() && matches!(h, "descr" | "tags" | "attr") => os.first(),
+                None if h == "attr" => {
+                    if let (Some((r, _)), Some(new)) = (os.first(), new) {
+                        edits.put(r, patch(&original[r.clone()], "(attr)", new)?)?;
+                        continue;
+                    }
+                    None
+                }
+                // Another list of plain values stands for one setting.
+                None if bs.is_empty() && as_.len() == 1 && as_[0].1.lists().next().is_none() => {
+                    os.first().filter(|_| os.len() == 1).copied()
+                }
                 None => None,
                 Some(i) if named => {
-                    let wanted = name(bt[i]);
-                    os.iter().find(|r| name(&original[(*r).clone()]) == wanted)
+                    let wanted = name_of(&bs[i].1);
+                    // The last one of a name counts, as in the readers.
+                    os.iter().rfind(|(_, n)| name_of(n) == wanted).copied()
                 }
-                Some(i) if os.len() == bs.len() => Some(&os[i]),
+                Some(i) if os.len() == bs.len() => Some(os[i]),
                 // The writer states what the file leaves to a default.
                 Some(_) if os.is_empty() && bs.len() == 1 => None,
-                Some(_) => return Err(Unmatched(h.to_owned())),
+                Some(_) => return Err(Unmatched(h.to_owned()).into()),
             };
-            match (at_original, j) {
-                (Some(r), Some(j)) => {
-                    let old = &original[r.clone()];
-                    let new = match i {
-                        Some(i) => patch(old, bt[i], at[j])?,
-                        None => at[j].to_owned(),
+            if let (None, Some(old), Some(i)) = (at_original, old, i)
+                && h == "property"
+                && let Some(name @ ("Reference" | "Value")) = name_of(&bs[i].1)
+                && let Some((r, _)) = ol.lists.iter().find(|(_, n)| {
+                    old_field(n) && n.arg_str(0).is_some_and(|k| k.eq_ignore_ascii_case(name))
+                })
+            {
+                let new = new.map(as_old_field).unwrap_or_default();
+                let new = patch(&original[r.clone()], &as_old_field(old), &new)?;
+                edits.put(r, new)?;
+                continue;
+            }
+            match (at_original, new) {
+                (Some((r, _)), Some(new)) => {
+                    let new = match old {
+                        Some(old) => patch(&original[r.clone()], old, new)?,
+                        None => new.to_owned(),
                     };
-                    edits.0.push((r.clone(), new));
+                    edits.put(r, new)?;
                 }
-                (Some(r), None) => edits.0.push((with_line(original, r), String::new())),
-                (None, Some(j)) => {
-                    let last = os.last().or(ol.lists.last().map(|(r, _)| r));
-                    let (at_end, new) = match last {
-                        Some(r)
-                            if original[r.clone()].contains('\n') || original.contains('\n') =>
-                        {
-                            (r.end, line_after(original, r.start, at[j]))
+                (Some((r, _)), None) => {
+                    let old = old.unwrap_or_default();
+                    // Only the 3D models of the embedded files, and the read part of the
+                    // attributes, are known to be gone.
+                    if matches!(h, "embedded_files" | "attr") {
+                        let left = patch(&original[r.clone()], old, &format!("({h})"))?;
+                        if crate::sexpr::parse(&left)?.items().len() > 1 {
+                            edits.put(r, left)?;
+                            continue;
                         }
-                        Some(r) => (r.end, format!(" {}", at[j].trim())),
-                        None => (ol.end, format!(" {}", at[j].trim())),
+                    }
+                    edits.put(&with_line(original, r), String::new())?;
+                }
+                (None, Some(new)) => {
+                    let new = match h {
+                        "property" => with_free_id(new, &os)?,
+                        _ => new.to_owned(),
                     };
-                    edits.0.push((at_end..at_end, new));
+                    let last = os.last().map(|(r, _)| r);
+                    let (at_end, new) = match last.or(ol.lists.last().map(|(r, _)| r)) {
+                        Some(r) if original.contains('\n') => {
+                            (r.end, line_after(original, r.start, &new))
+                        }
+                        Some(r) => (r.end, format!(" {}", new.trim())),
+                        None => (ol.end, format!(" {}", new.trim())),
+                    };
+                    edits.put(&(at_end..at_end), new)?;
                 }
                 (None, None) => {}
             }
         }
     }
     Ok(edits.apply(original))
+}
+
+/// Differences up to this many millimetres (or parts of one, for a ratio) come from rounding.
+const TOLERANCE: f64 = 1e-5;
+
+/// Tells whether two written items mean the same, whatever the order of what they hold.
+fn alike(x: &Node<'_>, y: &Node<'_>) -> bool {
+    let atoms = |n| {
+        let items = Node::items(n).iter();
+        items.filter(|i| !matches!(i, Node::List(_)))
+    };
+    let lists = |n| -> Vec<&Node<'_>> {
+        let items = Node::items(n).iter();
+        items
+            .filter(|i| matches!(i, Node::List(_)) && !i.is("id"))
+            .collect()
+    };
+    if atoms(x).count() != atoms(y).count() || !atoms(x).zip(atoms(y)).all(|(x, y)| same_atom(x, y))
+    {
+        return false;
+    }
+    let (xs, mut ys) = (lists(x), lists(y));
+    if xs.len() != ys.len() {
+        return false;
+    }
+    if x.is("pts") {
+        return xs.iter().zip(ys).all(|(x, y)| alike(x, y));
+    }
+    // From the end, where the counterpart usually is.
+    xs.iter().rev().all(|x| {
+        let found = ys.iter().rposition(|y| alike(x, y));
+        found.map(|i| ys.remove(i)).is_some()
+    })
+}
+
+/// Fails unless `result`, the changed item as it is read back and written, is the one that was
+/// wanted, or what `again` makes of that by the same way.
+fn check(
+    result: &str,
+    wanted: &str,
+    again: impl FnOnce() -> Option<String>,
+) -> Result<(), LibraryError> {
+    let result = crate::sexpr::parse(result)?;
+    let is = |t: &str| crate::sexpr::parse(t).is_ok_and(|t| alike(&result, &t));
+    if is(wanted) || again().is_some_and(|t| is(&t)) {
+        return Ok(());
+    }
+    Err(LibraryError::Unsupported(
+        "the change does not fit the way the file holds this item, such as a pin that several \
+         units share and that changes in one of them"
+            .to_owned(),
+    ))
+}
+
+/// Carries a change of the property `key` over to `field`, the field it was read from.
+fn follow(before: &BTreeMap<String, String>, after: &mut BTreeMap<String, String>) {
+    for (key, field) in [
+        ("description", "Description"),
+        ("description", "ki_description"),
+        ("datasheet", "Datasheet"),
+    ] {
+        let old = before.get(field);
+        if old.is_some_and(|v| !v.is_empty() && before.get(key) == Some(v))
+            && after.get(field) == old
+            && after.get(key) != old
+        {
+            let new = after.get(key).cloned().unwrap_or_default();
+            after.insert(field.to_owned(), new);
+        }
+    }
+}
+
+/// `after` with the texts of the fields whose property alone was changed or removed.
+fn with_field_texts(before: &Board, after: &Board) -> Board {
+    let mut after = after.clone();
+    let (Some(old), Some(new)) = (before.components.first(), after.components.first_mut()) else {
+        return after;
+    };
+    follow(&old.properties, &mut new.properties);
+    let mut used = Vec::new();
+    for (key, value) in &old.properties {
+        // The writer finds the text of a field in the same way.
+        if matches!(
+            key.as_str(),
+            "Reference" | "Value" | "description" | "datasheet" | "tags"
+        ) {
+            continue;
+        }
+        let text = before.texts.iter().enumerate().find(|(i, t)| {
+            !used.contains(i)
+                && t.role == TextRole::Plain
+                && t.component == Some(0)
+                && t.text.text == *value
+        });
+        let Some((i, text)) = text else { continue };
+        used.push(i);
+        let new = new.properties.get(key);
+        if new == Some(value) {
+            continue;
+        }
+        if let Some(k) = after.texts.iter().position(|t| t == text) {
+            match new {
+                Some(new) => after.texts[k].text.text.clone_from(new),
+                None => drop(after.texts.remove(k)),
+            }
+        }
+    }
+    after
 }
 
 /// See [`crate::library::update_footprint`].
@@ -263,24 +530,31 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
     let write = |b: &Board| {
         super::footprint(b, &options).map_err(|e| LibraryError::Unsupported(e.to_string()))
     };
-    let (b, a) = (write(&design.footprints[0])?, write(after)?);
-    let whole = crate::sexpr::parse(text)?;
-    if whole.is("kicad_footprint_lib") {
+    let read = |t: &str| crate::read_footprint("", t).ok()?.footprints.pop();
+    let before = &design.footprints[0];
+    let (b, a) = (write(before)?, write(&with_field_texts(before, after))?);
+    let whole = root_lists(text)?;
+    let library = whole
+        .atoms
+        .first()
+        .is_some_and(|(_, n)| n.as_str() == Some("kicad_footprint_lib"));
+    let range = if library {
         // A library header around the one footprint.
-        let root = root_lists(text)?;
-        let inner = root.lists.iter().find(|(_, n)| n.is("footprint"));
-        let (range, _) = inner.ok_or_else(|| wrong_file(text, "footprint"))?;
-        let new = patch(&text[range.clone()], &b, &a)?;
-        return Ok(format!(
-            "{}{new}{}",
-            &text[..range.start],
-            &text[range.end..]
-        ));
+        let inner = whole.lists.iter().find(|(_, n)| n.is("footprint"));
+        inner
+            .ok_or_else(|| wrong_file(text, "footprint"))?
+            .0
+            .clone()
+    } else {
+        crate::sexpr::root_start(text)..whole.end + 1
+    };
+    let new = patch(&text[range.clone()], &b, &a)?;
+    let new = format!("{}{new}{}", &text[..range.start], &text[range.end..]);
+    if a != b {
+        let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
+        check(&write(&result)?, &a, || write(&read(&a)?).ok())?;
     }
-    let start = text.find('(').unwrap_or(0);
-    let end = root_lists(text)?.end + 1;
-    let new = patch(&text[start..end], &b, &a)?;
-    Ok(format!("{}{new}{}", &text[..start], &text[end..]))
+    Ok(new)
 }
 
 /// The unit and body style in the name of a unit, `NAME_1_1`.
@@ -313,17 +587,20 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
     let root = root_lists(text)?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
     let (range, node) = symbols()
-        .find(|(_, n)| n.arg_str(0) == Some(name))
+        .rfind(|(_, n)| n.arg_str(0) == Some(name))
         .ok_or_else(missing)?;
     let version = design.source.version.as_ref();
     let version = version
         .and_then(|v| v.parse().ok())
         .unwrap_or(SYMBOL_VERSION);
     let entry = &text[range.clone()];
-    let new_name = after
-        .lib_id
-        .rsplit_once(':')
-        .map_or(after.lib_id.as_str(), |(_, n)| n);
+    let new_name = super::base_name(after);
+    if new_name.is_empty() {
+        return Err(LibraryError::NoName);
+    }
+    let mut after = after.clone();
+    follow(&before.properties, &mut after.properties);
+    let after = &after;
 
     // The pins and drawings, in the units they are in.
     let lists = root_lists(entry)?;
@@ -333,10 +610,10 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
         .filter(|(_, n)| n.is("symbol"))
         .filter_map(|(r, n)| Some((r, n, unit_of(n)?)))
         .collect();
-    let mut inside: Vec<(Range<usize>, Node<'_>)> = Vec::new();
-    for (r, _, _) in &bodies {
+    let mut inside: Vec<(Range<usize>, Node<'_>, u32)> = Vec::new();
+    for (r, _, (unit, _)) in &bodies {
         for (inner, n) in root_lists(&entry[(*r).clone()])?.lists {
-            inside.push((r.start + inner.start..r.start + inner.end, n));
+            inside.push((r.start + inner.start..r.start + inner.end, n, *unit));
         }
     }
     let mut edits = Edits::default();
@@ -362,6 +639,8 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                 "{name} has an alternate body, whose pins would no longer agree"
             ));
         }
+        // What the unit shows: its own items and those of all units.
+        let shown = || inside.iter().filter(|(_, _, u)| *u == 0 || *u == old.0);
         let write = |p: &Pin| super::symbol::pin(p, version);
         let number = |a: &Pin, b: &Pin| a.number == b.number;
         let place = |a: &Pin, b: &Pin| a.position == b.position;
@@ -371,9 +650,9 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                 let body = bodies.iter().find(|(_, _, u)| *u == (old.0, 1));
                 let (at, new_pin) = match body {
                     Some((r, _, _)) => {
-                        let pins = inside.iter().filter(|(p, _)| r.contains(&p.start));
-                        match pins.max_by_key(|(p, _)| p.start) {
-                            Some((p, _)) => (p.end, line_after(entry, p.start, &new_pin)),
+                        let pins = inside.iter().filter(|(p, ..)| r.contains(&p.start));
+                        match pins.max_by_key(|(p, ..)| p.start) {
+                            Some((p, ..)) => (p.end, line_after(entry, p.start, &new_pin)),
                             None => (r.end - 1, format!("\n{new_pin}\t\t")),
                         }
                     }
@@ -390,7 +669,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
             };
             let pin = &old.1[i];
             let mut found = false;
-            for (r, _) in inside.iter().filter(|(_, n)| {
+            for (r, ..) in shown().filter(|(_, n, _)| {
                 n.is("pin")
                     && n.value("number") == Some(pin.number.as_str())
                     && point(n, "at") == Some(pin.position)
@@ -446,7 +725,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                 )
             };
             let mut found = false;
-            for (r, n) in inside.iter().filter(|(_, n)| n.is("rectangle")) {
+            for (r, n, _) in shown().filter(|(_, n, _)| n.is("rectangle")) {
                 let Some((p, q)) = point(n, "start").zip(point(n, "end")) else {
                     continue;
                 };
@@ -494,7 +773,20 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
             }
         }
     }
-    Ok(out.apply(text))
+    let new = out.apply(text);
+    let wanted = super::symbol(after, version);
+    if wanted != super::symbol(before, version) {
+        let write = |t: &str| {
+            let design = crate::read_symbol_library("", t).ok()?;
+            let symbol = design.symbols.iter().find(|s| s.lib_id == new_name)?;
+            Some(super::symbol(symbol, version))
+        };
+        let result = write(&new).ok_or_else(|| Unmatched("symbol".to_owned()))?;
+        check(&result, &wanted, || {
+            write(&format!("(kicad_symbol_lib (version {version}) {wanted})"))
+        })?;
+    }
+    Ok(new)
 }
 
 /// The symbol `entry` and its units under a new name.
@@ -777,5 +1069,251 @@ mod tests {
         assert_eq!(back.components[0].models, b.components[0].models);
         // The same model again changes nothing.
         assert_eq!(update_footprint(&new, &back).unwrap(), new);
+    }
+
+    /// Changes `from` to `to` in the old text of a footprint before reading it.
+    fn footprint_with(from: &str, to: &str) -> String {
+        assert!(FOOTPRINT.contains(from));
+        FOOTPRINT.replace(from, to)
+    }
+
+    #[test]
+    fn settings_the_reader_does_not_know_survive_a_change_beside_them() {
+        let text = footprint_with("(attr smd)", "(attr smd exclude_from_pos_files)");
+        let mut b = board(&text);
+        b.components[0].do_not_populate = true;
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(
+            new.contains("(attr smd dnp exclude_from_pos_files)"),
+            "{new}"
+        );
+        for p in &mut b.pads {
+            p.copper = None;
+        }
+        b.components[0].do_not_populate = false;
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(new.contains("(attr exclude_from_pos_files)"), "{new}");
+
+        // Pads on a drawing layer, and with words of older versions.
+        let text = footprint_with(
+            "(pad \"2\" smd roundrect (at 1 0.95) (size 0.6 1) (layers \"F.Cu\" \"F.Mask\" \"F.Paste\")",
+            "(pad \"2\" smd roundrect locked (at 1 0.95) (size 0.6 1) (layers F.Cu F.Paste F.SilkS F.Mask)",
+        );
+        let mut b = board(&text);
+        b.pads[1].number = "3".into();
+        b.pads[1].paste = [false; 2];
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(new.contains("(pad \"3\" smd roundrect locked "), "{new}");
+        assert!(new.contains("F.SilkS"), "{new}");
+        assert_eq!(board(&new).pads, b.pads);
+
+        let text = footprint_with(
+            "(embedded_fonts no)",
+            "(fp_text user \"T\" (at 0 3 unlocked) (layer \"F.Fab\") (effects (font (size 1 1))))",
+        );
+        let mut b = board(&text);
+        let t = b.texts.iter_mut().find(|t| t.text.text == "T").unwrap();
+        t.text.position.x = 1_000_000;
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(new.contains("(at 1 3 0 unlocked)"), "{new}");
+    }
+
+    #[test]
+    fn other_embedded_files_stay_when_a_model_goes() {
+        use ecad_model::board::{ModelFormat, ModelSource};
+        let mut b = board(FOOTPRINT);
+        let model = &mut b.components[0].models[0];
+        model.format = ModelFormat::Step;
+        model.source = ModelSource::Embedded {
+            name: "a.step".into(),
+            data: b"ISO-10303-21;\nX\n".to_vec().into(),
+        };
+        let one = update_footprint(FOOTPRINT, &b).unwrap();
+        let font = "(file (name \"f.ttf\") (type font) (data |AAAA|) (checksum \"0\"))";
+        let start = one.find("(embedded_files").unwrap() + "(embedded_files".len();
+        let two = format!("{} {font}{}", &one[..start], &one[start..]);
+        for (text, kept) in [(&one, false), (&two, true)] {
+            let mut b = board(text);
+            b.components[0].models.clear();
+            let new = update_footprint(text, &b).unwrap();
+            assert!(!new.contains("a.step"));
+            assert_eq!(new.contains(font), kept);
+            assert_eq!(new.contains("embedded_files"), kept);
+        }
+    }
+
+    #[test]
+    fn a_new_corner_keeps_its_place_in_the_outline() {
+        let square = "(fp_poly (pts (xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)) (stroke (width 0.1) (type solid)) (fill yes) (layer \"F.Fab\") (uuid \"p\"))";
+        let text = footprint_with("(embedded_fonts no)", square);
+        let mut b = board(&text);
+        let five = "(xy 0 0) (xy 2 -1) (xy 4 0) (xy 4 4) (xy 0 4)";
+        let with_five = text.replace("(xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)", five);
+        b.graphics = board(&with_five).graphics;
+        let new = update_footprint(&text, &b).unwrap();
+        assert_eq!(board(&new).graphics, b.graphics);
+        assert!(new.contains("(uuid \"p\")"));
+    }
+
+    #[test]
+    fn a_field_changes_with_its_property() {
+        let field = |v: &str| {
+            format!(
+                "(property \"MPN\" \"{v}\" (at 1 2 0) (layer \"F.Fab\") (hide yes) (uuid \"m\") (effects (font (size 1 1) (thickness 0.15))))"
+            )
+        };
+        let described = field("text").replace("MPN", "Description");
+        let text = footprint_with(
+            "(embedded_fonts no)",
+            &format!("{}\n\t{described}", field("OLD")),
+        );
+        let mut b = board(&text);
+        let properties = &mut b.components[0].properties;
+        properties.insert("MPN".into(), "NEW".into());
+        properties.insert("description".into(), "other".into());
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(new.contains(&field("NEW")), "{new}");
+        assert!(new.contains(&described.replace("text", "other")), "{new}");
+        assert!(!new.contains("fp_text"), "{new}");
+        b.components[0].properties.remove("MPN");
+        let new = update_footprint(&text, &b).unwrap();
+        assert!(!new.contains("MPN") && !new.contains("fp_text"), "{new}");
+    }
+
+    #[test]
+    fn the_reference_of_an_old_footprint_is_a_text() {
+        let text = r#"# (made) by hand
+(footprint "R" (version 20211014) (generator pcbnew)
+  (layer "F.Cu")
+  (fp_text reference "REF**" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))) (tstamp a))
+  (fp_text value "R" (at 0 2) (layer "F.Fab") hide (effects (font (size 1 1) (thickness 0.15))) (tstamp b))
+  (fp_text user "x" (at 0 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))) (tstamp c))
+)
+"#;
+        let mut b = board(text);
+        b.components[0].value = "R2".into();
+        for t in &mut b.texts {
+            t.text.position.x = 1_000_000;
+            if t.role == TextRole::Value {
+                t.text.text = "R2".into();
+            }
+        }
+        let new = update_footprint(text, &b).unwrap();
+        assert!(!new.contains("property"), "{new}");
+        assert!(new.contains("(fp_text value \"R2\" (at 1 2 0) (layer \"F.Fab\") hide "));
+        assert_eq!(board(&new).texts, b.texts);
+        assert!(new.starts_with("# (made) by hand\n(footprint \"R\""));
+    }
+
+    #[test]
+    fn a_change_of_one_unit_leaves_the_others() {
+        // Both units have a body and a pin of the same number at the same place.
+        let unit = |n: u32| {
+            format!("(symbol \"D_{n}_1\" (rectangle (start -1 1) (end 1 -1) (stroke (width 0) (type default)) (fill (type none)))
+                (pin passive line (at -5 0 0) (length 2) (name \"A\" (effects (font (size 1 1)))) (number \"1\" (effects (font (size 1 1))))))")
+        };
+        let text = format!(
+            "(kicad_symbol_lib (version 20241209) (generator x)\n(symbol \"D\"\n{}\n{}))",
+            unit(1),
+            unit(2)
+        );
+        let mut s = read(&text, "D");
+        s.pins[0].name = "K".into();
+        let Shape::Rect { max, .. } = &mut s.graphics[0].shape else {
+            panic!("a rectangle");
+        };
+        max.y = 3_000_000;
+        let new = update_symbol(&text, "D", &s).unwrap();
+        assert!(new.contains(&unit(2)), "{new}");
+        assert_eq!(read(&new, "D").graphics, s.graphics);
+        assert_eq!(read(&new, "D").pins, s.pins);
+    }
+
+    #[test]
+    fn a_hidden_pin_of_an_old_library_keeps_its_functions() {
+        let pin = "(pin power_in line (at 0 0 0) (length 2.54) hide (name \"V\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27)))) (alternate \"X\" input line))";
+        let text = format!(
+            "(kicad_symbol_lib (version 20211014) (generator x)\n(symbol \"P\"
+            (property \"Reference\" \"U\" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27))))
+            (property \"Value\" \"P\" (id 1) (at 0 0 0) (effects (font (size 1.27 1.27))))
+            (property \"Z\" \"z\" (id 9) (at 0 0 0) (effects (font (size 1.27 1.27)) hide))
+            (symbol \"P_1_1\" {pin})))"
+        );
+        let mut s = read(&text, "P");
+        s.pins[0].electrical = PinElectrical::Passive;
+        s.properties.insert("A".into(), "a".into());
+        let new = update_symbol(&text, "P", &s).unwrap();
+        assert!(new.contains(&pin.replace("power_in", "passive")), "{new}");
+        assert!(
+            new.contains("\"Z\" \"z\" (id 9)") && new.contains("(id 10)"),
+            "{new}"
+        );
+        s.pins[0].hidden = false;
+        let new = update_symbol(&text, "P", &s).unwrap();
+        let field = "(property \"ki_description\" \"old\" (id 5) (at 0 0 0) (effects (font (size 1 1)) hide))";
+        let described = text.replace("(symbol \"P_1_1\"", &format!("{field} (symbol \"P_1_1\""));
+        let mut d = read(&described, "P");
+        d.properties.insert("description".into(), "new".into());
+        assert_eq!(
+            update_symbol(&described, "P", &d).unwrap(),
+            described.replace("\"old\"", "\"new\"")
+        );
+        assert!(!new.contains("(length 2.54) hide"), "{new}");
+        assert!(new.contains("(alternate \"X\" input line)"));
+    }
+
+    #[test]
+    fn a_change_the_file_cannot_take_is_an_error() {
+        // `pin_names` hides them all, whatever a pin says.
+        let text = SYMBOLS.replace(
+            "(pin_names (offset 1.016))",
+            "(pin_names (offset 1.016) (hide yes))",
+        );
+        let mut s = read(&text, "BUF");
+        s.pins[1].show_name = true;
+        assert!(matches!(
+            update_symbol(&text, "BUF", &s),
+            Err(LibraryError::Unsupported(_))
+        ));
+        // Pin 8 belongs to both units.
+        let mut one = read(SYMBOLS, "BUF");
+        let shared = one.pins.iter_mut().find(|p| p.number == "8").unwrap();
+        shared.name = "V+".into();
+        assert!(matches!(
+            update_symbol(SYMBOLS, "BUF", &one),
+            Err(LibraryError::Unsupported(_))
+        ));
+        s.lib_id = "Lib:".into();
+        assert_eq!(update_symbol(&text, "BUF", &s), Err(LibraryError::NoName));
+        // A derived symbol cannot drop a field of its parent.
+        let mut s = read(SYMBOLS, "BUF2");
+        s.properties.remove("MPN");
+        s.fields.retain(|f| f.name != "MPN");
+        assert!(update_symbol(SYMBOLS, "BUF2", &s).is_err());
+    }
+
+    #[test]
+    fn comments_above_a_removed_item_do_not_take_what_follows() {
+        let text = SYMBOLS
+            .replace("\t(symbol \"BUF2\"", "# note\n\t(symbol \"BUF2\"")
+            .replace("7))))\n\t)\n)\n", "7)))) ))");
+        let new = remove_symbol(&text, "BUF2").unwrap();
+        assert_eq!(crate::library::symbol_names(&new).unwrap(), ["BUF"]);
+        // Of two symbols of one name the last counts, as for the reader.
+        let twice = SYMBOLS.replace(
+            "(symbol \"BUF2\"",
+            "(symbol \"BUF2\" (extends \"BUF\"))\n\t(symbol \"BUF2\"",
+        );
+        let mut s = read(&twice, "BUF2");
+        s.value = "X".into();
+        let new = update_symbol(&twice, "BUF2", &s).unwrap();
+        assert_eq!(read(&new, "BUF2").value, "X");
+        assert_eq!(
+            remove_symbol(&twice, "BUF2")
+                .unwrap()
+                .matches("BUF2")
+                .count(),
+            1
+        );
     }
 }

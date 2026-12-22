@@ -51,3 +51,23 @@ KiCad refuses a library with a token it does not know, so each form is written f
 - **4.3** What a derived symbol had from its parents is kept too. The symbol written is no longer derived.
 - **4.4** `put_symbol_with_report` lists what is lost: fields only the old symbol had, functions of pins that are gone, and the parts above
   that no longer fit.
+
+## KT-WSYM-5 Changing in place
+
+`library::update_symbol` takes the symbol as the reader gave it, with changes, and applies the difference to the file.
+
+- **5.1** Only what differs between the symbol that was read and the given one is written, in the version of the library. Everything else
+  keeps its bytes: other symbols, comments, and inside the changed symbol the UUIDs, alternate functions, settings this library does not
+  know, and the spelling of numbers. A symbol given back unchanged gives the same text.
+- **5.2** Pins are matched by number, then by place. A pin whose number changes at the same place keeps its other settings. New pins go
+  after the last pin of their unit.
+- **5.3** Fields are matched by name. A new one goes after the last; in a library before version 20220914 it gets a free `id`, and the
+  others keep theirs. A changed `description` or `datasheet` also changes the field it was read from.
+- **5.4** Of the drawings only rectangles can change. Adding or removing drawings or units, changes of pins or drawings of a derived symbol,
+  of a symbol with a second body style, and of stacked pins (`[1,2]`) give `LibraryError::Unsupported`.
+- **5.5** An item belongs to its unit: the same pin or rectangle in another unit is left alone. An item of all units (unit 0) has to
+  change in each of them, else the result is `Unsupported`.
+- **5.6** The new text is read again before it is returned. If the symbol is not the one that was asked for, the result is `Unsupported`
+  instead of a text. Values are compared to within 0.00001 mm.
+- **5.7** Not reported: what `write::symbol_with_report` would leave out, and values changed only in `properties` or in the text of a field
+  when `value`, `designator` or `footprint` say otherwise.

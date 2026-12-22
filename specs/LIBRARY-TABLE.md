@@ -10,12 +10,18 @@
   table stays.
 - **1.4** A nickname that is listed gives `None`, also when its URI differs. Nothing is changed.
 - **1.5** Without a text a new table of version 7 is made.
-- **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller. Rows cannot be changed or
-  removed.
+- **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller. Rows cannot be changed
+  or removed.
 
 ## KT-TABLE-2 Libraries
 
 - **2.1** `symbol_names` lists the symbols of a `.kicad_sym` in file order, derived ones included.
 - **2.2** A footprint library is a folder `<name>.pretty` with one `.kicad_mod` per footprint. Save the text of `write::footprint` there as
-  `<footprint name>.kicad_mod`.
-- **2.3** Symbols cannot be removed or renamed.
+  `<footprint name>.kicad_mod`. A footprint that `update_footprint` renames has to move to a file of its new name.
+- **2.3** `remove_symbol` takes a symbol out with its line and leaves the rest of the file. It refuses a name that is not there
+  (`LibraryError::Missing`) and a symbol that another one is derived from (`Unsupported`). Of several symbols of one name it takes the
+  last, which is the one the reader uses.
+- **2.4** `update_symbol` with a new `lib_id` renames a symbol, its units, and the `extends` of symbols derived from it. A name that is taken
+  gives `LibraryError::Exists`, an empty one `NoName`. The Value field and the places that use the symbol keep the old name.
+- **2.5** Changes inside a symbol follow [WRITE-SYMBOL.md](WRITE-SYMBOL.md) (KT-WSYM-5), inside a footprint
+  [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) (KT-WFOOT-7).
