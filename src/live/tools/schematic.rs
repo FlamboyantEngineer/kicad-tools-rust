@@ -1,6 +1,7 @@
 //! Tools that read and edit the open schematic.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use serde_json::{Value as Json, json};
 
@@ -144,6 +145,91 @@ pub(super) const TOOLS: &[Entry] = &[
         run: update_from_board,
     },
 ];
+
+/// The largest place or length, in mm: KiCad keeps nanometres in 32 bits.
+const MAX_LENGTH: f64 = 2_147.483_647;
+
+/// A place or length in mm that KiCad can hold.
+pub(super) fn length(args: &Args, key: &str) -> Result<Option<f64>, ApiError> {
+    let value = args.number(key)?;
+    if value.is_some_and(|v| !(-MAX_LENGTH..=MAX_LENGTH).contains(&v)) {
+        return Err(invalid(format!(
+            "{key} is beyond KiCad's range of ±{MAX_LENGTH} mm"
+        )));
+    }
+    Ok(value)
+}
+
+/// A whole number within a range.
+pub(super) fn integer(
+    args: &Args,
+    key: &str,
+    range: RangeInclusive<u32>,
+) -> Result<Option<u32>, ApiError> {
+    let whole = |v: f64| {
+        let known = f64::from(*range.start())..=f64::from(*range.end());
+        if v.fract() == 0.0 && known.contains(&v) {
+            return Ok(v as u32);
+        }
+        Err(invalid(format!(
+            "{key} is not a whole number from {} to {}",
+            range.start(),
+            range.end()
+        )))
+    };
+    args.number(key)?.map(whole).transpose()
+}
+
+/// The place `x` and `y` give, both of which are needed.
+pub(super) fn place_of(args: &Args, what: &str) -> Result<[f64; 2], ApiError> {
+    match (length(args, "x")?, length(args, "y")?) {
+        (Some(x), Some(y)) => Ok([x, y]),
+        _ => Err(invalid(format!("{what} has no x and y"))),
+    }
+}
+
+/// An angle that is a quarter turn, from 0 to 270.
+fn quarter_turn(args: &Args) -> Result<Option<u16>, ApiError> {
+    let Some(angle) = args.number("angle")? else {
+        return Ok(None);
+    };
+    let turned = angle.rem_euclid(360.0);
+    if turned % 90.0 != 0.0 {
+        return Err(invalid("angle is 0, 90, 180 or 270"));
+    }
+    Ok(Some(turned as u16 % 360))
+}
+
+/// One of the texts an argument can have.
+fn choice<'a>(args: &Args<'a>, key: &str, of: &[&str]) -> Result<Option<&'a str>, ApiError> {
+    let text = args.text(key)?;
+    if text.is_some_and(|t| !of.contains(&t)) {
+        return Err(invalid(format!("{key} is {}", of.join(" or "))));
+    }
+    Ok(text)
+}
+
+/// Checks a reference before a symbol gets it.
+fn check_reference(name: &str) -> Result<(), ApiError> {
+    let wrong = |c: char| c.is_whitespace() || c.is_control() || c == '"';
+    if name.is_empty() || name.contains(wrong) {
+        return Err(invalid(format!("{name:?} is not a reference")));
+    }
+    Ok(())
+}
+
+/// Checks that `fields` leaves the reference to its own argument.
+fn check_fields(fields: &Args, argument: &str) -> Result<(), ApiError> {
+    if fields.0.contains_key("Reference") {
+        return Err(invalid(format!(
+            "fields has Reference: give it as {argument}"
+        )));
+    }
+    if fields.0.keys().any(|k| k.trim().is_empty()) {
+        return Err(invalid("fields has a field without a name"));
+    }
+    Ok(())
+}
 
 /// The end of a pin.
 #[derive(Debug, Clone)]
@@ -420,7 +506,13 @@ fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         for pin in pins_of(symbol) {
             let path = placed.sheets[*sheet].path.clone();
             let name = format!("{}.{}", reference(symbol), pin.number);
-            names.insert((path, pin.id), name);
+            // Without a number, `R?.1` may be the pins of several parts.
+            let part = if split_reference(reference(symbol)).is_some() {
+                String::new()
+            } else {
+                format!("{path}/{}", item_id(symbol))
+            };
+            names.insert((path, pin.id), (name, part));
         }
     }
     let query = args.text("query")?;
@@ -435,6 +527,7 @@ fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             );
         }
         let count = pins.len() as f64;
+        let pins: BTreeSet<_> = pins.into_iter().map(|(name, _)| name).collect();
         if query.is_none_or(|q| fits(q, &net.name))
             && min.is_none_or(|m| count >= m)
             && max.is_none_or(|m| count <= m)
@@ -607,16 +700,14 @@ pub(super) struct Connector<'a> {
 
 impl<'a> Connector<'a> {
     pub(super) fn new(placed: &'a Placed, args: &Args<'a>) -> Result<Self, ApiError> {
-        let label_kind = args.text("label_kind")?.unwrap_or("local");
-        if !["local", "global", "hierarchical"].contains(&label_kind) {
-            return Err(invalid("label_kind is local, global or hierarchical"));
-        }
+        let kinds = ["local", "global", "hierarchical"];
+        let label_kind = choice(args, "label_kind", &kinds)?.unwrap_or("local");
         let power_library = args.text("power_library")?.unwrap_or("power");
         Ok(Self {
             placed,
             label_kind,
             power_library,
-            stub: nm(args.number("stub")?.unwrap_or(0.0)).max(0),
+            stub: nm(length(args, "stub")?.unwrap_or(0.0)).max(0),
             power: BTreeMap::new(),
             highest: placed.highest(),
             in_library: None,
@@ -626,7 +717,7 @@ impl<'a> Connector<'a> {
     /// The next free reference for a prefix such as `R`.
     fn next(&mut self, prefix: &str) -> String {
         let highest = self.highest.entry(prefix.to_owned()).or_insert(0);
-        *highest += 1;
+        *highest = highest.saturating_add(1);
         if prefix.starts_with('#') {
             format!("{prefix}{highest:02}")
         } else {
@@ -788,6 +879,9 @@ fn no_connect(place: [i64; 2]) -> Message {
         .with("position.y_nm", place[1])
 }
 
+/// The highest unit of a symbol that is looked for; KiCad's own symbols have far fewer.
+const MAX_UNIT: u32 = 10_000;
+
 fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let placed = Placed::read(kicad)?;
     if placed.sheets.is_empty() {
@@ -801,15 +895,21 @@ fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .collect();
     let mut by_sheet: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
     let mut report = Vec::new();
-    for one in args.objects("symbols")? {
+    let symbols = args.objects("symbols")?;
+    // The free numbers start after those the call itself gives.
+    for one in &symbols {
+        if let Some((prefix, number)) = one.text("reference")?.and_then(split_reference) {
+            let highest = connector.highest.entry(prefix.to_owned()).or_insert(0);
+            *highest = number.max(*highest);
+        }
+    }
+    for one in symbols {
         let id = one.needs_text("library_id")?;
-        let (Some(x), Some(y)) = (one.number("x")?, one.number("y")?) else {
-            return Err(invalid(format!("{id} has no x and y")));
-        };
+        let [x, y] = place_of(&one, id)?;
         let at_sheet = placed.sheet(one.text("sheet")?)?;
         let on = placed.schematic.on(&placed.sheets[at_sheet]);
-        let angle = one.number("angle")?.unwrap_or(0.0) as u16;
-        let unit = one.number("unit")?.unwrap_or(1.0).max(1.0) as u32;
+        let angle = quarter_turn(&one)?.unwrap_or(0);
+        let unit = integer(&one, "unit", 1..=MAX_UNIT)?.unwrap_or(1);
         let mut symbol = template(&on, id, [x, y], angle, unit)?;
         if i64::from(unit) > symbol.int("definition.unit_count").max(1) {
             return Err(invalid(format!("{id} has no unit {unit}")));
@@ -818,6 +918,7 @@ fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             mirror(&mut symbol, axis)?;
         }
         let name = if let Some(name) = one.text("reference")? {
+            check_reference(name)?;
             name.to_owned()
         } else {
             let prefix = field_text(&symbol, "reference_field");
@@ -834,6 +935,7 @@ fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             }
         }
         if let Some(fields) = one.object("fields")? {
+            check_fields(&fields, "reference")?;
             for field in fields.0.keys() {
                 set_field(&mut symbol, field, Some(fields.needs_text(field)?))?;
             }
@@ -853,19 +955,22 @@ fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             })
         };
         let mut items = Vec::new();
-        let mut used = BTreeSet::new();
+        let mut wanted = Wanted::default();
         if let Some(nets) = one.object("connect")? {
             for number in nets.0.keys() {
                 let pin = find(number)?;
+                let net = nets.needs_text(number)?;
                 // Stacked pins share one end.
-                if used.insert(pin.at) {
-                    items.extend(connector.connect(&pin, nets.needs_text(number)?, None)?);
+                let what = format!("pin {number} of {id}");
+                if wanted.first(&what, at_sheet, &pin, None, Some((net, None)))? {
+                    items.extend(connector.connect(&pin, net, None)?);
                 }
             }
         }
         for number in one.texts("no_connect")? {
             let pin = find(number)?;
-            if used.insert(pin.at) {
+            let what = format!("pin {number} of {id}");
+            if wanted.first(&what, at_sheet, &pin, None, None)? {
                 items.push(no_connect(pin.at));
             }
         }
@@ -890,6 +995,61 @@ fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
+/// What one call puts on places and nets, so that it does not join two nets itself. A net has the kind
+/// of its label with it; `None` marks a pin that is not connected.
+#[derive(Default)]
+struct Wanted<'a> {
+    places: BTreeMap<(usize, [i64; 2]), Want<'a>>,
+    nets: BTreeMap<String, Want<'a>>,
+}
+
+type Want<'a> = Option<(&'a str, Option<&'a str>)>;
+
+impl<'a> Wanted<'a> {
+    /// Whether this is new. The same again is not; something else is an error. `net` is the net the
+    /// pin is on already, without a name of its own.
+    fn first(
+        &mut self,
+        what: &str,
+        sheet: usize,
+        pin: &Pin,
+        net: Option<&str>,
+        want: Want<'a>,
+    ) -> Result<bool, ApiError> {
+        let place = (sheet, pin.at);
+        let known = self.places.get(&place);
+        let known = known.or_else(|| self.nets.get(net?)).copied();
+        if known.is_some_and(|known| known != want) {
+            let show = |want: Want| match want {
+                Some((net, Some(kind))) => format!("the {kind} net {net}"),
+                Some((net, None)) => format!("the net {net}"),
+                None => "no net".to_owned(),
+            };
+            return Err(invalid(format!(
+                "{what} cannot get {}: this call gives {} to what it is connected to",
+                show(want),
+                show(known.flatten())
+            )));
+        }
+        self.places.insert(place, want);
+        if let Some(net) = net {
+            self.nets.insert(net.to_owned(), want);
+        }
+        Ok(known.is_none())
+    }
+}
+
+/// Whether a pin on the net `now` is on the one a label on `sheet` would draw. A label that holds for
+/// the whole schematic draws `net` itself. Another has the names of its sheet in front, or those of a
+/// sheet further up when the net comes in through sheet pins.
+fn is_on(now: &str, net: &str, sheet: &Sheet, everywhere: bool) -> bool {
+    now == net
+        || !everywhere
+            && now
+                .strip_suffix(net)
+                .is_some_and(|above| above.ends_with('/') && sheet.names.starts_with(above))
+}
+
 fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let placed = Placed::read(kicad)?;
     let nets = pin_nets(&placed.schematic)?;
@@ -900,38 +1060,67 @@ fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let mut connector = Connector::new(&placed, args)?;
     let mut by_sheet: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
     let mut kept = Vec::new();
-    for one in args.objects("connections")? {
+    let (connections, wires) = (args.objects("connections")?, args.objects("wires")?);
+    if connections.is_empty() && wires.is_empty() {
+        return Err(invalid("there are no connections and no wires to add"));
+    }
+    let mut wanted = Wanted::default();
+    // Where the call itself asks for a connection.
+    let mut meant: BTreeSet<(usize, [i64; 2])> = BTreeSet::new();
+    for one in connections {
         let (name, number) = (one.needs_text("reference")?, one.needs_text("pin")?);
         let (sheet, pin) = placed.pin(name, number)?;
-        let now = nets.get(&(placed.sheets[sheet].path.clone(), pin.id.clone()));
-        let now = now.map(String::as_str).filter(|n| {
+        let on = nets.get(&(placed.sheets[sheet].path.clone(), pin.id.clone()));
+        let on = on.map(String::as_str).filter(|n| !n.is_empty());
+        let now = on.filter(|n| {
             !n.starts_with("unconnected-") && (counts[n] > 1 || !n.starts_with("Net-("))
         });
+        let what = format!("{name}.{number}");
         let items = if one.flag("no_connect")? == Some(true) {
             if let Some(now) = now {
-                return Err(invalid(format!("{name}.{number} is connected to {now}")));
+                return Err(invalid(format!("{what} is connected to {now}")));
+            }
+            if !wanted.first(&what, sheet, &pin, on, None)? {
+                continue;
             }
             vec![no_connect(pin.at)]
         } else {
             let net = one.needs_text("net")?;
-            match now {
-                // A local label's net has its sheet in front.
-                Some(now) if now == net || now.rsplit('/').next() == Some(net) => {
-                    kept.push(format!("{name}.{number}"));
-                    continue;
-                }
-                Some(now) if !now.starts_with("Net-(") => {
+            let kinds = ["global", "local", "hierarchical", "power"];
+            let kind = choice(&one, "kind", &kinds)?;
+            if net.trim().is_empty() {
+                return Err(invalid(format!("the net for {what} has no name")));
+            }
+            if let Some(now) = now.filter(|n| !n.starts_with("Net-(")) {
+                let near = is_on(now, net, &placed.sheets[sheet], false);
+                let everywhere = near
+                    && match kind {
+                        Some(kind) => ["global", "power"].contains(&kind),
+                        None => {
+                            connector.label_kind == "global"
+                                || connector.power_symbol(net)?.is_some()
+                        }
+                    };
+                if !near || !is_on(now, net, &placed.sheets[sheet], everywhere) {
                     return Err(invalid(format!(
-                        "{name}.{number} is on {now}: delete what connects it first"
+                        "{what} is on {now}: delete what connects it first"
                     )));
                 }
-                _ => connector.connect(&pin, net, one.text("kind")?)?,
+                kept.push(what);
+                continue;
             }
+            if !wanted.first(&what, sheet, &pin, on, Some((net, kind)))? {
+                // The same place or wire: one label is enough.
+                kept.push(what);
+                continue;
+            }
+            connector.connect(&pin, net, kind)?
         };
+        meant.insert((sheet, pin.at));
         by_sheet.entry(sheet).or_default().extend(items);
     }
     let points_on = placed.sheet(args.text("sheet")?)?;
-    for one in args.objects("wires")? {
+    for one in wires {
         let end = |key: &str| {
             let end = one
                 .object(key)?
@@ -940,7 +1129,7 @@ fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 let (sheet, pin) = placed.pin(name, end.needs_text("pin")?)?;
                 return Ok((Some(sheet), pin.at, Some(pin.away)));
             }
-            match (end.number("x")?, end.number("y")?) {
+            match (length(&end, "x")?, length(&end, "y")?) {
                 (Some(x), Some(y)) => Ok((None, [nm(x), nm(y)], None)),
                 _ => Err(invalid("the end of a wire is a pin or a point")),
             }
@@ -954,6 +1143,20 @@ fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             ));
         }
         let sheet = sheet_a.or(sheet_b).unwrap_or(points_on);
+        if a == b {
+            return Err(invalid(format!("a wire goes from {} to itself", at(a))));
+        }
+        let of = |end| wanted.places.get(&(sheet, end));
+        if let (Some(one), Some(other)) = (of(a), of(b))
+            && one != other
+        {
+            return Err(invalid(format!(
+                "a wire from {} to {} joins what this call puts on different nets",
+                at(a),
+                at(b)
+            )));
+        }
+        meant.extend([(sheet, a), (sheet, b)]);
         let items = by_sheet.entry(sheet).or_default();
         if a[0] == b[0] || a[1] == b[1] {
             items.push(wire(a, b));
@@ -971,6 +1174,7 @@ fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if by_sheet.values().all(Vec::is_empty) {
         return Ok(json!({ "applied": false, "already_connected": kept }));
     }
+    let over = pins_under(&placed, &by_sheet, &meant);
     for (sheet, items) in &mut by_sheet {
         let dots = junctions(&placed, *sheet, items)?;
         items.extend(dots);
@@ -981,24 +1185,52 @@ fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             let on = placed.schematic.on(&placed.sheets[*sheet]);
             made.extend(on.create(items)?);
         }
-        Ok(json!({ "created": rows(&made), "already_connected": kept }))
+        let mut out = json!({ "created": rows(&made), "already_connected": kept });
+        if !over.is_empty() {
+            out["wires_over_pins"] = json!(over);
+        }
+        Ok(out)
     })
+}
+
+/// A wire's ends.
+fn wire_ends(item: &Message) -> Option<([i64; 2], [i64; 2])> {
+    let end = |f: &str| item.message(f).map(point).unwrap_or_default();
+    (item.kind() == "SchematicLine" && item.enumeration("type") == "SLT_WIRE")
+        .then(|| (end("start"), end("end")))
+}
+
+/// The pins that new wires run over although nothing asked to connect them.
+fn pins_under(
+    placed: &Placed,
+    new: &BTreeMap<usize, Vec<Message>>,
+    meant: &BTreeSet<(usize, [i64; 2])>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (sheet, symbol) in &placed.symbols {
+        let wires = new.get(sheet).into_iter().flatten().filter_map(wire_ends);
+        let wires: Vec<_> = wires.collect();
+        if wires.is_empty() {
+            continue;
+        }
+        for pin in pins_of(symbol) {
+            if !meant.contains(&(*sheet, pin.at)) && wires.iter().any(|w| touches(*w, pin.at)) {
+                out.insert(format!("{}.{}", reference(symbol), pin.number));
+            }
+        }
+    }
+    out
 }
 
 /// The junctions new wires need: where three ends meet, or an end lies on a wire.
 fn junctions(placed: &Placed, sheet: usize, new: &[Message]) -> Result<Vec<Message>, ApiError> {
     let on = placed.schematic.on(&placed.sheets[sheet]);
-    let line = |m: &Message| {
-        let end = |f: &str| m.message(f).map(point).unwrap_or_default();
-        (m.kind() == "SchematicLine" && m.enumeration("type") == "SLT_WIRE")
-            .then(|| (end("start"), end("end")))
-    };
     let mut wires: Vec<_> = on
         .items(&["KOT_SCH_LINE"])?
         .iter()
-        .filter_map(line)
+        .filter_map(wire_ends)
         .collect();
-    let added: Vec<_> = new.iter().filter_map(line).collect();
+    let added: Vec<_> = new.iter().filter_map(wire_ends).collect();
     if added.is_empty() {
         return Ok(Vec::new());
     }
@@ -1045,9 +1277,40 @@ pub(super) fn touches((a, b): ([i64; 2], [i64; 2]), p: [i64; 2]) -> bool {
     cross == 0 && between(0) && between(1)
 }
 
+/// Checks the references that symbols are to have: a new one is not that of another part.
+fn check_renamed(placed: &Placed, changed: &BTreeMap<usize, Message>) -> Result<(), ApiError> {
+    let unit = |s: &Message| s.int("unit.unit").max(1);
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, (_, old)) in placed.symbols.iter().enumerate() {
+        let name = reference(changed.get(&at).unwrap_or(old));
+        by_name.entry(name).or_default().push(at);
+    }
+    for (at, symbol) in changed {
+        let (new, old) = (reference(symbol), reference(&placed.symbols[*at].1));
+        if new == old {
+            continue;
+        }
+        let others = by_name.get(new).into_iter().flatten();
+        for other in others.filter(|o| *o != at) {
+            let its = &placed.symbols[*other].1;
+            // Units of one part have one reference; without a number each may be a part.
+            let same = reference(its) == old
+                && (split_reference(old).is_some() || unit(its) != unit(symbol));
+            if !same {
+                return Err(invalid(format!("{new} would be used twice")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let placed = Placed::read(kicad)?;
+    let id_of = |at: usize| item_id(&placed.symbols[at].1);
     let mut changed: BTreeMap<usize, Message> = BTreeMap::new();
+    // What goes to KiCad. A sheet that is used twice has one drawing, which is changed once.
+    let mut sent: BTreeSet<usize> = BTreeSet::new();
+    let mut also: BTreeSet<&str> = BTreeSet::new();
     let mut moved_pins = Vec::new();
     for change in args.objects("changes")? {
         let mut names = change.texts("references")?;
@@ -1061,40 +1324,56 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             .map(|i| reference(&placed.symbols[*i].1))
             .collect();
         if let Some(new) = change.text("new_reference")? {
-            if parts.len() > 1 {
+            check_reference(new)?;
+            let several = found.iter().map(|i| id_of(*i)).collect::<BTreeSet<_>>();
+            let numbered = parts.iter().all(|p| split_reference(p).is_some());
+            if parts.len() > 1 || several.len() > 1 && !numbered {
                 return Err(invalid("new_reference is for one part at a time"));
             }
-            let taken = placed.symbols.iter().any(|(_, s)| reference(s) == new);
-            if taken && !parts.contains(new) {
-                return Err(invalid(format!("{new} is used already")));
-            }
         }
-        let places = ["x", "y", "angle", "mirror"]
-            .iter()
-            .any(|k| change.get(k).is_some());
-        if places && found.len() > 1 {
+        if let Some(fields) = change.object("fields")? {
+            check_fields(&fields, "new_reference")?;
+        }
+        let given = |keys: &[&str]| keys.iter().any(|k| change.get(k).is_some());
+        let ids: BTreeSet<_> = found.iter().map(|i| id_of(*i)).collect();
+        if given(&["x", "y", "angle", "mirror"]) && ids.len() > 1 {
             return Err(invalid(
                 "x, y, angle and mirror are for one symbol: give its id",
             ));
         }
-        // Values belong to the part: to every unit of it, whichever one was named.
-        let of_part = [
+        if given(&["x", "y", "dx", "dy", "angle", "mirror"]) {
+            let mut there = BTreeSet::new();
+            for at_symbol in 0..placed.symbols.len() {
+                if !ids.contains(id_of(at_symbol)) {
+                    continue;
+                }
+                let old = &placed.symbols[at_symbol].1;
+                let symbol = changed.entry(at_symbol).or_insert_with(|| old.clone());
+                move_symbol(symbol, &change)?;
+                if !there.insert(id_of(at_symbol)) {
+                    also.insert(&placed.sheets[placed.symbols[at_symbol].0].names);
+                }
+            }
+            let mut first = BTreeSet::new();
+            sent.extend(found.iter().filter(|i| first.insert(id_of(**i))));
+        }
+        // Values belong to the part: to every unit of it, whichever one was named. Without a number
+        // the parts cannot be told apart.
+        let of_part = given(&[
             "new_reference",
             "value",
             "footprint",
             "datasheet",
             "fields",
             "library_id",
-        ];
-        let of_part = of_part.iter().any(|k| change.get(k).is_some());
-        let whole: Vec<_> = if of_part {
-            let same = |s: &Message| parts.contains(reference(s));
-            (0..placed.symbols.len())
-                .filter(|i| same(&placed.symbols[*i].1))
-                .collect()
-        } else {
-            found.clone()
-        };
+        ]);
+        let whole: Vec<_> = (0..placed.symbols.len())
+            .filter(|i| {
+                let name = reference(&placed.symbols[*i].1);
+                found.contains(i)
+                    || of_part && split_reference(name).is_some() && parts.contains(name)
+            })
+            .collect();
         let definition = match change.text("library_id")? {
             Some(id) => {
                 let (library, name) = library_id(id)?;
@@ -1106,16 +1385,24 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                     &items,
                     Some(&placed.schematic),
                 )?;
-                Some((library, name, found[0].clone()))
+                let found = found.into_iter().next();
+                let found = found.ok_or_else(|| invalid(format!("KiCad does not give {id}")))?;
+                Some((library, name, found))
             }
             None => None,
         };
-        for at_symbol in whole {
+        let more = of_part
+            || given(&[
+                "dnp",
+                "exclude_from_bom",
+                "exclude_from_board",
+                "exclude_from_simulation",
+                "locked",
+            ]);
+        for at_symbol in whole.into_iter().filter(|_| more) {
+            sent.insert(at_symbol);
             let old = &placed.symbols[at_symbol].1;
             let symbol = changed.entry(at_symbol).or_insert_with(|| old.clone());
-            if found.contains(&at_symbol) {
-                move_symbol(symbol, &change)?;
-            }
             change_symbol(symbol, &change)?;
             if let Some((library, name, definition)) = &definition {
                 if symbol.int("unit.unit") > definition.int("unit_count").max(1) {
@@ -1138,26 +1425,57 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 }
             }
         }
+        if !more && !given(&["x", "y", "dx", "dy", "angle", "mirror"]) {
+            return Err(invalid(format!(
+                "a change of {} says nothing to change",
+                names.join(" ")
+            )));
+        }
     }
-    if changed.is_empty() {
+    check_renamed(&placed, &changed)?;
+    if sent.is_empty() {
         return Err(invalid("there is nothing to change"));
     }
-    let items: Vec<_> = changed.into_values().collect();
+    let items: Vec<_> = changed
+        .into_iter()
+        .filter(|(at, _)| sent.contains(at))
+        .map(|(_, symbol)| symbol)
+        .collect();
     step(&placed.schematic, args, "Edit symbols", || {
         let done = update(&placed.schematic, args, items)?;
         let mut out = json!({ "symbols": rows(&done) });
         if !moved_pins.is_empty() {
             out["moved_pins"] = json!(moved_pins);
         }
+        if !also.is_empty() {
+            // The same drawing is on these sheets too.
+            out["moved_on_sheets_too"] = json!(also);
+        }
         Ok(out)
     })
+}
+
+/// Where a point goes when a symbol at `center` that is mirrored or not turns by quarters.
+fn turned([x, y]: [i64; 2], [cx, cy]: [i64; 2], quarters: usize, mirrored: bool) -> [i64; 2] {
+    let (mut dx, mut dy) = (x - cx, y - cy);
+    // A mirror turns the other way round.
+    let quarters = if mirrored { 4 - quarters % 4 } else { quarters };
+    for _ in 0..quarters % 4 {
+        (dx, dy) = (dy, -dx);
+    }
+    [cx + dx, cy + dy]
 }
 
 fn move_symbol(symbol: &mut Message, change: &Args) -> Result<(), ApiError> {
     let [x, y] = symbol.message("position").map(point).unwrap_or_default();
     let to = |now: i64, set: &str, add: &str| {
-        let set = change.number(set)?.map_or(now, nm);
-        Ok::<_, ApiError>(set + change.number(add)?.map_or(0, nm))
+        let to = length(change, set)?.map_or(now, nm) + length(change, add)?.map_or(0, nm);
+        if to.abs() > nm(MAX_LENGTH) {
+            return Err(invalid(format!(
+                "{set} is beyond KiCad's range of ±{MAX_LENGTH} mm"
+            )));
+        }
+        Ok::<_, ApiError>(to)
     };
     let [dx, dy] = [to(x, "x", "dx")? - x, to(y, "y", "dy")? - y];
     if [dx, dy] != [0, 0] {
@@ -1166,8 +1484,16 @@ fn move_symbol(symbol: &mut Message, change: &Args) -> Result<(), ApiError> {
             .set("position.y_nm", y + dy);
         move_fields(symbol, |[x, y]| [x + dx, y + dy]);
     }
-    if let Some(angle) = change.number("angle")? {
-        symbol.set("transform.orientation", orientation(angle as u16)?);
+    if let Some(angle) = quarter_turn(change)? {
+        let before = quarters(symbol);
+        symbol.set("transform.orientation", orientation(angle)?);
+        // The fields keep their place on the symbol.
+        let by = (4 + quarters(symbol) - before) % 4;
+        let mirrored = symbol.flag("transform.mirror_x") != symbol.flag("transform.mirror_y");
+        let center = [x + dx, y + dy];
+        if by != 0 {
+            move_fields(symbol, |field| turned(field, center, by, mirrored));
+        }
     }
     match change.text("mirror")? {
         Some("none") => {
@@ -1485,17 +1811,28 @@ fn update_from_board(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         ("fields", "update_other_fields", false),
         ("net_names", "update_net_names", false),
     ];
-    let given = switches.iter().any(|(key, ..)| args.get(key).is_some());
+    // Only what is switched on takes the place of the default; `false` takes one away from it.
+    let mut given = false;
+    for (key, ..) in switches {
+        given |= args.flag(key)? == Some(true);
+    }
     let dry_run = args.flag("dry_run")?.unwrap_or(false);
     let mut settings =
         Message::new("common.commands.BackAnnotationSettings").with("dry_run", dry_run);
+    let mut any = false;
     for (key, field, usual) in switches {
         let on = args.flag(key)?.unwrap_or(usual && !given);
+        any |= on;
         if !field.is_empty() {
             settings.set(field, on);
         } else if on {
             settings.set("reference_mode", "BARM_UPDATE_REFERENCES");
         }
+    }
+    if !any {
+        return Err(invalid(
+            "everything is switched off: there is nothing to take over",
+        ));
     }
     let schematic = kicad.schematic()?;
     let report = schematic.update_from_board(&kicad.board()?, &settings)?;

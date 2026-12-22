@@ -80,11 +80,16 @@ without a window.
 
 - **4.1** A pin's place is that of the symbol, turned and then mirrored. `away` is the direction from the symbol.
 - **4.2** `place_symbols` takes the next free number for a symbol without a reference, and refuses a reference and unit that is placed.
+  Free numbers start after those the call itself gives. A reference has its own argument and is refused in `fields`.
 - **4.3** A net on a pin becomes a power symbol when the schematic or the power library has one by that name, else a label of the kind
-  asked for. Both face away from the symbol. Pins that lie on each other get one.
+  asked for. Both face away from the symbol. Pins that lie on each other get one, and different nets for them are an error.
 - **4.4** `connect_pins` leaves a pin that is on the net, and refuses one that is on another named net. Wires have one bend at most. A
-  junction is added where three ends meet or an end lies on a wire.
+  junction is added where three ends meet or an end lies on a wire. A net asked for as global or power is not the local one of that name,
+  and a local net counts only on the pin's sheet or one above it. One call that would put two nets on one place or wire is an error.
+  Pins that a new wire runs over without being asked to are listed in `wires_over_pins`.
 - **4.5** `edit_symbols` gives values, fields and a new library symbol to every unit of a part, and says which pins moved.
+  Parts without a number are changed one by one. A new reference is not one that another part has after all changes of the call, so two parts
+  can swap theirs. A turn takes the fields along. A symbol on a sheet file that is used twice moves in all places; the reply names them.
 - **4.6** A new sheet needs a file that does not exist. KiCad would give a sheet with a file in use an empty page, and overwrite the file
   with it. `reuse_sheet` is for that.
 - **4.7** `copy_sheet` makes a new sheet with a copy of all items, with new references. It takes two undo steps.
@@ -96,6 +101,9 @@ without a window.
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back.
 - **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
+- **4.10** `get_design_changes` compares the items with those of one of its last eight answers.
+- **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
+  is an error.
 
 ## KT-TOOLS-5 Exports and settings
 

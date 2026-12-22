@@ -67,6 +67,8 @@
 | Connections given up that cannot be closed (Windows) | 8 (`ipc::MAX_ABANDONED`) | `IpcError::NoApi`, `AS_BUSY` |
 | Messages inside packed messages | 64 levels as JSON (`proto::MAX_DEPTH`), 16 when moved (`geometry::MAX_NESTED`) | Stays packed; not moved, an error |
 | Numbers in the arguments of a tool | ±1,000,000; whole numbers ±2^53 | Error that names the argument |
+| Places and lengths in a tool's arguments | ±2,147.483647 mm | Error that names the argument |
+| `unit`, `reference_offset` of a tool | 10,000 and 1,000,000,000 | Error that names the argument |
 
 ## KT-LIMIT-4 Not supported
 
