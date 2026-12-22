@@ -9,8 +9,9 @@ KiCad, not against KiCad itself.
 
 ## KT-IPC-2 Finding KiCad
 
-- **2.1** Sockets: the one `KICAD_API_SOCKET` names, else every `api*.sock` in the folder `kicad` of the temporary folder (`/tmp/kicad` on
-  macOS), on Linux also in the Flatpak's. On Windows, named pipes of that path.
+- **2.1** Use the socket named by `KICAD_API_SOCKET` when set. Otherwise look for `api*.sock` directly in the temporary folder's
+  `kicad` directory (`/tmp/kicad` on macOS), on Linux also in the Flatpak's. On Windows, open the named pipe
+  `\\.\pipe\<socket path>`. Skip subdirectories such as `kicad\kicad-tools`, where `live::Server` runs private instances.
 - **2.2** A socket that is missing, refuses, or belongs to another user is skipped.
 - **2.3** Running programs named `kicad`, `eeschema` or `pcbnew` are counted. When more run than answer, the result is `IpcError::NoApi`.
 - **2.4** When no KiCad runs, `prepare` succeeds and `reload` does nothing.
