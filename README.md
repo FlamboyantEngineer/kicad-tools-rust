@@ -21,6 +21,10 @@ inside the file when `embed_models` is set) and `write::symbol`; `library::put_s
 symbol to a `.kicad_sym` library and leaves the rest of the file as it is, and
 `library::put_table_row` lists a library in a project's table.
 
+`library::update_symbol` and `library::update_footprint` change an item that exists: pass a
+changed copy of what the reader gives, and only what differs is written into the file.
+`library::remove_symbol` takes a symbol out.
+
 The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
 refuses when KiCad 9 or 10 is open or the library has unsaved edits, and `reload` tells
 KiCad 11 to load the changed library again. `examples/add_symbol.rs` shows the order.

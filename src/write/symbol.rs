@@ -10,7 +10,7 @@ use super::{contour_points, mm, num, quote};
 /// The symbol library version written: KiCad 9.
 pub const SYMBOL_VERSION: u32 = 20_241_209;
 /// From this version (KiCad 8) flags are written as `(hide yes)`.
-const YES_NO_FLAGS: u32 = 20_231_120;
+pub(super) const YES_NO_FLAGS: u32 = 20_231_120;
 
 /// Writes `symbol` with all its units as one `(symbol …)` entry of a `.kicad_sym` library, in
 /// the spelling of library format `version` (see [`SYMBOL_VERSION`]).
@@ -201,7 +201,7 @@ fn at(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(p.y))
 }
 
-fn graphic(o: &mut String, g: &SchGraphic) {
+pub(super) fn graphic(o: &mut String, g: &SchGraphic) {
     let dash = match g.stroke.dash {
         Dash::Solid => "solid",
         Dash::Dash => "dash",
@@ -296,7 +296,7 @@ fn graphic(o: &mut String, g: &SchGraphic) {
     let _ = writeln!(o, "\t\t\t{line}");
 }
 
-fn pin(o: &mut String, p: &Pin, modern: bool) {
+pub(super) fn pin(o: &mut String, p: &Pin, modern: bool) {
     let electrical = match p.electrical {
         PinElectrical::Input => "input",
         PinElectrical::Output => "output",

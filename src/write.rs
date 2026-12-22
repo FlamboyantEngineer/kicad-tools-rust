@@ -9,6 +9,7 @@
 //! [`crate::library`] puts it into a library.
 
 mod embed;
+pub(crate) mod patch;
 mod symbol;
 
 use std::fmt::Write as _;
