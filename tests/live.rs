@@ -433,7 +433,7 @@ fn schematic_tools() {
 #[test]
 #[ignore = "needs KiCad 11"]
 fn burst() {
-    use ecad_edit::{Change, Options, Target, run};
+    use ecad_edit::{ApplyError, Change, Options, Target, run};
     use ecad_model::geometry::{Point, Shape};
     use kicad_tools::live::BurstBoard;
 
@@ -549,8 +549,14 @@ fn burst() {
     // KT-LIVE-10.4: a plan for another board is refused and leaves no trace.
     let text = live.to_text().unwrap();
     let refused = board.apply("Late", &start, &changes);
-    assert!(refused.is_err());
+    assert_eq!(refused, Err(ApplyError::Changed));
     assert_eq!(live.to_text().unwrap(), text);
+
+    // So is one for a track that was deleted since the board was read.
+    let id = report.added[0].clone();
+    live.delete(&[id.as_str()]).unwrap();
+    let late = board.apply("Late", &now, &[Change::RemoveTrack { id }]);
+    assert_eq!(late, Err(ApplyError::Changed));
 }
 
 /// KT-TOOLS-7

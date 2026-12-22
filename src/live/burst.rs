@@ -102,6 +102,20 @@ fn via(
     span: LayerSpan,
     net: Option<&str>,
 ) -> Result<Message, ApiError> {
+    // KiCad drills from the first to the last copper layer.
+    let depth = |layer: Layer| match layer {
+        Layer::TOP_COPPER => 0,
+        Layer::Copper(n) => usize::from(n),
+        _ => usize::MAX,
+    };
+    let span = if depth(span.from) <= depth(span.to) {
+        span
+    } else {
+        LayerSpan {
+            from: span.to,
+            to: span.from,
+        }
+    };
     let (from, to) = (layer_code(span.from)?, layer_code(span.to)?);
     let outer = |l: Layer| l == Layer::TOP_COPPER || l == Layer::BOTTOM_COPPER;
     let kind = match (outer(span.from), outer(span.to)) {
@@ -313,10 +327,24 @@ impl Target for BurstBoard {
         expected: &Snapshot,
         changes: &[Change],
     ) -> Result<Applied, ApplyError<ApiError>> {
-        let commands = self.commands(expected, changes)?;
-        if self.read()?.content() != expected.content() {
+        let now = self.read()?;
+        // An item that someone locked has no id any more, and the content does not say so.
+        let gone = |change: &Change| {
+            let (was, is, id) = match change {
+                Change::RemoveTrack { id } => (&expected.ids.tracks, &now.ids.tracks, id),
+                Change::RemoveVia { id } => (&expected.ids.vias, &now.ids.vias, id),
+                Change::MoveComponent { id, .. } => {
+                    (&expected.ids.components, &now.ids.components, id)
+                }
+                _ => return false,
+            };
+            let has = |ids: &[Option<String>]| ids.iter().any(|i| i.as_ref() == Some(id));
+            has(was) && !has(is)
+        };
+        if now.content() != expected.content() || changes.iter().any(gone) {
             return Err(ApplyError::Changed);
         }
+        let commands = self.commands(expected, changes)?;
         let added = self.0.commit(title, |board| {
             let added = board.create(&commands.create)?;
             let ids: Vec<&str> = commands.delete.iter().map(String::as_str).collect();
@@ -380,6 +408,13 @@ mod tests {
         };
         let item = via(Point::ZERO, 600_000, 300_000, span, None).unwrap();
         assert_eq!(item.enumeration("type"), "VT_BLIND");
+        let backwards = LayerSpan {
+            from: Layer::BOTTOM_COPPER,
+            to: Layer::TOP_COPPER,
+        };
+        let item = via(Point::ZERO, 600_000, 300_000, backwards, None).unwrap();
+        assert_eq!(item.enumeration("type"), "VT_THROUGH");
+        assert_eq!(item.enumeration("pad_stack.drill.start_layer"), "BL_F_Cu");
         assert!(
             track(
                 Layer::SolderPaste(ecad_model::layer::Side::Top),

@@ -129,11 +129,38 @@ pub(crate) struct ItemIds {
 
 /// An item's `uuid`, or `tstamp` in files of KiCad 7 and older. `None` when it is locked.
 fn item_id(n: &Node) -> Option<String> {
-    if n.flag("locked") || n.has_atom("locked") {
+    if item_is_locked(n) {
         return None;
     }
     let id = n.value("uuid").or_else(|| n.value("tstamp"))?;
     Some(id.to_owned())
+}
+
+/// The identifiers of all members of locked groups, and of the groups in them: KiCad locks those too.
+fn in_locked_groups(root: &Node) -> HashSet<String> {
+    let members = |group: &Node| -> Vec<String> {
+        let list = group.child("members");
+        let items = list.into_iter().flat_map(Node::items).skip(1);
+        items.filter_map(Node::as_str).map(str::to_owned).collect()
+    };
+    let groups: HashMap<&str, &Node> = root
+        .children("group")
+        .filter_map(|group| Some((group.value("uuid").or_else(|| group.value("id"))?, group)))
+        .collect();
+    let locked = root.children("group").filter(|g| item_is_locked(g));
+    let mut open: Vec<String> = locked.flat_map(members).collect();
+    let mut out = HashSet::new();
+    while let Some(id) = open.pop() {
+        if let Some(group) = groups.get(id.as_str()).filter(|_| !out.contains(&id)) {
+            open.extend(members(group));
+        }
+        out.insert(id);
+    }
+    out
+}
+
+fn item_is_locked(n: &Node) -> bool {
+    n.flag("locked") || n.has_atom("locked")
 }
 
 /// [`read_board_with`], and the identifiers of the items.
@@ -170,7 +197,12 @@ pub(crate) fn read_board_and_ids(
         variables: project.variables.clone(),
     });
     reader.read_root(&root);
-    let ids = std::mem::take(&mut reader.ids);
+    let mut ids = std::mem::take(&mut reader.ids);
+    let locked = in_locked_groups(&root);
+    let lists = [&mut ids.components, &mut ids.tracks, &mut ids.vias];
+    for id in lists.into_iter().flatten() {
+        id.take_if(|id| locked.contains(id));
+    }
     let mut board = reader.finish();
     crate::embedded::resolve(&root, &mut board, &mut design.diagnostics);
     crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
@@ -3383,6 +3415,26 @@ mod tests {
         assert!((1..100).contains(&large), "{large}");
         // One shared outline per pad, not one per layer.
         assert_eq!(index.regions.len(), 300);
+    }
+
+    /// KT-LIVE-10.3
+    #[test]
+    fn members_of_a_locked_group_have_no_id() {
+        let track = |id: &str| {
+            format!(r#"(segment (start 0 0) (end 1 0) (width 0.2) (layer "F.Cu") (uuid "{id}"))"#)
+        };
+        let source = format!(
+            r#"(kicad_pcb (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) {} {} {}
+              (group "outer" (uuid "g1") (locked yes) (members "t1" "g2"))
+              (group "inner" (uuid "g2") (members "t2"))
+              (group "free" (uuid "g3") (members "t3")))"#,
+            track("t1"),
+            track("t2"),
+            track("t3"),
+        );
+        let project = ProjectText::default();
+        let (_, ids) = read_board_and_ids("x", &source, &project, None, None).unwrap();
+        assert_eq!(ids.tracks, [None, None, Some("t3".to_owned())]);
     }
 
     #[test]
