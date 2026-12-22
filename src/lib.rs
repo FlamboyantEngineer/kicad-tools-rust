@@ -392,7 +392,7 @@ fn read_project_dyn(
                 return None;
             }
             Some(sch::RootSheet {
-                file: sch::resolve_path(dir, file),
+                file: sch::resolve_path(dir, dir, file),
                 uuid: entry
                     .get("uuid")
                     .and_then(json::Json::as_str)

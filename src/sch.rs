@@ -323,6 +323,7 @@ pub(crate) fn read_hierarchy(
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
     let mut files = SheetFiles::default();
+    let folder = parent_dir(&normalize_path(design_name)).to_owned();
     let mut placed = 0;
     // Units that KiCad 6 root instance lists give symbols in the sheets below them.
     let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
@@ -385,7 +386,7 @@ pub(crate) fn read_hierarchy(
                 if ss.file_name.is_empty() {
                     continue;
                 }
-                ss.file_name = resolve_path(&dir, &ss.file_name);
+                ss.file_name = resolve_path(&folder, &dir, &ss.file_name);
                 children.push(ss.file_name.clone());
             }
             reads.push(read);
@@ -640,12 +641,17 @@ fn parent_dir(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path.
-pub(crate) fn resolve_path(dir: &str, name: &str) -> String {
+/// Resolves `name`, written in a sheet stored in folder `dir`, to a root-relative path. `project` is the
+/// folder that `${KIPRJMOD}` names.
+pub(crate) fn resolve_path(project: &str, dir: &str, name: &str) -> String {
     let name = name.replace('\\', "/");
+    let (dir, name) = match name.strip_prefix("${KIPRJMOD}/") {
+        Some(rest) => (project, rest),
+        None => (dir, name.as_str()),
+    };
     let absolute = name.starts_with('/') || name.as_bytes().get(1) == Some(&b':');
     if absolute || dir.is_empty() {
-        normalize_path(&name)
+        normalize_path(name)
     } else {
         normalize_path(&format!("{dir}/{name}"))
     }

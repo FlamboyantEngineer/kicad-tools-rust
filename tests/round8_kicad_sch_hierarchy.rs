@@ -191,3 +191,24 @@ fn a_single_sheet_uses_its_version_6_instance_list() {
     assert_eq!(symbol.footprint.as_deref(), Some("F"));
     assert_eq!(symbol.instance_designators.len(), 1);
 }
+
+/// KT-PROJECT-3.1: `${KIPRJMOD}` is the project's folder, in whatever folder the sheet is.
+#[test]
+fn a_sheet_named_from_the_projects_folder_is_found() {
+    let names = ["${KIPRJMOD}/lib/b.kicad_sch", "${KIPRJMOD}/../c.kicad_sch"];
+    let below = names.map(|n| sheet(&n[n.len() - 11..], n, n)).concat();
+    let files = HashMap::from([
+        (
+            "w/p.kicad_sch",
+            doc(20_250_114, "R", "", &sheet("A", "a", "sub/a.kicad_sch")),
+        ),
+        ("w/sub/a.kicad_sch", doc(20_250_114, "A", "", &below)),
+        ("w/lib/b.kicad_sch", doc(20_250_114, "B", "", "")),
+        ("c.kicad_sch", doc(20_250_114, "C", "", "")),
+    ]);
+    let load = |name: &str| files.get(name).cloned();
+    let design = kicad_tools::read_project_with("w/p.kicad_pro", load).unwrap();
+    let missing = codes(&design);
+    assert!(missing.is_empty(), "{missing:?} {:?}", design.diagnostics);
+    assert_eq!(design.schematic.unwrap().instances.len(), 4);
+}

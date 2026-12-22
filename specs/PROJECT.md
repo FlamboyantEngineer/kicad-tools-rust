@@ -27,8 +27,9 @@
 
 ## KT-PROJECT-3 Hierarchy and instances
 
-- **3.1** A child sheet's file is resolved against the folder of the sheet that names it. Each file is read once, whatever
-  the case of its name; names that differ only in case are two sheets when both files exist and their text differs. A missing file is never replaced by one of the same name elsewhere.
+- **3.1** A child sheet's file is resolved against the folder of the sheet that names it, or against the project's
+  folder when it starts with `${KIPRJMOD}/`. Each file is read once, whatever the case of its name; names that differ only in case
+  are two sheets when both files exist and their text differs. A missing file is never replaced by one of the same name elsewhere.
 - **3.2** A missing child gives the warning `kicad.sch.missing-sheet`, an unreadable one the error
   `kicad.sch.unreadable-sheet`. A sheet placed inside itself is left out there, with one warning `kicad.sch.sheet-cycle` per sheet
   symbol. Reading goes on.

@@ -150,7 +150,7 @@ impl Schematic {
             above.truncate(sheet.depth);
             let (folder, asked) = above.last().cloned().unwrap_or_default();
             let file = sheet_file(&project, &folder, &sheet.file);
-            let asked = resolve_path(&asked, &sheet.file);
+            let asked = resolve_path("", &asked, &sheet.file);
             above.push((
                 file.parent().map(PathBuf::from).unwrap_or_default(),
                 asked.rsplit_once('/').map_or("", |(f, _)| f).to_owned(),
