@@ -1419,3 +1419,134 @@ fn a_fillet_is_made_where_nothing_is_lost() {
         (24_900_000, 25_100_000)
     );
 }
+
+// ---- Channels ----
+
+/// Two channels, the first with copper. J1 and J2 have a pad without a net when `mounting` is set.
+fn channels(mounting: bool, copper: Vec<Message>) -> KiCad {
+    let one = |n: u32, x: f64| {
+        let net = |l: &str| format!("CH{n}_{l}");
+        let mut pads = vec![pad(&format!("j{n}a"), "1", &net("A"), [x, 10.0])];
+        if mounting {
+            pads.push(pad(&format!("j{n}m"), "MP", "", [x + 1.0, 10.0]));
+        }
+        let anchor = footprint(&format!("j{n}"), &format!("J{n}"), [x, 10.0], pads);
+        let pads = vec![pad(&format!("r{n}b"), "1", &net("B"), [x, 14.0])];
+        let other = footprint(
+            &format!("r{n}"),
+            &format!("R{n}"),
+            [x, 13.0 + f64::from(n)],
+            pads,
+        );
+        [(anchor, "j"), (other, "r")].map(|(footprint, symbol)| {
+            footprint
+                .with("symbol_sheet_name", format!("/Channel {n}/"))
+                .with("symbol_sheet_filename", "ch.kicad_sch")
+                .with_all(
+                    "symbol_path.path",
+                    [m("common.types.KIID").with("value", symbol)],
+                )
+        })
+    };
+    let mut items: Vec<_> = one(1, 10.0).into();
+    items.extend(one(2, 110.0));
+    items.extend(copper);
+    KiCad::new(World {
+        items,
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    })
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn a_repeated_keep_out_still_keeps_out() {
+    let area = |id: &str, by: f64| zone(id, "ZT_RULE_AREA", [9.0 + by, 9.0, 11.0 + by, 11.0]);
+    for mounting in [true, false] {
+        let copper = vec![
+            area("keep", 0.0).with("rule_area_settings.keepout_tracks", true),
+            area("place", 0.5).with("rule_area_settings.placement_enabled", true),
+            area("far", 40.0).with("rule_area_settings.keepout_vias", true),
+            zone("drop", "ZT_TEARDROP", [9.0, 9.0, 10.0, 10.0])
+                .with("copper_settings.net.name", "CH1_A"),
+            zone("fill", "ZT_COPPER", [9.0, 9.0, 11.0, 11.0])
+                .with("copper_settings.net.name", "CH1_A"),
+            track("none", "", [10.0, 10.0], [10.0, 11.0]),
+        ];
+        let kicad = channels(mounting, copper);
+        let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+        assert_eq!(done["channels"][0]["copied"], 2, "{done}");
+        let (keep, fill) = (kicad.item("new-1"), kicad.item("new-2"));
+        assert_eq!(keep.enumeration("type"), "ZT_RULE_AREA");
+        assert!(keep.flag("rule_area_settings.keepout_tracks"));
+        assert_eq!(fill.text("copper_settings.net.name"), "CH2_A");
+        let again = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+        assert_eq!(
+            (&again["applied"], &again["moved"]),
+            (&json!(false), &json!([]))
+        );
+        assert_eq!(kicad.count("Zone"), 7);
+    }
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn a_sheet_named_twice_is_laid_out_once() {
+    let kicad = channels(true, vec![track("t", "CH1_A", [10.0, 10.0], [10.0, 12.0])]);
+    let own = json!({"source": "Channel 1", "targets": ["/Channel 1/"]});
+    assert!(
+        kicad
+            .refusal("repeat_layout", own)
+            .contains("the source itself")
+    );
+    let twice = json!({"source": "Channel 1", "targets": ["Channel 2", "/Channel 2/"]});
+    let done = kicad.run("repeat_layout", twice);
+    assert_eq!(done["channels"].as_array().unwrap().len(), 1);
+    assert_eq!(kicad.count("Track"), 2);
+    assert_eq!(done["moved"][0]["name"], "R2");
+    assert_eq!(kicad.item("r2").int("position.y_nm"), 14_000_000);
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn half_a_ring_is_not_the_whole() {
+    let arc = |id: &str, net: &str, x: f64, bend: f64| {
+        m("board.types.Arc")
+            .with("id.value", id)
+            .with("start", vector(x - 1.0, 10.0))
+            .with("mid", vector(x, 10.0 + bend))
+            .with("end", vector(x + 1.0, 10.0))
+            .with("width.value_nm", 200_000)
+            .with("layer", "BL_F_Cu")
+            .with("net.name", net)
+    };
+    let kicad = channels(
+        true,
+        vec![
+            arc("up", "CH1_A", 10.0, -1.0),
+            arc("down", "CH1_A", 10.0, 1.0),
+            arc("there", "CH2_A", 110.0, 1.0),
+        ],
+    );
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(
+        (&done["channels"][0]["copied"], kicad.count("Arc")),
+        (&json!(1), 4)
+    );
+}
+
+/// KT-TOOLS-3.3
+#[test]
+fn copper_does_not_lose_its_net_in_another_channel() {
+    let kicad = channels(true, vec![track("t", "CH1_B", [10.0, 14.0], [12.0, 14.0])]);
+    {
+        let mut world = kicad.world();
+        let place = world.place("r2");
+        world.items[place].clear("definition.items");
+        let bare = pad("r2b", "1", "", [110.0, 15.0]).pack();
+        world.items[place].push("definition.items", bare);
+    }
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(done["channels"][0]["nets_left_out"], json!(["CH1_B"]));
+    assert_eq!(kicad.count("Track"), 1);
+}

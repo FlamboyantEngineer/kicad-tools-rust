@@ -59,7 +59,9 @@ without a window.
   and `kinds` names vias. Only locked items stay (2.4); what is as asked for already is not sent, and is counted as `unchanged`.
 - **3.3** `repeat_layout` gives the footprints of other channels the place, angle and side their counterparts in the source sheet have from
   the anchor. Counterparts have the same symbol in the same sheet file. Copper is copied when all its nets have a counterpart; nets
-  that do not are named. Copper that is there already is not added again.
+  that do not are named. Copper that is there already is not added again, nor is a sheet laid out twice that is named twice. Rule areas
+  whose outline is around the source's footprints are copied with their rules; placement areas, teardrops and copper without a net are
+  not.
 - **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity.
 - **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
   locked tracks and where a track is too short, and says so. It also skips a corner when an end, a crossing track, an arc, a via or a pad

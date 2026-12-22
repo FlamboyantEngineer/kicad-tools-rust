@@ -186,7 +186,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "repeat_layout",
-        description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too.",
+        description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too, and rule areas around its parts.",
         effect: Effect::Edits,
         properties: r#"
             "source": {"type": "string", "description": "Sheet name or path of the finished channel, such as /Channel 1/."},
@@ -1355,7 +1355,14 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let file = source[0].text("symbol_sheet_filename");
     let mut targets = Vec::new();
     for name in args.filter("targets")? {
-        targets.push(find(name)?);
+        let target = find(name)?;
+        if target.0 == source_name {
+            return Err(invalid(format!("{name} is the source itself")));
+        }
+        // A sheet has a name and a path, and can be given by both.
+        if !targets.iter().any(|(name, _)| *name == target.0) {
+            targets.push(target);
+        }
     }
     if targets.is_empty() {
         let same = |f: &[&Message]| f[0].text("symbol_sheet_filename") == file;
@@ -1425,25 +1432,31 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             };
             let theirs = nets(other);
             for (pad, net) in nets(footprint) {
-                let Some(to) = theirs.get(&pad) else { continue };
-                if net_map
-                    .insert(net.clone(), to.clone())
-                    .is_some_and(|old| old != *to)
-                {
+                let Some(to) = theirs.get(&pad).filter(|_| !net.is_empty()) else {
+                    continue;
+                };
+                let before = net_map.insert(net.clone(), to.clone());
+                if to.is_empty() || before.is_some_and(|old| old != *to) {
                     mixed.insert(net);
                 }
             }
             if item_id(other) == item_id(base) {
                 continue;
             }
+            let to = motion.apply(place(footprint));
+            let turned = geometry::normalized(angle(footprint) + motion.angle);
+            let turns = other.enumeration("layer") != footprint.enumeration("layer");
+            let off = geometry::normalized(turned - angle(other)).abs();
+            if !turns && to == place(other) && off < 1e-6 {
+                continue;
+            }
             if other.enumeration("locked") == "LS_LOCKED" && !move_locked {
                 return Err(invalid(format!("{} is locked", reference(other))));
             }
-            if other.enumeration("layer") != footprint.enumeration("layer") {
+            on_document(&format!("the place of {}", reference(other)), to)?;
+            if turns {
                 flip.push(item_id(other));
             }
-            let to = motion.apply(place(footprint));
-            let turned = geometry::normalized(angle(footprint) + motion.angle);
             moved.push((other.clone(), to, turned));
         }
         // A net that other parts of the board share would get copper from every channel twice.
@@ -1458,29 +1471,50 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let area = if copper.is_empty() { [0.0; 4] } else { area? };
         let mut count = 0;
         for item in &copper {
-            let net = net_of(item);
-            let Some(to) = net_map.get(net).filter(|_| !mixed.contains(net)) else {
-                continue;
+            let is_zone = item.kind() == "Zone";
+            let kind = if is_zone {
+                item.enumeration("type")
+            } else {
+                String::new()
             };
-            if to == net && !inside_area(item, area) {
-                continue;
-            }
+            let to = match kind.as_str() {
+                // KiCad makes these itself.
+                "ZT_TEARDROP" => continue,
+                // It has no net to go by. The placement area of the source stays the source's.
+                "ZT_RULE_AREA" => {
+                    let placement = item.flag("rule_area_settings.placement_enabled");
+                    if placement || !inside_area(item, area) {
+                        continue;
+                    }
+                    None
+                }
+                _ => {
+                    let net = net_of(item);
+                    let Some(to) = net_map.get(net).filter(|_| !mixed.contains(net)) else {
+                        continue;
+                    };
+                    if to == net && !inside_area(item, area) {
+                        continue;
+                    }
+                    Some(to)
+                }
+            };
             let mut copy = item.clone();
             copy.clear("id").clear("parent");
             geometry::transform(&mut copy, &motion);
-            let field = if copy.kind() == "Zone" {
-                "copper_settings.net"
-            } else {
-                "net"
-            };
-            copy.set(
-                field,
-                Message::new("board.types.Net").with("name", to.as_str()),
-            );
-            if copy.kind() == "Zone" {
+            if let Some(to) = to {
+                let field = if is_zone {
+                    "copper_settings.net"
+                } else {
+                    "net"
+                };
+                let net = Message::new("board.types.Net").with("name", to.as_str());
+                copy.set(field, net);
+            }
+            if is_zone {
                 copy.clear("filled_polygons").set("filled", false);
             }
-            if !copper.iter().any(|c| same_place(c, &copy)) {
+            if !copper.iter().chain(&copies).any(|c| same_place(c, &copy)) {
                 copies.push(copy);
                 count += 1;
             }
@@ -1489,6 +1523,9 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             json!({ "sheet": name, "anchor": reference(base), "copied": count, "missing": missing,
             "nets_left_out": mixed }),
         );
+    }
+    if moved.is_empty() && copies.is_empty() {
+        return Ok(json!({ "applied": false, "channels": report, "moved": [] }));
     }
     edit_step(&board, args, "Repeat layout", || {
         let mut flipped = BTreeMap::new();
@@ -1530,19 +1567,31 @@ fn inside_area(item: &Message, area: [f64; 4]) -> bool {
     })
 }
 
-/// Whether two copper items lie on each other.
+/// Whether two copper items or rule areas lie on each other.
 fn same_place(a: &Message, b: &Message) -> bool {
+    let of = |i: &Message, f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
     let ends = |i: &Message| {
-        let of = |f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
-        let mut ends = [of("start").or(of("position")), of("end")];
+        let mut ends = [of(i, "start").or(of(i, "position")), of(i, "end")];
         ends.sort_unstable();
         ends
     };
-    let layer = |i: &Message| i.has_field("layer").then(|| i.enumeration("layer"));
-    a.kind() == b.kind()
-        && layer(a) == layer(b)
-        && ends(a) == ends(b)
-        && (a.kind() != "Zone" || a.message("outline") == b.message("outline"))
+    // The halves of a ring have the same ends. A micrometre is for places that KiCad worked out again.
+    let bend = || match (of(a, "mid"), of(b, "mid")) {
+        (Some(a), Some(b)) => distance(a, b) < 1000.0,
+        _ => true,
+    };
+    let layers = |i: &Message| {
+        let field = ["layer", "layers"].into_iter().find(|f| i.has_field(f));
+        let mut layers = field.map_or_else(Vec::new, |f| i.enums(f));
+        layers.sort_unstable();
+        layers
+    };
+    let zones = || {
+        a.kind() != "Zone"
+            || a.message("outline") == b.message("outline")
+                && a.enumeration("type") == b.enumeration("type")
+    };
+    a.kind() == b.kind() && layers(a) == layers(b) && ends(a) == ends(b) && bend() && zones()
 }
 
 fn update_from_schematic(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
