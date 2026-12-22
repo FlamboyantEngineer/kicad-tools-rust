@@ -1,100 +1,149 @@
 # KiCad Tools Rust
 
-Reads KiCad files into the format-neutral `ecad-model`, and writes footprints and symbols
-from it. It reads:
+[![CI](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml)
 
-- boards (`.kicad_pcb`, including KiCad 10.99 footprint transforms): stack-up, outline, pads of every shape,
-  tracks and arcs, vias, filled zones, graphics, text, footprints with 3D models;
-- schematics (`.kicad_sch`) with hierarchy, per-instance designators and units, and KiCad 10
-  variants;
-- footprint (`.kicad_mod`) and symbol (`.kicad_sym`) libraries; `read_footprints` reads every
-  footprint of a multi-footprint `kicad_footprint_lib` file;
-- projects: `read_project` loads the root schematic hierarchy, the board and the project's
-  variants together.
+A Rust library that reads KiCad projects, boards, schematics, footprints and symbols, and writes
+footprints and symbols. Everything it reads becomes one `Design` of
+[`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust), a plain data model without
+KiCad specifics: lengths in nanometres, Y up, items placed in board or sheet coordinates. KiCad does
+not have to be installed.
+
+| | |
+| --- | --- |
+| ![A small sensor board from the top: copper, pads, silkscreen and outline](docs/images/board.png) | ![The same board with every track, via and pad of the net +3V3 highlighted](docs/images/board-net.png) |
+| A board, `.kicad_pcb` | The same board with one net highlighted |
+| ![A schematic sheet with a regulator, a sensor, a connector, net labels and a title block](docs/images/schematic.png) | ![A sensor symbol with sixteen named and numbered pins and a thermal pad](docs/images/symbol.png) |
+| Its schematic, `.kicad_sch` | A symbol, written by this library and read back |
+
+The pictures are drawn from [docs/samples](docs/samples) with the renderers of pcb-viewer-rust;
+[docs/images](docs/images/README.md) tells how. This library itself does not draw.
+
+## What it supports
+
+| | Read | Written |
+| --- | --- | --- |
+| Project `.kicad_pro` with its schematic and board | Yes: hierarchy, variants, net classes, text variables | No |
+| Board `.kicad_pcb` | Yes | No |
+| Schematic `.kicad_sch` | Yes | No |
+| Footprint `.kicad_mod` | Yes | Yes, as KiCad 9; or changed in place |
+| Symbol library `.kicad_sym` | Yes | Yes: add, replace, change or remove a symbol, in the version of the library |
+| Library tables | Names and locations | Add a row |
+| 3D models | Paths, and data embedded in the file | Paths, or embedded in the footprint |
+| Design rules `.kicad_dru` | Length and skew rules | No |
+| Worksheets `.kicad_wks`, legacy `.sch` and `.lib` | No | No |
+
+Files of KiCad 6 and newer are read, including those of KiCad 10.99 development versions. KiCad 5
+boards are read as far as possible. The library does not fill zones, check rules or make netlists.
+
+What a reader cannot represent it skips and lists in `Design::diagnostics`. The writers can list
+what a file does not hold. The [specification](specs/README.md) says exactly what is read, written and
+reported.
+
+## Install
+
+The library is not on crates.io. Check it out next to
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust), which holds `ecad-model`:
+
+```text
+your-project/
+kicad-tools-rust/
+pcb-viewer-rust/
+```
+
+```toml
+[dependencies]
+kicad-tools = { path = "../kicad-tools-rust" }
+ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
+```
+
+It needs Rust 1.95 or newer. Its other dependencies are `base64` and `ruzstd`, for embedded files.
+It builds for WebAssembly.
+
+| Feature | Default | Adds | Cost |
+| --- | --- | --- | --- |
+| `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed | No dependency; not on WebAssembly |
+
+`ecad-model` has a feature `serde` to save a `Design` as JSON.
+
+## Use
+
+Read a project, with its board and all its sheets:
 
 ```rust
-let design = kicad_tools::read_any("board.kicad_pcb", &std::fs::read_to_string(path)?)?;
-let project = kicad_tools::read_project(std::path::Path::new("design.kicad_pro"))?;
+let design = kicad_tools::read_project("docs/samples/sensor-module.kicad_pro".as_ref())?;
+for note in &design.diagnostics {
+    println!("{}: {}", note.code, note.message);
+}
+let board = design.board.expect("a board");
+for part in &board.components {
+    println!("{} {}", part.designator, part.footprint);
+}
+let schematic = design.schematic.expect("a schematic");
+assert_eq!(schematic.sheets.len(), 1);
+# Ok::<(), kicad_tools::Error>(())
 ```
 
-It writes library parts for KiCad 9 and later: `write::footprint` (with the 3D model inside
-the file when `embed_models` is set) and `write::symbol`. `write::footprint_with_report` also
-lists what the file does not hold; a pad whose hole or copper KiCad cannot express is an error.
-`library::put_symbol` adds a symbol to a `.kicad_sym` library and leaves the rest of the file as
-it is; it writes the symbol in the format version of that library, which can be older than
-KiCad 9. Libraries of KiCad 6 and newer are written as that KiCad writes them. A replaced
-symbol passes on what the model has no place for, such as alternate pin functions and further
-body styles, and `library::put_symbol_with_report` lists what is gone. `library::put_table_row` lists a
-library in a project's table.
+Read any single file. The kind is found from its content:
 
-`library::update_symbol` and `library::update_footprint` change an item that exists: pass a
-changed copy of what the reader gives, and only what differs is written into the file.
+```rust
+let path = "docs/samples/sensor-module.kicad_pcb";
+let design = kicad_tools::read_any(path, &std::fs::read_to_string(path)?)?;
+assert!(design.board.is_some_and(|board| !board.tracks.is_empty()));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Write a footprint, and add a symbol to a library:
+
+```rust
+use kicad_tools::library::put_symbol_with_report;
+use kicad_tools::write::{FootprintOptions, footprint_with_report};
+
+let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+let part = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
+let file = footprint_with_report(&part.footprints[0], &FootprintOptions::default())?;
+println!("{} bytes; left out: {:?}", file.text.len(), file.left_out);
+
+let path = "docs/samples/parts.kicad_sym";
+let parts = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
+// `None` starts a new library. Pass the text of an existing one to add to it.
+let library = put_symbol_with_report(None, &parts.symbols[0], false)?;
+assert!(library.text.starts_with("(kicad_symbol_lib"));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+`library::update_symbol` and `library::update_footprint` change an item that exists: pass a changed
+copy of what the reader gives, and only what differs is written into the file.
 `library::remove_symbol` takes a symbol out.
 
-The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
-refuses when KiCad 9 or 10 is open, when any open KiCad does not answer, or when the library
-has unsaved edits or KiCad does not say whether it has. `reload` tells KiCad 11 to load the
-changed library again, which it does in the background. `examples/add_symbol.rs` shows the order.
+[examples/](examples) has three programs: `summary` prints what a file holds, `connectivity` finds
+loose wire ends, and `add_symbol` changes a library while KiCad is open.
 
-For symbols with KiCad 10.99 pin maps, `Pin.number` is the logical number
-shown on the schematic. Use `Pin::pad_numbers()` to match its physical pads.
-The reader applies the footprint association, selected map and placement edits.
+## Documentation
 
-To serialize a parsed design, depend on `ecad-model` directly with its default
-`serde` feature. The reader leaves that feature off.
+- [Specification](specs/README.md): formats, mapping, versions, limits and diagnostic codes.
+- API: `python3 scripts/clean-build.py doc --locked --no-deps --all-features`, then open
+  `target/doc/kicad_tools/index.html`.
 
-## Building
+## Build and test
 
-Use Rust 1.95 or newer and Python 3.11 or newer. Keep a sibling checkout of
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust) so Cargo can
-resolve `../pcb-viewer-rust/crates/ecad-model`. Run the following commands from
-`kicad-tools-rust`. This repository includes its own build script.
-
-### PowerShell
-
-```powershell
-python scripts/clean-build.py --preview build --locked
-python scripts/clean-build.py build --locked
-python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
-python scripts/clean-build.py test --locked --test input_integrity
-python scripts/clean-build.py run --locked --example summary -- tests/samples/connector-demo.kicad_pcb
-python scripts/test_clean_build.py
-```
-
-### Linux and WSL
+You need Python 3.11 or newer. Builds go through a script that starts each one with a clean `target`.
+On Windows write `python` for `python3`.
 
 ```sh
-python3 scripts/clean-build.py --preview build --locked
-python3 scripts/clean-build.py build --locked
-python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: test --locked
-python3 scripts/clean-build.py test --locked --test input_integrity
-python3 scripts/clean-build.py run --locked --example summary -- tests/samples/connector-demo.kicad_pcb
+cargo fmt --all --check
 python3 scripts/test_clean_build.py
+python3 scripts/clean-build.py clippy --locked --all-targets --features ipc -- -D warnings ::: test --locked --features ipc
+python3 scripts/clean-build.py run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```
 
-Every top-level compilation starts with a clean local `target`. The script takes
-an exclusive lock before cleanup and keeps it through the last stage. Use
-`--preview` to inspect the planned cleanup without modifying files. A literal
-`:::` separates Cargo stages sharing one cleanup. The Clippy and test command
-above reuses its own intermediates. Separate invocations clean again, even for
-identical arguments. Finished outputs remain available until the next invocation.
+- `:::` separates stages that share one clean `target`. A new command cleans again.
+- `--preview` before the command shows what would be cleaned and changes nothing.
+- `check`, `bench`, `build --release` and `check --target wasm32-unknown-unknown` work the same way.
+- Plain Cargo and most IDE tasks bypass the script. Set them to use it.
+- The script cleans only this repository's `target`, never a sibling's, and ignores inherited output
+  directories. If it stops, wait for other builds and look at the paths it names.
 
-Use the same script for `check`, `run`, `bench`, examples, release builds
-(`build --locked --release`) and WebAssembly
-(`check --locked --target wasm32-unknown-unknown` with that Rust target installed).
-Plain Cargo and IDE tasks that launch Cargo directly bypass cleanup. Configure
-compiling tasks to use this script. Formatting alone can use
-`cargo fmt --all --check`.
-
-Inherited Cargo output directory settings are ignored. Only the private local
-`target` is cleaned. Keep project files and anything you need to retain outside
-it. If cleanup is blocked, wait for other builds to finish and inspect the
-reported paths before retrying. Compiling this reader as a dependency never
-starts cleanup. A standalone build leaves sibling targets alone.
-
-Keep projects, installed KiCad files, `Documents/kicad-libs`, submodules, models and `tests/samples` read-only. Use a scoped temporary location for round-trip comparisons and clean it on interruption. The
-`input_integrity` integration test checks the KiCad input hashes after
-successful and failed operations.
+Tests never change their input files. `input_integrity` checks that.
 
 ## License
 
@@ -103,8 +152,7 @@ Licensed under either of
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
-at your option. This is a clean-room implementation written from file format documentation
-and observed file contents; it contains no code from GPL-licensed ECAD libraries.
+at your option. [THIRD-PARTY.md](THIRD-PARTY.md) lists material that is not the project's own.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,

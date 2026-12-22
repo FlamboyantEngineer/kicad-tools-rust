@@ -6,6 +6,10 @@ edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/FlamboyantEngineer/kicad-tools-rust"
+documentation = "https://github.com/FlamboyantEngineer/kicad-tools-rust/tree/main/specs"
+readme = "README.md"
+keywords = ["kicad", "pcb", "schematic", "eda", "footprint"]
+categories = ["parser-implementations", "science"]
 
 [dependencies]
 # Cargo cannot fetch git dependencies from SHA-256 repositories, so the model is used from a
