@@ -114,43 +114,63 @@ pub(super) fn hide_window(command: &mut Command) {
     let _ = command;
 }
 
-/// Finds `kicad-cli`: on the search path, else the newest in KiCad's usual folders.
+/// Finds the newest `kicad-cli` on the search path and in KiCad's usual folders. The first one on the
+/// path counts where the folders do not tell the version, as on Linux.
 pub fn find_cli() -> Option<PathBuf> {
     let name = if cfg!(windows) {
         "kicad-cli.exe"
     } else {
         "kicad-cli"
     };
-    let on_path = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|p| p.is_file())
-    });
-    if on_path.is_some() {
-        return on_path;
-    }
-    let mac = PathBuf::from("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli");
+    let mut found: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
     if cfg!(target_os = "macos") {
-        return mac.is_file().then_some(mac);
+        found.push("/Applications/KiCad/KiCad.app/Contents/MacOS".into());
+    } else {
+        let programs = ["ProgramFiles", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|dir| {
+                let dir = PathBuf::from(dir);
+                [dir.join("KiCad"), dir.join("Programs").join("KiCad")]
+            })
+            .filter_map(|dir| std::fs::read_dir(dir).ok());
+        found.extend(programs.flatten().flatten().map(|e| e.path().join("bin")));
     }
-    let programs = ["ProgramFiles", "LOCALAPPDATA"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .flat_map(|dir| {
-            let dir = PathBuf::from(dir);
-            [dir.join("KiCad"), dir.join("Programs").join("KiCad")]
-        });
-    let mut found: Vec<(Vec<u32>, PathBuf)> = programs
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .flatten()
-        .flatten()
-        .map(|e| {
-            let version = e.file_name().to_string_lossy().into_owned();
-            let version = version.split('.').map(|n| n.parse().unwrap_or(0));
-            (version.collect(), e.path().join("bin").join(name))
-        })
-        .filter(|(_, cli): &(Vec<u32>, PathBuf)| cli.is_file())
-        .collect();
-    found.sort();
-    found.pop().map(|(_, cli)| cli)
+    found.retain(|dir| dir.join(name).is_file());
+    newest(found).map(|dir| dir.join(name))
+}
+
+/// The folder of the newest version, such as `KiCad/11.0/bin`, and the first of equal ones. A folder
+/// that does not tell its version counts as the oldest.
+fn newest(folders: Vec<PathBuf>) -> Option<PathBuf> {
+    let version = |bin: &PathBuf| {
+        let folder = bin.parent().and_then(Path::file_name).unwrap_or_default();
+        folder
+            .to_string_lossy()
+            .split(['.', '-'])
+            .map_while(|n| n.parse::<u32>().ok())
+            .collect::<Vec<_>>()
+    };
+    folders.into_iter().rev().max_by_key(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-LIVE-1.4
+    #[test]
+    fn the_newest_kicad_counts_wherever_it_is_installed() {
+        let pick = |dirs: &[&str]| newest(dirs.iter().map(PathBuf::from).collect());
+        let nightly = "/programs/KiCad/10.99/bin";
+        let release = "/user/Programs/KiCad/11.0/bin";
+        for dirs in [[nightly, release], [release, nightly]] {
+            assert_eq!(pick(&dirs), Some(release.into()));
+        }
+        let unknown = ["/usr/local/bin", "/usr/bin"];
+        assert_eq!(pick(&unknown), Some("/usr/local/bin".into()));
+        assert_eq!(pick(&[]), None);
+    }
 }
