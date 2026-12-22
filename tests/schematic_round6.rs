@@ -324,3 +324,37 @@ fn label_spin_follows_angle_and_justification() {
     let expected: Vec<f64> = cases.iter().map(|c| c.2).collect();
     assert_eq!(directions, expected);
 }
+
+/// A small library of symbols derived from one large symbol stays within the file's budget.
+#[test]
+fn derived_library_symbols_stay_within_the_budget() {
+    use std::fmt::Write as _;
+    let count = 800;
+    let mut text =
+        String::from("(kicad_symbol_lib (version 20241209) (symbol \"P\" (symbol \"P_1_1\"");
+    for i in 0..count {
+        let _ = write!(
+            text,
+            "(pin passive line (at 0 {i} 0) (length 1) (name \"A\") (number \"{i}\"))"
+        );
+    }
+    text.push_str("))");
+    for i in 0..count {
+        let _ = write!(
+            text,
+            "(symbol \"D{i}\" (extends \"P\") (property \"Value\" \"V{i}\" (at 0 0 0)))"
+        );
+    }
+    text.push(')');
+    let design = kicad_tools::read_symbol_library("big.kicad_sym", &text).unwrap();
+    assert_eq!(design.symbols.len(), count + 1);
+    assert_eq!(design.symbols[1].pins.len(), count);
+    let pins: usize = design.symbols.iter().map(|s| s.pins.len()).sum();
+    assert!(pins <= (1 << 19) + count, "{pins}");
+    // The symbols past the budget keep their fields.
+    let last = design.symbols.last().unwrap();
+    assert!(last.pins.is_empty());
+    assert_eq!(last.value, format!("V{}", count - 1));
+    assert_eq!(design.diagnostics.len(), 1, "{:?}", design.diagnostics);
+    assert_eq!(design.diagnostics[0].code, "kicad.sch.unsupported");
+}

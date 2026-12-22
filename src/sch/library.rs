@@ -151,6 +151,12 @@ impl<'s> SymbolLibrary<'s> {
         lib
     }
 
+    /// The definition of `name` without what it inherits.
+    pub fn own(&self, name: &str) -> Option<SymbolDefinition<'s>> {
+        let node = self.nodes.get(name)?;
+        Some(SymbolDefinition::derive(node, None, self.standalone))
+    }
+
     pub fn resolve(
         &mut self,
         name: &str,

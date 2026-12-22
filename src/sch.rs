@@ -541,12 +541,22 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     };
     let mut symbols = Vec::new();
     for name in names {
-        let Some(def) = reader.lib.resolve(name, reader.diagnostics) else {
+        // A derived symbol is a full copy of its parent, so a small file can describe a huge
+        // library. Past the budget a symbol keeps its own fields only.
+        let full = reader.expanded < MAX_EXPANDED_ITEMS;
+        let def = if full {
+            reader.lib.resolve(name, reader.diagnostics)
+        } else {
+            reader.note(UNSUPPORTED, LIBRARY_BUDGET);
+            reader.lib.own(name).map(std::rc::Rc::new)
+        };
+        let Some(def) = def else {
             continue;
         };
         let mut sym = SchSymbol {
             lib_id: name.to_owned(),
             unit: 1,
+            unit_count: def.unit_count,
             power: def.power.is_some(),
             exclude_from_bom: def.exclude_from_bom,
             exclude_from_board: def.exclude_from_board,
@@ -554,10 +564,14 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         };
         let xf = SymbolXform::default();
         let selection = PinSelection::default();
-        reader.instantiate(&def, &mut sym, xf, 1, 1, &selection);
-        let units = def.units.iter().map(|&(_, (unit, _))| unit);
-        let units: BTreeSet<u32> = units.filter(|&u| u > 1).collect();
-        reader.add_other_units(&def, &mut sym, xf, &units, 1, &selection);
+        if full {
+            reader.instantiate(&def, &mut sym, xf, 1, 1, &selection);
+            reader.charge(&sym.graphics, &sym.pins);
+            reader.expanded += sym.text_boxes.len();
+            let units = def.units.iter().map(|&(_, (unit, _))| unit);
+            let units: BTreeSet<u32> = units.filter(|&u| u > 1).collect();
+            reader.add_other_units(&def, &mut sym, xf, &units, 1, &selection);
+        }
         // Properties of the symbol, then those it inherits from its parents.
         for &p in def.properties.iter() {
             let Some((private, key, value)) = reader.property(p) else {
@@ -574,6 +588,9 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                 role: FieldRole::from_name(key),
                 show_name: p.flag("show_name"),
             });
+        }
+        for f in &sym.fields {
+            reader.expanded += 1 + text_items(&f.text.text);
         }
         symbols.push(sym);
     }
@@ -1526,6 +1543,17 @@ impl<'s> SheetReader<'_, 's> {
         selection
     }
 
+    /// Counts a body against [`MAX_EXPANDED_ITEMS`]: its graphics by their points, and long
+    /// pin texts; [`Self::push_pin`] has counted the pins.
+    fn charge(&mut self, graphics: &[SchGraphic], pins: &[Pin]) {
+        let points = |g: &SchGraphic| match &g.shape {
+            Shape::Polyline { points } => points.len().max(1),
+            _ => 1,
+        };
+        self.expanded += graphics.iter().map(points).sum::<usize>();
+        self.expanded += pins.iter().map(|p| text_items(&p.name)).sum::<usize>();
+    }
+
     /// Adds the bodies of `units` to `sym`, placed like the symbol itself.
     fn add_other_units(
         &mut self,
@@ -1546,7 +1574,7 @@ impl<'s> SheetReader<'_, 's> {
             }
             let mut body = SchSymbol::default();
             self.instantiate(def, &mut body, xf, other, style, selection);
-            self.expanded = self.expanded.saturating_add(body.graphics.len());
+            self.charge(&body.graphics, &body.pins);
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -2631,8 +2659,14 @@ const MAX_STACKED_PINS: usize = 4096;
 /// Most pins and other-unit body items one file may produce, so that stacked pin numbers
 /// and unit bodies, each bounded on its own, cannot multiply a small file into gigabytes.
 /// Past it a stacked pin stays one pin with its number as written, and further unit bodies
-/// are left out.
+/// are left out. In a symbol library every body and field counts, and past it a symbol is read
+/// without its body.
 const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+/// Bytes of text that count as one item of [`MAX_EXPANDED_ITEMS`], about the size of a point or
+/// a short text; shorter texts count with their pin or field.
+const TEXT_ITEM: usize = 64;
+/// The note for symbols of a library past [`MAX_EXPANDED_ITEMS`].
+const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
 /// The note for [`MAX_EXPANDED_ITEMS`].
 const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
@@ -2657,6 +2691,11 @@ fn file_version(root: &Node) -> u32 {
     root.number("version")
         .filter(|v| *v >= 0.0 && *v < f64::from(u32::MAX))
         .map_or(LATEST, |v| v as u32)
+}
+
+/// What a text adds to [`MAX_EXPANDED_ITEMS`] beside its pin or field.
+fn text_items(text: &str) -> usize {
+    text.len() / TEXT_ITEM
 }
 
 /// Turns the counted notes into one diagnostic per kind.
