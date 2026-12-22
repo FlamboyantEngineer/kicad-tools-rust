@@ -1579,3 +1579,63 @@ fn a_refresh_keeps_the_fields() {
     // The one that was looked at is gone.
     assert_eq!(kicad.count("FootprintInstance"), 4);
 }
+
+// ---- Reading ----
+
+/// KT-TOOLS-1.9
+#[test]
+fn what_is_in_a_region() {
+    let mut world = board();
+    let shape = |id: &str, by: f64| {
+        m("board.types.BoardGraphicShape")
+            .with("id.value", id)
+            .with("shape.segment.start", vector(1.0 + by, 1.0))
+            .with("shape.segment.end", vector(2.0 + by, 2.0))
+    };
+    let group = m("board.types.Group").with("id.value", "group");
+    let bow = m("board.types.Arc")
+        .with("id.value", "bow")
+        .with("start", vector(1.0, 9.0))
+        .with("mid", vector(5.0, 12.0))
+        .with("end", vector(9.0, 9.0));
+    world.items.extend([
+        zone("around", "ZT_COPPER", [-9.0, -9.0, 99.0, 99.0]),
+        zone("far", "ZT_COPPER", [20.0, 20.0, 99.0, 99.0]),
+        shape("line", 0.0),
+        shape("off", 30.0),
+        group,
+        bow,
+    ]);
+    let kicad = KiCad::new(world);
+    let found = kicad.run("list_items", json!({"region": [0, 0, 10, 10]}));
+    let items = found["items"].as_array().unwrap();
+    let mut ids: Vec<_> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["around", "f1", "line", "v2"]);
+    let line = items.iter().find(|i| i["id"] == "line").unwrap();
+    assert_eq!(line["box"], json!([1.0, 1.0, 2.0, 2.0]));
+    assert_eq!(
+        (&found["total"], &found["without_place"]),
+        (&json!(4), &json!(1))
+    );
+}
+
+/// KT-TOOLS-1.1
+#[test]
+fn a_pad_without_copper_is_listed_as_the_others() {
+    let mut world = board();
+    let mut bare = pad("p3", "3", "", [11.0, 10.0]);
+    bare.clear("pad_stack.copper_layers");
+    world.items[0].push("definition.items", bare.pack());
+    let kicad = KiCad::new(world);
+    let found = kicad.run("get_footprint_pads", json!({"footprints": ["U1"]}));
+    let pads = found["footprints"][0]["pads"].as_array().unwrap();
+    assert_eq!(
+        (&pads[2]["number"], &pads[2]["kind"]),
+        (&json!("3"), &Json::Null)
+    );
+    assert_eq!(
+        (&pads[0]["size"], &pads[2]["size"]),
+        (&json!([1.0, 1.0]), &Json::Null)
+    );
+}

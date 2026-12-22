@@ -33,6 +33,9 @@ without a window.
   kind of document is an error.
 - **1.8** A length or place beyond ±2147 mm is an error, as is a width, size or grid that is not above 0. Tracks, vias and copper zones go on
   copper layers only.
+- **1.9** `list_items` with a `region` gives the items placed in it, tracks and arcs when they lie inside whole. Zones, shapes, groups,
+  dimensions and tables have no place of their own: they are given with their `box` when it reaches into the region. Those KiCad has no
+  box for are counted in `without_place`.
 
 ## KT-TOOLS-2 Editing
 
@@ -42,8 +45,7 @@ without a window.
   without an id. Only what KiCad has to show first (footprints from a library, new items on a sheet) is made and dropped again. When
   KiCad does not drop it, the call fails and says that the changes are there.
 - **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, also those inside footprints, so
-  refilling keeps it.
-  An edit with an `expected_revision` that is no longer the document's is refused.
+  refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them;
   only `include_locked`, or a call that does nothing but lock or unlock, reaches them.
 - **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
@@ -70,7 +72,6 @@ without a window.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
   attributes and link to the symbol, and pads the net of the pad with the same number. A field that the
   footprint has stays with its text and place, also when the library has one of that name.
-
 - **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
   buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.
 - **3.9** An outline needs an area. `keep_out` does not go with what is for copper.

@@ -346,11 +346,14 @@ fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             .map(|pad| {
                 let mut out = row(&pad);
                 let size = pad.messages("pad_stack.copper_layers").next();
-                if let (Some(size), Some(out)) = (size.and_then(|s| s.message("size")), out.as_object_mut()) {
-                    out.insert("size".into(), at(point(size)));
+                if let Some(out) = out.as_object_mut() {
                     out.remove("kind");
                     if let Some(number) = out.remove("name") {
                         out.insert("number".into(), number);
+                    }
+                    // A hole without copper has none.
+                    if let Some(size) = size.and_then(|s| s.message("size")) {
+                        out.insert("size".into(), at(point(size)));
                     }
                     let angle = pad.number("pad_stack.angle.value_degrees");
                     out.insert("angle".into(), json!(angle));

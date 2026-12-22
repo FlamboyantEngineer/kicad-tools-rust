@@ -33,7 +33,7 @@ pub(super) const TOOLS: &[Entry] = &[
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Board only: names or patterns."},
             "layers": {"type": "array", "items": {"type": "string"}, "description": "Board only, such as F.Cu. A via is on every layer it goes through."},
             "sheet": {"type": "string", "description": "Schematic only: a sheet's name or path, / for the root."},
-            "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items placed in it."},
+            "region": {"type": "array", "items": {"type": "number"}, "description": "[left, top, right, bottom] in mm: items placed in it, and zones, shapes, groups and dimensions whose box is partly in it. without_place counts those KiCad gives no box for."},
             "offset": {"type": "integer"},
             "limit": {"type": "integer", "description": "Default 100."}"#,
         required: &[],
@@ -514,9 +514,44 @@ fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         query.is_none_or(|q| texts().iter().any(|t| fits(q, t)))
             && (nets.is_empty() || nets.iter().any(|n| same_net(n, net_of(item))))
             && (layers.is_empty() || is_on(item, &layers))
-            && region.is_none_or(|r| within(item, r))
     });
-    page(args, "items", fitting.map(row).collect(), 100)
+    let Some(region) = region else {
+        return page(args, "items", fitting.map(row).collect(), 100);
+    };
+    // Zones, shapes, groups and dimensions have no place of their own.
+    let fitting: Vec<_> = fitting.collect();
+    let placeless = fitting.iter().filter(|i| geometry::position(i).is_none());
+    let placeless: Vec<_> = placeless.map(|i| item_id(i)).collect();
+    let boxes = if placeless.is_empty() {
+        Vec::new()
+    } else {
+        match document.bounds(&placeless, false) {
+            Err(e) if e.is_unsupported() => Vec::new(),
+            boxes => boxes?,
+        }
+    };
+    let boxes: std::collections::BTreeMap<_, _> = boxes.into_iter().collect();
+    let (mut rows, mut unknown) = (Vec::new(), 0);
+    for item in fitting {
+        if geometry::position(item).is_some() {
+            if within(item, region) {
+                rows.push(row(item));
+            }
+        } else if let Some(area) = boxes.get(item_id(item)) {
+            if (0..2).all(|i| area[i] <= region[i + 2] && region[i] <= area[i + 2]) {
+                let mut out = row(item);
+                out["box"] = json!(area);
+                rows.push(out);
+            }
+        } else {
+            unknown += 1;
+        }
+    }
+    let mut out = page(args, "items", rows, 100)?;
+    if unknown > 0 {
+        out["without_place"] = json!(unknown);
+    }
+    Ok(out)
 }
 
 /// Whether a net has this name or fits this pattern.
@@ -528,14 +563,15 @@ pub(super) fn same_net(wanted: &str, net: &str) -> bool {
     }
 }
 
-/// Whether an item is placed in a region of millimetres, with both ends when it has two.
+/// Whether an item is placed in a region of millimetres: a track or an arc with its ends and its middle.
 pub(super) fn within(item: &Message, [left, top, right, bottom]: [f64; 4]) -> bool {
     let inside = |p: [i64; 2]| {
         let [x, y] = p.map(super::super::to_mm);
         (left..=right).contains(&x) && (top..=bottom).contains(&y)
     };
-    let end = item.has_field("end").then(|| item.message("end")).flatten();
-    geometry::position(item).is_some_and(inside) && end.is_none_or(|e| inside(geometry::point(e)))
+    let others = ["mid", "end"].into_iter().filter(|f| item.has_field(f));
+    let mut others = others.filter_map(|f| item.message(f)).map(geometry::point);
+    geometry::position(item).is_some_and(inside) && others.all(inside)
 }
 
 fn get(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
