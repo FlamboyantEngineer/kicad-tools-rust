@@ -46,6 +46,9 @@ jobs:
       - name: Format
         working-directory: kicad-tools-rust
         run: cargo fmt --check
+      - name: Check the code quality rules
+        working-directory: kicad-tools-rust
+        run: python3 scripts/check-slop.py
       - name: Lint and test the reader in one clean build
         working-directory: kicad-tools-rust
         run: >-

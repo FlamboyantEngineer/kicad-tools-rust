@@ -346,7 +346,6 @@ fn rectangle_to_polygon(shape: &mut Message) {
 }
 
 #[cfg(test)]
-#[allow(clippy::float_cmp)] // Quarter turns are exact.
 mod tests {
     use super::super::{nm, vector};
     use super::*;

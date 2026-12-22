@@ -334,7 +334,7 @@ fn move_to_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         };
         match label_kind(item) {
             Some("hierarchical") => {
-                crossing.insert(text.clone(), "hierarchical");
+                crossing.insert(text, "hierarchical");
                 inside.push(item.clone());
             }
             Some("local") if staying.contains(&text) => {
@@ -810,6 +810,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if let Err(e) = read_again {
         let back = restore(&folder, &backup, true, false)
             .and_then(|old| old.apply(&folder, &format!("restore {backup}")));
+        // The error that led here is the one to report.
         let _ = schematic.revert();
         return Err(match back {
             Ok(_) => e,

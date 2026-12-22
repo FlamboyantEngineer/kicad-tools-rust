@@ -708,7 +708,7 @@ fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     use super::super::Severity;
     let document = kicad.document(args)?;
     let (check, sheets) = if is_board(&document) {
-        (Board::new(document.clone()).check()?, Vec::new())
+        (Board::new(document).check()?, Vec::new())
     } else {
         let schematic = Schematic::new(&document);
         (schematic.check()?, schematic.sheets()?)

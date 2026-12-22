@@ -1192,7 +1192,7 @@ fn write_pad(
             "custom"
         }
     };
-    let bare: PadCopper = pcb::bare_land(p.drill.as_ref());
+    let bare = pcb::bare_land(p.drill.as_ref());
     if p.layer_overrides.iter().any(|(_, c)| *c != bare) {
         lost.push(format!(
             "the shapes pad {:?} has on single layers",

@@ -401,6 +401,7 @@ impl Document {
         impl Drop for Open<'_> {
             fn drop(&mut self) {
                 if self.pending {
+                    // A value that is being dropped has nobody to report to.
                     let _ = self.end("CMA_DROP");
                 }
             }

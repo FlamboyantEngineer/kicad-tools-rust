@@ -55,7 +55,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
 ];
 
-#[allow(clippy::needless_pass_by_value)] // For `map_err`.
+#[expect(clippy::needless_pass_by_value, reason = "`map_err` gives it by value")]
 fn bad(e: ProtoError) -> ApiError {
     invalid(e.to_string())
 }

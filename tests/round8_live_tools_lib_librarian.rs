@@ -804,7 +804,7 @@ fn a_restore_takes_back_folders() {
         c.call("restore_library_backup", back).unwrap()["backup"].clone()
     };
     let make = with(manage("create", "e"), &json!({"path": "libs/e.pretty"}));
-    let made = c.call("manage_library", make.clone()).unwrap();
+    let made = c.call("manage_library", make).unwrap();
     let undone = restore(&made["backup"]);
     assert!(!c.at("libs").exists());
     restore(&undone);

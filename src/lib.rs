@@ -45,6 +45,11 @@
 //! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis. The folder `specs` of
 //! the repository specifies every reader and writer.
 
+#![cfg_attr(
+    not(test),
+    warn(clippy::print_stderr, clippy::print_stdout, clippy::unwrap_used)
+)]
+
 pub mod common;
 mod embedded;
 #[cfg(all(feature = "ipc", not(target_family = "wasm")))]

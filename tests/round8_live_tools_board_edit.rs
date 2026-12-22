@@ -735,7 +735,7 @@ fn a_refill_keeps_the_revision_and_heeds_it() {
             .messages_mut("definition.items")
             .last()
             .unwrap();
-        *part = inside.clone().with("filled", true).pack();
+        *part = inside.with("filled", true).pack();
     }
     assert_eq!(revision(), before);
     kicad.run("refill_zones", json!({"expected_revision": before}));

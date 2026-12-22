@@ -412,6 +412,7 @@ fn library_id(id: &str) -> Result<(&str, &str), ApiError> {
 /// Has a KiCad without a window load its libraries; asking again is cheap. An editor loads them
 /// itself and refuses. What is missing afterwards shows in the command that needs it.
 fn load_libraries(client: &Client, kind: LibraryType) {
+    // Told by the command that needs the library, see above.
     let _ = client.load_libraries(&[kind]);
 }
 
@@ -441,7 +442,7 @@ fn fits(pattern: &str, text: &str) -> bool {
     }
     let (p, t): (Vec<_>, Vec<_>) = (pattern.chars().collect(), text.chars().collect());
     let (mut i, mut j) = (0, 0);
-    // The last star, and where in the text its part ends for now.
+    // The last star, and where in the text its part ends so far.
     let mut star = None;
     while j < t.len() {
         if p.get(i) == Some(&'*') {
@@ -633,12 +634,12 @@ fn point(v: &Json) -> Option<[f64; 2]> {
 
 /// Millimetres without the noise of a conversion.
 fn mm(nm: i64) -> Json {
-    json!(super::to_mm(nm))
+    json!(to_mm(nm))
 }
 
 /// A point in millimetres.
 fn at([x, y]: [i64; 2]) -> Json {
-    json!([super::to_mm(x), super::to_mm(y)])
+    json!([to_mm(x), to_mm(y)])
 }
 
 /// The sheet with this path of identifiers or of names, or this name.

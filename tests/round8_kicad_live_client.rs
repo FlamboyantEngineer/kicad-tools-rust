@@ -635,7 +635,7 @@ fn every_client_has_its_own_name() {
     kicad.log.lock().unwrap().clear();
     a.version().unwrap();
     b.version().unwrap();
-    a.clone().version().unwrap();
+    a.version().unwrap();
     let log = kicad.log.lock().unwrap();
     let start = format!("kicad-tools {}-", std::process::id());
     assert!(log.iter().all(|l| l.0.starts_with(&start)));
