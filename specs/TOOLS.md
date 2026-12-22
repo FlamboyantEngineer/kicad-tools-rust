@@ -1,8 +1,8 @@
 # Tools for agents on the open board and schematic
 
 `live::tools` offers what [LIVE.md](LIVE.md) can do as tools: a name, a description and a JSON schema for each, and one call that takes
-and returns JSON. A server for the Model Context Protocol passes them on as they are. Tested with KiCad 11.0.0-rc1 on Linux, with and
-without a window.
+and returns JSON. A server for the Model Context Protocol passes them on as they are. Tested with KiCad 11.0.0-rc1
+on Linux with and without a window, and on Windows 11 through `kicad-cli api-server` without a window.
 
 | Group | Tools |
 |---|---|
@@ -105,7 +105,8 @@ without a window.
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back. The files are backed up and changed as in 7.6, and the reply names the backup. Refused before anything
-  is written: a file outside the project's folder, and one that has no place for every symbol KiCad shows on its sheet.
+  is written: a file outside the project's folder, and one that has no place for every symbol KiCad shows on its sheet. The added entries
+  keep the file's LF or CRLF line endings.
 - **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
 - **4.11** A new sheet's name is not empty, has no slash, and is not that of another sheet below the same parent.
 - **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
@@ -137,7 +138,7 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are. The
   search takes the designs in a project's folder and every sheet they name, wherever it is, and the global symbol libraries that are not
   KiCad's own. `not_searched` names sheets and libraries that could not be found or read. Not followed: links to folders (their sheets are,
-  when a sheet names them), and folders with a project of their own.
+  when a sheet names them), and folders with a project of their own. The `file` of each use has `/` between folders on all platforms.
 - **7.2** `manage_library` creates, adds, renames, moves, removes and deletes libraries and points a table row elsewhere.
   `manage_library_items` copies, moves, renames and deletes symbols and footprints. A derived symbol only goes
   where the one it is derived from is; another symbol by that name is an error. When the same call takes the parent along under a new name,

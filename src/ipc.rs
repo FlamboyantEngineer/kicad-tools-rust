@@ -638,45 +638,51 @@ fn is_api_socket(name: &str) -> bool {
     name.starts_with("api") && Path::new(name).extension().is_some_and(|e| e == "sock")
 }
 
-/// Where Windows lists its named pipes. What follows is the pipe's name.
-const PIPES: &str = r"\\.\pipe\";
+const PIPE_PREFIX: &str = r"\\.\pipe\";
 
-/// The named pipes of the editors: a pipe's name is the socket's full path.
+/// Named pipes carry the socket's path in their name.
 fn windows_pipes(dir: &Path) -> Vec<PathBuf> {
-    let dir = dir.to_string_lossy();
-    let Ok(entries) = std::fs::read_dir(PIPES) else {
+    let Ok(entries) = std::fs::read_dir(PIPE_PREFIX) else {
         return Vec::new();
     };
     entries
         .flatten()
         // `DirEntry::path` would lose the folder of the pipes: a name with a drive replaces it.
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| is_editor_pipe(name, &dir))
-        .map(|name| pipe_name(&name).into())
+        .map(|e| PathBuf::from(e.file_name()))
+        .filter(|p| editor_pipe(&dir.to_string_lossy(), &p.to_string_lossy()))
         .collect()
 }
 
-/// The named pipe Windows has for a socket's path.
-fn pipe_name(socket: &str) -> String {
-    let is_pipe = socket
-        .get(..PIPES.len())
-        .is_some_and(|start| start.replace('/', r"\").eq_ignore_ascii_case(PIPES));
-    if is_pipe {
-        socket.to_owned()
-    } else {
-        format!("{PIPES}{socket}")
-    }
+/// Only direct children of the editor directory count. A private api-server
+/// lives one level below it, in kicad-tools.
+fn editor_pipe(dir: &str, name: &str) -> bool {
+    let plain = |path: &str| path.replace('/', r"\").trim_end_matches('\\').to_owned();
+    let Some((parent, file)) = name.rsplit_once(['\\', '/']) else {
+        return false;
+    };
+    let (parent, dir) = (plain(parent), plain(dir));
+    is_api_socket(&file.to_ascii_lowercase())
+        && (parent.to_lowercase() == dir.to_lowercase()
+            // TEMP and the editor can differ by a short (8.3) directory name.
+            || ((dir.contains('~') || parent.contains('~'))
+                && Path::new(&parent).components().next() == Path::new(&dir).components().next()
+                && same(Path::new(&parent), Path::new(&dir))))
 }
 
-/// Whether a pipe of this name belongs to an editor whose sockets are in `dir` itself. A folder
-/// below it is another program's.
-fn is_editor_pipe(name: &str, dir: &str) -> bool {
-    let plain = |path: &str| {
-        let path = path.replace('/', r"\").to_lowercase();
-        path.trim_end_matches('\\').to_owned()
-    };
-    name.rsplit_once(['\\', '/'])
-        .is_some_and(|(folder, file)| plain(folder) == plain(dir) && is_api_socket(file))
+/// NNG names the pipe after the full socket path. `Path::join` would discard
+/// the pipe prefix when the socket starts with a drive letter.
+#[cfg(any(windows, test))]
+fn pipe_path(socket: &Path) -> PathBuf {
+    let is_pipe = socket
+        .to_string_lossy()
+        .get(..PIPE_PREFIX.len())
+        .is_some_and(|start| start.replace('/', r"\").eq_ignore_ascii_case(PIPE_PREFIX));
+    if is_pipe {
+        return socket.to_owned();
+    }
+    let mut name = std::ffi::OsString::from(PIPE_PREFIX);
+    name.push(socket);
+    PathBuf::from(name)
 }
 
 #[cfg(unix)]
@@ -686,10 +692,12 @@ pub(crate) fn open(socket: &Path) -> io::Result<std::os::unix::net::UnixStream> 
 
 #[cfg(not(unix))]
 pub(crate) fn open(socket: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    let socket = pipe_path(socket);
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(pipe_name(&socket.to_string_lossy()))
+        .open(socket)
 }
 
 /// Programs of KiCad that open libraries.
@@ -750,6 +758,39 @@ fn process_list() -> Option<String> {
     };
     let out = command.output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::*;
+
+    #[test]
+    fn opens_the_named_pipe_for_a_socket() {
+        let socket = Path::new(r"C:\Temp folder\kicad\kicad-tools\api-123-1.sock");
+        let pipe = Path::new(r"\\.\pipe\C:\Temp folder\kicad\kicad-tools\api-123-1.sock");
+        assert_eq!(pipe_path(socket), pipe);
+        assert_eq!(pipe_path(pipe), pipe);
+        let other_case = Path::new(r"\\.\PIPE\x");
+        assert_eq!(pipe_path(other_case), other_case);
+    }
+
+    #[test]
+    fn discovers_only_editors_in_the_kicad_folder() {
+        let dir = r"c:\tém p\kicad";
+        assert!(editor_pipe(dir, r"C:\Tém p\KiCad\api.sock"));
+        assert!(editor_pipe(dir, r"C:\Tém p\KiCad\api-123.sock"));
+        assert!(!editor_pipe(
+            dir,
+            r"C:\Tém p\KiCad\kicad-tools\api-123-1.sock"
+        ));
+        assert!(!editor_pipe(dir, r"C:\Tém p\KiCad2\api.sock"));
+        assert!(!editor_pipe(dir, r"C:\Tém p\KiCad\api.lock"));
+        assert!(!editor_pipe(dir, r"D:\C:\Tém p\KiCad\api.sock"));
+        assert!(!editor_pipe(dir, "api.sock"));
+        // Either slash, and a folder that ends with one.
+        assert!(editor_pipe(dir, "C:/Tém p/KiCad/api.sock"));
+        assert!(editor_pipe(r"c:\tém p\kicad\", r"C:\Tém p\KiCad\api.sock"));
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1029,30 +1070,6 @@ mod tests {
             assert!(std::time::Instant::now() < end, "the threads go on");
             std::thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    /// Runs on every platform, but no Windows has tried it.
-    #[test]
-    fn windows_pipes_are_named_by_the_whole_path() {
-        let socket = r"C:\T\kicad\api.sock";
-        let pipe = r"\\.\pipe\C:\T\kicad\api.sock";
-        assert_eq!(pipe_name(socket), pipe);
-        assert_eq!(pipe_name(pipe), pipe);
-        assert_eq!(pipe_name(r"\\.\PIPE\x"), r"\\.\PIPE\x");
-        let dir = r"C:\T\kicad";
-        for (name, expected) in [
-            (socket, true),
-            (r"c:\t\KiCad\api-12.sock", true),
-            ("C:/T/kicad/api.sock", true),
-            // A `Server`'s, another program's and another folder's.
-            (r"C:\T\kicad\kicad-tools\api-1-0.sock", false),
-            (r"C:\T\kicad\other.sock", false),
-            (r"D:\C:\T\kicad\api.sock", false),
-            ("api.sock", false),
-        ] {
-            assert_eq!(is_editor_pipe(name, dir), expected, "{name}");
-        }
-        assert!(is_editor_pipe(socket, r"C:\T\kicad\"));
     }
 
     #[test]

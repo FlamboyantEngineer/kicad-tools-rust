@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
 
+use crate::write::patch::line_end;
+
 use super::super::geometry::point;
 use super::super::proto::Message;
 use super::super::{ApiError, Schematic, item_id, vector};
@@ -536,11 +538,6 @@ fn value(inside: &str, head: &str) -> Option<Range<usize>> {
     Some(start..start + end)
 }
 
-/// The end of line a file uses.
-fn line_end(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
-}
-
 fn uuid() -> String {
     let bits = || RandomState::new().build_hasher().finish();
     let (a, b) = (bits(), bits());
@@ -567,7 +564,7 @@ fn second_place(
     let mut out = String::with_capacity(text.len() * 5 / 4);
     let mut done = 0;
     let head = format!("(path \"{old}");
-    let line_end = line_end(text);
+    let eol = line_end(text);
     for found in places(text, &head) {
         let range = list(text, found);
         let entry = &text[range.clone()];
@@ -592,7 +589,7 @@ fn second_place(
         let line = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
         let indent = &text[line..range.start];
         if indent.trim().is_empty() {
-            out.push_str(line_end);
+            out.push_str(eol);
             out.push_str(indent);
         } else {
             out.push(' ');
@@ -636,6 +633,15 @@ fn second_sheet(sheet: &str, id: &str, name: &str, shift: [f64; 2], page: u32) -
     let range = value(&out, "(page \"")?;
     out.replace_range(range, &page.to_string());
     Some(out)
+}
+
+/// The list of the sheet with the identifier `own`.
+fn sheet_range(text: &str, own: &str) -> Option<Range<usize>> {
+    let uuid = format!("(uuid \"{own}\")");
+    places(text, "(sheet")
+        .filter(|at| text[at + "(sheet".len()..].starts_with(|c: char| c.is_ascii_whitespace()))
+        .map(|at| list(text, at))
+        .find(|range| places(&text[range.clone()], &uuid).next().is_some())
 }
 
 fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -735,12 +741,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         text.ok_or_else(|| invalid(format!("{} is missing: save the schematic", path.display())))
     };
     let text = read(&changes, &main)?;
-    let mine = format!("(uuid \"{own}\")");
-    let found = places(&text, "(sheet")
-        .filter(|at| text[at + "(sheet".len()..].starts_with(|c: char| c.is_ascii_whitespace()))
-        .map(|at| list(&text, at))
-        .find(|range| places(&text[range.clone()], &mine).next().is_some());
-    let range = found.ok_or_else(|| {
+    let range = sheet_range(&text, own).ok_or_else(|| {
         invalid(format!(
             "{} does not hold the sheet as KiCad writes it",
             main.display()
@@ -826,6 +827,21 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_and_unix_sheet_line_endings() {
+        for newline in ["\n", "\r\n"] {
+            let sheet = format!("(sheet{newline}\t\t(uuid \"a\"){newline}\t)");
+            let text = format!("(kicad_sch{newline}\t{sheet}{newline})");
+            assert_eq!(&text[sheet_range(&text, "a").unwrap()], sheet);
+            let placed = format!("\t(path \"/a\" (page \"1\")){newline}");
+            let copy = second_place(&placed, "/a", "/b", str::to_owned, &mut 1, &mut |_| {});
+            assert_eq!(
+                copy,
+                format!("{placed}\t(path \"/b\" (page \"2\")){newline}")
+            );
+        }
+    }
 
     /// KT-TOOLS-4.9
     #[test]
