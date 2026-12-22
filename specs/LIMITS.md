@@ -27,6 +27,7 @@
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
 | `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, or limits of custom rules that cannot be read |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, a setting out of range |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
 | `kicad.sch.instance-limit` | error | The hierarchy is too large to expand |
@@ -60,6 +61,7 @@
 | Answer of a running KiCad | 5 s, 64 MiB | `IpcError` |
 | Expanded texts of one board or footprint file | 64 MiB in all (`MAX_EXPANDED_TOTAL`) | Further texts stay as written, `kicad.pcb.unsupported` |
 | Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
+| Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
 
 ## KT-LIMIT-4 Not supported
 

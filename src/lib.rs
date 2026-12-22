@@ -226,6 +226,9 @@ pub fn read_project_with(
     read_project_dyn(name, &mut load)
 }
 
+/// Largest `text_offset_ratio` of a project, in text heights: more only moves labels off the sheet.
+const MAX_TEXT_OFFSET_RATIO: f64 = 10.0;
+
 fn read_project_dyn(
     name: &str,
     load: &mut dyn FnMut(&str) -> Option<String>,
@@ -320,7 +323,8 @@ fn read_project_dyn(
         .map(|aliases| {
             let mut map = std::collections::BTreeMap::new();
             for (name, members) in aliases.members() {
-                let name = name.trim();
+                // Labels are compared without their escapes, so the aliases lose them too.
+                let name = common::unescape_text(name.trim());
                 if name.is_empty() || !matches!(members, json::Json::Array(_)) {
                     continue;
                 }
@@ -330,9 +334,9 @@ fn read_project_dyn(
                     .filter_map(json::Json::as_str)
                     .map(str::trim)
                     .filter(|m| !m.is_empty())
-                    .map(str::to_owned)
+                    .map(common::unescape_text)
                     .collect();
-                map.entry(name.to_owned()).or_insert(members);
+                map.insert(name, members);
             }
             map
         });
@@ -353,8 +357,22 @@ fn read_project_dyn(
                     .and_then(|p| p.path(&["schematic", "drawing", "text_offset_ratio"]))
                     .and_then(json::Json::as_f64),
             ) {
+                let used = if (0.0..=MAX_TEXT_OFFSET_RATIO).contains(&ratio) {
+                    ratio
+                } else {
+                    // The JSON reader gives finite numbers only.
+                    let used = ratio.clamp(0.0, MAX_TEXT_OFFSET_RATIO);
+                    design.diagnostics.push(Diagnostic::warning(
+                        "kicad.project.unsupported",
+                        format!(
+                            "text_offset_ratio {ratio:e} is outside 0 to \
+                             {MAX_TEXT_OFFSET_RATIO}; {used} is used"
+                        ),
+                    ));
+                    used
+                };
                 for sheet in &mut schematic.sheets {
-                    sheet.label_offset_ratio = Some(ratio);
+                    sheet.label_offset_ratio = Some(used);
                 }
             }
             design.diagnostics.extend(sch.diagnostics);

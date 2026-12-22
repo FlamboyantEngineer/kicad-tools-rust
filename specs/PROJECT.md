@@ -9,7 +9,7 @@
   information. When both are missing the result is an error.
 - **1.3** A root schematic or board that exists but cannot be parsed fails the whole project.
 - **1.4** A `.kicad_pro` that is not valid JSON, or is nested deeper than 256 levels, is ignored with
-  `kicad.project.invalid-project-file`. A missing one is not reported.
+  `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
 - **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
@@ -17,7 +17,8 @@
 - **2.1** `schematic.top_level_sheets` (KiCad 10) lists the roots with file, UUID and name. Without it the root is
   `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`.
 - **2.2** `text_variables`, `schematic.variants`, `schematic.bus_aliases` (which replace the aliases of every sheet) and
-  `schematic.drawing.text_offset_ratio` are used. Other settings are ignored.
+  `schematic.drawing.text_offset_ratio` are used. Names and members of aliases lose their escapes, as labels do. A ratio
+  outside 0 to 10 is clamped with `kicad.project.unsupported`. Other settings are ignored.
 - **2.3** `net_settings` gives a net its class: the board's own class, then `netclass_assignments`, then the first matching
   pattern, then the member list of a KiCad 6 class. `Default` counts only when nothing else matches.
 - **2.4** Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
