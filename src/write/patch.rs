@@ -11,7 +11,7 @@ use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
 use super::{FootprintOptions, SYMBOL_VERSION, quote};
-use crate::library::LibraryError;
+use crate::library::{LibraryError, wrong_file};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -254,7 +254,7 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, Unmatched>
 pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
     let design = crate::read_footprint("", text).map_err(|e| match e {
         crate::Error::Syntax(e) => LibraryError::Syntax(e),
-        _ => LibraryError::WrongFile("footprint"),
+        _ => wrong_file(text, "footprint"),
     })?;
     let options = FootprintOptions {
         embed_models: true,
@@ -269,7 +269,7 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
         // A library header around the one footprint.
         let root = root_lists(text)?;
         let inner = root.lists.iter().find(|(_, n)| n.is("footprint"));
-        let (range, _) = inner.ok_or(LibraryError::WrongFile("footprint"))?;
+        let (range, _) = inner.ok_or_else(|| wrong_file(text, "footprint"))?;
         let new = patch(&text[range.clone()], &b, &a)?;
         return Ok(format!(
             "{}{new}{}",
@@ -306,8 +306,8 @@ fn units(s: &SchSymbol) -> Vec<(u32, &[Pin], &[SchGraphic])> {
 pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
     let unsupported = |why: String| Err(LibraryError::Unsupported(why));
     let missing = || LibraryError::Missing(name.to_owned());
-    let design = crate::read_symbol_library("", text)
-        .map_err(|_| LibraryError::WrongFile("kicad_symbol_lib"))?;
+    let design =
+        crate::read_symbol_library("", text).map_err(|_| wrong_file(text, "kicad_symbol_lib"))?;
     let before = design.symbols.iter().find(|s| s.lib_id == name);
     let before = before.ok_or_else(missing)?;
     let root = root_lists(text)?;
@@ -362,11 +362,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                 "{name} has an alternate body, whose pins would no longer agree"
             ));
         }
-        let write = |p: &Pin| {
-            let mut o = String::new();
-            super::symbol::pin(&mut o, p, version >= super::symbol::YES_NO_FLAGS);
-            o
-        };
+        let write = |p: &Pin| super::symbol::pin(p, version);
         let number = |a: &Pin, b: &Pin| a.number == b.number;
         let place = |a: &Pin, b: &Pin| a.position == b.position;
         for (i, j) in align(old.1, new.1, |a, b| a == b, &[&number, &place]) {
@@ -440,9 +436,7 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
                     },
                     ..g.clone()
                 };
-                let mut o = String::new();
-                super::symbol::graphic(&mut o, &g);
-                o
+                super::symbol::graphic(&g, version)
             };
             // The file can start a rectangle at any corner.
             let moved = |p: Point| {

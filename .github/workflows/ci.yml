@@ -37,22 +37,15 @@ jobs:
           git clone --depth 1 --branch "$BRANCH" "$url" pcb-viewer-rust \
             || git clone --depth 1 --branch dev "$url" pcb-viewer-rust \
             || git clone --depth 1 "$url" pcb-viewer-rust
-      # pcb-viewer-rust's workspace includes ecad-egui, which needs rusty-components next to it:
-      # the branch with the same name when there is one, otherwise its development branch.
-      - name: Check out rusty-components next to it
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-        run: |
-          url="https://github.com/FlamboyantEngineer/rusty-components.git"
-          git clone --depth 1 --branch "$BRANCH" "$url" rusty-components \
-            || git clone --depth 1 --branch dev "$url" rusty-components
-
-      - uses: dtolnay/rust-toolchain@stable
+      # A fixed version, bumped on purpose: a new Rust release brings new lints.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-gnu, wasm32-unknown-unknown
       - name: Format
         working-directory: kicad-tools-rust
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Check cleanup behavior on disposable workspaces
         working-directory: kicad-tools-rust
         run: python3 scripts/test_clean_build.py
@@ -62,3 +55,10 @@ jobs:
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: clippy --locked --all-targets --features ipc -- -D warnings
           ::: test --locked --features ipc
+          ::: check --locked --features ipc --target x86_64-pc-windows-gnu
+          ::: check --locked --target wasm32-unknown-unknown
+      - name: Check the declared minimum Rust version
+        working-directory: kicad-tools-rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --locked --features ipc

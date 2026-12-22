@@ -11,14 +11,25 @@
 mod embed;
 pub(crate) mod patch;
 mod symbol;
+mod unmodelled;
 
 use std::fmt::Write as _;
 
-pub use symbol::{SYMBOL_VERSION, symbol};
+pub use crate::common::layer_name;
+pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
+pub(crate) use symbol::{base_name, symbol_keeping};
+pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
 
-use ecad_model::board::{Board, Graphic, ModelSource, Pad, PadKind, PadShape, TextRole};
-use ecad_model::geometry::{Coord, HAlign, PathSegment, Point, Shape, VAlign};
+use ecad_model::board::{
+    Board, BoardText, Graphic, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape, TextRole,
+};
+use ecad_model::geometry::{
+    Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Polygon, Shape, Size, Stroke, Text,
+    TextStyle, VAlign, normalize_degrees,
+};
 use ecad_model::layer::{Layer, Side};
+
+use crate::pcb;
 
 /// The file format version written: KiCad 9.
 pub const FOOTPRINT_VERSION: u32 = 20_241_229;
@@ -28,12 +39,25 @@ pub const FOOTPRINT_VERSION: u32 = 20_241_229;
 pub enum WriteError {
     /// The board holds no component.
     NoComponent,
+    /// KiCad has no form for a pad, and any other form would change its hole or copper.
+    Pad {
+        /// The pad's number.
+        number: String,
+        /// What cannot be written.
+        why: &'static str,
+    },
+    /// The embedded 3D model of this name could not be compressed.
+    Model(String),
 }
 
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WriteError::NoComponent => f.write_str("the board holds no component to write"),
+            WriteError::Pad { number, why } => {
+                write!(f, "pad \"{number}\" cannot be written for KiCad: {why}")
+            }
+            WriteError::Model(name) => write!(f, "the 3D model {name} could not be embedded"),
         }
     }
 }
@@ -42,17 +66,16 @@ impl std::error::Error for WriteError {}
 
 /// A length in KiCad millimetres, shortest exact form.
 fn mm(v: Coord) -> String {
-    let s = format!("{:.6}", v as f64 / 1e6);
-    let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s == "-0" {
-        "0".to_owned()
-    } else {
-        s.to_owned()
-    }
+    num(v as f64 / 1e6)
 }
 
 fn num(v: f64) -> String {
-    let s = format!("{v:.6}");
+    decimal(v, 6)
+}
+
+/// `v` with at most `places` decimals, without trailing zeros.
+fn decimal(v: f64, places: usize) -> String {
+    let s = format!("{v:.places$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" {
         "0".to_owned()
@@ -80,31 +103,6 @@ pub(crate) fn quote(s: &str) -> String {
     o
 }
 
-/// KiCad's name of a footprint layer.
-pub fn layer_name(l: Layer) -> String {
-    let side = |s: Side, f: &str, b: &str| {
-        if s == Side::Top {
-            f.to_owned()
-        } else {
-            b.to_owned()
-        }
-    };
-    match l {
-        Layer::Copper(0) => "F.Cu".into(),
-        Layer::Copper(u8::MAX) => "B.Cu".into(),
-        Layer::Copper(n) => format!("In{n}.Cu"),
-        Layer::Silkscreen(s) => side(s, "F.SilkS", "B.SilkS"),
-        Layer::SolderMask(s) => side(s, "F.Mask", "B.Mask"),
-        Layer::SolderPaste(s) => side(s, "F.Paste", "B.Paste"),
-        Layer::Adhesive(s) => side(s, "F.Adhes", "B.Adhes"),
-        Layer::Courtyard(s) => side(s, "F.CrtYd", "B.CrtYd"),
-        Layer::Fabrication(s) => side(s, "F.Fab", "B.Fab"),
-        Layer::BoardOutline => "Edge.Cuts".into(),
-        Layer::Mechanical(n) | Layer::User(n) => format!("User.{}", n.clamp(1, 45)),
-        Layer::KeepOut | Layer::Drill => "Dwgs.User".into(),
-    }
-}
-
 /// Options of [`footprint`].
 #[derive(Debug, Clone, Default)]
 pub struct FootprintOptions {
@@ -118,13 +116,40 @@ pub struct FootprintOptions {
     pub embed_models: bool,
 }
 
-/// Writes the first component of `board` as a `.kicad_mod` footprint.
+/// A written footprint or symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The text: a `.kicad_mod` file, a symbol of a library, or the library.
+    pub text: String,
+    /// What was given and the text does not hold, one line for each item.
+    pub left_out: Vec<String>,
+}
+
+/// Writes the first component of `board` as a `.kicad_mod` footprint. Use
+/// [`footprint_with_report`] to learn what the file does not hold.
 ///
 /// # Errors
-/// When the board has no component.
+/// When the board has no component, or a pad has a hole or copper that KiCad cannot express.
 pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, WriteError> {
+    footprint_with_report(board, options).map(|w| w.text)
+}
+
+/// [`footprint`], with a list of what was left out of the file.
+///
+/// Curves of polygons and ellipses are written as short straight edges. What
+/// [`crate::read_footprint`] itself does not keep (the spelling of text variables other than
+/// `${REFERENCE}`, embedded files that are not 3D models, pad functions, text boxes and
+/// dimensions as such) is not listed.
+///
+/// # Errors
+/// The same as [`footprint`].
+pub fn footprint_with_report(
+    board: &Board,
+    options: &FootprintOptions,
+) -> Result<Written, WriteError> {
     let comp = board.components.first().ok_or(WriteError::NoComponent)?;
     let mut o = String::new();
+    let mut lost = Vec::new();
     let _ = writeln!(o, "(footprint {}", quote(&comp.footprint));
     let _ = writeln!(o, "\t(version {FOOTPRINT_VERSION})");
     o.push_str("\t(generator \"kicad-tools\")\n\t(generator_version \"0.1\")\n");
@@ -148,61 +173,45 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
     if !tags.is_empty() {
         let _ = writeln!(o, "\t(tags {})", quote(&tags));
     }
-    // The component height is left out: its `height` token came with KiCad 10, and KiCad 9
-    // refuses a file with a token it does not know.
+    // The `height` token came with KiCad 10, and KiCad 9 refuses a file with a token it does
+    // not know.
+    if comp.height.is_some() {
+        lost.push("the component height".to_owned());
+    }
     // Fields: Reference and Value from their texts, the rest hidden on the fab layer.
-    let field_text = |role: TextRole| {
-        board
-            .texts
-            .iter()
-            .find(|t| t.role == role && t.component == Some(0))
-    };
     for (key, role, value, default_layer) in [
         (
             "Reference",
             TextRole::Designator,
-            comp.designator.as_str(),
+            &comp.designator,
             Layer::Silkscreen(Side::Top),
         ),
         (
             "Value",
             TextRole::Value,
-            comp.value.as_str(),
+            &comp.value,
             Layer::Fabrication(Side::Top),
         ),
     ] {
-        let t = field_text(role);
-        let (at, layer, effects) = match t {
-            Some(t) => (
-                t.text.position,
-                t.layer,
-                effects(&t.text.style, t.text.rotation),
+        let text = board
+            .texts
+            .iter()
+            .find(|t| t.role == role && t.component == Some(0));
+        match text {
+            Some(t) => write_property(&mut o, key, value, t, &mut lost),
+            None => write_property(
+                &mut o,
+                key,
+                value,
+                &unplaced(default_layer, true),
+                &mut lost,
             ),
-            None => (
-                Point::ZERO,
-                default_layer,
-                "(effects (font (size 1 1) (thickness 0.15)))".to_owned(),
-            ),
-        };
-        let rot = t.map_or(0.0, |t| t.text.rotation);
-        let _ = writeln!(
-            o,
-            "\t(property {} {} (at {} {}) (layer {}){} {})",
-            quote(key),
-            quote(value),
-            xy(at),
-            num(rot),
-            quote(&layer_name(layer)),
-            if t.is_some_and(|t| !t.text.visible) {
-                " (hide yes)"
-            } else {
-                ""
-            },
-            effects
-        );
+        }
     }
     // Other properties: one that the reader turned into a text (it had a place and a layer)
-    // goes back with that text's place; the rest are written without one.
+    // goes back with that text's place. KiCad has no property without a text since format
+    // 20230620, so the rest are hidden texts, as KiCad writes them.
+    let hidden = unplaced(Layer::Fabrication(comp.side), false);
     let mut used = vec![false; board.texts.len()];
     for (key, value) in &comp.properties {
         if matches!(
@@ -220,27 +229,19 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
         match text {
             Some((i, t)) => {
                 used[i] = true;
-                let _ = writeln!(
-                    o,
-                    "\t(property {} {} (at {} {}) (layer {}){} {})",
-                    quote(key),
-                    quote(value),
-                    xy(t.text.position),
-                    num(t.text.rotation),
-                    quote(&layer_name(t.layer)),
-                    if t.text.visible { "" } else { " (hide yes)" },
-                    effects(&t.text.style, t.text.rotation)
-                );
+                write_property(&mut o, key, value, t, &mut lost);
             }
-            None => {
+            // Settings of the symbol, not fields: KiCad writes these without a place.
+            None if key.starts_with("ki_") => {
                 let _ = writeln!(o, "\t(property {} {})", quote(key), quote(value));
             }
+            None => write_property(&mut o, key, value, &hidden, &mut lost),
         }
     }
     for key in ["Datasheet", "Description"] {
         let lower = key.to_ascii_lowercase();
         if let (None, Some(v)) = (comp.properties.get(key), comp.properties.get(&lower)) {
-            let _ = writeln!(o, "\t(property {} {})", quote(key), quote(v));
+            write_property(&mut o, key, v, &hidden, &mut lost);
         }
     }
     // Through-hole when a plated hole is a pin of its own; holes that share an SMD pad's
@@ -251,25 +252,20 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
         .filter(|p| p.kind == PadKind::Smd && p.copper.is_some())
         .map(|p| p.number.as_str())
         .collect();
-    let smd = !smd_numbers.is_empty();
     let th = board
         .pads
         .iter()
         .any(|p| p.kind == PadKind::ThroughHole && !smd_numbers.contains(&p.number.as_str()));
-    let mut attr = vec![if th {
-        "through_hole"
-    } else if smd {
-        "smd"
-    } else {
-        ""
-    }];
-    if comp.board_only {
-        attr.push("board_only");
-    }
-    if comp.exclude_from_bom {
-        attr.push("exclude_from_bom");
-    }
-    attr.retain(|a| !a.is_empty());
+    let attr: Vec<&str> = [
+        (th, "through_hole"),
+        (!th && !smd_numbers.is_empty(), "smd"),
+        (comp.board_only, "board_only"),
+        (comp.exclude_from_bom, "exclude_from_bom"),
+        (comp.do_not_populate, "dnp"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
     if !attr.is_empty() {
         let _ = writeln!(o, "\t(attr {})", attr.join(" "));
     }
@@ -278,7 +274,7 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
         .iter()
         .filter(|g| g.component == Some(0) || g.component.is_none())
     {
-        write_graphic(&mut o, g);
+        write_graphic(&mut o, g, &mut lost);
     }
     for (_, t) in board
         .texts
@@ -286,61 +282,130 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
         .enumerate()
         .filter(|(i, t)| t.role == TextRole::Plain && !used[*i])
     {
+        // The reader puts the designator in place of the variable; written as a variable it
+        // follows the designator again.
+        let text = if t.component == Some(0)
+            && !comp.designator.is_empty()
+            && t.text.text == comp.designator
+        {
+            "${REFERENCE}"
+        } else {
+            &t.text.text
+        };
         let _ = writeln!(
             o,
-            "\t(fp_text user {} (at {} {}) (layer {}) {})",
-            quote(&t.text.text),
-            xy(t.text.position),
-            num(t.text.rotation),
-            quote(&layer_name(t.layer)),
-            effects(&t.text.style, t.text.rotation)
+            "\t(fp_text user {} {})",
+            quote(text),
+            placed(t, &mut lost)
         );
     }
     for p in &board.pads {
-        write_pad(&mut o, p);
+        write_pad(&mut o, p, board, &mut lost)?;
     }
-    let mut paths = options.model_paths.iter();
-    let mut embedded: Vec<(String, Vec<u8>)> = Vec::new();
-    for m in &comp.models {
-        let path = match &m.source {
-            ModelSource::Path { path } => Some(path.clone()),
-            ModelSource::Embedded { name, data } if options.embed_models => {
-                if !embedded.iter().any(|(n, _)| n == name) {
-                    embedded.push((name.clone(), data.to_vec()));
-                }
-                Some(format!("kicad-embed://{name}"))
-            }
-            _ => paths.next().cloned(),
-        };
-        let Some(path) = path else { continue };
-        let _ = writeln!(
-            o,
-            "\t(model {}\n\t\t(offset (xyz {} {} {}))\n\t\t(scale (xyz {} {} {}))\n\t\t(rotate (xyz {} {} {}))\n\t)",
-            quote(&path),
-            num(m.offset.x as f64 / 1e6),
-            num(m.offset.y as f64 / 1e6),
-            num(m.offset.z as f64 / 1e6),
-            num(m.scale[0]),
-            num(m.scale[1]),
-            num(m.scale[2]),
-            num(-m.rotation[0]),
-            num(-m.rotation[1]),
-            num(-m.rotation[2])
-        );
+    write_models(&mut o, &comp.models, options, &mut lost)?;
+    for (count, what) in [
+        (board.tracks.len(), "tracks"),
+        (board.vias.len(), "vias"),
+        (board.zones.len(), "zones and keep-out areas"),
+        (board.holes.len(), "holes without a pad"),
+    ] {
+        if count > 0 {
+            lost.push(format!("{count} {what}"));
+        }
     }
-    embed::write_models(&mut o, &embedded);
     o.push_str(")\n");
-    Ok(o)
+    Ok(Written {
+        text: o,
+        left_out: lost,
+    })
 }
 
-fn effects(s: &ecad_model::geometry::TextStyle, _rotation: f64) -> String {
-    let h = if s.height > 0 { s.height } else { 1_000_000 };
+/// Where a field without a text of its own goes: at the origin in KiCad's default size.
+fn unplaced(layer: Layer, visible: bool) -> BoardText {
+    BoardText {
+        layer,
+        text: Text {
+            text: String::new(),
+            position: Point::ZERO,
+            rotation: 0.0,
+            style: TextStyle {
+                height: 1_000_000,
+                width: 1_000_000,
+                thickness: 150_000,
+                h_align: HAlign::Center,
+                v_align: VAlign::Middle,
+                ..TextStyle::default()
+            },
+            visible,
+        },
+        role: TextRole::Plain,
+        component: Some(0),
+        knockout: false,
+        frame: None,
+    }
+}
+
+fn write_property(o: &mut String, key: &str, value: &str, t: &BoardText, lost: &mut Vec<String>) {
+    let _ = writeln!(
+        o,
+        "\t(property {} {} {})",
+        quote(key),
+        quote(value),
+        placed(t, lost)
+    );
+}
+
+/// The place, layer and style of a text: `(at …) (layer …) (hide yes) (effects …)`.
+fn placed(t: &BoardText, lost: &mut Vec<String>) -> String {
+    let rotation = normalize_degrees(t.text.rotation);
+    // KiCad turns a text upright unless it is `unlocked`.
+    let unlocked = rotation > 90.0 && rotation <= 270.0;
+    let mut style = t.text.style.clone();
+    if style.color.take().is_some() {
+        lost.push(format!("the color of the text {:?}", t.text.text));
+    }
+    if t.frame.is_some() {
+        lost.push(format!("the frame of the text {:?}", t.text.text));
+    }
+    format!(
+        "(at {} {}){} (layer {}{}){} {}",
+        xy(t.text.position),
+        num(rotation),
+        if unlocked { " (unlocked yes)" } else { "" },
+        quote(&layer_name(t.layer)),
+        if t.knockout { " knockout" } else { "" },
+        if t.text.visible { "" } else { " (hide yes)" },
+        effects(&style, 1_000_000, false, "")
+    )
+}
+
+/// `(effects …)` with every setting of `s`; a size that is not set becomes `default`. Flags
+/// are `(bold yes)`, or the bare words of KiCad 7 and older when `bare`; `tail` goes at the end
+/// of the list.
+fn effects(s: &TextStyle, default: Coord, bare: bool, tail: &str) -> String {
+    let h = if s.height > 0 { s.height } else { default };
     let w = if s.width > 0 { s.width } else { h };
-    let t = if s.thickness > 0 {
-        s.thickness
-    } else {
-        h * 15 / 100
-    };
+    let mut font = String::new();
+    if let Some(face) = &s.font {
+        let _ = write!(font, "(face {}) ", quote(face));
+    }
+    let _ = write!(font, "(size {} {})", mm(h), mm(w));
+    let spacing = s.effective_line_spacing();
+    if (spacing - 1.0).abs() > 1e-9 {
+        let _ = write!(font, " (line_spacing {})", num(spacing));
+    }
+    // Without a thickness KiCad derives the pen from the size.
+    if s.thickness > 0 {
+        let _ = write!(font, " (thickness {})", mm(s.thickness));
+    }
+    for (on, word) in [(s.bold, "bold"), (s.italic, "italic")] {
+        if on {
+            font.push_str(&flag(word, bare));
+        }
+    }
+    if let Some(c) = s.color {
+        font.push_str(&color(c));
+    }
     let mut j = Vec::new();
     match s.h_align {
         HAlign::Left => j.push("left"),
@@ -360,107 +425,164 @@ fn effects(s: &ecad_model::geometry::TextStyle, _rotation: f64) -> String {
     } else {
         format!(" (justify {})", j.join(" "))
     };
-    format!(
-        "(effects (font (size {} {}) (thickness {}){}){justify})",
-        mm(h),
-        mm(w),
-        mm(t),
-        if s.bold { " (bold yes)" } else { "" }
+    format!("(effects (font {font}){justify}{tail})")
+}
+
+/// A flag that is set, with a space before it.
+fn flag(word: &str, bare: bool) -> String {
+    if bare {
+        format!(" {word}")
+    } else {
+        format!(" ({word} yes)")
+    }
+}
+
+fn color(c: Color) -> String {
+    let alpha = num(f64::from(c.a) / 255.0);
+    format!(" (color {} {} {} {alpha})", c.r, c.g, c.b)
+}
+
+fn stroke(s: &Stroke, width: Coord) -> String {
+    let dash = match s.dash {
+        Dash::Solid => "solid",
+        Dash::Dash => "dash",
+        Dash::Dot => "dot",
+        Dash::DashDot => "dash_dot",
+        Dash::DashDotDot => "dash_dot_dot",
+    };
+    let color = s.color.map_or(String::new(), color);
+    format!("(stroke (width {}) (type {dash}){color})", mm(width))
+}
+
+/// The point of an arc at `angle` degrees.
+fn on_circle(center: Point, radius: Coord, angle: f64) -> Point {
+    let (s, c) = angle.to_radians().sin_cos();
+    Point::from_f64(
+        center.x as f64 + radius as f64 * c,
+        center.y as f64 + radius as f64 * s,
     )
 }
 
-fn stroke(g: &Graphic) -> String {
-    let w = if g.stroke.width < 0 {
-        0
-    } else {
-        g.stroke.width
-    };
-    format!("(stroke (width {}) (type solid))", mm(w))
+/// `(pts …)` of straight edges.
+fn pts(points: &[Point]) -> String {
+    let list: Vec<String> = points.iter().map(|p| format!("(xy {})", xy(*p))).collect();
+    format!("(pts {})", list.join(" "))
 }
 
-fn write_graphic(o: &mut String, g: &Graphic) {
-    let layer = quote(&layer_name(g.layer));
+fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
+    let name = layer_name(g.layer);
+    if g.clear {
+        lost.push(format!("a shape that erases others on {name}"));
+        return;
+    }
+    if g.keepout.is_some() {
+        if matches!(g.layer, Layer::Copper(_)) {
+            lost.push(format!("a keep-out shape on {name}"));
+            return;
+        }
+        lost.push(format!("the restrictions of a keep-out shape on {name}"));
+    }
+    if g.stroke.has_endings() {
+        lost.push(format!("the line endings of a shape on {name}"));
+    }
+    let layer = quote(&name);
+    let stroke = stroke(&g.stroke, g.stroke.width.max(0));
     let fill = if g.filled { "yes" } else { "no" };
-    match &g.shape {
-        Shape::Line { start, end } => {
-            let _ = writeln!(
-                o,
-                "\t(fp_line (start {}) (end {}) {} (layer {layer}))",
-                xy(*start),
-                xy(*end),
-                stroke(g)
-            );
-        }
-        Shape::Circle { center, radius } => {
-            let _ = writeln!(
-                o,
-                "\t(fp_circle (center {}) (end {}) {} (fill {fill}) (layer {layer}))",
-                xy(*center),
-                xy(Point::new(center.x + radius, center.y)),
-                stroke(g)
-            );
-        }
+    let _ = match &g.shape {
+        Shape::Line { start, end } => writeln!(
+            o,
+            "\t(fp_line (start {}) (end {}) {stroke} (layer {layer}))",
+            xy(*start),
+            xy(*end)
+        ),
+        Shape::Circle { center, radius } => writeln!(
+            o,
+            "\t(fp_circle (center {}) (end {}) {stroke} (fill {fill}) (layer {layer}))",
+            xy(*center),
+            xy(Point::new(center.x + radius, center.y))
+        ),
         Shape::Arc {
             center,
             radius,
             start_angle,
             sweep,
         } => {
-            let at = |a: f64| {
-                let (s, c) = a.to_radians().sin_cos();
-                Point::from_f64(
-                    center.x as f64 + *radius as f64 * c,
-                    center.y as f64 + *radius as f64 * s,
-                )
-            };
-            let _ = writeln!(
+            let at = |a: f64| on_circle(*center, *radius, a);
+            writeln!(
                 o,
-                "\t(fp_arc (start {}) (mid {}) (end {}) {} (layer {layer}))",
+                "\t(fp_arc (start {}) (mid {}) (end {}) {stroke} (layer {layer}))",
                 xy(at(*start_angle)),
                 xy(at(start_angle + sweep / 2.0)),
-                xy(at(start_angle + sweep)),
-                stroke(g)
-            );
+                xy(at(start_angle + sweep))
+            )
         }
-        Shape::Rect { min, max, .. } => {
-            let _ = writeln!(
-                o,
-                "\t(fp_rect (start {}) (end {}) {} (fill {fill}) (layer {layer}))",
-                xy(*min),
-                xy(*max),
-                stroke(g)
-            );
-        }
+        Shape::Rect {
+            min,
+            max,
+            corner_radius,
+        } if *corner_radius <= 0 => writeln!(
+            o,
+            "\t(fp_rect (start {}) (end {}) {stroke} (fill {fill}) (layer {layer}))",
+            xy(*min),
+            xy(*max)
+        ),
         Shape::Polyline { points } => {
             for w in points.windows(2) {
                 let _ = writeln!(
                     o,
-                    "\t(fp_line (start {}) (end {}) {} (layer {layer}))",
+                    "\t(fp_line (start {}) (end {}) {stroke} (layer {layer}))",
                     xy(w[0]),
-                    xy(w[1]),
-                    stroke(g)
+                    xy(w[1])
                 );
             }
+            Ok(())
         }
-        Shape::Polygon(poly) => {
-            let pts = contour_points(&poly.outline);
-            let list = pts
-                .iter()
-                .map(|p| format!("(xy {})", xy(*p)))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let _ = writeln!(
+        Shape::Bezier { points } => {
+            writeln!(o, "\t(fp_curve {} {stroke} (layer {layer}))", pts(points))
+        }
+        // KiCad 9 has none of these; a polygon looks the same.
+        Shape::Rect { .. } | Shape::Polygon(_) | Shape::Ellipse { .. } => {
+            let points = match &g.shape {
+                Shape::Rect {
+                    min,
+                    max,
+                    corner_radius,
+                } => contour_points(&Contour::rounded_rect(*min, *max, *corner_radius)),
+                Shape::Polygon(poly) => {
+                    if !poly.holes.is_empty() {
+                        lost.push(format!("the holes of a polygon on {name}"));
+                    }
+                    contour_points(&poly.outline)
+                }
+                Shape::Ellipse {
+                    center,
+                    radius_x,
+                    radius_y,
+                    rotation,
+                } => {
+                    let mut points = crate::common::ellipse_arc_points(
+                        *center,
+                        (*radius_x, *radius_y),
+                        *rotation,
+                        (0.0, 360.0),
+                        1.0,
+                    );
+                    points.pop();
+                    points
+                }
+                _ => Vec::new(),
+            };
+            writeln!(
                 o,
-                "\t(fp_poly (pts {list}) {} (fill {fill}) (layer {layer}))",
-                stroke(g)
-            );
+                "\t(fp_poly {} {stroke} (fill {fill}) (layer {layer}))",
+                pts(&points)
+            )
         }
-        Shape::Ellipse { .. } | Shape::Bezier { .. } => {}
-    }
+    };
 }
 
 /// The vertices of a contour, arcs flattened to 10-degree steps.
-fn contour_points(c: &ecad_model::geometry::Contour) -> Vec<Point> {
+fn contour_points(c: &Contour) -> Vec<Point> {
     let mut out = vec![c.start];
     let mut last = c.start;
     for s in &c.segments {
@@ -479,8 +601,6 @@ fn contour_points(c: &ecad_model::geometry::Contour) -> Vec<Point> {
                 }
                 out.push(*to);
             }
-            #[allow(unreachable_patterns)]
-            _ => out.push(s.end()),
         }
         last = *out.last().unwrap_or(&last);
     }
@@ -490,22 +610,203 @@ fn contour_points(c: &ecad_model::geometry::Contour) -> Vec<Point> {
     out
 }
 
-fn write_pad(o: &mut String, p: &Pad) {
+/// A contour that is a circle, as [`Contour::circle`] makes it.
+fn as_circle(c: &Contour) -> Option<(Point, Coord)> {
+    let Some(PathSegment::Arc { center, .. }) = c.segments.first() else {
+        return None;
+    };
+    let radius = c.start.x - center.x;
+    (radius > 0 && *c == Contour::circle(*center, radius)).then_some((*center, radius))
+}
+
+/// How a free-form pad is written.
+struct CustomPad {
+    anchor: &'static str,
+    /// Size of the anchor.
+    size: Size,
+    primitives: String,
+}
+
+/// The copper of a KiCad custom pad is its primitives and an anchor, a circle or rectangle
+/// around the pad's origin. The anchor is the first polygon when that is what the reader makes
+/// of one, and otherwise the largest circle that stays inside the other copper.
+fn custom_pad(size: Size, polygons: &[Polygon]) -> Result<CustomPad, &'static str> {
+    let (hw, hh) = (size.width / 2, size.height / 2);
+    let own = polygons.split_first().and_then(|(first, rest)| {
+        let is = |c: Contour| first.holes.is_empty() && first.outline == c;
+        if is(Contour::rect(Point::new(-hw, -hh), Point::new(hw, hh))) {
+            Some(("rect", rest))
+        } else if is(Contour::circle(Point::ZERO, hw)) {
+            Some(("circle", rest))
+        } else {
+            None
+        }
+    });
+    let (anchor, size, rest) = if let Some((anchor, rest)) = own {
+        (anchor, size, rest)
+    } else {
+        let reach = polygons.iter().map(reach).max().unwrap_or(0);
+        if reach <= 0 {
+            return Err("its free-form copper does not cover the pad's origin");
+        }
+        ("circle", Size::new(2 * reach, 2 * reach), polygons)
+    };
+    let mut primitives = String::new();
+    for poly in rest {
+        match (as_circle(&poly.outline), poly.holes.as_slice()) {
+            (Some((center, radius)), []) => {
+                circle_primitive(&mut primitives, center, radius, 0, "yes");
+            }
+            (Some((center, outer)), [hole])
+                if as_circle(hole).is_some_and(|(c, r)| c == center && r < outer) =>
+            {
+                let inner = as_circle(hole).map_or(0, |(_, r)| r);
+                let middle = inner + (outer - inner) / 2;
+                circle_primitive(&mut primitives, center, middle, outer - inner, "no");
+            }
+            (_, []) => {
+                let _ = write!(
+                    primitives,
+                    " (gr_poly {} (width 0) (fill yes))",
+                    pts(&contour_points(&poly.outline))
+                );
+            }
+            _ => return Err("its free-form copper has a hole"),
+        }
+    }
+    Ok(CustomPad {
+        anchor,
+        size,
+        primitives,
+    })
+}
+
+fn circle_primitive(o: &mut String, center: Point, radius: Coord, width: Coord, fill: &str) {
+    let _ = write!(
+        o,
+        " (gr_circle (center {}) (end {}) (width {}) (fill {fill}))",
+        xy(center),
+        xy(Point::new(center.x + radius, center.y)),
+        mm(width)
+    );
+}
+
+/// Radius of the largest circle around the origin inside `poly`; zero when the origin is not
+/// inside.
+fn reach(poly: &Polygon) -> Coord {
+    let outline = contour_points(&poly.outline);
+    let holes: Vec<Vec<Point>> = poly.holes.iter().map(contour_points).collect();
+    if !pcb::point_in_ring(&outline, Point::ZERO)
+        || holes.iter().any(|h| pcb::point_in_ring(h, Point::ZERO))
+    {
+        return 0;
+    }
+    let mut nearest = f64::MAX;
+    for ring in std::iter::once(&outline).chain(&holes) {
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let (ax, ay) = (a.x as f64, a.y as f64);
+            let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (-(ax * dx + ay * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            nearest = nearest.min((ax + t * dx).hypot(ay + t * dy));
+        }
+    }
+    nearest as Coord
+}
+
+/// The layers of a pad, as KiCad names them.
+fn pad_layers(p: &Pad, board: &Board) -> Vec<String> {
+    let through = matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated);
+    let mut layers: Vec<String> = match p.copper {
+        // An unplated hole with copper around it only as an aperture.
+        None if p.kind == PadKind::NonPlated
+            && p.drill
+                .is_some_and(|d| d.diameter < p.size.width.min(p.size.height)) =>
+        {
+            Vec::new()
+        }
+        None if !through => Vec::new(),
+        Some(span) if !through && span.from == span.to => vec![layer_name(span.from)],
+        _ => {
+            let bare = pcb::bare_land(p.drill.as_ref());
+            let all = board.copper_layers();
+            let listed: Vec<Layer> = all
+                .iter()
+                .copied()
+                .filter(|l| !p.layer_overrides.iter().any(|(o, c)| o == l && *c == bare))
+                .collect();
+            if listed.is_empty() || listed.len() == all.len() {
+                vec!["*.Cu".to_owned()]
+            } else {
+                listed.into_iter().map(layer_name).collect()
+            }
+        }
+    };
+    if through && p.mask == [true, true] {
+        layers.push("*.Mask".to_owned());
+    } else {
+        for side in [Side::Top, Side::Bottom] {
+            if p.mask[side as usize] {
+                layers.push(layer_name(Layer::SolderMask(side)));
+            }
+        }
+    }
+    for side in [Side::Top, Side::Bottom] {
+        if p.paste[side as usize] {
+            layers.push(layer_name(Layer::SolderPaste(side)));
+        }
+    }
+    layers
+}
+
+/// The size of a pad's hole: `d`, or `oval x y` for a slot along one of the pad's axes.
+fn hole_size(d: &ecad_model::board::Drill) -> Result<String, &'static str> {
+    let Some(length) = d.slot_length.filter(|&l| l > d.diameter) else {
+        return Ok(mm(d.diameter));
+    };
+    let along = |axis: f64| (normalize_degrees(d.slot_rotation - axis) + 1e-6) % 180.0 < 2e-6;
+    if along(0.0) {
+        Ok(format!("oval {} {}", mm(length), mm(d.diameter)))
+    } else if along(90.0) {
+        Ok(format!("oval {} {}", mm(d.diameter), mm(length)))
+    } else {
+        Err("its slot is not parallel to a side of the pad")
+    }
+}
+
+fn write_pad(
+    o: &mut String,
+    p: &Pad,
+    board: &Board,
+    lost: &mut Vec<String>,
+) -> Result<(), WriteError> {
+    let fail = |why| WriteError::Pad {
+        number: p.number.clone(),
+        why,
+    };
     let kind = match p.kind {
         PadKind::Smd => "smd",
         PadKind::ThroughHole => "thru_hole",
         PadKind::NonPlated => "np_thru_hole",
         PadKind::Connector => "connect",
     };
-    let (w, h) = (p.size.width, p.size.height);
+    let mut size = p.size;
     let mut extra = String::new();
+    // Ratios need more digits than lengths to give the same nanometre back.
+    let ratio = |v: Coord| {
+        let side = size.width.min(size.height).max(1) as f64;
+        decimal((v as f64 / side).clamp(0.0, 0.5), 9)
+    };
     let shape = match &p.shape {
         PadShape::Circle => "circle",
         PadShape::Rect => "rect",
         PadShape::Oval => "oval",
         PadShape::RoundRect { corner_radius } => {
-            let ratio = (*corner_radius as f64 / w.min(h).max(1) as f64).clamp(0.0, 0.5);
-            let _ = write!(extra, " (roundrect_rratio {})", num(ratio));
+            let _ = write!(extra, " (roundrect_rratio {})", ratio(*corner_radius));
             "roundrect"
         }
         PadShape::Chamfered {
@@ -513,7 +814,6 @@ fn write_pad(o: &mut String, p: &Pad) {
             corners,
             corner_radius,
         } => {
-            let m = w.min(h).max(1) as f64;
             let names = ["top_left", "top_right", "bottom_left", "bottom_right"];
             let which: Vec<&str> = names
                 .iter()
@@ -524,81 +824,48 @@ fn write_pad(o: &mut String, p: &Pad) {
             let _ = write!(
                 extra,
                 " (roundrect_rratio {}) (chamfer_ratio {}) (chamfer {})",
-                num((*corner_radius as f64 / m).clamp(0.0, 0.5)),
-                num((*chamfer as f64 / m).clamp(0.0, 0.5)),
+                ratio(*corner_radius),
+                ratio(*chamfer),
                 which.join(" ")
             );
             "roundrect"
         }
         PadShape::Octagon => {
-            let _ = write!(
-                extra,
-                " (chamfer_ratio 0.292893) (chamfer top_left top_right bottom_left bottom_right)"
+            // The model's octagon cuts a quarter of the shorter side.
+            extra.push_str(
+                " (roundrect_rratio 0) (chamfer_ratio 0.25) \
+                 (chamfer top_left top_right bottom_left bottom_right)",
             );
             "roundrect"
         }
         PadShape::Trapezoid { delta } => {
-            // The model's delta is KiCad's rect_delta with Y flipped.
             let _ = write!(
                 extra,
                 " (rect_delta {} {})",
-                mm(-delta.height),
-                mm(delta.width)
+                mm(delta.width),
+                mm(delta.height)
             );
             "trapezoid"
         }
         PadShape::Custom { polygons } => {
+            let custom = custom_pad(p.size, polygons).map_err(fail)?;
+            size = custom.size;
             let _ = write!(
                 extra,
-                " (options (clearance outline) (anchor rect)) (primitives"
+                " (options (clearance outline) (anchor {})) (primitives{})",
+                custom.anchor, custom.primitives
             );
-            for poly in polygons {
-                let pts = contour_points(&poly.outline);
-                let list = pts
-                    .iter()
-                    .map(|q| format!("(xy {})", xy(*q)))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let _ = write!(extra, " (gr_poly (pts {list}) (width 0) (fill yes))");
-            }
-            extra.push(')');
             "custom"
         }
     };
-    let (w, h) = if matches!(p.shape, PadShape::Custom { .. }) {
-        (w.min(h).max(1), w.min(h).max(1))
-    } else {
-        (w, h)
-    };
-    let mut layers: Vec<String> = Vec::new();
-    match (p.kind, p.copper) {
-        (PadKind::ThroughHole | PadKind::NonPlated, _) => {
-            layers.push("*.Cu".into());
-            if p.mask[0] || p.mask[1] {
-                layers.push("*.Mask".into());
-            }
-        }
-        (_, Some(span)) => layers.push(layer_name(span.from)),
-        (_, None) => {}
+    let bare: PadCopper = pcb::bare_land(p.drill.as_ref());
+    if p.layer_overrides.iter().any(|(_, c)| *c != bare) {
+        lost.push(format!(
+            "the shapes pad {:?} has on single layers",
+            p.number
+        ));
     }
-    if !matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated) {
-        let side = match p.copper.map(|s| s.from) {
-            Some(Layer::BOTTOM_COPPER) => Side::Bottom,
-            _ => Side::Top,
-        };
-        let i = usize::from(side == Side::Bottom);
-        if p.mask[i] {
-            layers.push(layer_name(Layer::SolderMask(side)));
-        }
-        if p.paste[i] {
-            layers.push(layer_name(Layer::SolderPaste(side)));
-        }
-    }
-    let layers = layers
-        .iter()
-        .map(|l| quote(l))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let layers: Vec<String> = pad_layers(p, board).iter().map(|l| quote(l)).collect();
     let rot = if p.rotation == 0.0 {
         String::new()
     } else {
@@ -608,17 +875,13 @@ fn write_pad(o: &mut String, p: &Pad) {
     // KiCad's `at` is the hole; the copper sits at `offset` from it.
     let mut at = p.position;
     if let Some(d) = &p.drill {
-        let off = d.offset.rotated(Point::ZERO, p.rotation);
-        at = Point::new(p.position.x + off.x, p.position.y + off.y);
-        let off_txt = if d.offset == Point::ZERO {
+        at = d.center(p.position, p.rotation);
+        let offset = if d.offset == Point::ZERO {
             String::new()
         } else {
             format!(" (offset {} {})", mm(-d.offset.x), mm(d.offset.y))
         };
-        drill = match d.slot_length {
-            Some(l) => format!(" (drill oval {} {}{off_txt})", mm(d.diameter), mm(l)),
-            None => format!(" (drill {}{off_txt})", mm(d.diameter)),
-        };
+        drill = format!(" (drill {}{offset})", hole_size(d).map_err(fail)?);
     }
     let mut margins = String::new();
     if let Some(m) = p.mask_margin.filter(|&m| m != 0) {
@@ -631,16 +894,101 @@ fn write_pad(o: &mut String, p: &Pad) {
         let _ = write!(margins, " (solder_paste_margin_ratio {})", num(r));
     }
     if let Some(die) = &p.die {
-        let _ = write!(margins, " (die_length {})", mm(die.length));
+        if die.length != 0 {
+            let _ = write!(margins, " (die_length {})", mm(die.length));
+        }
+        if die.delay_ps.is_some() {
+            lost.push(format!("the pad-to-die delay of pad {:?}", p.number));
+        }
     }
     let _ = writeln!(
         o,
-        "\t(pad {} {kind} {shape} (at {}{rot}) (size {} {}){drill} (layers {layers}){extra}{margins})",
+        "\t(pad {} {kind} {shape} (at {}{rot}) (size {} {}){drill} (layers {}){extra}{margins})",
         quote(&p.number),
         xy(at),
-        mm(w),
-        mm(h)
+        mm(size.width),
+        mm(size.height),
+        layers.join(" ")
     );
+    Ok(())
+}
+
+/// The scheme of a model path that names a file inside the footprint.
+const EMBEDDED: &str = "kicad-embed://";
+
+/// Writes the 3D models and the table of those stored in the file.
+fn write_models(
+    o: &mut String,
+    models: &[Model3d],
+    options: &FootprintOptions,
+    lost: &mut Vec<String>,
+) -> Result<(), WriteError> {
+    let mut paths = options.model_paths.iter();
+    let mut embedded: Vec<(String, &[u8])> = Vec::new();
+    for m in models {
+        let path = match &m.source {
+            // The reader leaves this path when it has not decoded the data, so there is
+            // nothing to store under the name.
+            ModelSource::Path { path } if path.starts_with(EMBEDDED) => {
+                lost.push(format!("the 3D model {path} (its data was not read)"));
+                continue;
+            }
+            ModelSource::Path { path } => Some(path.clone()),
+            ModelSource::Embedded { name, data } if options.embed_models => {
+                Some(format!("{EMBEDDED}{}", embed_as(&mut embedded, name, data)))
+            }
+            _ => paths.next().cloned(),
+        };
+        let Some(path) = path else {
+            lost.push(match &m.source {
+                ModelSource::Embedded { name, .. } => format!("the embedded 3D model {name}"),
+                _ => "a generated 3D body".to_owned(),
+            });
+            continue;
+        };
+        let mut look = String::new();
+        if !m.visible {
+            look.push_str("\n\t\t(hide yes)");
+        }
+        if m.opacity < 1.0 {
+            let _ = write!(look, "\n\t\t(opacity {})", num(m.opacity));
+        }
+        let _ = writeln!(
+            o,
+            "\t(model {}{look}\n\t\t(offset (xyz {} {} {}))\n\t\t(scale (xyz {} {} {}))\n\t\t(rotate (xyz {} {} {}))\n\t)",
+            quote(&path),
+            mm(m.offset.x),
+            mm(m.offset.y),
+            mm(m.offset.z),
+            num(m.scale[0]),
+            num(m.scale[1]),
+            num(m.scale[2]),
+            num(-m.rotation[0]),
+            num(-m.rotation[1]),
+            num(-m.rotation[2])
+        );
+    }
+    embed::write_models(o, &embedded)
+}
+
+/// Adds a model to the table and returns its name there: another one when `name` already
+/// holds other data.
+fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8]) -> String {
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) => (stem, format!(".{extension}")),
+        None => (name, String::new()),
+    };
+    let mut unique = name.to_owned();
+    let mut n = 1;
+    while let Some((_, other)) = table.iter().find(|(t, _)| *t == unique) {
+        if *other == data {
+            return unique;
+        }
+        n += 1;
+        unique = format!("{stem}_{n}{extension}");
+    }
+    table.push((unique.clone(), data));
+    unique
 }
 
 #[cfg(test)]

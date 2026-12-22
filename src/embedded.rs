@@ -174,11 +174,6 @@ fn decode(record: &Node, budget: usize) -> Option<Vec<u8>> {
     if bytes.len() != size || !stream.get_ref().is_empty() {
         return None;
     }
-    if let Some(expected) = stream.decoder.get_checksum_from_data()
-        && stream.decoder.get_calculated_checksum() != Some(expected)
-    {
-        return None;
-    }
     Some(bytes)
 }
 
