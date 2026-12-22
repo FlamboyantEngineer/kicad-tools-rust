@@ -68,7 +68,8 @@ without a window.
   of the net touches a piece that the arc replaces and not what stays of the tracks: it would lose its contact.
 - **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
-  attributes and link to the symbol, and pads the net of the pad with the same number. Fields the user added stay.
+  attributes and link to the symbol, and pads the net of the pad with the same number. A field that the
+  footprint has stays with its text and place, also when the library has one of that name.
 
 - **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
   buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.

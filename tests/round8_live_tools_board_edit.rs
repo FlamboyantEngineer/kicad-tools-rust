@@ -1550,3 +1550,32 @@ fn copper_does_not_lose_its_net_in_another_channel() {
     assert_eq!(done["channels"][0]["nets_left_out"], json!(["CH1_B"]));
     assert_eq!(kicad.count("Track"), 1);
 }
+
+/// KT-TOOLS-3.7
+#[test]
+fn a_refresh_keeps_the_fields() {
+    let mut world = board();
+    let own = field("MPN", "CHOSEN").with("text.text.position", vector(1.0, 2.0));
+    for item in [field("Note", "mine"), own] {
+        world.items[0].push("definition.items", item.pack());
+    }
+    let kicad = KiCad::new(world);
+    let done = kicad.run("refresh_footprints", json!({"footprints": ["U1"]}));
+    assert_eq!(done["footprints"][0]["lost_nets"], json!(["2"]));
+    let footprint = kicad.item("f1");
+    let parts = footprint
+        .messages("definition.items")
+        .filter_map(Message::unpack);
+    let fields: Vec<_> = parts.filter(|p| p.kind() == "Field").collect();
+    let texts: Vec<_> = fields
+        .iter()
+        .map(|f| (f.text("name"), f.text("text.text.text")))
+        .collect();
+    assert_eq!(
+        texts,
+        [("MPN", "CHOSEN"), ("Series", "LIBRARY"), ("Note", "mine")]
+    );
+    assert_eq!(fields[0].int("text.text.position.y_nm"), 2_000_000);
+    // The one that was looked at is gone.
+    assert_eq!(kicad.count("FootprintInstance"), 4);
+}

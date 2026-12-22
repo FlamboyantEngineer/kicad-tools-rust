@@ -613,6 +613,9 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             .filter(|(_, p)| !net_of(p).is_empty())
             .map(|(n, _)| *n)
             .collect();
+        // The footprint's own fields, by name, in the place of the library's.
+        let own: Vec<_> = parts(old, "Field").collect();
+        let mut placed = BTreeSet::new();
         let mut no_net = BTreeSet::new();
         let mut inside = Vec::new();
         for part in new.messages("definition.items") {
@@ -620,6 +623,16 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 inside.push(part.clone());
                 continue;
             };
+            if item.kind() == "Field" {
+                let same = own.iter().filter(|f| f.text("name") == item.text("name"));
+                let same: Vec<_> = same.map(Message::pack).collect();
+                if !same.is_empty() {
+                    if placed.insert(item.text("name").to_owned()) {
+                        inside.extend(same);
+                    }
+                    continue;
+                }
+            }
             if item.has_field("id") {
                 item.clear("id");
             }
@@ -641,7 +654,8 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             }
             inside.push(item.pack());
         }
-        // The texts the user added are kept, the library's come new.
+        let others = own.iter().filter(|f| !placed.contains(f.text("name")));
+        inside.extend(others.map(Message::pack));
         let mut item = (*old).clone();
         let mut definition = new
             .message("definition")
@@ -650,16 +664,6 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         definition.clear("items");
         for part in inside {
             definition.push("items", part);
-        }
-        for field in parts(old, "Field") {
-            let known = |i: Message| i.kind() == "Field" && i.text("name") == field.text("name");
-            if !definition
-                .messages("items")
-                .filter_map(Message::unpack)
-                .any(known)
-            {
-                definition.push("items", field.pack());
-            }
         }
         item.set("definition", definition);
         let mut one = row(old);
