@@ -29,7 +29,8 @@
 
 - **3.1** A property becomes a text when it has a place and a layer. Hidden texts are kept as hidden.
 - **3.2** A footprint text turns with its angle folded into (-90, 90] unless it is `unlocked`.
-- **3.3** `${REFERENCE}`, `${VALUE}`, any property name, and `%R` and `%V` of KiCad 5 are replaced.
+- **3.3** `${REFERENCE}`, `${VALUE}`, any property name, and `%R` and `%V` of KiCad 5 are replaced. The last two are
+  replaced in `fp_text` only: a text of the board keeps them as written.
 - **3.4** A scale stretches shapes and text sizes along the footprint's axes; pens take the mean of both factors.
   The text of a text box is not scaled.
 - **3.5** Zones of a footprint are in board coordinates before version 20260616 and in the footprint's frame from

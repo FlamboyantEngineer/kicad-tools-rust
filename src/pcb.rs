@@ -1247,8 +1247,9 @@ impl<'d> BoardReader<'d> {
         let raw = self.overbars(content.or_else(|| n.arg_str(0)).unwrap_or(""));
         let mut text = common::text(n, &raw, self.version);
         legacy_text_size(n, &mut text);
-        if matches!(n.head(), Some("fp_text" | "gr_text")) && text.text.contains('%') {
-            // KiCad 5 spellings of the text variables.
+        if component.is_some() && n.is("fp_text") && text.text.contains('%') {
+            // KiCad 5 spellings of the text variables. Only a footprint has the two fields; in a
+            // board text "%RH" is an ordinary text.
             text.text = text
                 .text
                 .replace("%V", "${VALUE}")
