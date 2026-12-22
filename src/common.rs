@@ -4,6 +4,7 @@
 //! become nanometres and Y points up. [`LayerMap`] turns layer names into [`Layer`]s, and
 //! [`Placement`] moves the items of a footprint to their place on the board.
 
+use ecad_model::Diagnostic;
 use ecad_model::geometry::{
     Color, Coord, Dash, Fill, HAlign, LineEnding, LineEndingStyle, Point, Shape, Stroke, Text,
     TextStyle, VAlign, mm,
@@ -726,13 +727,40 @@ pub fn shape(node: &Node) -> Option<Shape> {
 /// written.
 pub(crate) const MAX_EXPANDED_TEXT: usize = 1 << 20;
 
+/// Work that expanding the text variables of one document may take: the bytes written in all
+/// rounds of all texts, and [`LOOKUP_WORK`] for each variable. Real documents stay far below it. The
+/// limits on the texts that are kept do not bound it: a text can grow to a megabyte on the way to
+/// an empty result.
+pub(crate) const MAX_EXPANSION_WORK: usize = 512 << 20;
+/// Work of looking up one variable, in bytes written.
+const LOOKUP_WORK: usize = 64;
+
+/// What the expansion of text variables may still take in one document. Use one for all its texts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Expansion {
+    /// What is left of [`MAX_EXPANSION_WORK`].
+    work: usize,
+    /// Texts that stay as written because of a limit.
+    pub(crate) too_large: usize,
+}
+
+impl Default for Expansion {
+    fn default() -> Self {
+        Self {
+            work: MAX_EXPANSION_WORK,
+            too_large: 0,
+        }
+    }
+}
+
 /// Expands `${NAME}` in `text`, innermost first, with `lookup`. Unknown names and `\${` stay as
 /// written. `None` when nothing changed, or when the result would grow past
-/// [`MAX_EXPANDED_TEXT`]: then the text stays as written and `too_large` is counted up.
+/// [`MAX_EXPANDED_TEXT`] or the `expansion` of the document is used up: then the text stays as
+/// written and is counted.
 pub(crate) fn expand_vars<'a>(
     text: &str,
     lookup: &dyn Fn(&str) -> Option<&'a str>,
-    too_large: &mut usize,
+    expansion: &mut Expansion,
 ) -> Option<String> {
     if !text.contains("${") {
         return None;
@@ -740,18 +768,20 @@ pub(crate) fn expand_vars<'a>(
     let mut current = std::borrow::Cow::Borrowed(text);
     for _ in 0..8 {
         let mut out = String::with_capacity(current.len().min(MAX_EXPANDED_TEXT));
-        let mut append = |piece: &str| {
-            if piece.len() > MAX_EXPANDED_TEXT - out.len() {
-                *too_large += 1;
+        let mut append = |piece: &str, work: usize| {
+            let left = expansion.work.checked_sub(piece.len() + work);
+            if left.is_none() || piece.len() > MAX_EXPANDED_TEXT - out.len() {
+                expansion.too_large += 1;
                 return None;
             }
+            expansion.work = left.unwrap_or(0);
             out.push_str(piece);
             Some(())
         };
         let mut changed = false;
         let mut rest = current.as_ref();
         while let Some(i) = rest.find("${") {
-            append(&rest[..i])?;
+            append(&rest[..i], LOOKUP_WORK)?;
             let escaped = rest[..i].ends_with('\\');
             let after = &rest[i + 2..];
             // Stop at an inner variable. Repeated openers must not rescan the whole suffix.
@@ -761,15 +791,15 @@ pub(crate) fn expand_vars<'a>(
                 .filter(|(_, c)| !escaped && *c == "}")
                 .and_then(|(j, _)| lookup(&after[..j]).map(|v| (j, v)));
             if let Some((j, v)) = value {
-                append(v)?;
+                append(v, 0)?;
                 changed = true;
                 rest = &after[j + 1..];
             } else {
-                append("${")?;
+                append("${", 0)?;
                 rest = after;
             }
         }
-        append(rest)?;
+        append(rest, 0)?;
         if !changed || out == current {
             break;
         }
@@ -801,6 +831,14 @@ pub(crate) fn title_block(tb: &Node) -> BTreeMap<String, String> {
     out
 }
 
+/// The names KiCad gives the fields of every title block.
+pub(crate) fn is_title_block_var(name: &str) -> bool {
+    matches!(name, "TITLE" | "REVISION" | "ISSUE_DATE" | "COMPANY")
+        || name
+            .strip_prefix("COMMENT")
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+}
+
 /// The title block variables: `${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}` and
 /// `${COMMENT<N>}`. `None` for other names and for fields the title block leaves out.
 pub(crate) fn title_block_var<'a>(tb: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
@@ -816,6 +854,41 @@ pub(crate) fn title_block_var<'a>(tb: &'a BTreeMap<String, String>, name: &str) 
         }
     };
     tb.get(key).map(String::as_str)
+}
+
+/// Most kinds of items of one diagnostic code that a document lists by name.
+const MAX_NOTE_KINDS: usize = 8;
+
+/// Turns the counted notes of a document, by code and kind, into one diagnostic for each kind.
+/// The kinds are words of the file, so past [`MAX_NOTE_KINDS`] of one code the rest share one
+/// diagnostic. Items with the code `skipped` were left out.
+pub(crate) fn push_notes(
+    notes: BTreeMap<(&'static str, String), usize>,
+    skipped: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut listed: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut rest: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    for ((code, what), count) in notes {
+        let kinds = listed.entry(code).or_default();
+        *kinds += 1;
+        if *kinds > MAX_NOTE_KINDS {
+            let (kinds, items) = rest.entry(code).or_default();
+            *kinds += 1;
+            *items += count;
+            continue;
+        }
+        let message = if code == skipped {
+            format!("skipped {count} unsupported `{what}` item(s)")
+        } else {
+            format!("{what}: {count} item(s)")
+        };
+        out.push(Diagnostic::info(code, message));
+    }
+    for (code, (kinds, items)) in rest {
+        let message = format!("and {kinds} more kinds: {items} item(s)");
+        out.push(Diagnostic::info(code, message));
+    }
 }
 
 #[cfg(test)]
@@ -935,6 +1008,42 @@ mod tests {
             let text = format!("(t (effects (font (size 1 1) (thickness {thickness}) bold)))");
             let n = parse(&text).unwrap();
             assert_eq!(effects(&n, 20_261_130).0.thickness, 0, "{thickness}");
+        }
+    }
+
+    /// KC8-3: texts that end up empty or are refused cost as much as those that are kept.
+    #[test]
+    fn expanding_texts_has_a_budget_for_the_document() {
+        /// Less than [`MAX_EXPANSION_WORK`], to be quick.
+        const WORK: usize = 32 << 20;
+        for last in ["", "0123456789abcdefg"] {
+            // Four levels of 16: the first name stands for 65,536 of the last value.
+            let values: Vec<String> = (1..=4)
+                .map(|i| format!("${{V{i}}}").repeat(16))
+                .chain([last.to_owned()])
+                .collect();
+            let lookups = std::cell::Cell::new(0usize);
+            let lookup = |name: &str| {
+                lookups.set(lookups.get() + 1);
+                values
+                    .get(name.strip_prefix('V')?.parse::<usize>().ok()?)
+                    .map(String::as_str)
+            };
+            let mut expansion = Expansion {
+                work: WORK,
+                ..Expansion::default()
+            };
+            let kept = (0..100)
+                .filter_map(|_| expand_vars("${V0}", &lookup, &mut expansion))
+                .count();
+            assert!(expansion.too_large > 80, "{last}: {expansion:?}");
+            assert_eq!(kept + expansion.too_large, 100, "{last}");
+            let most = WORK / LOOKUP_WORK + 100;
+            assert!(lookups.get() <= most, "{last}: {}", lookups.get());
+            // A text without variables is no loss.
+            let before = expansion.too_large;
+            assert_eq!(expand_vars("plain", &lookup, &mut expansion), None);
+            assert_eq!(expansion.too_large, before);
         }
     }
 

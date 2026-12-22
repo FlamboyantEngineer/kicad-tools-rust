@@ -7,10 +7,11 @@ ending in `_with_report` also list what the text does not hold.
 
 - **1.1** Without a text, `put_symbol` makes a new library of version 20241209 (`SYMBOL_VERSION`, KiCad 9).
 - **1.2** With a text, the symbol is written in the version of that library, and every other byte of the file stays, apart from blanks
-  before the closing parenthesis. A library without a version counts as 20241209.
+  before the closing parenthesis. A library without a version, or with one that is no number, has the
+  newest rules, as for the reader (KT-SEXPR-4.3). New lines end like the first line of the file.
 - **1.3** The name is `lib_id` without its `library:` part. An empty name gives `LibraryError::NoName`.
 - **1.4** A name that is taken gives `LibraryError::Exists` unless `replace` is set. Of several entries of one name the last is replaced.
-- **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`.
+- **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`, and an angle that is not finite `Unsupported`.
 
 ## KT-WSYM-2 Spelling by version
 

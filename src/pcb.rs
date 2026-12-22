@@ -416,6 +416,8 @@ const MAX_DERIVED_SHAPES: usize = 1 << 21;
 struct Budget {
     /// Bytes of [`MAX_EXPANDED_TOTAL`].
     text: usize,
+    /// The work of expanding texts.
+    expansion: common::Expansion,
     /// Shapes of [`MAX_DERIVED_SHAPES`].
     shapes: usize,
 }
@@ -424,6 +426,7 @@ impl Default for Budget {
     fn default() -> Self {
         Self {
             text: MAX_EXPANDED_TOTAL,
+            expansion: common::Expansion::default(),
             shapes: MAX_DERIVED_SHAPES,
         }
     }
@@ -759,25 +762,24 @@ impl<'d> BoardReader<'d> {
                     of_project
                         .or_else(|| vars.stored.get(name))
                         .map(String::as_str)
+                        // Files leave out the fields that are not set, so these are blank.
+                        .or_else(|| common::is_title_block_var(name).then_some(""))
                 }),
             }
         };
-        let mut too_large = 0;
-        let expanded = common::expand_vars(text, &lookup, &mut too_large);
-        // A text that was given up took as much work as the largest one.
-        let used = match &expanded {
-            _ if too_large > 0 => common::MAX_EXPANDED_TEXT,
-            Some(expanded) => expanded.len(),
-            None => 0,
-        };
+        let mut expansion = self.budget.expansion;
+        let expanded = common::expand_vars(text, &lookup, &mut expansion);
+        let mut too_large = std::mem::take(&mut expansion.too_large);
         if let Some(expanded) = expanded {
-            if used <= self.budget.text {
+            let left = self.budget.text.checked_sub(expanded.len());
+            if left.is_some() {
                 *text = expanded;
             } else {
                 too_large += 1;
             }
+            self.budget.text = left.unwrap_or(0);
         }
-        self.budget.text = self.budget.text.saturating_sub(used);
+        self.budget.expansion = expansion;
         if too_large > 0 {
             self.note_n(UNSUPPORTED, TOO_LARGE, too_large);
         }
@@ -2141,14 +2143,8 @@ impl<'d> BoardReader<'d> {
         }
         self.board.outlines = outlines;
         self.board.cutouts = cutouts;
-        for ((code, what), count) in std::mem::take(&mut self.unknown) {
-            let message = if code == SKIPPED {
-                format!("skipped {count} unsupported `{what}` item(s)")
-            } else {
-                format!("{what}: {count} item(s)")
-            };
-            self.diagnostics.push(Diagnostic::info(code, message));
-        }
+        let notes = std::mem::take(&mut self.unknown);
+        common::push_notes(notes, SKIPPED, self.diagnostics);
         self.board
     }
 }

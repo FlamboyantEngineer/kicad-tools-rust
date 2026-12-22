@@ -32,8 +32,8 @@ mod unmodelled;
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
+pub(crate) use symbol::{NEWEST, base_name, not_finite as symbol_not_finite, symbol_keeping};
 pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
-pub(crate) use symbol::{base_name, symbol_keeping};
 pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
 
 use ecad_model::board::{

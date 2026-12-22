@@ -89,13 +89,13 @@ pub(crate) fn without(text: &str, range: &Range<usize>) -> String {
 }
 
 /// How the lines of `text` end.
-fn line_end(text: &str) -> &'static str {
+pub(crate) fn line_end(text: &str) -> &'static str {
     let first = text.split_once('\n').map_or("", |(first, _)| first);
     if first.ends_with('\r') { "\r\n" } else { "\n" }
 }
 
 /// Text of this crate with the line ends of a file. Strings in it hold no line ends.
-fn with_line_ends(written: String, line_end: &str) -> String {
+pub(crate) fn with_line_ends(written: String, line_end: &str) -> String {
     if line_end == "\n" {
         written
     } else {
@@ -1724,7 +1724,7 @@ mod tests {
                 .unwrap()
                 .matches("BUF2")
                 .count(),
-            1
+            0
         );
     }
 }

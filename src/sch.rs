@@ -286,17 +286,23 @@ pub(crate) fn read_schematic_dyn(
 ) -> Result<Design, Error> {
     let root = normalize_path(root_name);
     let mut serve = |name: &str| {
-        if name == root {
+        Ok(if name == root {
             Some(root_text.to_owned())
         } else {
             load(name)
-        }
+        })
     };
+    let mut files = crate::SheetLoader::new(&mut serve);
     let roots = [RootSheet {
         file: root_name.to_owned(),
         ..RootSheet::default()
     }];
-    read_hierarchy(root_name, &roots, &ProjectText::default(), true, &mut serve)
+    let project = ProjectText::default();
+    let mut design = read_hierarchy(root_name, &roots, &project, true, &mut |name| {
+        files.load(name)
+    })?;
+    files.correct(&mut design.diagnostics);
+    Ok(design)
 }
 
 /// Reads the sheets of `roots` and, when `follow` is set, every sheet below them, then builds
@@ -2641,14 +2647,6 @@ fn number_pages(
     }
 }
 
-/// The names KiCad gives the fields of every title block.
-fn is_title_block_var(name: &str) -> bool {
-    matches!(name, "TITLE" | "REVISION" | "ISSUE_DATE" | "COMPANY")
-        || name
-            .strip_prefix("COMMENT")
-            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
-}
-
 /// The value of a text variable on a sheet with the title block `tb`, in the file `file`.
 fn sheet_var<'a, 'p: 'a>(
     tb: &'a BTreeMap<String, String>,
@@ -2664,7 +2662,7 @@ fn sheet_var<'a, 'p: 'a>(
         _ => common::title_block_var(tb, name)
             .filter(|value| !value.is_empty())
             .or_else(|| project(name))
-            .or_else(|| is_title_block_var(name).then_some("")),
+            .or_else(|| common::is_title_block_var(name).then_some("")),
     }
 }
 
@@ -2672,26 +2670,19 @@ fn sheet_var<'a, 'p: 'a>(
 struct Expansion {
     /// What texts may still grow by, in bytes.
     left: usize,
-    /// Texts left as written because of a limit.
-    too_large: usize,
+    /// The work of all texts, and the texts left as written because of a limit.
+    work: common::Expansion,
 }
 
 impl Expansion {
     fn expand<'a>(&mut self, text: &mut String, lookup: &dyn Fn(&str) -> Option<&'a str>) {
         if self.left == 0 {
-            self.too_large += usize::from(text.contains("${"));
+            self.work.too_large += usize::from(text.contains("${"));
             return;
         }
-        let refused = self.too_large;
-        let expanded = common::expand_vars(text, lookup, &mut self.too_large);
-        let grown = match &expanded {
-            Some(new) => new.len().saturating_sub(text.len()),
-            // The work was done all the same.
-            None if self.too_large > refused => common::MAX_EXPANDED_TEXT,
-            None => 0,
-        };
-        self.left = self.left.saturating_sub(grown);
-        if let Some(new) = expanded {
+        if let Some(new) = common::expand_vars(text, lookup, &mut self.work) {
+            let grown = new.len().saturating_sub(text.len());
+            self.left = self.left.saturating_sub(grown);
             *text = new;
         }
     }
@@ -2713,7 +2704,7 @@ fn expand_text_variables(
 ) {
     let mut texts = Expansion {
         left: MAX_EXPANDED_TEXTS,
-        too_large: 0,
+        work: common::Expansion::default(),
     };
     let project = |name: &str| -> Option<&str> {
         if name == "PROJECTNAME" {
@@ -2770,10 +2761,10 @@ fn expand_text_variables(
             }
         }
     }
-    if texts.too_large > 0 {
+    if texts.work.too_large > 0 {
         *notes
             .entry((UNSUPPORTED, "text variable expansion too large".to_owned()))
-            .or_default() += texts.too_large;
+            .or_default() += texts.work.too_large;
     }
 }
 
@@ -3054,14 +3045,7 @@ fn pin_items(pins: &[Pin]) -> usize {
 
 /// Turns the counted notes into one diagnostic per kind.
 fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Diagnostic>) {
-    for ((code, what), count) in notes {
-        let message = if code == SKIPPED {
-            format!("skipped {count} unsupported `{what}` item(s)")
-        } else {
-            format!("{what}: {count} item(s)")
-        };
-        out.push(Diagnostic::info(code, message));
-    }
+    common::push_notes(notes, SKIPPED, out);
 }
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
