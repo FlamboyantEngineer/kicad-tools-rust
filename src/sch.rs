@@ -509,8 +509,8 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
     })
 }
 
-/// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1; its
-/// properties become fields at their library positions.
+/// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1, its
+/// other units in `other_units`; its properties become fields at their library positions.
 ///
 /// # Errors
 ///
@@ -553,7 +553,11 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
             ..SchSymbol::default()
         };
         let xf = SymbolXform::default();
-        reader.instantiate(&def, &mut sym, xf, 1, 1, &PinSelection::default());
+        let selection = PinSelection::default();
+        reader.instantiate(&def, &mut sym, xf, 1, 1, &selection);
+        let units = def.units.iter().map(|&(_, (unit, _))| unit);
+        let units: BTreeSet<u32> = units.filter(|&u| u > 1).collect();
+        reader.add_other_units(&def, &mut sym, xf, &units, 1, &selection);
         // Properties of the symbol, then those it inherits from its parents.
         for &p in def.properties.iter() {
             let Some((private, key, value)) = reader.property(p) else {
@@ -1364,23 +1368,7 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(units) = sym.uid.as_ref().and_then(|u| self.legacy_units.get(u)) {
             other_units.extend(units);
         }
-        for other in other_units {
-            if other == unit || other > sym.unit_count {
-                continue;
-            }
-            if self.expanded >= MAX_EXPANDED_ITEMS {
-                self.note(UNSUPPORTED, EXPANSION_BUDGET);
-                break;
-            }
-            let mut body = SchSymbol::default();
-            self.instantiate(&def, &mut body, xf, other, style, &selection);
-            self.expanded = self.expanded.saturating_add(body.graphics.len());
-            sym.other_units.push(UnitBody {
-                unit: other,
-                graphics: body.graphics,
-                pins: body.pins,
-            });
-        }
+        self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
         }
@@ -1536,6 +1524,35 @@ impl<'s> SheetReader<'_, 's> {
             }
         }
         selection
+    }
+
+    /// Adds the bodies of `units` to `sym`, placed like the symbol itself.
+    fn add_other_units(
+        &mut self,
+        def: &SymbolDefinition<'s>,
+        sym: &mut SchSymbol,
+        xf: SymbolXform,
+        units: &BTreeSet<u32>,
+        style: u32,
+        selection: &PinSelection,
+    ) {
+        for &other in units {
+            if other == sym.unit || other > sym.unit_count {
+                continue;
+            }
+            if self.expanded >= MAX_EXPANDED_ITEMS {
+                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                break;
+            }
+            let mut body = SchSymbol::default();
+            self.instantiate(def, &mut body, xf, other, style, selection);
+            self.expanded = self.expanded.saturating_add(body.graphics.len());
+            sym.other_units.push(UnitBody {
+                unit: other,
+                graphics: body.graphics,
+                pins: body.pins,
+            });
+        }
     }
 
     /// Adds the body graphics and pins of a resolved library symbol to `sym`.

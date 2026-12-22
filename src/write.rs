@@ -4,10 +4,18 @@
 //! origin, the shape [`crate::read_footprint`] reads: the component's pads, graphics and texts,
 //! its fields and its 3D models. Coordinates are flipped back to KiCad's Y-down frame; angles
 //! stay counter-clockwise as seen.
+//!
+//! [`symbol`] writes a library symbol as [`crate::read_symbol_library`] reads it;
+//! [`crate::library`] puts it into a library.
+
+mod embed;
+mod symbol;
 
 use std::fmt::Write as _;
 
-use ecad_model::board::{Board, Graphic, Pad, PadKind, PadShape, TextRole};
+pub use symbol::{SYMBOL_VERSION, symbol};
+
+use ecad_model::board::{Board, Graphic, ModelSource, Pad, PadKind, PadShape, TextRole};
 use ecad_model::geometry::{Coord, HAlign, PathSegment, Point, Shape, VAlign};
 use ecad_model::layer::{Layer, Side};
 
@@ -56,7 +64,7 @@ fn xy(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(-p.y))
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
     for c in s.chars() {
@@ -104,6 +112,9 @@ pub struct FootprintOptions {
     /// Paths written for the component's 3D models whose source is not a path (embedded or
     /// generated), in order; models without one are left out.
     pub model_paths: Vec<String>,
+    /// Stores the data of embedded 3D models inside the footprint file, so it needs no model
+    /// file beside it. Takes precedence over `model_paths` for those models.
+    pub embed_models: bool,
 }
 
 /// Writes the first component of `board` as a `.kicad_mod` footprint.
@@ -288,9 +299,16 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
         write_pad(&mut o, p);
     }
     let mut paths = options.model_paths.iter();
+    let mut embedded: Vec<(String, Vec<u8>)> = Vec::new();
     for m in &comp.models {
         let path = match &m.source {
-            ecad_model::board::ModelSource::Path { path } => Some(path.clone()),
+            ModelSource::Path { path } => Some(path.clone()),
+            ModelSource::Embedded { name, data } if options.embed_models => {
+                if !embedded.iter().any(|(n, _)| n == name) {
+                    embedded.push((name.clone(), data.to_vec()));
+                }
+                Some(format!("kicad-embed://{name}"))
+            }
             _ => paths.next().cloned(),
         };
         let Some(path) = path else { continue };
@@ -309,6 +327,7 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
             num(-m.rotation[2])
         );
     }
+    embed::write_models(&mut o, &embedded);
     o.push_str(")\n");
     Ok(o)
 }
@@ -629,6 +648,39 @@ mod tests {
     use ecad_model::board::Component;
     use ecad_model::geometry::Size;
     use ecad_model::layer::LayerSpan;
+
+    #[test]
+    fn embeds_models_the_reader_finds() {
+        use ecad_model::board::{Model3d, ModelFormat};
+        let data: std::sync::Arc<[u8]> = b"ISO-10303-21;\nEND-ISO-10303-21;\n".to_vec().into();
+        let mut b = Board::default();
+        b.components.push(Component {
+            footprint: "TEST".into(),
+            models: vec![Model3d {
+                source: ModelSource::Embedded {
+                    name: "TEST.step".into(),
+                    data: data.clone(),
+                },
+                format: ModelFormat::Step,
+                ..Model3d::from_path("")
+            }],
+            ..Component::default()
+        });
+        let options = FootprintOptions {
+            embed_models: true,
+            ..FootprintOptions::default()
+        };
+        let text = footprint(&b, &options).unwrap();
+        assert!(text.contains("(model \"kicad-embed://TEST.step\""));
+        let d = crate::read_footprint("t.kicad_mod", &text).unwrap();
+        let ModelSource::Embedded { name, data: read } =
+            &d.footprints[0].components[0].models[0].source
+        else {
+            panic!("{text}");
+        };
+        assert_eq!(name, "TEST.step");
+        assert!(read.starts_with(&data));
+    }
 
     #[test]
     fn writes_what_the_reader_reads_back() {

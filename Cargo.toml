@@ -16,6 +16,10 @@ ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model", version = "0.1.0",
 base64 = "0.22"
 ruzstd = "0.8"
 
+[features]
+# Talks to a running KiCad through its API socket. Native only; adds no dependency.
+ipc = []
+
 [profile.dev]
 debug = 0
 incremental = true
@@ -42,3 +46,7 @@ assigning_clones = "allow"
 many_single_char_names = "allow"
 too_many_lines = "allow"
 struct_excessive_bools = "allow"
+
+[[example]]
+name = "add_symbol"
+required-features = ["ipc"]

@@ -80,6 +80,46 @@ pub(crate) fn root_keyword(input: &str) -> &str {
     atom(input, &mut pos)
 }
 
+/// The lists directly inside the root list: their byte range in `input` and their first
+/// argument, such as `symbol` and its name. For editing a file while leaving the rest of its
+/// text alone.
+///
+/// # Errors
+///
+/// The same as [`parse`].
+pub(crate) fn root_lists(input: &str) -> Result<RootLists<'_>, ParseError> {
+    let bytes = input.as_bytes();
+    let mut pos = first_token(input);
+    let Node::List(_) = parse(input)? else {
+        return Err(ParseError {
+            offset: pos,
+            message: "expected a list".into(),
+        });
+    };
+    pos += 1;
+    let mut lists = Vec::new();
+    loop {
+        skip_ws(bytes, &mut pos);
+        // The input parsed, so the root list ends before the input does.
+        if bytes[pos] == b')' {
+            return Ok(RootLists { lists, end: pos });
+        }
+        let start = pos;
+        let node = parse_node(input, bytes, &mut pos)?;
+        if matches!(node, Node::List(_)) {
+            lists.push((start..pos, node));
+        }
+    }
+}
+
+/// What [`root_lists`] finds.
+pub(crate) struct RootLists<'a> {
+    /// Each list with its byte range.
+    pub lists: Vec<(std::ops::Range<usize>, Node<'a>)>,
+    /// Byte offset of the root list's closing parenthesis.
+    pub end: usize,
+}
+
 fn atom<'a>(input: &'a str, pos: &mut usize) -> &'a str {
     let start = *pos;
     while let Some(&c) = input.as_bytes().get(*pos) {

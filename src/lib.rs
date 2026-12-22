@@ -5,14 +5,19 @@
 //!   several;
 //! - [`read_schematic`]: `.kicad_sch` schematics, following hierarchical sheets;
 //! - [`read_symbol_library`]: `.kicad_sym` symbol libraries;
-//! - [`write::footprint`]: writes a `.kicad_mod` footprint back from the model.
+//! - [`write::footprint`] and [`write::symbol`]: write a footprint or symbol back from the model;
+//! - [`library`]: adds symbols to libraries and libraries to a project's tables;
+//! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
 //!
 //! KiCad 6 and later files are supported, including KiCad 9 and 10 net and layer spellings;
 //! KiCad 5 boards (`module`, numbered nets) are read on a best-effort basis.
 
 pub mod common;
 mod embedded;
+#[cfg(all(feature = "ipc", not(target_family = "wasm")))]
+pub mod ipc;
 mod json;
+pub mod library;
 pub mod pcb;
 mod rules;
 pub mod sch;
