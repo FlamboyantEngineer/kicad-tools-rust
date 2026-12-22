@@ -111,6 +111,13 @@ fn wire(id: &str, a: [f64; 2], b: [f64; 2]) -> Message {
         .with("end", v(b[0], b[1]))
         .with("type", "SLT_WIRE")
 }
+fn label(kind: &str, id: &str, text: &str, at: [f64; 2]) -> Message {
+    m(&format!("schematic.types.{kind}"))
+        .with("id.value", id)
+        .with("position", v(at[0], at[1]))
+        .with("text.text", text)
+        .with("spin_style", "SLSS_RIGHT")
+}
 fn net(name: &str, path: &str, ids: &[&str]) -> Message {
     let ids = ids.iter().map(|i| m("common.types.KIID").with("value", *i));
     let c = m("schematic.types.SchematicNetSheetContents")
@@ -539,6 +546,308 @@ fn root(children: Vec<Message>) -> Message {
     sheet("/r", "/", "p.kicad_sch", "1").with_all("children", children)
 }
 
+// ---- move_to_sheet
+
+fn move_it(w: World, reference: &str) -> (Json, Vec<String>) {
+    let (k, w) = kicad(w);
+    let args = json!({"references": [reference], "name": "New", "file": "new.kicad_sch", "x": 100, "y": 100});
+    let out = k.call("move_to_sheet", &args).unwrap();
+    (out, show(&created(&w)))
+}
+/// Two parts at the right of one that moves, each on a net without a name.
+fn beside(moving: Message, more: Vec<Message>) -> World {
+    let mut items = vec![
+        moving,
+        part("R1", "r1", 76.2, 50.8),
+        part("R2", "r2", 76.2, 55.88),
+        wire("w1", [55.88, 50.8], [71.12, 50.8]),
+        wire("w2", [55.88, 55.88], [71.12, 55.88]),
+    ];
+    items.extend(more);
+    one_sheet(items, vec![])
+}
+
+/// KT-TOOLS-4.8
+#[test]
+fn nets_without_a_name_get_one_each() {
+    let two = |a: &str, b: &str| {
+        symbol(
+            "U1",
+            "X",
+            "u1",
+            [50.8, 50.8],
+            &[
+                ("5", a, 5.08, 0.0, "SPO_LEFT"),
+                ("3", b, 5.08, 5.08, "SPO_LEFT"),
+            ],
+        )
+    };
+    for (a, b, names) in [
+        ("Q", "~{Q}", ["U1_Q", "U1_Q_N"]),
+        ("OUT", "OUT", ["U1_3", "U1_OUT"]),
+        ("A<B", "AB", ["U1_3", "U1_AB"]),
+    ] {
+        let (out, made) = move_it(beside(two(a, b), vec![]), "U1");
+        assert_eq!(out["plan"]["sheet_pins"], json!(names), "{a} {b}");
+        for name in names {
+            for kind in ["LocalLabel", "HierarchicalLabel"] {
+                assert!(
+                    made.iter()
+                        .any(|s| s.starts_with(&format!("{kind} {name} "))),
+                    "{kind} {name}: {made:?}"
+                );
+            }
+        }
+    }
+}
+/// KT-TOOLS-4.8
+#[test]
+fn a_made_up_name_is_not_one_in_use() {
+    let u = || {
+        symbol(
+            "U1",
+            "X",
+            "u1",
+            [50.8, 50.8],
+            &[("2", "~", 5.08, 0.0, "SPO_LEFT")],
+        )
+    };
+    for kind in ["LocalLabel", "GlobalLabel", "HierarchicalLabel"] {
+        let more = vec![
+            part("R3", "r3", 76.2, 80.01),
+            label(kind, "l1", "U1_2", [71.12, 80.01]),
+        ];
+        let (out, _) = move_it(beside(u(), more), "U1");
+        assert_eq!(out["plan"]["sheet_pins"], json!(["U1_2_2"]), "{kind}");
+    }
+}
+fn local_power(reference: &str, id: &str, at: [f64; 2]) -> Message {
+    symbol(reference, "VDDA", id, at, &[("1", "~", 0.0, 0.0, "SPO_UP")])
+        .with("definition.type", "SST_LOCAL_POWER")
+}
+/// KT-TOOLS-4.8: a local power symbol names a net of its sheet only.
+#[test]
+fn a_net_of_local_power_symbols_goes_on() {
+    let r3 = || part("R3", "r3", 76.2, 80.01);
+    for (moving, staying) in [
+        (
+            local_power("#PWR01", "p1", [45.72, 50.8]),
+            local_power("#PWR02", "p2", [71.12, 80.01]),
+        ),
+        (
+            label("LocalLabel", "p1", "VDDA", [45.72, 50.8]),
+            local_power("#PWR02", "p2", [71.12, 80.01]),
+        ),
+        (
+            local_power("#PWR01", "p1", [45.72, 50.8]),
+            label("LocalLabel", "p2", "VDDA", [71.12, 80.01]),
+        ),
+    ] {
+        let (out, made) = move_it(
+            one_sheet(
+                vec![part("R1", "r1", 50.8, 50.8), moving, r3(), staying],
+                vec![],
+            ),
+            "R1",
+        );
+        assert_eq!(out["plan"]["sheet_pins"], json!(["VDDA"]), "{out}");
+        assert!(
+            made.iter()
+                .any(|s| s == "HierarchicalLabel VDDA (45.72, 50.8)"),
+            "{made:?}"
+        );
+        assert!(
+            made.iter().any(|s| s.starts_with("LocalLabel VDDA (100")),
+            "{made:?}"
+        );
+    }
+    // Nothing of that name stays, so nothing has to go on.
+    let alone = one_sheet(
+        vec![
+            part("R1", "r1", 50.8, 50.8),
+            local_power("#PWR01", "p1", [45.72, 50.8]),
+        ],
+        vec![],
+    );
+    assert_eq!(move_it(alone, "R1").0["plan"]["sheet_pins"], json!([]));
+}
+
+// ---- New sheets
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(n: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("round8-lts-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        Self(d)
+    }
+    fn put(&self, n: &str, t: &str) {
+        std::fs::write(self.0.join(n), t).unwrap();
+    }
+    fn get(&self, n: &str) -> String {
+        std::fs::read_to_string(self.0.join(n)).unwrap()
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// KT-TOOLS-4.6
+#[test]
+fn a_new_sheets_file_is_looked_for_where_kicad_looks() {
+    let d = Dir::new("below");
+    d.put("sub/amp.kicad_sch", "someone's work");
+    d.put("top.kicad_sch", "someone's work");
+    std::os::unix::fs::symlink("nowhere", d.0.join("sub/link.kicad_sch")).unwrap();
+    std::os::unix::fs::symlink("/tmp", d.0.join("far")).unwrap();
+    let mut w = one_sheet(vec![], vec![]);
+    w.top = vec![root(vec![
+        sheet("/r/s", "/Sub/", "sub/s.kicad_sch", "2")
+            .with("children", sheet("/r/s/t", "/Sub/T/", "t.kicad_sch", "3")),
+    ])];
+    w.folder = d.0.to_str().unwrap().into();
+    let add = |file: &str| {
+        let (k, w) = kicad(w.clone());
+        let one = json!({"name": "Amp", "file": file, "parent": "/Sub/", "x": 10, "y": 10});
+        k.call("add_sheets", &json!({"sheets": [one]}))
+            .map(|_| created(&w)[0].text("filename_field.text.text").to_owned())
+    };
+    for taken in [
+        "amp.kicad_sch",
+        "sub/amp.kicad_sch",
+        "top.kicad_sch",
+        "sub/t.kicad_sch",
+        "sub/./T.kicad_sch",
+        "sub/link.kicad_sch",
+        "p.kicad_sch",
+        "far/new.kicad_sch",
+        "../new.kicad_sch",
+        "sub/new.txt",
+    ] {
+        assert!(add(taken).is_err(), "{taken}");
+    }
+    assert_eq!(add("sub/other.kicad_sch").unwrap(), "other.kicad_sch");
+    assert_eq!(
+        add("sub/more/other.kicad_sch").unwrap(),
+        "more/other.kicad_sch"
+    );
+    assert_eq!(add("other.kicad_sch").unwrap(), "../other.kicad_sch");
+}
+/// KT-TOOLS-4.6: no file on disk yet.
+#[test]
+fn a_file_in_use_is_known_by_other_spellings() {
+    let mut w = one_sheet(vec![], vec![]);
+    w.top = vec![root(vec![sheet(
+        "/r/s",
+        "/Amp/",
+        "${KIPRJMOD}/amp.kicad_sch",
+        "2",
+    )])];
+    let add = |files: &[&str]| {
+        let sheets: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(n, f)| json!({"name": format!("N{n}"), "file": f, "x": 10, "y": 10}))
+            .collect();
+        kicad(w.clone())
+            .0
+            .call("add_sheets", &json!({"sheets": sheets}))
+    };
+    for taken in [
+        &["amp.kicad_sch"][..],
+        &["./amp.kicad_sch"],
+        &["AMP.kicad_sch"],
+        &["b.kicad_sch", "./b.kicad_sch"],
+        &["b.kicad_sch", "B.kicad_sch"],
+    ] {
+        assert!(add(taken).is_err(), "{taken:?}");
+    }
+    add(&["x/./amp.kicad_sch", "b.kicad_sch"]).unwrap();
+}
+/// KT-TOOLS-4.11
+#[test]
+fn sheet_names_are_checked() {
+    let mut w = one_sheet(vec![part("R1", "r1", 50.8, 50.8)], vec![]);
+    w.top = vec![root(vec![sheet("/r/s", "/Amp/", "amp.kicad_sch", "2")])];
+    w.items
+        .get_mut("/r")
+        .unwrap()
+        .push(m("schematic.types.SheetSymbol").with("id.value", "s"));
+    for (name, fine) in [
+        ("Amp", false),
+        ("", false),
+        (" ", false),
+        ("A/B", false),
+        ("Amp 2", true),
+    ] {
+        for (tool, args) in [
+            (
+                "add_sheets",
+                json!({"sheets": [{"name": name, "file": "b.kicad_sch", "x": 10, "y": 10}]}),
+            ),
+            (
+                "copy_sheet",
+                json!({"source": "Amp", "name": name, "file": "c.kicad_sch", "x": 10, "y": 10}),
+            ),
+            (
+                "move_to_sheet",
+                json!({"references": ["R1"], "name": name, "file": "d.kicad_sch", "x": 10, "y": 10}),
+            ),
+        ] {
+            let r = kicad(w.clone()).0.call(tool, &args);
+            assert_eq!(r.is_ok(), fine, "{tool} {name:?}: {}", text(&r));
+        }
+    }
+    let twice = json!({"sheets": [{"name": "B", "file": "b.kicad_sch", "x": 10, "y": 10}, {"name": "B", "file": "c.kicad_sch", "x": 50, "y": 10}]});
+    assert!(kicad(w).0.call("add_sheets", &twice).is_err());
+}
+/// KT-TOOLS-4.7
+#[test]
+fn renamed_nets_of_a_copied_sheet_keep_their_pins() {
+    let mut w = one_sheet(vec![], vec![]);
+    w.top = vec![root(vec![sheet("/r/s", "/Amp/", "amp.kicad_sch", "2")])];
+    let pin = m("schematic.types.SheetPin")
+        .with("id.value", "sp")
+        .with("position", v(10.0, 12.54))
+        .with("text.text", "OUT");
+    w.items.insert(
+        "/r".into(),
+        vec![
+            m("schematic.types.SheetSymbol")
+                .with("id.value", "s")
+                .with("position", v(10.0, 10.0))
+                .with("size", v(20.0, 20.0))
+                .with("pins", pin),
+        ],
+    );
+    w.items.insert(
+        "/r/s".into(),
+        vec![
+            part("R1", "r1", 50.8, 50.8),
+            label("HierarchicalLabel", "h", "OUT", [55.88, 50.8]),
+        ],
+    );
+    let copy = |rename: Json| {
+        let (k, w) = kicad(w.clone());
+        let r = k.call("copy_sheet", &json!({"source": "Amp", "name": "Amp2", "file": "c.kicad_sch", "x": 50, "y": 10, "rename_nets": rename}));
+        (r, show(&created(&w)))
+    };
+    let (r, made) = copy(json!({"OUT": "OUT2"}));
+    r.unwrap();
+    assert!(
+        made.iter().any(|s| s.contains("pins [\"OUT2\"]"))
+            && made.iter().any(|s| s.starts_with("HierarchicalLabel OUT2")),
+        "{made:?}"
+    );
+    for wrong in [json!({"OUT": "OUT2", "TYPO": "X"}), json!({"OUT": ""})] {
+        let (r, made) = copy(wrong);
+        assert!(r.is_err() && made.is_empty(), "{made:?}");
+    }
+}
+
 // ---- edit_symbols and place_symbols
 
 fn library() -> World {
@@ -763,6 +1072,10 @@ fn numbers_out_of_range_are_errors() {
         (
             "connect_pins",
             json!({"wires": [{"from": {"x": -1e300, "y": 0}, "to": {"x": 1e300, "y": 0}}]}),
+        ),
+        (
+            "add_sheets",
+            json!({"sheets": [{"name": "A", "file": "a.kicad_sch", "x": 1, "y": 3000}]}),
         ),
     ] {
         let mut w = library();
@@ -1004,4 +1317,231 @@ fn docs(kinds: &[&str]) -> Vec<Message> {
                 )
         })
         .collect()
+}
+// ---- reuse_sheet
+
+fn sch(items: &str) -> String {
+    format!(
+        "(kicad_sch\n\t(version 20260101)\n\t(generator \"eeschema\")\n\t(uuid \"r\")\n{items}\t(sheet_instances\n\t\t(path \"/\"\n\t\t\t(page \"1\")\n\t\t)\n\t)\n)\n"
+    )
+}
+fn sheet_text(id: &str, name: &str, file: &str, more: &str) -> String {
+    format!(
+        "\t(sheet\n\t\t(at 100 50)\n\t\t(size 20 20)\n\t\t(uuid \"{id}\")\n\t\t(property \"Sheetname\" \"{name}\"\n\t\t\t(at 100 49 0)\n\t\t)\n\t\t(property \"Sheetfile\" \"{file}\"\n\t\t\t(at 100 71 0)\n\t\t)\n{more}\t\t(instances\n\t\t\t(project \"p\"\n\t\t\t\t(path \"/r\"\n\t\t\t\t\t(page \"2\")\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n"
+    )
+}
+fn sym_text(path: &str, reference: &str) -> String {
+    format!(
+        "\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 50.8 50.8 0)\n\t\t(uuid \"x\")\n\t\t(property \"Reference\" \"{reference}\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"p\"\n\t\t\t\t(path \"{path}\"\n\t\t\t\t\t(reference \"{reference}\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n"
+    )
+}
+/// A project: root with sheet A in `file`, which may hold B. The stand-in lists the new sheet after the revert,
+/// found by the uuid in the written file.
+fn reuse(d: &Dir, a_name: &str, a_file: &str, b_file: Option<&str>) -> World {
+    let mut a = sheet("/r/a", &format!("/{a_name}/"), a_file, "2");
+    if let Some(b) = b_file {
+        a.push(
+            "children",
+            sheet("/r/a/b", &format!("/{a_name}/B/"), b, "3"),
+        );
+    }
+    let mut w = one_sheet(vec![], vec![]);
+    w.top = vec![root(vec![a])];
+    w.folder = d.0.to_str().unwrap().into();
+    w.items
+        .insert("/r/a".into(), vec![part("R1", "r1", 50.8, 50.8)]);
+    if b_file.is_some() {
+        w.items
+            .insert("/r/a/b".into(), vec![part("R2", "r2", 50.8, 50.8)]);
+    }
+    w
+}
+/// Runs the tool; the stand-in reads the new sheet from the file at the revert.
+fn run_reuse(mut w: World, d: &Dir) -> (Result<Json, String>, W) {
+    w.main = Some(d.0.join("p.kicad_sch"));
+    let (k, w) = kicad(w);
+    let r = k
+        .call(
+            "reuse_sheet",
+            &json!({"source": "A", "name": "New", "x": 150, "y": 50}),
+        )
+        .map_err(|e| e.to_string());
+    (r, w)
+}
+/// The backups in the project's folder.
+fn backups(d: &Dir) -> usize {
+    std::fs::read_dir(d.0.join("library-backups")).map_or(0, Iterator::count)
+}
+fn simple(d: &Dir, name: &str, more: &str) -> (String, String) {
+    let (p, a) = (
+        sch(&sheet_text("a", name, "a.kicad_sch", more)),
+        sch(&sym_text("/r/a", "R1")),
+    );
+    d.put("p.kicad_sch", &p);
+    d.put("a.kicad_sch", &a);
+    (p, a)
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_backs_up_what_it_changes() {
+    use std::os::unix::fs::MetadataExt;
+    let d = Dir::new("reuse1");
+    let (p, a) = simple(&d, "A", "");
+    let inode = || std::fs::metadata(d.0.join("p.kicad_sch")).unwrap().ino();
+    let before = inode();
+    let out = run_reuse(reuse(&d, "A", "a.kicad_sch", None), &d)
+        .0
+        .unwrap();
+    assert_eq!(out["references"], json!({"R1": "R101"}));
+    assert_ne!(
+        before,
+        inode(),
+        "written in place: a crash would leave half a file"
+    );
+    let backup =
+        d.0.join("library-backups")
+            .join(out["backup"].as_str().unwrap());
+    let kept: Vec<_> = ["0", "1"]
+        .iter()
+        .map(|n| std::fs::read_to_string(backup.join(n)).unwrap())
+        .collect();
+    assert_eq!(kept, [a, p]);
+    // A name that is taken now.
+    assert!(
+        run_reuse(reuse(&d, "New", "a.kicad_sch", None), &d)
+            .0
+            .is_err()
+    );
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_finds_sheets_in_folders() {
+    for name in ["b.kicad_sch", "${KIPRJMOD}/sub/b.kicad_sch"] {
+        for other in [false, true] {
+            let d = Dir::new("reuse2");
+            d.put(
+                "p.kicad_sch",
+                &sch(&sheet_text("a", "A", "sub/a.kicad_sch", "")),
+            );
+            d.put(
+                "sub/a.kicad_sch",
+                &sch(&(sym_text("/r/a", "R1")
+                    + &sheet_text("b", "B", name, "").replace("(path \"/r\"", "(path \"/r/a\""))),
+            );
+            d.put("sub/b.kicad_sch", &sch(&sym_text("/r/a/b", "R2")));
+            let elsewhere = sch(&sym_text("/other", "C5"));
+            if other {
+                d.put("b.kicad_sch", &elsewhere);
+            }
+            let out = run_reuse(reuse(&d, "A", "sub/a.kicad_sch", Some(name)), &d)
+                .0
+                .unwrap();
+            assert_eq!(out["references"], json!({"R1": "R101", "R2": "R102"}));
+            assert!(d.get("sub/b.kicad_sch").contains("R102"));
+            assert!(!other || d.get("b.kicad_sch") == elsewhere);
+        }
+    }
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_stops_before_symbols_lose_their_references() {
+    let d = Dir::new("reuse3");
+    let (p, _) = simple(&d, "A", "");
+    d.put("a.kicad_sch", &sch("\t(symbol (lib_id \"Device:R\") (at 50 50 0) (uuid \"x\")\n\t\t(property \"Reference\" \"R1\" (at 0 0 0))\n\t)\n"));
+    let r = run_reuse(reuse(&d, "A", "a.kicad_sch", None), &d).0;
+    assert!(
+        r.as_ref().is_err_and(|e| e.contains("0 of the 1 symbols")),
+        "{r:?}"
+    );
+    assert_eq!((d.get("p.kicad_sch"), backups(&d)), (p, 0));
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_leaves_files_outside_the_project() {
+    let d = Dir::new("reuse4");
+    let far = Dir::new("reuse4-far");
+    let (_, a) = simple(&d, "A", "");
+    far.put("a.kicad_sch", &a);
+    std::fs::remove_file(d.0.join("a.kicad_sch")).unwrap();
+    std::os::unix::fs::symlink(far.0.join("a.kicad_sch"), d.0.join("a.kicad_sch")).unwrap();
+    for name in [
+        "a.kicad_sch".to_owned(),
+        format!("{}/a.kicad_sch", far.0.display()),
+    ] {
+        assert!(
+            run_reuse(reuse(&d, "A", &name, None), &d)
+                .0
+                .is_err_and(|e| e.contains("outside")),
+            "{name}"
+        );
+    }
+    assert_eq!(far.get("a.kicad_sch"), a);
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_leaves_quoted_text_alone() {
+    let note =
+        |text: &str| format!("\t\t(property \"Note\" \"{text}\"\n\t\t\t(at 100 49 0)\n\t\t)\n");
+    for (name, text) in [
+        ("Amp \\\"L\\\"", "x"),
+        ("A", "mount (at 25)"),
+        ("A", "mount (at 25 C)"),
+        ("A", "see (page \\\"7\\\")"),
+    ] {
+        for ends in ["\n", "\r\n"] {
+            let d = Dir::new("reuse5");
+            let (p, _) = simple(&d, name, &note(text));
+            d.put("p.kicad_sch", &p.replace('\n', ends));
+            run_reuse(reuse(&d, "A", "a.kicad_sch", None), &d)
+                .0
+                .unwrap();
+            let now = d.get("p.kicad_sch");
+            let copy = &now[now.match_indices("\t(sheet").nth(1).unwrap().0..];
+            for part in [
+                "\"Sheetname\" \"New\"",
+                &format!("\"{text}\""),
+                "(at 150 50)",
+                "(page \"3\")",
+            ] {
+                assert!(copy.contains(part), "{name} {text} {part}: {copy}");
+            }
+            assert_eq!(now.replace("\r\n", "").contains('\n'), ends == "\n");
+            kicad_tools::read_schematic(&d.0.join("p.kicad_sch")).unwrap();
+        }
+    }
+}
+/// KT-TOOLS-4.9
+#[test]
+fn reuse_puts_the_files_back() {
+    let d = Dir::new("reuse6");
+    let (p, a) = simple(&d, "A", "");
+    let mut w = reuse(&d, "A", "a.kicad_sch", None);
+    w.refuse_revert = true;
+    let (r, w) = run_reuse(w, &d);
+    assert!(r.is_err());
+    assert_eq!(
+        (d.get("p.kicad_sch"), d.get("a.kicad_sch")),
+        (p.clone(), a.clone())
+    );
+    assert_eq!(
+        w.lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|c| c.kind() == "RevertDocument")
+            .count(),
+        2
+    );
+    // A file that cannot be written stops it before the first one.
+    let mut rights = std::fs::metadata(d.0.join("p.kicad_sch"))
+        .unwrap()
+        .permissions();
+    rights.set_readonly(true);
+    std::fs::set_permissions(d.0.join("p.kicad_sch"), rights).unwrap();
+    assert!(
+        run_reuse(reuse(&d, "A", "a.kicad_sch", None), &d)
+            .0
+            .is_err()
+    );
+    assert_eq!((d.get("p.kicad_sch"), d.get("a.kicad_sch")), (p, a));
 }

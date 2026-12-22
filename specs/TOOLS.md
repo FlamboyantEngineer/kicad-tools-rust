@@ -91,17 +91,24 @@ without a window.
   Parts without a number are changed one by one. A new reference is not one that another part has after all changes of the call, so two parts
   can swap theirs. A turn takes the fields along. A symbol on a sheet file that is used twice moves in all places; the reply names them.
 - **4.6** A new sheet needs a file that does not exist. KiCad would give a sheet with a file in use an empty page, and overwrite the file
-  with it. `reuse_sheet` is for that.
-- **4.7** `copy_sheet` makes a new sheet with a copy of all items, with new references. It takes two undo steps.
+  with it. `reuse_sheet` is for that. The file is named from the project's folder and written into the sheet from its parent's folder. It is
+  compared with the files of all sheets, saved or not, by where the names lead and without case, and with what is on disk. When the parent's
+  folder has a file of the name given, the call is refused as well. A link that leads out of the project is refused.
+- **4.7** `copy_sheet` makes a new sheet with a copy of all items, with new references. It takes two undo steps. `rename_nets` changes the
+  labels and the sheet pins of that name; a name that is on neither is an error.
 - **4.8** `move_to_sheet` moves parts with the wires, labels and power symbols that connect nothing else. A net that goes on gets a
-  hierarchical label and a sheet pin, or a power symbol or global label when it had one. It compares the pins that are connected
-  before and after, and lists differences. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
+  hierarchical label and a sheet pin, or a power symbol or global label when it had one. A local power symbol counts as a local label. A net
+  without a name gets one from a pin, `U1_Q`, or `U1_Q_N` for a pin with a bar; when that is in use, one with the pin's number. It compares the pins that are connected
+  before and after, and lists differences with a warning. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
   through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates.
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back.
 - **4.10** `get_design_changes` compares the items with those of one of its last eight answers. A revision of another document is refused.
+  sheet, the old files are put back. The files are backed up and changed as in 7.6, and the reply names the backup. Refused before anything
+  is written: a file outside the project's folder, and one that has no place for every symbol KiCad shows on its sheet.
 - **4.10** `get_design_changes` compares the items with those of one of its last eight answers.
+- **4.11** A new sheet's name is not empty, has no slash, and is not that of another sheet below the same parent.
 - **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
   is an error.
 
