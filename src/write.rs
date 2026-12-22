@@ -10,17 +10,20 @@
 
 mod embed;
 mod symbol;
+mod unmodelled;
 
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
-pub use symbol::{SYMBOL_VERSION, symbol};
+pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
+pub(crate) use symbol::{base_name, symbol_keeping};
+pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
 
 use ecad_model::board::{
     Board, BoardText, Graphic, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
-    Contour, Coord, Dash, HAlign, PathSegment, Point, Polygon, Shape, Size, Stroke, Text,
+    Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Polygon, Shape, Size, Stroke, Text,
     TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{Layer, Side};
@@ -112,12 +115,12 @@ pub struct FootprintOptions {
     pub embed_models: bool,
 }
 
-/// A written footprint.
+/// A written footprint or symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
-    /// The text of the `.kicad_mod` file.
+    /// The text: a `.kicad_mod` file, a symbol of a library, or the library.
     pub text: String,
-    /// What the board holds and the text does not, one line for each item.
+    /// What was given and the text does not hold, one line for each item.
     pub left_out: Vec<String>,
 }
 
@@ -356,7 +359,8 @@ fn placed(t: &BoardText, lost: &mut Vec<String>) -> String {
     let rotation = normalize_degrees(t.text.rotation);
     // KiCad turns a text upright unless it is `unlocked`.
     let unlocked = rotation > 90.0 && rotation <= 270.0;
-    if t.text.style.color.is_some() {
+    let mut style = t.text.style.clone();
+    if style.color.take().is_some() {
         lost.push(format!("the color of the text {:?}", t.text.text));
     }
     if t.frame.is_some() {
@@ -370,12 +374,15 @@ fn placed(t: &BoardText, lost: &mut Vec<String>) -> String {
         quote(&layer_name(t.layer)),
         if t.knockout { " knockout" } else { "" },
         if t.text.visible { "" } else { " (hide yes)" },
-        effects(&t.text.style)
+        effects(&style, 1_000_000, false, "")
     )
 }
 
-fn effects(s: &TextStyle) -> String {
-    let h = if s.height > 0 { s.height } else { 1_000_000 };
+/// `(effects …)` with every setting of `s`; a size that is not set becomes `default`. Flags
+/// are `(bold yes)`, or the bare words of KiCad 7 and older when `bare`; `tail` goes at the end
+/// of the list.
+fn effects(s: &TextStyle, default: Coord, bare: bool, tail: &str) -> String {
+    let h = if s.height > 0 { s.height } else { default };
     let w = if s.width > 0 { s.width } else { h };
     let mut font = String::new();
     if let Some(face) = &s.font {
@@ -390,11 +397,13 @@ fn effects(s: &TextStyle) -> String {
     if s.thickness > 0 {
         let _ = write!(font, " (thickness {})", mm(s.thickness));
     }
-    if s.bold {
-        font.push_str(" (bold yes)");
+    for (on, word) in [(s.bold, "bold"), (s.italic, "italic")] {
+        if on {
+            font.push_str(&flag(word, bare));
+        }
     }
-    if s.italic {
-        font.push_str(" (italic yes)");
+    if let Some(c) = s.color {
+        font.push_str(&color(c));
     }
     let mut j = Vec::new();
     match s.h_align {
@@ -415,10 +424,24 @@ fn effects(s: &TextStyle) -> String {
     } else {
         format!(" (justify {})", j.join(" "))
     };
-    format!("(effects (font {font}){justify})")
+    format!("(effects (font {font}){justify}{tail})")
 }
 
-fn stroke(s: &Stroke) -> String {
+/// A flag that is set, with a space before it.
+fn flag(word: &str, bare: bool) -> String {
+    if bare {
+        format!(" {word}")
+    } else {
+        format!(" ({word} yes)")
+    }
+}
+
+fn color(c: Color) -> String {
+    let alpha = num(f64::from(c.a) / 255.0);
+    format!(" (color {} {} {} {alpha})", c.r, c.g, c.b)
+}
+
+fn stroke(s: &Stroke, width: Coord) -> String {
     let dash = match s.dash {
         Dash::Solid => "solid",
         Dash::Dash => "dash",
@@ -426,18 +449,16 @@ fn stroke(s: &Stroke) -> String {
         Dash::DashDot => "dash_dot",
         Dash::DashDotDot => "dash_dot_dot",
     };
-    let color = s.color.map_or(String::new(), |c| {
-        format!(
-            " (color {} {} {} {})",
-            c.r,
-            c.g,
-            c.b,
-            num(f64::from(c.a) / 255.0)
-        )
-    });
-    format!(
-        "(stroke (width {}) (type {dash}){color})",
-        mm(s.width.max(0))
+    let color = s.color.map_or(String::new(), color);
+    format!("(stroke (width {}) (type {dash}){color})", mm(width))
+}
+
+/// The point of an arc at `angle` degrees.
+fn on_circle(center: Point, radius: Coord, angle: f64) -> Point {
+    let (s, c) = angle.to_radians().sin_cos();
+    Point::from_f64(
+        center.x as f64 + radius as f64 * c,
+        center.y as f64 + radius as f64 * s,
     )
 }
 
@@ -464,7 +485,7 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
         lost.push(format!("the line endings of a shape on {name}"));
     }
     let layer = quote(&name);
-    let stroke = stroke(&g.stroke);
+    let stroke = stroke(&g.stroke, g.stroke.width.max(0));
     let fill = if g.filled { "yes" } else { "no" };
     let _ = match &g.shape {
         Shape::Line { start, end } => writeln!(
@@ -485,13 +506,7 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
             start_angle,
             sweep,
         } => {
-            let at = |a: f64| {
-                let (s, c) = a.to_radians().sin_cos();
-                Point::from_f64(
-                    center.x as f64 + *radius as f64 * c,
-                    center.y as f64 + *radius as f64 * s,
-                )
-            };
+            let at = |a: f64| on_circle(*center, *radius, a);
             writeln!(
                 o,
                 "\t(fp_arc (start {}) (mid {}) (end {}) {stroke} (layer {layer}))",

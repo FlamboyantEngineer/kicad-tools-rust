@@ -22,7 +22,10 @@ the file when `embed_models` is set) and `write::symbol`. `write::footprint_with
 lists what the file does not hold; a pad whose hole or copper KiCad cannot express is an error.
 `library::put_symbol` adds a symbol to a `.kicad_sym` library and leaves the rest of the file as
 it is; it writes the symbol in the format version of that library, which can be older than
-KiCad 9. `library::put_table_row` lists a library in a project's table.
+KiCad 9. Libraries of KiCad 6 and newer are written as that KiCad writes them. A replaced
+symbol passes on what the model has no place for, such as alternate pin functions and further
+body styles, and `library::put_symbol_with_report` lists what is gone. `library::put_table_row` lists a
+library in a project's table.
 
 The `ipc` feature (native only, off by default) keeps an open KiCad in step: `ipc::prepare`
 refuses when KiCad 9 or 10 is open, when any open KiCad does not answer, or when the library

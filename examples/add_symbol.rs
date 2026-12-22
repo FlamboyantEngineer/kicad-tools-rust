@@ -10,7 +10,7 @@ use std::error::Error;
 use std::path::Path;
 
 use kicad_tools::ipc;
-use kicad_tools::library::{LibraryKind, TableRow, put_symbol, put_table_row};
+use kicad_tools::library::{LibraryKind, TableRow, put_symbol_with_report, put_table_row};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,8 +23,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let kind = LibraryKind::Symbol;
     let mut kicad = ipc::prepare(to, kind)?;
     let old = to.exists().then(|| std::fs::read_to_string(to));
-    let new = put_symbol(old.transpose()?.as_deref(), symbol, true)?;
-    std::fs::write(to, new)?;
+    let new = put_symbol_with_report(old.transpose()?.as_deref(), symbol, true)?;
+    std::fs::write(to, new.text)?;
+    for item in new.left_out {
+        println!("left out: {item}");
+    }
     if let [project] = rest {
         let project = Path::new(project);
         let file = to.file_name().ok_or("no file name")?.to_string_lossy();

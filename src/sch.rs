@@ -693,7 +693,8 @@ impl SymbolXform {
 }
 
 mod library;
-use library::{SymbolDefinition, SymbolLibrary, property_parts};
+pub(crate) use library::property_parts;
+use library::{SymbolDefinition, SymbolLibrary};
 
 /// Reads one sheet. Library symbols are looked up in the parsed file, not copied.
 struct SheetReader<'d, 's> {
@@ -1799,7 +1800,7 @@ impl SheetReader<'_, '_> {
 }
 
 /// Unit and body style of a sub-symbol named `<item>_<unit>_<style>`.
-fn sub_symbol_unit(name: &str, item: &str) -> (u32, u32) {
+pub(crate) fn sub_symbol_unit(name: &str, item: &str) -> (u32, u32) {
     if let Some(rest) = name.strip_prefix(item).and_then(|r| r.strip_prefix('_'))
         && let Some((u, s)) = rest.split_once('_')
         && let (Ok(u), Ok(s)) = (u.parse(), s.parse())
@@ -1954,7 +1955,7 @@ fn read_pin(
 /// `ExpandStackedPinNotation` does: comma-separated items, `A1-A4` ranges sharing a prefix, and
 /// a backslash escaping `[`, `]`, `,`, `-` or a backslash. `None` when the notation is malformed or
 /// expands to more than [`MAX_STACKED_PINS`] numbers.
-fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
+pub(crate) fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
     fn split(s: &str) -> Option<(&str, u64)> {
         let s = s.trim();
         let prefix = s.trim_end_matches(|c: char| c.is_ascii_digit());
@@ -2650,7 +2651,7 @@ const LATEST: u32 = u32::MAX;
 /// exclusion).
 const VARIANT_IN_BOM_FIXED: u32 = 20_260_306;
 /// From this format on, `~` is a literal name or value, not "empty".
-const LITERAL_TILDE: u32 = 20_250_318;
+pub(crate) const LITERAL_TILDE: u32 = 20_250_318;
 /// Before this format, KiCad renames a legacy power symbol's value to its hidden power pin's
 /// name when loading (`FixLegacyPowerSymbolMismatches`).
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
@@ -2670,7 +2671,7 @@ const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
 /// The note for [`MAX_EXPANDED_ITEMS`].
 const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
-const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
+pub(crate) const LEGACY_ARC_FIX_UNTIL: u32 = 20_230_121;
 /// Up to this format, sheet graphic lines of the default style were dashed.
 const DASHED_DEFAULT_UNTIL: u32 = 20_211_123;
 /// Up to this format, embedded images were sized at 300 pixels per inch.
@@ -2771,7 +2772,8 @@ fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
         _ => {}
     }
     let canonical = match key {
-        "Description" => Some("description"),
+        // `ki_description` is the name before format 20230620.
+        "Description" | "ki_description" => Some("description"),
         "Datasheet" => Some("datasheet"),
         _ => None,
     };

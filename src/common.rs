@@ -384,6 +384,21 @@ fn text_pen(style: &mut TextStyle, version: u64) {
         .max(0);
 }
 
+/// The `thickness` a file of format `version` stores for the pen of `style`; undoes
+/// [`text_pen`].
+pub(crate) fn stored_pen(style: &TextStyle, version: u32) -> Coord {
+    let stroke_font = style.font.as_deref().is_none_or(|f| f == "KiCad Font");
+    if u64::from(version) >= BOLD_BASE_WIDTH_FROM
+        && style.bold
+        && stroke_font
+        && style.thickness > 1
+    {
+        (style.thickness as f64 / BOLD_STROKE_MULTIPLIER).round() as Coord
+    } else {
+        style.thickness
+    }
+}
+
 /// Builds a [`Text`] from a node with `(at)` and `(effects)`, for a file of format `version`.
 pub fn text(node: &Node, content: &str, version: u64) -> Text {
     let (position, rotation) = at(node);
