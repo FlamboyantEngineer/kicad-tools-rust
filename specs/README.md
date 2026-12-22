@@ -1,0 +1,24 @@
+# Specifications
+
+What this library reads, writes and reports, one file per area. A requirement has an id,
+`KT-<AREA>-<n>.<m>`, and states one behaviour that can be checked. A change of behaviour updates its
+requirement and its tests in the same pull request.
+
+| File | Area | Main tests |
+| --- | --- | --- |
+| [SEXPR.md](SEXPR.md) | S-expression text, root keywords, file versions | `src/sexpr.rs`, `tests/input_integrity.rs` |
+| [MAPPING.md](MAPPING.md) | Units, axes, text, strokes, colors, layer names shared by all readers | `tests/board_round5.rs`, `tests/schematic_round5.rs` |
+| [BOARD.md](BOARD.md) | `.kicad_pcb` | `tests/board.rs`, `tests/board_round5.rs` |
+| [FOOTPRINT.md](FOOTPRINT.md) | Footprints on boards and in `.kicad_mod`, pads, 3D models | `tests/board.rs`, `tests/models.rs` |
+| [SCHEMATIC.md](SCHEMATIC.md) | `.kicad_sch`: sheets, placed symbols, labels, tables | `tests/schematic.rs`, `tests/schematic_round5.rs`, `tests/schematic_round6.rs` |
+| [SYMBOL.md](SYMBOL.md) | `.kicad_sym` and embedded library symbols, pins, pin maps | `tests/schematic.rs`, `tests/schematic_round6.rs` |
+| [PROJECT.md](PROJECT.md) | `.kicad_pro`, `.kicad_dru`, `.kicad_prl`, hierarchy, instances, variants, text variables | `tests/project.rs`, `tests/schematic.rs` |
+| [EMBEDDED.md](EMBEDDED.md) | Files stored inside boards and footprints | `tests/models.rs`, `src/write/embed.rs` |
+| [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) | Writing `.kicad_mod` | `tests/write_roundtrip.rs`, `src/write.rs` |
+| [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs` |
+| [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table` | `src/library.rs` |
+| [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
+| [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/input_integrity.rs`, `tests/board.rs` |
+
+Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A
+*version* is the `YYYYMMDD` number a KiCad file states. Lengths are millimetres unless said otherwise.

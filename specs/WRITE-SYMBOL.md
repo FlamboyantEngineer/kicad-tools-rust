@@ -1,0 +1,53 @@
+# Writing symbols
+
+`write::symbol` writes one `(symbol …)` entry. `library::put_symbol` adds it to a library or replaces one there. The variants
+ending in `_with_report` also list what the text does not hold.
+
+## KT-WSYM-1 Library
+
+- **1.1** Without a text, `put_symbol` makes a new library of version 20241209 (`SYMBOL_VERSION`, KiCad 9).
+- **1.2** With a text, the symbol is written in the version of that library, and every other byte of the file stays, apart from blanks
+  before the closing parenthesis. A library without a version counts as 20241209.
+- **1.3** The name is `lib_id` without its `library:` part. An empty name gives `LibraryError::NoName`.
+- **1.4** A name that is taken gives `LibraryError::Exists` unless `replace` is set. Of several entries of one name the last is replaced.
+- **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`.
+
+## KT-WSYM-2 Spelling by version
+
+KiCad refuses a library with a token it does not know, so each form is written from its version on.
+
+| Version | From then on | Before |
+| --- | --- | --- |
+| 20220914 (KiCad 7) | Colors, fonts and line spacing of texts, text boxes, `show_name` | Left out and reported; fields carry `(id n)` |
+| 20230620 | Field `Description` | Property `ki_description` |
+| 20231120 (KiCad 8) | `(hide yes)`, `(bold yes)`, `(italic yes)` in `effects`, `exclude_from_sim` | Bare words; no `exclude_from_sim` |
+| 20241004 | `(hide yes)` for pins, pin names and numbers | Bare `hide` |
+| 20241209 (KiCad 9) | Margins of text boxes | Reported when they differ from the fixed margin |
+| 20250318 | An empty pin name is `""` | `~` |
+| 20250829 | Rounded rectangles | Closed polylines |
+| 20251024 (KiCad 10) | `(hide yes)` and `(show_name yes)` beside `effects` | Inside `effects`; `(show_name)` |
+| 20260508 | Ellipses | Closed polylines |
+| 20260710 | Line endings | Left out and reported |
+| 20260826 | The thickness of bold stroke text is its base width | The drawn width |
+
+- **2.1** An arc over 180 degrees (up to version 20230121) or over 359 degrees (later) is written as two.
+
+## KT-WSYM-3 Content
+
+- **3.1** Reference, Value, Footprint, Datasheet and Description come first, then the symbol's other fields, then properties without
+  a field, hidden. Reference and Value are shown when the symbol has no such field.
+- **3.2** Pins are written one by one, also those that were stacked. Their direction is rounded to a quarter turn.
+- **3.3** A simulation model becomes `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, replacing older `Sim.*` fields.
+  The caller saves the model's text as the file that `Sim.Library` names.
+- **3.4** Left out and reported: images, hidden body texts, holes of polygons, the slant of a pin, the net a hidden pin joins, and a field
+  whose name KiCad takes for a standard one.
+
+## KT-WSYM-4 Replacing
+
+- **4.1** The replaced symbol passes on what the model has no place for: alternate functions and settings of pins with the same number,
+  body styles after the first, texts of units after the first, private items, pin maps, embedded files, and settings this
+  library does not know.
+- **4.2** Further body styles stay only when the new symbol has the same pin numbers.
+- **4.3** What a derived symbol had from its parents is kept too. The symbol written is no longer derived.
+- **4.4** `put_symbol_with_report` lists what is lost: fields only the old symbol had, functions of pins that are gone, and the parts above
+  that no longer fit.

@@ -1,0 +1,59 @@
+# Errors, diagnostics and limits
+
+## KT-LIMIT-1 Errors
+
+- **1.1** Reading fails with `Error::Syntax` (not well-formed), `Error::NotKicad` (another document) or `Error::Io` (a file could not be
+  read). Writing fails with `WriteError`, changing a library with `LibraryError`, and a running KiCad with `IpcError`.
+- **1.2** Everything else is read as far as possible and reported in `Design::diagnostics`.
+- **1.3** The crate forbids `unsafe` code. Input of any shape must give a result or an error, never a panic.
+
+## KT-LIMIT-2 Diagnostics
+
+- **2.1** A code has the form `kicad.<document>.<name>`. Skipped and unsupported items are counted: one diagnostic per kind, with the count
+  in its message.
+
+| Code | Severity | Meaning |
+| --- | --- | --- |
+| `kicad.pcb.open-outline` | warning | `Edge.Cuts` does not close |
+| `kicad.pcb.skipped` | info | Items the reader does not know or the model cannot hold |
+| `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
+| `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
+| `kicad.pcb.unsupported` | info | An item read without one of its details |
+| `kicad.project.invalid-project-file` | warning | `.kicad_pro` is not valid JSON |
+| `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
+| `kicad.project.no-board` | info | The project has no board |
+| `kicad.project.no-schematic` | info | The project has no schematic |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions |
+| `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
+| `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
+| `kicad.sch.instance-limit` | error | The hierarchy is too large to expand |
+| `kicad.sch.invalid-image` | warning | An image is not valid base64 |
+| `kicad.sch.missing-lib-symbol` | warning | A placed symbol has no library symbol in the file |
+| `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
+| `kicad.sch.missing-sheet` | warning | A child sheet was not found |
+| `kicad.sch.skipped` | info | Items the reader does not know |
+| `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be parsed |
+| `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
+
+## KT-LIMIT-3 Limits
+
+| Limit | Value | Beyond it |
+| --- | --- | --- |
+| List nesting | 1,000 (`sexpr::MAX_DEPTH`) | `Error::Syntax` |
+| JSON nesting | 256 (`json::MAX_DEPTH`) | Project file ignored |
+| Coordinates and lengths | ±2,147.483637 mm | Clamped |
+| Footprint scale | 0.001 to 1000 (`common::SCALE_RANGE`) | Clamped |
+| Expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written |
+| One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
+| Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
+| Embedded file | 32 MiB, 128 MiB in all | Model path stays |
+| Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
+| Sheet names in page paths | 16 MiB | Further display paths are empty |
+| Answer of a running KiCad | 5 s, 64 MiB | `IpcError` |
+
+## KT-LIMIT-4 Not supported
+
+- **4.1** Files before KiCad 5 in the S-expression format are read as far as they fit; legacy `.sch`, `.lib` and `.dcm` files are not read.
+- **4.2** Boards, schematics and projects are not written.
+- **4.3** Design rule and electrical rule checks, zone filling and netlists are not done here.
+- **4.4** Worksheets (`.kicad_wks`) are not read.

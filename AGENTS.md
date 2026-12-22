@@ -23,4 +23,6 @@ cargo clean against shared outputs. No automatic retries after a safety error.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or
   clean a sibling target. Keep verification reports outside `target`.
+- A change of behaviour updates its requirement in [specs/](specs/README.md) and its tests in the same
+  pull request.
 - Keep projects, installed KiCad files, `Documents/kicad-libs`, submodules, models and `tests/samples` read-only. Use a scoped temporary location for round-trip comparisons and clean it on interruption.

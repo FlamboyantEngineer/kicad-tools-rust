@@ -1,0 +1,73 @@
+# Projects and hierarchy
+
+## KT-PROJECT-1 Files
+
+- **1.1** `read_project` takes the path of the `.kicad_pro`, the root `.kicad_sch` or the `.kicad_pcb`, and looks for the
+  other files under the same name in the same folder. `read_project_with` asks a function for each file by its path
+  relative to that folder, so the files can be in memory.
+- **1.2** A missing schematic gives `kicad.project.no-schematic`, a missing board `kicad.project.no-board`, both as
+  information. When both are missing the result is an error.
+- **1.3** A root schematic or board that exists but cannot be parsed fails the whole project.
+- **1.4** A `.kicad_pro` that is not valid JSON, or is nested deeper than 256 levels, is ignored with
+  `kicad.project.invalid-project-file`. A missing one is not reported.
+- **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
+
+## KT-PROJECT-2 Settings read from `.kicad_pro`
+
+- **2.1** `schematic.top_level_sheets` (KiCad 10) lists the roots with file, UUID and name. Without it the root is
+  `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`.
+- **2.2** `text_variables`, `schematic.variants`, `schematic.bus_aliases` (which replace the aliases of every sheet) and
+  `schematic.drawing.text_offset_ratio` are used. Other settings are ignored.
+- **2.3** `net_settings` gives a net its class: the board's own class, then `netclass_assignments`, then the first matching
+  pattern, then the member list of a KiCad 6 class. `Default` counts only when nothing else matches.
+- **2.4** Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
+  `kicad.project.unsupported`.
+
+## KT-PROJECT-3 Hierarchy and instances
+
+- **3.1** A child sheet's file is resolved against the folder of the sheet that names it. Each file is read once, whatever
+  the case of its name. A missing file is never replaced by one of the same name elsewhere.
+- **3.2** A missing child gives the warning `kicad.sch.missing-sheet`, an unreadable one the error
+  `kicad.sch.unreadable-sheet`. Reading goes on.
+- **3.3** `Schematic::instances` lists every placement of every sheet. The first root has the path `/`, further roots
+  `/<name>`, and children add the UUIDs of their sheet symbols.
+- **3.4** Designators and units are kept per instance path. Paths of other projects, and of placements that no longer
+  exist, are ignored. The first instance also sets the symbol's own designator.
+- **3.5** KiCad 6 lists in the root sheet (`symbol_instances`, `sheet_instances`) are read too, with their values and
+  footprints.
+- **3.6** Page numbers come from the instance data.
+- **3.7** `dnp`, `in_bom no` and `on_board no` of a sheet symbol apply to every part below it, per instance where they
+  differ.
+- **3.8** More than 65,536 sheet instances, or 64 MiB of paths and names, give the error `kicad.sch.instance-limit`: each
+  sheet is then listed once.
+
+## KT-PROJECT-4 Length rules from `.kicad_dru`
+
+- **4.1** Constraints `length` and `skew` become length rules. Lengths are mm unless they carry `mm`, `um`, `mil` or `in`;
+  `ps`, `fs` and `ns` make a delay rule. `severity ignore` disables a rule.
+- **4.2** The nets are found for a condition that is a single `A.NetClass == '…'`, `A.hasNetclass('…')`,
+  `A.NetName == '…'` or `A.inDiffPair('…')`. Any other condition gives a rule without nets; its text stays in `scope`.
+- **4.3** A file that is not well-formed gives no rules and no diagnostic. Other constraints are ignored.
+
+## KT-PROJECT-5 Text variables
+
+- **5.1** `${NAME}` is replaced, inner ones first, in at most eight rounds. Unknown names and `\${` stay as written.
+- **5.2** Boards know `TITLE`, `REVISION`, `ISSUE_DATE`, `COMPANY`, `COMMENT<n>`, `FILENAME`, `PROJECTNAME`, `LAYER`, the project's
+  variables, and in a footprint its own fields first.
+- **5.3** Sheets know the same except `LAYER`, and `##` (sheet count) and `#` (sheet number, on a sheet used once). Symbol
+  texts look in the symbol's own fields first, whatever their case.
+- **5.4** Labels are not expanded: their text is the net name.
+- **5.5** A result over 1 MiB leaves the text as written and gives `kicad.pcb.unsupported` or `kicad.sch.unsupported`.
+
+## KT-PROJECT-6 Variants
+
+- **6.1** `Design::variants` holds the project's variants in order, then others that instance data names.
+- **6.2** A part has an entry when its instance, or a sheet above it, has data for the variant: the resulting states, the
+  replaced fields, and `symbol_override` as the alternate part. Power symbols and designators starting with `#`
+  have none.
+- **6.3** Before version 20260306 a variant's `in_bom` holds the exclusion; from then on it means in the BOM.
+
+## KT-PROJECT-7 Local settings
+
+- **7.1** `pcb::hidden_copper_layers` gives the copper layers hidden in the text of a `.kicad_prl`. It reads only the 128-bit
+  `board.visible_layers`; anything else gives an empty list. `read_project` does not read that file.
