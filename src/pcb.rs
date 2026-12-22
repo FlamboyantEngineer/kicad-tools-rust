@@ -328,7 +328,11 @@ fn footprint_design<'n>(
     design.source.generator = root.value("generator").map(str::to_owned);
     for footprint in footprints {
         let mut reader = BoardReader::new(&Node::List(Vec::new()), &mut design.diagnostics);
-        reader.version = file_version(root);
+        reader.version = if root.child("version").is_none() && !root.is("kicad_footprint_lib") {
+            UNVERSIONED_FOOTPRINT
+        } else {
+            file_version(root)
+        };
         // A footprint file has no layer table; every copper layer it names exists.
         let copper_count = max_inner_layer(footprint).saturating_add(2);
         reader.layers = LayerMap::new(copper_count);
@@ -393,6 +397,10 @@ const UNSUPPORTED: &str = "kicad.pcb.unsupported";
 
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
 const FIRST_NEW_OVERBARS: u64 = 20_210_606;
+
+/// What a `module` or `footprint` file without a version is read as: KiCad 5, the last to write
+/// footprint files without one.
+const UNVERSIONED_FOOTPRINT: u64 = 20_171_130;
 
 /// The first file version that stores footprint zones in the footprint's own frame.
 const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;

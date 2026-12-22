@@ -2,7 +2,7 @@
 
 use ecad_model::Design;
 use ecad_model::geometry::mm;
-use kicad_tools::read_board;
+use kicad_tools::{read_board, read_footprint};
 
 /// The layer table of a two-layer board.
 const LAYERS: &str =
@@ -65,4 +65,27 @@ fn percent_signs_of_board_texts_stay_as_written() {
         let texts: Vec<_> = texts.iter().map(|t| t.text.text.as_str()).collect();
         assert_eq!(texts, ["0-95%RH 10%VDD", "R1", "R1"], "{version}");
     }
+}
+
+/// KP8-3: a KiCad 5 footprint reads the same from its file, which has no version, and from a board.
+#[test]
+fn a_footprint_file_without_a_version_is_read_like_kicad_5() {
+    let body = r"(layer F.Cu) (tedit 5B301BBD)
+        (fp_text user ~CS~ (at 0 0) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.1) bold)))
+        (pad 1 smd rect (at 0 0) (size 1 1) (layers F.Cu F.Mask F.Paste) (solder_mask_margin 0))";
+    let placed = board(&format!("(version 20171130) {LAYERS} (module R {body})"));
+    let placed = placed.board.unwrap();
+    assert_eq!(placed.texts[0].text.text, "~{CS}");
+    assert_eq!(placed.texts[0].text.style.thickness, mm(0.1));
+    assert_eq!(placed.pads[0].mask_margin, None);
+    for keyword in ["module", "footprint"] {
+        let text = format!("({keyword} R {body})");
+        let library = read_footprint("R.kicad_mod", &text).unwrap();
+        assert_eq!(library.footprints[0].texts, placed.texts, "{keyword}");
+        assert_eq!(library.footprints[0].pads, placed.pads, "{keyword}");
+    }
+    let text = format!("(footprint R (version 20241229) {body})");
+    let new = read_footprint("R.kicad_mod", &text).unwrap();
+    assert_eq!(new.footprints[0].texts[0].text.text, "~CS~");
+    assert_eq!(new.footprints[0].pads[0].mask_margin, Some(0));
 }

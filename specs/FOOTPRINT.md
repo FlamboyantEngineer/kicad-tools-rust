@@ -8,6 +8,8 @@
   (at the origin when the file has no `at`).
 - **1.3** A footprint file has no layer table. Its copper layers are two plus the highest inner layer, up to 30,
   named in a `layer`, `layers` or `zone_layer_connections` list.
+- **1.4** KiCad 5 writes no version into a footprint file. A `module` or `footprint` file without one is read by the
+  rules of version 20171130, a `kicad_footprint_lib` without one by the newest.
 
 ## KT-FOOTPRINT-2 Component
 
