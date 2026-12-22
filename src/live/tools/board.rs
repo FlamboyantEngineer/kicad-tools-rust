@@ -273,19 +273,31 @@ fn arc_length(arc: &Message) -> f64 {
     radius * (angle(half) + angle(other))
 }
 
+/// Whether a net fits one of the names or patterns; any does when there are none.
+pub(super) fn net_filter<'a>(names: &[&'a str]) -> impl Fn(&str) -> bool + use<'a> {
+    let names = names.to_vec();
+    move |net| {
+        let fit = |n: &&str| *n == net || n.contains(['*', '?']) && fits(n, net);
+        names.is_empty() || names.iter().any(fit)
+    }
+}
+
 /// The items of one kind in a footprint.
-fn parts(footprint: &Message, kind: &'static str) -> impl Iterator<Item = Message> {
+pub(super) fn parts(footprint: &Message, kind: &'static str) -> impl Iterator<Item = Message> {
     let items = footprint.messages("definition.items");
     let items = items.filter_map(Message::unpack);
     items.filter(move |i| i.kind() == kind)
 }
 
-fn reference(footprint: &Message) -> &str {
+pub(super) fn reference(footprint: &Message) -> &str {
     field_text(footprint, "reference_field")
 }
 
 /// The footprints that references, patterns and ids name. A name that fits none is an error.
-fn named<'a>(all: &'a [(String, Message)], names: &[&str]) -> Result<Vec<&'a Message>, ApiError> {
+pub(super) fn named<'a>(
+    all: &'a [(String, Message)],
+    names: &[&str],
+) -> Result<Vec<&'a Message>, ApiError> {
     let mut out: Vec<&Message> = Vec::new();
     for name in names {
         let before = out.len();

@@ -265,6 +265,42 @@ fn board_tools() {
     assert_eq!(settings["origins"]["grid"], json!([5.0, 6.0]));
     assert!(settings["net_classes"].to_string().contains("Wide"));
     assert!(run("run_design_checks", json!({}))["total"].is_u64());
+    // KT-TOOLS-3.4 to 3.7
+    let open = run("check_connectivity", json!({}))["total"]
+        .as_u64()
+        .unwrap();
+    run(
+        "add_tracks",
+        json!({"net": "GND", "tracks": [{"layer": "F.Cu",
+        "points": [[220, 200], [230, 200], [230, 210]]}]}),
+    );
+    let corners = run("list_track_corners", json!({"nets": ["GND"]}));
+    let new = corners["corners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["at"] == json!([230.0, 200.0]));
+    let ids = &new.unwrap()["tracks"];
+    let round = run("fillet_tracks", json!({"radius": 2, "ids": ids}));
+    assert_eq!(round["arcs"], json!(1));
+    let arc = run(
+        "list_items",
+        json!({"kinds": ["arc"], "region": [219, 199, 231, 211]}),
+    );
+    let mut ends = [&arc["items"][0]["at"], &arc["items"][0]["end"]].map(Json::to_string);
+    ends.sort();
+    assert_eq!(ends, ["[228.0,200.0]", "[230.0,202.0]"]);
+    assert_eq!(run("check_connectivity", json!({}))["total"], json!(open));
+    let snapped = run("snap_to_grid", json!({"grid": 1, "footprints": ["R1"]}));
+    let at = &snapped["moved"][0]["at"];
+    // The origin was set to 5, 6.
+    assert!(
+        at.as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.as_f64().unwrap().fract() == 0.0),
+        "{at}"
+    );
     run("save_document", json!({}));
     let out = run("export_file", json!({"kind": "gerbers", "output": "fab"}));
     assert!(out["files"].as_array().unwrap().len() > 4, "{out}");
@@ -335,12 +371,16 @@ fn schematic_tools() {
     let taken = json!({"connections": [{"reference": "R100", "pin": "1", "net": "OTHER"}]});
     assert!(kicad.call("connect_pins", &taken).is_err());
 
+    let known = run("get_design_changes", json!({}))["revision"].clone();
     run(
         "edit_symbols",
         json!({"changes": [{"reference": "R100", "value": "10k", "dnp": true,
         "new_reference": "R500", "fields": {"MPN": "ABC"}}]}),
     );
     assert_eq!(pins("R500")["2"]["net"], json!("GND"));
+    let changes = run("get_design_changes", json!({"since": known}));
+    assert_eq!(changes["total"], json!(1), "{changes}");
+    assert_eq!(changes["changes"][0]["name"], json!("R500"));
 
     let sheet = |name: &str, file: &str| {
         json!({"sheets": [{"name": name, "file": file, "x": 200, "y": 50,
@@ -368,4 +408,23 @@ fn schematic_tools() {
     assert!(sample.0.join("amp2.kicad_sch").is_file());
     let text = std::fs::read_to_string(sample.0.join("sensor-module.kicad_sch")).unwrap();
     assert!(text.contains("\"MPN\" \"ABC\""));
+
+    let reuse = json!({"source": "Amp", "name": "Amp 3", "x": 200, "y": 110});
+    assert_eq!(
+        run("reuse_sheet", reuse)["references"],
+        json!({"R7": "R107"})
+    );
+    assert_eq!(pins("R107")["1"]["net"], json!("/Amp 3/IN"));
+    assert_eq!(pins("R7")["1"]["net"], json!("/Amp/IN"));
+    let moved = run(
+        "move_to_sheet",
+        json!({"references": ["U1", "C3"], "name": "Sensor",
+        "file": "sensor.kicad_sch", "x": 200, "y": 140}),
+    );
+    assert_eq!(moved["changed_connections"], json!([]));
+    assert!(moved["plan"]["sheet_pins"].to_string().contains("SCL"));
+    assert_eq!(
+        run("get_symbol_pins", json!({"references": ["U1"]}))["symbols"][0]["sheet"],
+        json!("/Sensor/")
+    );
 }
