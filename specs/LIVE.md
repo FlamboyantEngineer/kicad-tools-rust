@@ -12,6 +12,7 @@ candidate running without a window.
 - **1.3** After the first answer every command carries that instance's token, so that another KiCad at the same socket refuses it.
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
   view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
+  `find_cli` takes the newest one from the search path and KiCad's usual folders, so an older one on the path is no obstacle.
 - **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
   crashed program left open does not block the next one, and with a number for each `Client`, so that two of one program do
   not share a step. The clones of a `Client` do.
