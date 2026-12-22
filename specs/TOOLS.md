@@ -6,9 +6,9 @@ without a window.
 
 | Group | Tools |
 |---|---|
-| Any document | `get_session`, `list_items`, `get_items`, `get_item_schema`, `edit_items`, `get_selection`, `select_items`, `run_design_checks`, `save_document`, `revert_document`, `export_file`, `send_command` |
-| Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `add_zones`, `refill_zones`, `create_groups`, `create_placement_areas`, `repeat_layout`, `update_pcb_from_schematic` |
-| Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `update_schematic_from_pcb` |
+| Any document | `get_session`, `list_items`, `get_items`, `get_item_schema`, `edit_items`, `get_selection`, `select_items`, `run_design_checks`, `get_design_changes`, `save_document`, `revert_document`, `export_file`, `send_command` |
+| Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `add_zones`, `refill_zones`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
+| Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb` |
 | Settings | `get_settings`, `update_settings`, `update_net_classes` |
 | Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint` |
 
@@ -40,6 +40,12 @@ without a window.
 - **3.3** `repeat_layout` gives the footprints of other channels the place, angle and side their counterparts in the source sheet have from
   the anchor. Counterparts have the same symbol in the same sheet file. Copper is copied when all its nets have a counterpart; nets
   that do not are named. Copper that is there already is not added again.
+- **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity.
+- **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
+  locked tracks and where a track is too short, and says so.
+- **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
+- **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
+  attributes and link to the symbol, and pads the net of the pad with the same number. Fields the user added stay.
 
 ## KT-TOOLS-4 Schematic
 
@@ -51,8 +57,16 @@ without a window.
   junction is added where three ends meet or an end lies on a wire.
 - **4.5** `edit_symbols` gives values, fields and a new library symbol to every unit of a part, and says which pins moved.
 - **4.6** A new sheet needs a file that does not exist. KiCad would give a sheet with a file in use an empty page, and overwrite the file
-  with it. So one file for several sheets has to be made in the editor.
+  with it. `reuse_sheet` is for that.
 - **4.7** `copy_sheet` makes a new sheet with a copy of all items, with new references. It takes two undo steps.
+- **4.8** `move_to_sheet` moves parts with the wires, labels and power symbols that connect nothing else. A net that goes on gets a
+  hierarchical label and a sheet pin, or a power symbol or global label when it had one. It compares the pins that are connected
+  before and after, and lists differences. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
+  through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates.
+- **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
+  numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
+  sheet, the old files are put back.
+- **4.10** `get_design_changes` compares the items with those of one of its last eight answers.
 
 ## KT-TOOLS-5 Exports and settings
 

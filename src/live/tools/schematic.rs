@@ -147,14 +147,14 @@ pub(super) const TOOLS: &[Entry] = &[
 
 /// The end of a pin.
 #[derive(Debug, Clone)]
-struct Pin {
-    id: String,
-    number: String,
-    name: String,
-    kind: String,
-    at: [i64; 2],
+pub(super) struct Pin {
+    pub(super) id: String,
+    pub(super) number: String,
+    pub(super) name: String,
+    pub(super) kind: String,
+    pub(super) at: [i64; 2],
     /// Away from the symbol: 0 right, 1 up, 2 left, 3 down.
-    away: usize,
+    pub(super) away: usize,
 }
 
 /// Turns by quarters, counterclockwise with Y down, and then mirrors.
@@ -185,7 +185,7 @@ const WAYS: [&str; 4] = ["right", "up", "left", "down"];
 const STEPS: [[i64; 2]; 4] = [[1, 0], [0, -1], [-1, 0], [0, 1]];
 
 /// The pins of a placed symbol's unit.
-fn pins_of(symbol: &Message) -> Vec<Pin> {
+pub(super) fn pins_of(symbol: &Message) -> Vec<Pin> {
     let unit = symbol.int("unit.unit").max(1);
     let body = symbol.int("body_style.style").max(1);
     let [x, y] = symbol.message("position").map(point).unwrap_or_default();
@@ -228,6 +228,46 @@ fn order(number: &str) -> (&str, u32) {
     split_reference(number).unwrap_or((number, 0))
 }
 
+/// The box of a placed symbol's drawing without its pins, as `[left, top, right, bottom]`.
+pub(super) fn body(symbol: &Message) -> Option<[i64; 4]> {
+    let unit = symbol.int("unit.unit").max(1);
+    let style = symbol.int("body_style.style").max(1);
+    let mut points = Vec::new();
+    for child in symbol.messages("definition.items") {
+        let mine = [0, unit].contains(&child.int("unit.unit"))
+            && [0, style].contains(&child.int("body_style.style"));
+        let item = child.message("item").and_then(Message::unpack);
+        if let Some(mut item) = item.filter(|i| mine && i.kind() == "SchematicGraphicShape") {
+            collect(&mut item, &mut points);
+        }
+    }
+    let [x, y] = symbol.message("position").map(point).unwrap_or_default();
+    let points = points.into_iter().map(|p| placed(p, symbol));
+    points.fold(None, |found: Option<[i64; 4]>, [px, py]| {
+        let (px, py) = (x + px, y + py);
+        let [l, t, r, b] = found.unwrap_or([px, py, px, py]);
+        Some([l.min(px), t.min(py), r.max(px), b.max(py)])
+    })
+}
+
+/// The points of a shape; a circle gives the corners around it.
+fn collect(shape: &mut Message, points: &mut Vec<[i64; 2]>) {
+    if shape.kind() == "GraphicCircleAttributes" {
+        let end = |f: &str| shape.message(f).map(point).unwrap_or_default();
+        let ([x, y], [px, py]) = (end("center"), end("radius_point"));
+        let r = ((px - x) as f64).hypot((py - y) as f64) as i64;
+        points.extend([[x - r, y - r], [x + r, y + r]]);
+        return;
+    }
+    shape.each_message(&mut |_, child| {
+        if child.kind() == "Vector2" {
+            points.push(point(child));
+        } else {
+            collect(child, points);
+        }
+    });
+}
+
 /// The single numbers of a pin that stands for several, `[1-3,7]`.
 fn numbers(number: &str) -> Vec<String> {
     let Some(inside) = number.strip_prefix('[').and_then(|n| n.strip_suffix(']')) else {
@@ -251,19 +291,19 @@ fn numbers(number: &str) -> Vec<String> {
     out
 }
 
-fn reference(symbol: &Message) -> &str {
+pub(super) fn reference(symbol: &Message) -> &str {
     field_text(symbol, "reference_field")
 }
 
 /// Every placed symbol with its sheet.
-struct Placed {
-    schematic: Schematic,
-    sheets: Vec<Sheet>,
-    symbols: Vec<(usize, Message)>,
+pub(super) struct Placed {
+    pub(super) schematic: Schematic,
+    pub(super) sheets: Vec<Sheet>,
+    pub(super) symbols: Vec<(usize, Message)>,
 }
 
 impl Placed {
-    fn read(kicad: &Toolbox) -> Result<Self, ApiError> {
+    pub(super) fn read(kicad: &Toolbox) -> Result<Self, ApiError> {
         let schematic = kicad.schematic()?;
         let sheets = schematic.sheets()?;
         let mut symbols = Vec::new();
@@ -278,7 +318,7 @@ impl Placed {
         })
     }
 
-    fn sheet(&self, name: Option<&str>) -> Result<usize, ApiError> {
+    pub(super) fn sheet(&self, name: Option<&str>) -> Result<usize, ApiError> {
         let Some(name) = name else { return Ok(0) };
         let found = sheet(&self.schematic, name)?;
         let at = self.sheets.iter().position(|s| s.path == found.path);
@@ -286,7 +326,7 @@ impl Placed {
     }
 
     /// The symbols that references, patterns and ids name: every unit. None is an error.
-    fn named(&self, names: &[&str]) -> Result<Vec<usize>, ApiError> {
+    pub(super) fn named(&self, names: &[&str]) -> Result<Vec<usize>, ApiError> {
         let mut out = Vec::new();
         for name in names {
             let before = out.len();
@@ -318,7 +358,7 @@ impl Placed {
     }
 
     /// The highest number used after each prefix of a reference.
-    fn highest(&self) -> BTreeMap<String, u32> {
+    pub(super) fn highest(&self) -> BTreeMap<String, u32> {
         let mut out = BTreeMap::new();
         for (_, symbol) in &self.symbols {
             if let Some((prefix, number)) = split_reference(reference(symbol)) {
@@ -336,7 +376,7 @@ fn find_pin(pins: &[Pin], number: &str) -> Option<Pin> {
 }
 
 /// `R12` as `R` and 12.
-fn split_reference(reference: &str) -> Option<(&str, u32)> {
+pub(super) fn split_reference(reference: &str) -> Option<(&str, u32)> {
     let digits = reference
         .trim_end_matches(|c: char| c.is_ascii_digit())
         .len();
@@ -554,7 +594,7 @@ fn set_field(symbol: &mut Message, name: &str, text: Option<&str>) -> Result<(),
 }
 
 /// Puts nets on pins: labels, power symbols and no-connect marks.
-struct Connector<'a> {
+pub(super) struct Connector<'a> {
     placed: &'a Placed,
     label_kind: &'a str,
     power_library: &'a str,
@@ -566,7 +606,7 @@ struct Connector<'a> {
 }
 
 impl<'a> Connector<'a> {
-    fn new(placed: &'a Placed, args: &Args<'a>) -> Result<Self, ApiError> {
+    pub(super) fn new(placed: &'a Placed, args: &Args<'a>) -> Result<Self, ApiError> {
         let label_kind = args.text("label_kind")?.unwrap_or("local");
         if !["local", "global", "hierarchical"].contains(&label_kind) {
             return Err(invalid("label_kind is local, global or hierarchical"));
@@ -632,7 +672,7 @@ impl<'a> Connector<'a> {
     }
 
     /// The items that put `net` on a pin.
-    fn connect(
+    pub(super) fn connect(
         &mut self,
         pin: &Pin,
         net: &str,
@@ -701,7 +741,7 @@ fn turned_to(symbol: &Message, away: usize) -> u16 {
     [0, 90, 180, 270].into_iter().find(fits).unwrap_or(0)
 }
 
-fn shape_of(pin: &str) -> &'static str {
+pub(super) fn shape_of(pin: &str) -> &'static str {
     match pin {
         "input" => "SLSH_INPUT",
         "output" => "SLSH_OUTPUT",
@@ -720,7 +760,7 @@ fn wire(from: [i64; 2], to: [i64; 2]) -> Message {
         .with("type", "SLT_WIRE")
 }
 
-fn label(kind: &str, net: &str, place: [i64; 2], away: usize, shape: &str) -> Message {
+pub(super) fn label(kind: &str, net: &str, place: [i64; 2], away: usize, shape: &str) -> Message {
     let name = match kind {
         "global" => "schematic.types.GlobalLabel",
         "hierarchical" => "schematic.types.HierarchicalLabel",
@@ -998,7 +1038,7 @@ fn junctions(placed: &Placed, sheet: usize, new: &[Message]) -> Result<Vec<Messa
 }
 
 /// Whether a point is on a line, its ends included.
-fn touches((a, b): ([i64; 2], [i64; 2]), p: [i64; 2]) -> bool {
+pub(super) fn touches((a, b): ([i64; 2], [i64; 2]), p: [i64; 2]) -> bool {
     let cross = i128::from(b[0] - a[0]) * i128::from(p[1] - a[1])
         - i128::from(b[1] - a[1]) * i128::from(p[0] - a[0]);
     let between = |i: usize| (a[i].min(b[i])..=a[i].max(b[i])).contains(&p[i]);
@@ -1182,7 +1222,11 @@ fn change_symbol(symbol: &mut Message, change: &Args) -> Result<(), ApiError> {
 
 /// Checks that a sheet can have this file. KiCad gives a sheet whose file another one uses an empty
 /// page of its own, and saving it would overwrite that file.
-fn new_file(schematic: &Schematic, sheets: &[Sheet], file: &str) -> Result<(), ApiError> {
+pub(super) fn new_file(
+    schematic: &Schematic,
+    sheets: &[Sheet],
+    file: &str,
+) -> Result<(), ApiError> {
     let path = project_path(schematic, file)?;
     let named = |f: &str| f.replace('\\', "/") == file.replace('\\', "/");
     if !file.to_ascii_lowercase().ends_with(".kicad_sch") {
@@ -1196,7 +1240,7 @@ fn new_file(schematic: &Schematic, sheets: &[Sheet], file: &str) -> Result<(), A
     Ok(())
 }
 
-fn sheet_symbol(name: &str, file: &str, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Message {
+pub(super) fn sheet_symbol(name: &str, file: &str, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Message {
     let field = |text: &str, y: f64, vertical: &str| {
         Message::new("schematic.types.SchematicField")
             .with("text.text", text)
@@ -1280,6 +1324,35 @@ fn add_sheets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
+/// `R5` as `R105`.
+fn shifted(reference: &str, offset: u32) -> Option<String> {
+    let (prefix, number) = split_reference(reference)?;
+    Some(format!("{prefix}{}", number.saturating_add(offset)))
+}
+
+/// The number to add to references so that none is used twice.
+pub(super) fn offset(
+    asked: Option<f64>,
+    references: &[&str],
+    taken: &BTreeSet<&str>,
+) -> Result<u32, ApiError> {
+    let real = || references.iter().filter(|r| !r.starts_with('#'));
+    let free = |offset: u32| {
+        let new = real().filter_map(|r| shifted(r, offset));
+        new.into_iter().all(|r| !taken.contains(r.as_str()))
+    };
+    match asked.map(|o| o.max(0.0) as u32) {
+        Some(offset) if free(offset) => Ok(offset),
+        Some(offset) => Err(invalid(format!(
+            "with the offset {offset} a reference would be used twice"
+        ))),
+        None => Ok((1..1000)
+            .map(|n| n * 100)
+            .find(|n| free(*n))
+            .unwrap_or(100_000)),
+    }
+}
+
 fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let placed = Placed::read(kicad)?;
     let schematic = &placed.schematic;
@@ -1334,29 +1407,8 @@ fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .collect();
     let mut highest = placed.highest();
     let taken: BTreeSet<_> = placed.symbols.iter().map(|(_, s)| reference(s)).collect();
-    let renamed = |reference: &str, offset: u32| {
-        split_reference(reference).map(|(p, n)| format!("{p}{}", n.saturating_add(offset)))
-    };
-    let free = |offset: u32| {
-        let real = on_source
-            .iter()
-            .map(|s| reference(s))
-            .filter(|r| !r.starts_with('#'));
-        real.filter_map(|r| renamed(r, offset))
-            .all(|r| !taken.contains(r.as_str()))
-    };
-    let offset = match args.number("reference_offset")? {
-        Some(offset) if free(offset.max(0.0) as u32) => offset.max(0.0) as u32,
-        Some(offset) => {
-            return Err(invalid(format!(
-                "with the offset {offset} a reference would be used twice"
-            )));
-        }
-        None => (1..1000)
-            .map(|n| n * 100)
-            .find(|n| free(*n))
-            .unwrap_or(100_000),
-    };
+    let on_it: Vec<_> = on_source.iter().map(|s| reference(s)).collect();
+    let offset = offset(args.number("reference_offset")?, &on_it, &taken)?;
     let types: Vec<_> = super::items::types(&[], false)?
         .into_iter()
         .filter(|t| !["KOT_SCH_GROUP", "KOT_SCH_SHEET"].contains(t))
@@ -1377,7 +1429,7 @@ fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                         format!("{prefix}{next:02}")
                     }
                     _ => {
-                        let new = renamed(&old, offset).unwrap_or_else(|| old.clone());
+                        let new = shifted(&old, offset).unwrap_or_else(|| old.clone());
                         references.insert(old, json!(new));
                         new
                     }

@@ -20,8 +20,13 @@
 mod board;
 mod items;
 mod library;
+mod review;
+mod routing;
 mod schematic;
 mod settings;
+mod sheets;
+
+use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 
@@ -63,12 +68,15 @@ struct Entry {
     run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
 }
 
-const GROUPS: [&[Entry]; 5] = [
+const GROUPS: [&[Entry]; 8] = [
     items::TOOLS,
     board::TOOLS,
     schematic::TOOLS,
     settings::TOOLS,
     library::TOOLS,
+    routing::TOOLS,
+    review::TOOLS,
+    sheets::TOOLS,
 ];
 
 /// What every tool that edits takes besides its own arguments.
@@ -113,6 +121,7 @@ fn object(inside: &str) -> Map<String, Json> {
 #[derive(Debug, Clone)]
 pub struct Toolbox {
     clients: Vec<Client>,
+    snapshots: Arc<review::Snapshots>,
 }
 
 impl Toolbox {
@@ -124,14 +133,17 @@ impl Toolbox {
         let clients = Client::connect_all(&Options::default());
         if clients.is_empty() {
             // For the reason.
-            return Client::connect().map(|c| Self { clients: vec![c] });
+            return Client::connect().map(|c| Self::new(vec![c]));
         }
-        Ok(Self { clients })
+        Ok(Self::new(clients))
     }
 
     /// Uses these instances, such as the one of a [`Server`](super::Server).
     pub fn new(clients: Vec<Client>) -> Self {
-        Self { clients }
+        Self {
+            clients,
+            snapshots: Arc::default(),
+        }
     }
 
     /// Runs a tool.
