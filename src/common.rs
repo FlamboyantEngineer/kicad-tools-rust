@@ -503,6 +503,33 @@ impl LayerMap {
     }
 }
 
+/// KiCad's name of a layer, the inverse of [`LayerMap::layer`]. Layers KiCad does not have go to
+/// `Dwgs.User` (keep-outs and drill drawings) or to one of the 45 `User.N` layers.
+pub fn layer_name(l: Layer) -> String {
+    let side = |s: Side, name: &str| {
+        let prefix = if s == Side::Top { 'F' } else { 'B' };
+        format!("{prefix}.{name}")
+    };
+    match l {
+        Layer::TOP_COPPER => "F.Cu".into(),
+        Layer::BOTTOM_COPPER => "B.Cu".into(),
+        Layer::Copper(n) => format!("In{n}.Cu"),
+        Layer::Silkscreen(s) => side(s, "SilkS"),
+        Layer::SolderMask(s) => side(s, "Mask"),
+        Layer::SolderPaste(s) => side(s, "Paste"),
+        Layer::Adhesive(s) => side(s, "Adhes"),
+        Layer::Courtyard(s) => side(s, "CrtYd"),
+        Layer::Fabrication(s) => side(s, "Fab"),
+        Layer::BoardOutline => "Edge.Cuts".into(),
+        Layer::Mechanical(0) => "Margin".into(),
+        Layer::User(0) | Layer::KeepOut | Layer::Drill => "Dwgs.User".into(),
+        Layer::User(1) => "Cmts.User".into(),
+        Layer::User(2) => "Eco1.User".into(),
+        Layer::User(3) => "Eco2.User".into(),
+        Layer::Mechanical(n) | Layer::User(n) => format!("User.{}", n.min(45)),
+    }
+}
+
 /// Number of an inner copper layer from the top. Early `Inner{i}.Cu`
 /// numbering ran from the bottom of a 16-layer stack.
 pub(crate) fn inner_number(name: &str) -> Option<u8> {
