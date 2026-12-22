@@ -2,7 +2,7 @@
 
 use ecad_model::Design;
 use ecad_model::geometry::mm;
-use kicad_tools::{read_board, read_footprint};
+use kicad_tools::{read_board, read_footprint, read_project_with};
 
 /// The layer table of a two-layer board.
 const LAYERS: &str =
@@ -88,4 +88,23 @@ fn a_footprint_file_without_a_version_is_read_like_kicad_5() {
     let new = read_footprint("R.kicad_mod", &text).unwrap();
     assert_eq!(new.footprints[0].texts[0].text.text, "~CS~");
     assert_eq!(new.footprints[0].pads[0].mask_margin, Some(0));
+}
+
+/// KP8-4: a board opened without its project has the project's text variables as `property` items.
+#[test]
+fn text_variables_stored_in_the_board_are_used() {
+    let text = format!(
+        r#"(kicad_pcb (version 20240108) {LAYERS} (property "HW_REV" "C3") (property "TITLE" "x")
+        (title_block (title "T")) (gr_text "Rev ${{HW_REV}} ${{TITLE}} ${{NONE}}" (at 0 0) (layer "F.SilkS")))"#
+    );
+    let shown = |design: Design| design.board.unwrap().texts[0].text.text.clone();
+    let alone = read_board("p.kicad_pcb", &text).unwrap();
+    assert_eq!(shown(alone), "Rev C3 T ${NONE}");
+    // The project is the source, the board has a copy.
+    let project = read_project_with("p.kicad_pro", |name| match name {
+        "p.kicad_pro" => Some(r#"{"text_variables": {"HW_REV": "D"}}"#.to_owned()),
+        "p.kicad_pcb" => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(shown(project.unwrap()), "Rev D T ${NONE}");
 }

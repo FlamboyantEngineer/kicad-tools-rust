@@ -195,6 +195,10 @@ pub(crate) fn read_board_and_ids(
                 .to_owned()
         }),
         variables: project.variables.clone(),
+        stored: root
+            .children("property")
+            .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.arg_str(1)?.to_owned())))
+            .collect(),
     });
     reader.read_root(&root);
     let mut ids = std::mem::take(&mut reader.ids);
@@ -510,6 +514,8 @@ struct BoardVars {
     project_name: String,
     /// The project's text variables.
     variables: BTreeMap<String, String>,
+    /// The copy of them that the board file keeps as `property` items.
+    stored: BTreeMap<String, String>,
 }
 
 struct BoardReader<'d> {
@@ -665,8 +671,8 @@ impl<'d> BoardReader<'d> {
 
     /// Expands the board's text variables in a text on `layer`, as KiCad shows it: the title
     /// block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT<N>}`),
-    /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables. Unknown names
-    /// stay as written. Footprint fields take priority, including in standalone libraries.
+    /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables, then the copies
+    /// of them in the board. Unknown names stay as written. Footprint fields take priority, including in standalone libraries.
     fn expand_vars(&mut self, text: &mut String, layer: Layer, component: Option<ComponentId>) {
         if !text.contains("${") {
             return;
@@ -693,8 +699,12 @@ impl<'d> BoardReader<'d> {
                     .iter()
                     .find(|l| l.layer == layer)
                     .map(|l| l.name.as_str()),
-                _ => common::title_block_var(&vars.title_block, name)
-                    .or_else(|| vars.variables.get(name).map(String::as_str)),
+                _ => common::title_block_var(&vars.title_block, name).or_else(|| {
+                    let of_project = vars.variables.get(name);
+                    of_project
+                        .or_else(|| vars.stored.get(name))
+                        .map(String::as_str)
+                }),
             }
         };
         let mut too_large = 0;

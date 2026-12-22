@@ -54,7 +54,8 @@
 
 - **5.1** `${NAME}` is replaced, inner ones first, in at most eight rounds. Unknown names and `\${` stay as written.
 - **5.2** Boards know `TITLE`, `REVISION`, `ISSUE_DATE`, `COMPANY`, `COMMENT<n>`, `FILENAME`, `PROJECTNAME`, `LAYER`, the project's
-  variables, and in a footprint its own fields first.
+  variables, then the copies of them that the board stores as top-level `property` items, and in a footprint its own
+  fields first.
 - **5.3** Sheets know the same except `LAYER`, and `##` (sheet count) and `#` (sheet number, on a sheet used once). Symbol
   texts look in the symbol's own fields first, whatever their case.
 - **5.4** Labels are not expanded: their text is the net name.
