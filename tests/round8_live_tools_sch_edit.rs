@@ -1077,9 +1077,29 @@ fn numbers_out_of_range_are_errors() {
             "add_sheets",
             json!({"sheets": [{"name": "A", "file": "a.kicad_sch", "x": 1, "y": 3000}]}),
         ),
+        (
+            "update_net_classes",
+            json!({"classes": [{"name": "A", "priority": 5e9}]}),
+        ),
+        (
+            "update_net_classes",
+            json!({"classes": [{"name": "A", "clearance": 1e300}]}),
+        ),
+        (
+            "update_settings",
+            json!({"section": "origins", "values": {"grid": [1e300, 0]}}),
+        ),
+        (
+            "update_settings",
+            json!({"section": "layers", "values": {"copper": -2}}),
+        ),
     ] {
         let mut w = library();
-        w.docs = docs(&["DOCTYPE_SCHEMATIC"]);
+        w.docs = docs(if tool == "update_settings" {
+            &["DOCTYPE_PCB"]
+        } else {
+            &["DOCTYPE_SCHEMATIC"]
+        });
         let (k, w) = kicad(w);
         let r = catch_unwind(AssertUnwindSafe(|| k.call(tool, &args)));
         assert!(matches!(r, Ok(Err(_))), "{tool} {args}");
@@ -1318,6 +1338,133 @@ fn docs(kinds: &[&str]) -> Vec<Message> {
         })
         .collect()
 }
+/// KT-TOOLS-5.2
+#[test]
+fn settings_go_to_the_document_that_is_meant() {
+    let title = json!({"section": "title_block", "values": {"title": "Board"}});
+    let set = |kinds: &[&str], busy: bool| {
+        let mut w = one_sheet(vec![], vec![]);
+        w.docs = docs(kinds);
+        w.board_busy = busy;
+        let (k, w) = kicad(w);
+        let r = k.call("update_settings", &title);
+        (
+            r.map(|r| r["document"].clone()).ok(),
+            has(&w, "SetTitleBlockInfo"),
+        )
+    };
+    assert_eq!(
+        set(&["DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"], true),
+        (None, false)
+    );
+    assert_eq!(
+        set(&["DOCTYPE_PCB", "DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"], false),
+        (None, false)
+    );
+    assert_eq!(
+        set(&["DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"], false),
+        (Some(json!("pcb")), true)
+    );
+    assert_eq!(
+        set(&["DOCTYPE_SCHEMATIC"], false),
+        (Some(json!("schematic")), true)
+    );
+}
+/// KT-TOOLS-5.4
+#[test]
+fn net_classes_change_together_or_not_at_all() {
+    let class = |n: &str| m("common.project.NetClass").with("name", n);
+    let mut w = one_sheet(vec![], vec![]);
+    w.classes = vec![class("Default"), class("USB")];
+    let change = |args: Json| {
+        let (k, w) = kicad(w.clone());
+        let r = k.call("update_net_classes", &args);
+        let now: Vec<_> = w
+            .lock()
+            .unwrap()
+            .classes
+            .iter()
+            .map(|c| c.text("name").to_owned())
+            .collect();
+        (r, now)
+    };
+    let usb = json!({"name": "USB", "delete": true});
+    for wrong in [
+        json!({"classes": [usb, {"name": "Power"}], "nets": {"VBUS": ["Pwoer"]}}),
+        json!({"classes": [usb], "patterns": {"USB*": "USB"}}),
+        json!({"classes": [usb], "patterns": {"USB*": 5}}),
+        json!({"classes": [usb, {"name": "Power", "clearance": -1}]}),
+        json!({"classes": [usb, {"name": "Defualt", "delete": true}]}),
+        json!({"classes": [usb, {"name": ""}]}),
+    ] {
+        let (r, now) = change(wrong.clone());
+        assert!(r.is_err() && now == ["Default", "USB"], "{wrong}: {now:?}");
+    }
+    let (r, now) = change(
+        json!({"classes": [usb, {"name": "Power", "clearance": 0.3}], "nets": {"VBUS": ["Power"]}}),
+    );
+    assert_eq!(
+        (r.unwrap()["still_assigned"].clone(), now),
+        (
+            json!(["D+"]),
+            vec!["Default".to_owned(), "Power".to_owned()]
+        )
+    );
+}
+/// KT-TOOLS-5.2
+#[test]
+fn members_a_section_does_not_have_are_errors() {
+    let change = |section: &str, values: Json| {
+        let mut w = one_sheet(vec![], vec![]);
+        w.docs = docs(&["DOCTYPE_PCB"]);
+        let (k, w) = kicad(w);
+        let r = k.call(
+            "update_settings",
+            &json!({"section": section, "values": values}),
+        );
+        let sent = w
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|c| {
+                ["Add", "Delete", "Rename", "Set"]
+                    .iter()
+                    .any(|s| c.kind().starts_with(s))
+            })
+            .count();
+        (r, sent)
+    };
+    for (section, values) in [
+        ("origins", json!({"gird": [1, 2]})),
+        ("origins", json!({"grid": [1, 2], "drill": "x"})),
+        ("layers", json!({"coper": 4})),
+        ("custom_rules", json!({"rules": [], "rule": 1})),
+        ("title_block", json!({"titel": "x"})),
+        ("title_block", json!({})),
+        ("variants", json!({"remove": ["A"]})),
+        ("variants", json!({"add": ["B"], "delete": ["none"]})),
+        ("variants", json!({"add": ["A"]})),
+        (
+            "variants",
+            json!({"add": ["B"], "rename": {"from": "A", "to": "B"}}),
+        ),
+        ("variants", json!({"delete": ["A"], "show": "A"})),
+    ] {
+        let (r, sent) = change(section, values.clone());
+        assert!(
+            r.is_err() && sent == 0,
+            "{section} {values}: {sent} {}",
+            text(&r)
+        );
+    }
+    let (r, sent) = change(
+        "variants",
+        json!({"add": ["B"], "delete": ["A"], "rename": {"from": "B", "to": "C"}, "show": "C"}),
+    );
+    assert!(r.is_ok() && sent == 4, "{sent} {}", text(&r));
+}
+
 // ---- reuse_sheet
 
 fn sch(items: &str) -> String {

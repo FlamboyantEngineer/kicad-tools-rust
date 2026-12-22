@@ -115,10 +115,14 @@ without a window.
 ## KT-TOOLS-5 Exports and settings
 
 - **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked.
-- **5.2** `update_settings` changes the members given and leaves the others.
+- **5.2** `update_settings` changes the members given and leaves the others. A member that the section does not have is an error. Without
+  `document` it is the board, and the schematic only when no board is open; the reply names the document. The names of variants are checked
+  before the first change.
 - **5.3** Exports and pictures show changes that are not saved. For a KiCad without a window, whose exports miss them (KT-LIVE-8.3), a
   copy of the design in a temporary folder is opened in a second one and exported from. It needs `kicad-cli`. A sheet that is named
   by an absolute path outside the project has to be saved first.
+- **5.4** `update_net_classes` checks all names and numbers before it changes anything. The reply lists nets and patterns that are still
+  assigned to a class it deleted.
 
 ## KT-TOOLS-6 Tests
 
