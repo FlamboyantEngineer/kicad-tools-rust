@@ -18,7 +18,19 @@ sheets ([PROJECT.md](PROJECT.md)).
 - **2.2** Labels are local, global, hierarchical or directive (`directive_label`, older `netclass_flag`), with the
   shapes `input`, `output`, `bidirectional`, `tri_state` and `passive`. Local labels have no shape.
 - **2.3** A label points by its angle folded to 0 or 90, turned half round when its text is justified right.
-- **2.4** A directive label carries its stem and flag as graphics, and its fields as parameters.
+- **2.4** A directive label carries its stem and flag as graphics, and its fields as parameters. By its
+  direction (2.3) it points up at 0, left at 90, down at 180 and right at 270, or as the nearest of these. The centre of the
+  flag is `length` (default 2.54 mm) from the label's position. The stem is a line from the position to the near
+  side of the flag. `shape` gives the flag, with its half sizes along and across the stem:
+
+  | Shape | Flag | Along | Across |
+  | --- | --- | --- | --- |
+  | `round`, or no `shape` | Open circle | 0.508 mm | 0.508 mm |
+  | `dot` | Filled circle | 0.3556 mm | 0.3556 mm |
+  | `diamond` | Open, a corner at the end of each half size | 0.508 mm | 1.016 mm |
+  | `rectangle` | Open | 0.4064 mm | 0.8128 mm |
+
+  Any other shape draws nothing.
 - **2.5** Visible fields of a label, except `Intersheetrefs`, become sheet texts.
 - **2.6** Every power-input pin of a power symbol makes a hidden label with the symbol's value: a power label, or a
   local label with a power bar for `(power local)`. Pins at one place make one label.

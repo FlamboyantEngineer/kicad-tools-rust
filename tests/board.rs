@@ -222,8 +222,8 @@ fn stackup_preserves_side_specific_coatings_and_finish_without_type_labels() {
     );
     assert_eq!(board.stackup[1].color, Some(Color::rgba(16, 32, 48, 128)));
     assert_eq!(board.stackup[2].thickness, mm(0.01));
-    assert_eq!(board.mask_color, Some(Color::rgb(2, 59, 162)));
-    assert_eq!(board.silkscreen_color, Some(Color::rgb(245, 245, 245)));
+    assert_eq!(board.mask_color, Some(Color::rgb(26, 68, 148)));
+    assert_eq!(board.silkscreen_color, Some(Color::rgb(240, 240, 236)));
 }
 
 #[test]
@@ -377,13 +377,12 @@ fn pad_shape_offset_moves_the_copper_and_leaves_the_hole_at_the_pad_origin() {
 #[test]
 fn trapezoid_pads_keep_kicads_long_side() {
     use ecad_model::layer::Layer;
-    // Pads `a2` and `b2` of KiCad's qa/data/pcbnew/padstacks_normal.kicad_pcb.
     let board = read_board(
         "trapezoid.kicad_pcb",
         r#"(kicad_pcb (version 20241229)
         (footprint "T" (layer "F.Cu") (at 0 0)
-          (pad "a2" smd trapezoid (at 0 2) (size 1.3 1.1) (rect_delta 0.2 0) (layers "F.Cu"))
-          (pad "b2" smd trapezoid (at 2 2) (size 1.2 1.2) (rect_delta 0 0.5) (layers "F.Cu"))))"#,
+          (pad "1" smd trapezoid (at 0 0) (size 3 2) (rect_delta 0.6 0) (layers "F.Cu"))
+          (pad "2" smd trapezoid (at 5 0) (size 1.6 0.9) (rect_delta 0 0.4) (layers "F.Cu"))))"#,
     )
     .unwrap()
     .board
@@ -402,12 +401,12 @@ fn trapezoid_pads_keep_kicads_long_side() {
         let on: Vec<_> = pts.iter().filter(|p| key(p) == edge).map(other).collect();
         on.iter().max().unwrap() - on.iter().min().unwrap()
     };
-    // KiCad: a2 is 1.3 mm tall on its left (−X) side and 0.9 mm on its right.
-    assert_eq!(side(0, true, true), mm(1.3));
-    assert_eq!(side(0, true, false), mm(0.9));
-    // b2 is 1.7 mm wide at the bottom of the screen (−Y up) and 0.7 mm at the top.
-    assert_eq!(side(1, false, true), mm(1.7));
-    assert_eq!(side(1, false, false), mm(0.7));
+    // KiCad: pad 1 is 2.6 mm tall on its left (−X) side and 1.4 mm on its right.
+    assert_eq!(side(0, true, true), mm(2.6));
+    assert_eq!(side(0, true, false), mm(1.4));
+    // Pad 2 is 2 mm wide at the bottom of the screen (−Y up) and 1.2 mm at the top.
+    assert_eq!(side(1, false, true), mm(2.0));
+    assert_eq!(side(1, false, false), mm(1.2));
 }
 
 #[test]
@@ -1619,7 +1618,7 @@ fn unused_pad_layers_lose_their_land_where_nothing_connects() {
 }
 
 /// KP6-2: KiCad opens the mask of a plated through-hole pad at its full shape whether its
-/// outer land is flashed or not (`PAD::FlashLayer`). A pad that loses both outer lands keeps
+/// outer land is flashed or not. A pad that loses both outer lands keeps
 /// a bare hole as copper there and the whole pad as its mask opening.
 #[test]
 fn removed_outer_pad_land_keeps_the_full_mask_opening() {

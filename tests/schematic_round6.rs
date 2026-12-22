@@ -19,7 +19,7 @@ const PAIR: &str = r#"(symbol "L:Pair"
       (symbol "Pair_2_1" (pin output line (at 1 0 0) (number "2"))))"#;
 
 /// KS6-6: a sheet path listed twice takes its last entry for both reference and unit, as
-/// KiCad's `AddHierarchicalReference` replaces the earlier instance.
+/// KiCad replaces the earlier instance.
 #[test]
 fn a_repeated_instance_path_uses_its_last_entry() {
     let body = r#"(symbol (lib_id "L:Pair") (unit 1) (uuid "S1") (property "Reference" "U?")
@@ -244,7 +244,7 @@ const DERIVED_LIB: &str = r#"(kicad_symbol_lib (version 20241209) (generator "ki
     (property "Note" "")))"#;
 
 /// KS6-4 (`derived_symbol_with_empty_mandatory_fields_shows_the_parents`): KiCad writes every
-/// mandatory field of a derived symbol, usually empty; `Flatten` keeps the parent's value for
+/// mandatory field of a derived symbol, usually empty, and keeps the parent's value for
 /// an empty one. Other fields replace the parent's, even when empty.
 #[test]
 fn derived_symbol_with_empty_mandatory_fields_shows_the_parents() {

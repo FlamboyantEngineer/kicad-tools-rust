@@ -187,9 +187,13 @@ fn directive_labels_draw_their_flag() {
     );
     assert_eq!(dot.graphics[1].fill, Fill::Outline);
     // Angle 90: the flag points left.
-    let Shape::Polyline { points } = &sheet.labels[1].graphics[0].shape else {
-        panic!()
-    };
+    let mut points = Vec::new();
+    for graphic in &sheet.labels[1].graphics {
+        let Shape::Polyline { points: part } = &graphic.shape else {
+            panic!()
+        };
+        points.extend_from_slice(part);
+    }
     assert!(points.iter().all(|p| p.x <= mm(100.0)));
     assert!(
         points

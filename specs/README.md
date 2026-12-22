@@ -7,10 +7,10 @@ requirement and its tests in the same pull request.
 | File | Area | Main tests |
 | --- | --- | --- |
 | [SEXPR.md](SEXPR.md) | S-expression text, root keywords, file versions | `src/sexpr.rs`, `tests/input_integrity.rs` |
-| [MAPPING.md](MAPPING.md) | Units, axes, text, strokes, colors, layer names shared by all readers | `tests/board_round5.rs`, `tests/schematic_round5.rs` |
-| [BOARD.md](BOARD.md) | `.kicad_pcb` | `tests/board.rs`, `tests/board_round5.rs` |
+| [MAPPING.md](MAPPING.md) | Units, axes, text, strokes, colors, layer names shared by all readers | `tests/board_round5.rs`, `tests/schematic_round5.rs`, `tests/drawn_rules.rs` |
+| [BOARD.md](BOARD.md) | `.kicad_pcb` | `tests/board.rs`, `tests/board_round5.rs`, `tests/drawn_rules.rs` |
 | [FOOTPRINT.md](FOOTPRINT.md) | Footprints on boards and in `.kicad_mod`, pads, 3D models | `tests/board.rs`, `tests/models.rs` |
-| [SCHEMATIC.md](SCHEMATIC.md) | `.kicad_sch`: sheets, placed symbols, labels, tables | `tests/schematic.rs`, `tests/schematic_round5.rs`, `tests/schematic_round6.rs` |
+| [SCHEMATIC.md](SCHEMATIC.md) | `.kicad_sch`: sheets, placed symbols, labels, tables | `tests/schematic.rs`, `tests/schematic_round5.rs`, `tests/schematic_round6.rs`, `tests/drawn_rules.rs` |
 | [SYMBOL.md](SYMBOL.md) | `.kicad_sym` and embedded library symbols, pins, pin maps | `tests/schematic.rs`, `tests/schematic_round6.rs` |
 | [PROJECT.md](PROJECT.md) | `.kicad_pro`, `.kicad_dru`, `.kicad_prl`, hierarchy, instances, variants, text variables | `tests/project.rs`, `tests/schematic.rs` |
 | [EMBEDDED.md](EMBEDDED.md) | Files stored inside boards and footprints | `tests/models.rs`, `src/write/embed.rs` |

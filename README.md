@@ -154,6 +154,9 @@ Licensed under either of
 
 at your option. [THIRD-PARTY.md](THIRD-PARTY.md) lists material that is not the project's own.
 
+This is an independent reader and writer of KiCad's file formats. Where the format leaves drawing to
+the program, KiCad's behaviour was studied, including its source; no KiCad code is included.
+
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
 in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
 without any additional terms or conditions.

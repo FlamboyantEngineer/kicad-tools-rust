@@ -913,10 +913,10 @@ impl<'s> SheetReader<'_, 's> {
     }
 
     /// Gives the symbols and sheet symbols inside a rule area its fitting flags `[dnp,
-    /// excluded from BOM, excluded from board]`, as KiCad's `ResolveDNP` and its kin combine
-    /// an item's own flag with those of the rule areas containing it. An item is inside when
-    /// its bounding box (a symbol's body and pins, a sheet's box) meets the area, as
-    /// `SCH_RULE_AREA::RefreshContainedItemsAndDirectives` finds them. A sheet passes the
+    /// excluded from BOM, excluded from board]`, combined as in
+    /// KiCad from an item's own flag and those of the rule areas containing it. An item is inside when
+    /// its bounding box (a symbol's body and pins, a sheet's box) meets the area,
+    /// as in KiCad. A sheet passes the
     /// flags to everything below it.
     fn apply_rule_area(&mut self, outline: &[Point], flags: [bool; 3]) {
         for sym in &mut self.sheet.symbols {
@@ -1419,8 +1419,8 @@ impl<'s> SheetReader<'_, 's> {
         // A power symbol names a net through its power-input pin: a global one everywhere, a
         // local one (`(power local)`) on its sheet only. Flags such as PWR_FLAG have a
         // power-output pin and name nothing.
-        // Every power-input pin of a power symbol takes the value net (`IsGlobalPower`,
-        // `GetDefaultNetName`); pins stacked at one place give one label.
+        // Every power-input pin of a power symbol takes the value net;
+        // pins stacked at one place give one label.
         let Some(local) = power else {
             self.sheet.symbols.push(sym);
             return;
@@ -1449,7 +1449,7 @@ impl<'s> SheetReader<'_, 's> {
                     LabelKind::Power
                 },
                 // A power shape on a local label marks a local power symbol, which names its
-                // net ahead of a local label (KiCad's LOCAL_POWER_PIN driver).
+                // net ahead of a local label (as in KiCad).
                 shape: if local {
                     LabelShape::PowerBar
                 } else {
@@ -1721,7 +1721,7 @@ impl SheetReader<'_, '_> {
     /// Adds a pin to `sym`. A stacked number such as `[1,2,5-6]` (format 20250901) is one
     /// drawn pin standing for several pads: it becomes one pin per number at the same place,
     /// the first showing the name and number, the others drawing no text. KiCad expands the
-    /// notation wherever it finds it, whatever the file's version (its own QA files use it in
+    /// notation wherever it finds it, whatever the file's version (existing files use it in
     /// older versions), so the reader does too.
     fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
         self.expanded = self.expanded.saturating_add(1);
@@ -1977,8 +1977,8 @@ fn read_pin(
     })
 }
 
-/// Expands a stacked pin number such as `[1,2,5-6]` or `[A1-A3,B\,2]` as KiCad's
-/// `ExpandStackedPinNotation` does: comma-separated items, `A1-A4` ranges sharing a prefix, and
+/// Expands a stacked pin number such as `[1,2,5-6]` or `[A1-A3,B\,2]` as KiCad
+/// does: comma-separated items, `A1-A4` ranges sharing a prefix, and
 /// a backslash escaping `[`, `]`, `,`, `-` or a backslash. `None` when the notation is malformed or
 /// expands to more than [`MAX_STACKED_PINS`] numbers.
 pub(crate) fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
@@ -2269,7 +2269,7 @@ fn read_variants(
 }
 
 /// Applies the fitting states of sheets (`dnp`, `in_bom no`, `on_board no`) to the symbols
-/// below them, as `SCH_SHEET_PATH::GetDNP` does per instance. A symbol takes a state itself
+/// below them, as KiCad does per instance. A symbol takes a state itself
 /// when every instance of its sheet lies below a sheet with that state; when only some do, the
 /// instances that differ get their own entry in `SchSymbol::instance_states` (KS16).
 fn propagate_sheet_states(schematic: &mut Schematic, links: &[Links]) {
@@ -2519,8 +2519,8 @@ fn resolve_instances(
         let Some(sym) = sheet.symbols.get_mut(*index) else {
             continue;
         };
-        // A path listed twice takes its last entry for both reference and unit, as KiCad's
-        // `AddHierarchicalReference` replaces the instance of that path.
+        // A path listed twice takes its last entry for both reference and unit, as KiCad
+        // replaces the instance of that path.
         let mut first = None;
         for raw in paths {
             let Some(path) = model_path(&raw.path, roots).filter(|path| active(path)) else {
@@ -2581,7 +2581,7 @@ fn text_box_corners(n: &Node) -> Option<(Point, Point)> {
 }
 
 /// A text box's `(margins l t r b)`, or KiCad's margin for files written before margins were
-/// saved (`GetLegacyTextMargin`): for a symbol (`lib`) text box 0.8 times the text height, for a
+/// saved: for a symbol (`lib`) text box 0.8 times the text height, for a
 /// sheet text box half the border width plus three quarters of the text height.
 fn text_box_margins(n: &Node, text_height: Coord, lib: bool) -> BoxMargins {
     if let Some(m) = n.child("margins") {
@@ -2606,7 +2606,7 @@ fn text_box_margins(n: &Node, text_height: Coord, lib: bool) -> BoxMargins {
 }
 
 /// A text box with corners `a` and `b` (any order) whose text is anchored by its justification
-/// inside the margins, as KiCad's `SCH_TEXTBOX::GetDrawPos` places it. Text reads horizontally
+/// inside the margins, as KiCad places it. Text reads horizontally
 /// or upwards (0° or 90°).
 fn anchored_text_box(
     a: Point,
@@ -2681,7 +2681,7 @@ const VARIANT_IN_BOM_FIXED: u32 = 20_260_306;
 /// From this format on, `~` is a literal name or value, not "empty".
 pub(crate) const LITERAL_TILDE: u32 = 20_250_318;
 /// Before this format, KiCad renames a legacy power symbol's value to its hidden power pin's
-/// name when loading (`FixLegacyPowerSymbolMismatches`).
+/// name when loading.
 const POWER_VALUE_FIX_BEFORE: u32 = 20_230_221;
 /// Most pins one stacked pin number may expand to; longer lists stay as written.
 const MAX_STACKED_PINS: usize = 4096;
@@ -2747,7 +2747,7 @@ fn sheet_text(n: &Node, version: u32) -> Text {
     t
 }
 
-/// The direction a label points, as KiCad's parser sets its spin style: the angle kept
+/// The direction a label points, as KiCad reads it: the angle kept
 /// upright (180° reads as 0°, 270° as 90°), turned half round when the text is justified
 /// right. A label drawn pointing left is written either way, `180` or `0` with `justify
 /// right`. Angles off the right angles are kept.
@@ -2816,79 +2816,60 @@ fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
 
 /// KiCad's default stem length of a directive label, 100 mil.
 const DIRECTIVE_PIN_LENGTH: Coord = 2_540_000;
-/// KiCad's directive flag size (`m_symbolSize`), 20 mil.
-const DIRECTIVE_SYMBOL_SIZE: Coord = 508_000;
+/// The size of a directive label's flag, 20 mil. The flags are given in it.
+const DIRECTIVE_FLAG: f64 = 508_000.0;
 
-/// The stem and flag of a directive label at `anchor`, as
-/// `SCH_DIRECTIVE_LABEL::CreateGraphicShape` and the painter draw them: a stem of `length`,
-/// then a filled dot (`dot`), an open circle (`round`), a diamond or a rectangle. The flag
-/// points up for the file angle 0, left for 90, down for 180 and right for 270.
+/// The stem and the flag of a directive label at `anchor` (KT-SCH-2.4): a line, then a closed
+/// figure `length` away, up for the direction 0, left for 90, down for 180, right for 270.
 fn directive_flag(anchor: Point, angle: f64, shape: &str, length: Coord) -> Vec<SchGraphic> {
-    let size = DIRECTIVE_SYMBOL_SIZE as f64;
-    let len = length as f64;
-    // KiCad's points are in a Y-down frame pointing down (spin LEFT, file angle 180); the
-    // model flips Y and turns by `angle - 180`.
-    let turn = (angle / 90.0).round() * 90.0 - 180.0;
-    let at = |x: f64, y: f64| (anchor + Point::from_f64(x, -y)).rotated(anchor, turn);
+    // Half sizes along and across the stem, and the corners in them; none for a circle.
+    let (along, across, corners, fill): (f64, f64, &[(f64, f64)], Fill) = match shape {
+        "round" => (1.0, 1.0, &[], Fill::None),
+        "dot" => (0.7, 0.7, &[], Fill::Outline),
+        "diamond" => {
+            let tips = &[(-1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, -1.0)];
+            (1.0, 2.0, tips, Fill::None)
+        }
+        "rectangle" => {
+            let corners = &[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)];
+            (0.8, 1.6, corners, Fill::None)
+        }
+        _ => return Vec::new(),
+    };
+    let (along, across) = (along * DIRECTIVE_FLAG, across * DIRECTIVE_FLAG);
+    let direction = (angle / 90.0).round() * 90.0;
+    let centre = length as f64;
+    // A point by its distance along the stem and to the right of it.
+    let at = |forward: f64, right: f64| {
+        anchor + Point::from_f64(right, forward).rotated(Point::ZERO, direction)
+    };
+    let stem = Shape::Polyline {
+        points: vec![anchor, at(centre - along, 0.0)],
+    };
+    let flag = if corners.is_empty() {
+        Shape::Circle {
+            center: at(centre, 0.0),
+            radius: along.round() as Coord,
+        }
+    } else {
+        let closed = corners.iter().chain(corners.first());
+        Shape::Polyline {
+            points: closed
+                .map(|&(a, b)| at(centre + a * along, b * across))
+                .collect(),
+        }
+    };
     let stroke = Stroke {
         width: DEFAULT_LINE_WIDTH,
         ..Stroke::default()
     };
-    let graphic = |shape: Shape, fill: Fill| SchGraphic {
-        shape,
-        stroke,
-        fill,
-    };
-    let polyline = |pts: &[(f64, f64)]| {
-        graphic(
-            Shape::Polyline {
-                points: pts.iter().map(|&(x, y)| at(x, y)).collect(),
-            },
-            Fill::None,
-        )
-    };
-    match shape {
-        "dot" | "round" => {
-            let (r, fill) = if shape == "dot" {
-                ((size * 0.7).round(), Fill::Outline)
-            } else {
-                (size, Fill::None)
-            };
-            vec![
-                polyline(&[(0.0, 0.0), (0.0, len - r)]),
-                graphic(
-                    Shape::Circle {
-                        center: at(0.0, len),
-                        radius: r as Coord,
-                    },
-                    fill,
-                ),
-            ]
-        }
-        "diamond" => vec![polyline(&[
-            (0.0, 0.0),
-            (0.0, len - size),
-            (-2.0 * size, len),
-            (0.0, len + size),
-            (2.0 * size, len),
-            (0.0, len - size),
-            (0.0, 0.0),
-        ])],
-        "rectangle" => {
-            let r = (size * 0.8).round();
-            vec![polyline(&[
-                (0.0, 0.0),
-                (0.0, len - r),
-                (-2.0 * r, len - r),
-                (-2.0 * r, len + r),
-                (2.0 * r, len + r),
-                (2.0 * r, len - r),
-                (0.0, len - r),
-                (0.0, 0.0),
-            ])]
-        }
-        _ => Vec::new(),
-    }
+    [(stem, Fill::None), (flag, fill)]
+        .map(|(shape, fill)| SchGraphic {
+            shape,
+            stroke,
+            fill,
+        })
+        .into()
 }
 
 /// The outline of a label, global label or sheet pin.
@@ -2912,7 +2893,7 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
     match n.head()? {
         // KiCad 6 libraries (up to 20230121) may carry the midpoint of an arc on the wrong
         // side: KiCad 7+ draws such an arc of more than 180° the short way between the same
-        // ends (`parseSymbolArc`).
+        // ends.
         "arc" if lib && version <= LEGACY_ARC_FIX_UNTIL && n.child("mid").is_some() => {
             match common::shape(n)? {
                 Shape::Arc {
@@ -2941,8 +2922,8 @@ fn sch_shape(n: &Node, lib: bool, version: u32) -> Option<Shape> {
             Some(Shape::arc_from_points(center, start, end, turn <= 180.0))
         }
         "ellipse" | "ellipse_arc" => {
-            // KiCad keeps the angles in its Y-down frame, for sheet and library items alike
-            // (`parseEllipseBody`): +X turns towards +Y, clockwise on screen. The parsed frame
+            // KiCad keeps the angles in its Y-down frame, for sheet and library items alike:
+            // +X turns towards +Y, clockwise on screen. The parsed frame
             // of a library item is that Y-down frame (the symbol transform flips it back); a
             // sheet item's parsed frame is the model's Y-up one, where the angle changes sign.
             let rotation = n
