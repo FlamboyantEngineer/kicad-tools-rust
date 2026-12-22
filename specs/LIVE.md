@@ -9,7 +9,9 @@ Linux: the board editor with its window, boards and schematics without one. Name
 - **1.2** A KiCad older than 11, which includes the 10.99 development versions, gives `ApiError::TooOld` with its version.
 - **1.3** After the first answer every command carries that instance's token, so that another KiCad at the same socket refuses it.
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
-  view. Its libraries have to be loaded first with `Client::load_libraries`.
+  view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
+- **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
+  crashed program left open does not block the next one.
 
 ## KT-LIVE-2 Commands
 
@@ -32,8 +34,11 @@ Linux: the board editor with its window, boards and schematics without one. Name
 ## KT-LIVE-4 Changing
 
 - **4.1** `commit` makes all changes in its closure one undo step with the given title.
-- **4.2** When the closure or KiCad fails, the step is dropped and the document is as before.
+- **4.2** When the closure or KiCad fails, the step is dropped and the document is as before, also after a
+  panic.
 - **4.3** An item KiCad does not take gives `Rejected` with its place in the list. `patch` checks every item before it sends any.
+- **4.4** Two faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
+  window it stops answering when a second unit of a part placed in the same session is changed; after opening the file again it does not.
 
 ## KT-LIVE-5 Footprints and the schematic
 

@@ -241,7 +241,10 @@ impl Client {
         }
         let request = Message::new("common.ApiRequest")
             .with("header.kicad_token", state.token.as_str())
-            .with("header.client_name", self.0.options.name.as_str())
+            .with(
+                "header.client_name",
+                format!("{} {}", self.0.options.name, std::process::id()),
+            )
             .with("message", command.pack());
         let Some(session) = state.session.as_mut() else {
             unreachable!("connected above")

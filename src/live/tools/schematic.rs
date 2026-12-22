@@ -1,0 +1,1502 @@
+//! Tools that read and edit the open schematic.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Value as Json, json};
+
+use super::super::geometry::point;
+use super::super::proto::Message;
+use super::super::schematic::orientation;
+use super::super::{ApiError, LibraryType, Schematic, Sheet, item_id, nm, vector};
+use super::board::lock;
+use super::items::{field_text, project_path, row, rows};
+use super::{
+    Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, sheet, step,
+    update,
+};
+
+pub(super) const TOOLS: &[Entry] = &[
+    Entry {
+        name: "list_schematic_nets",
+        description: "The nets of the open schematic with their pins, such as R1.2, over all sheets.",
+        effect: Effect::Reads,
+        properties: r#"
+            "query": {"type": "string", "description": "Part of a name, or a pattern with * and ?."},
+            "min_pins": {"type": "integer", "description": "1 with max_pins 1 finds pins that are alone on a net."},
+            "max_pins": {"type": "integer"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer", "description": "Default 100."}"#,
+        required: &[],
+        run: nets,
+    },
+    Entry {
+        name: "get_symbol_pins",
+        description: "The pins of placed symbols: number, name, type, net, the place wires connect to, and the direction that leads away from the symbol.",
+        effect: Effect::Reads,
+        properties: r#"
+            "references": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."}"#,
+        required: &["references"],
+        run: pins,
+    },
+    Entry {
+        name: "place_symbols",
+        description: "Place symbols from libraries on the schematic and connect their pins, all in one undo step. connect maps pin numbers to nets: each pin gets a label facing away from the symbol, or the power symbol named like the net. no_connect marks pins left open on purpose. The reply gives the place of every pin. Keep everything on the 1.27 mm grid.",
+        effect: Effect::Edits,
+        properties: r#"
+            "symbols": {"type": "array", "items": {"type": "object", "properties": {
+                "library_id": {"type": "string", "description": "Such as Device:R."},
+                "reference": {"type": "string", "description": "Default the next free one, such as R12."},
+                "unit": {"type": "integer", "description": "Of a symbol with several units. Default 1."},
+                "sheet": {"type": "string", "description": "A sheet's name or path. Default the root."},
+                "x": {"type": "number"}, "y": {"type": "number"},
+                "angle": {"enum": [0, 90, 180, 270]}, "mirror": {"enum": ["x", "y"], "description": "x flips top and bottom, y left and right."},
+                "value": {"type": "string"}, "footprint": {"type": "string"},
+                "fields": {"type": "object", "description": "More fields by name, as texts."},
+                "dnp": {"type": "boolean"},
+                "connect": {"type": "object", "description": "Pin number to net, such as {\"1\": \"GND\"}."},
+                "no_connect": {"type": "array", "items": {"type": "string"}}},
+                "required": ["library_id", "x", "y"]}},
+            "label_kind": {"enum": ["global", "local", "hierarchical"], "description": "For nets without a power symbol. Default local."},
+            "power_library": {"type": "string", "description": "Where power symbols are. Default power."},
+            "stub": {"type": "number", "description": "Length of a wire between pin and label, in mm. Default 0."}"#,
+        required: &["symbols"],
+        run: place_symbols,
+    },
+    Entry {
+        name: "connect_pins",
+        description: "Connect pins of placed symbols, in one undo step. connections put a net's label or power symbol on a pin, or mark it as not connected. wires join two ends, each a pin or a point, with one bend at most. Junctions are added where wires meet.",
+        effect: Effect::Edits,
+        properties: r#"
+            "connections": {"type": "array", "items": {"type": "object", "properties": {
+                "reference": {"type": "string"}, "pin": {"type": "string"},
+                "net": {"type": "string"}, "no_connect": {"type": "boolean"},
+                "kind": {"enum": ["global", "local", "hierarchical", "power"]}}, "required": ["reference", "pin"]}},
+            "wires": {"type": "array", "items": {"type": "object", "properties": {
+                "from": {"type": "object", "properties": {"reference": {"type": "string"}, "pin": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}},
+                "to": {"type": "object", "properties": {"reference": {"type": "string"}, "pin": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}}},
+                "required": ["from", "to"]}},
+            "sheet": {"type": "string", "description": "For wires between points. Default the root."},
+            "label_kind": {"enum": ["global", "local", "hierarchical"], "description": "Default local."},
+            "power_library": {"type": "string", "description": "Default power."},
+            "stub": {"type": "number"}"#,
+        required: &[],
+        run: connect_pins,
+    },
+    Entry {
+        name: "edit_symbols",
+        description: "Change placed symbols: reference, value, footprint, other fields, flags, place, or the library symbol. Values and fields go to every unit of a part. Wires stay where they are when a symbol moves.",
+        effect: Effect::Edits,
+        properties: r#"
+            "changes": {"type": "array", "items": {"type": "object", "properties": {
+                "references": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
+                "reference": {"type": "string", "description": "One reference or id."},
+                "new_reference": {"type": "string"},
+                "value": {"type": "string"}, "footprint": {"type": "string"}, "datasheet": {"type": "string"},
+                "fields": {"type": "object", "description": "Field name to its text, or to null to delete it. Such as {\"MPN\": \"RC0603\"}."},
+                "dnp": {"type": "boolean"}, "exclude_from_bom": {"type": "boolean"},
+                "exclude_from_board": {"type": "boolean"}, "exclude_from_simulation": {"type": "boolean"},
+                "locked": {"type": "boolean"},
+                "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"},
+                "angle": {"enum": [0, 90, 180, 270]}, "mirror": {"enum": ["x", "y", "none"]},
+                "library_id": {"type": "string", "description": "Use this library symbol in place of the one it has. Fields stay. The reply says which pins moved."}}}}"#,
+        required: &["changes"],
+        run: edit_symbols,
+    },
+    Entry {
+        name: "add_sheets",
+        description: "Add hierarchical sheets, each with a new empty file, in one undo step. pins connect a hierarchical label of the new sheet to the parent.",
+        effect: Effect::Edits,
+        properties: r#"
+            "sheets": {"type": "array", "items": {"type": "object", "properties": {
+                "name": {"type": "string"}, "file": {"type": "string", "description": "A new .kicad_sch file, from the project's folder."},
+                "parent": {"type": "string", "description": "Default the root."},
+                "x": {"type": "number"}, "y": {"type": "number"},
+                "width": {"type": "number"}, "height": {"type": "number"},
+                "pins": {"type": "array", "items": {"type": "object", "properties": {
+                    "name": {"type": "string"}, "shape": {"enum": ["input", "output", "bidirectional", "tristate", "passive"]},
+                    "side": {"enum": ["left", "right"]}}, "required": ["name"]}}},
+                "required": ["name", "file", "x", "y"]}}"#,
+        required: &["sheets"],
+        run: add_sheets,
+    },
+    Entry {
+        name: "copy_sheet",
+        description: "Copy a sheet and all it holds into a new sheet with its own file, such as for another channel. References are numbered on by reference_offset, and labels in rename_nets get other names. Two undo steps: the sheet, then what is on it. A sheet that has sheets inside is refused.",
+        effect: Effect::Edits,
+        properties: r#"
+            "source": {"type": "string", "description": "A sheet's name or path."},
+            "name": {"type": "string"}, "file": {"type": "string"},
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "reference_offset": {"type": "integer", "description": "Such as 100: R5 becomes R105. Default the next hundred that is free."},
+            "rename_nets": {"type": "object", "description": "Label text to its new text."}"#,
+        required: &["source", "name", "file", "x", "y"],
+        run: copy_sheet,
+    },
+    Entry {
+        name: "update_schematic_from_pcb",
+        description: "Change the open schematic to match the board, as Update Schematic from PCB does. Say what to take over; without any of the switches it is references, values, footprints and attributes. Both documents have to be open in the same KiCad.",
+        effect: Effect::Writes,
+        properties: r#"
+            "dry_run": {"type": "boolean", "description": "Report what would change. Default false."},
+            "references": {"type": "boolean"}, "values": {"type": "boolean"}, "footprints": {"type": "boolean"},
+            "attributes": {"type": "boolean"}, "fields": {"type": "boolean"}, "net_names": {"type": "boolean"}"#,
+        required: &[],
+        run: update_from_board,
+    },
+];
+
+/// The end of a pin.
+#[derive(Debug, Clone)]
+struct Pin {
+    id: String,
+    number: String,
+    name: String,
+    kind: String,
+    at: [i64; 2],
+    /// Away from the symbol: 0 right, 1 up, 2 left, 3 down.
+    away: usize,
+}
+
+/// Turns by quarters, counterclockwise with Y down, and then mirrors.
+fn placed([x, y]: [i64; 2], symbol: &Message) -> [i64; 2] {
+    let (mut x, mut y) = (x, y);
+    for _ in 0..quarters(symbol) {
+        (x, y) = (y, -x);
+    }
+    if symbol.flag("transform.mirror_x") {
+        y = -y;
+    }
+    if symbol.flag("transform.mirror_y") {
+        x = -x;
+    }
+    [x, y]
+}
+
+fn quarters(symbol: &Message) -> usize {
+    match symbol.enumeration("transform.orientation").as_str() {
+        "SSO_90" => 1,
+        "SSO_180" => 2,
+        "SSO_270" => 3,
+        _ => 0,
+    }
+}
+
+const WAYS: [&str; 4] = ["right", "up", "left", "down"];
+const STEPS: [[i64; 2]; 4] = [[1, 0], [0, -1], [-1, 0], [0, 1]];
+
+/// The pins of a placed symbol's unit.
+fn pins_of(symbol: &Message) -> Vec<Pin> {
+    let unit = symbol.int("unit.unit").max(1);
+    let body = symbol.int("body_style.style").max(1);
+    let [x, y] = symbol.message("position").map(point).unwrap_or_default();
+    let children = symbol.messages("definition.items");
+    let mine = children.filter(|c| {
+        [0, unit].contains(&c.int("unit.unit")) && [0, body].contains(&c.int("body_style.style"))
+    });
+    let items = mine.filter_map(|c| c.message("item")?.unpack());
+    let mut pins: Vec<_> = items
+        .filter(|i| i.kind() == "SchematicPin")
+        .map(|pin| {
+            // KiCad gives the direction from the end to the body.
+            let body = match pin.enumeration("orientation").as_str() {
+                "SPO_UP" => STEPS[1],
+                "SPO_LEFT" => STEPS[2],
+                "SPO_DOWN" => STEPS[3],
+                _ => STEPS[0],
+            };
+            let [dx, dy] = placed(body, symbol);
+            let away = STEPS.iter().position(|s| *s == [-dx, -dy]).unwrap_or(0);
+            let end = pin.message("position").map(point).unwrap_or_default();
+            let [px, py] = placed(end, symbol);
+            let kind = pin.enumeration("electrical_type");
+            Pin {
+                id: item_id(&pin).to_owned(),
+                number: pin.text("number").to_owned(),
+                name: pin.text("name").to_owned(),
+                kind: kind.trim_start_matches("EPT_").to_lowercase(),
+                at: [x + px, y + py],
+                away,
+            }
+        })
+        .collect();
+    pins.sort_by(|a, b| order(&a.number).cmp(&order(&b.number)));
+    pins
+}
+
+/// Puts pin 10 after pin 9, and BGA balls in rows.
+fn order(number: &str) -> (&str, u32) {
+    split_reference(number).unwrap_or((number, 0))
+}
+
+/// The single numbers of a pin that stands for several, `[1-3,7]`.
+fn numbers(number: &str) -> Vec<String> {
+    let Some(inside) = number.strip_prefix('[').and_then(|n| n.strip_suffix(']')) else {
+        return vec![number.to_owned()];
+    };
+    let mut out = Vec::new();
+    for part in inside.split(',').map(str::trim) {
+        let ends = part.split_once('-');
+        let ends = ends.and_then(|(a, b)| Some((a.trim(), b.trim().parse::<u32>().ok()?)));
+        let split = ends.and_then(|(a, last)| {
+            let (prefix, first) = split_reference(a)?;
+            Some((prefix, first, last))
+        });
+        match split {
+            Some((prefix, first, last)) if first <= last && last - first < 10_000 => {
+                out.extend((first..=last).map(|n| format!("{prefix}{n}")));
+            }
+            _ => out.push(part.to_owned()),
+        }
+    }
+    out
+}
+
+fn reference(symbol: &Message) -> &str {
+    field_text(symbol, "reference_field")
+}
+
+/// Every placed symbol with its sheet.
+struct Placed {
+    schematic: Schematic,
+    sheets: Vec<Sheet>,
+    symbols: Vec<(usize, Message)>,
+}
+
+impl Placed {
+    fn read(kicad: &Toolbox) -> Result<Self, ApiError> {
+        let schematic = kicad.schematic()?;
+        let sheets = schematic.sheets()?;
+        let mut symbols = Vec::new();
+        for (at, sheet) in sheets.iter().enumerate() {
+            let on = schematic.on(sheet).items(&["KOT_SCH_SYMBOL"])?;
+            symbols.extend(on.into_iter().map(|s| (at, s)));
+        }
+        Ok(Self {
+            schematic,
+            sheets,
+            symbols,
+        })
+    }
+
+    fn sheet(&self, name: Option<&str>) -> Result<usize, ApiError> {
+        let Some(name) = name else { return Ok(0) };
+        let found = sheet(&self.schematic, name)?;
+        let at = self.sheets.iter().position(|s| s.path == found.path);
+        at.ok_or_else(|| invalid(format!("there is no sheet {name}")))
+    }
+
+    /// The symbols that references, patterns and ids name: every unit. None is an error.
+    fn named(&self, names: &[&str]) -> Result<Vec<usize>, ApiError> {
+        let mut out = Vec::new();
+        for name in names {
+            let before = out.len();
+            for (at, (_, symbol)) in self.symbols.iter().enumerate() {
+                let fit = if name.contains(['*', '?']) {
+                    fits(name, reference(symbol))
+                } else {
+                    reference(symbol) == *name || item_id(symbol) == *name
+                };
+                if fit && !out.contains(&at) {
+                    out.push(at);
+                }
+            }
+            if out.len() == before {
+                return Err(invalid(format!("there is no symbol {name}")));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The pin of a part, whichever unit it is on, and the index of its sheet.
+    fn pin(&self, name: &str, number: &str) -> Result<(usize, Pin), ApiError> {
+        let symbols = self.named(&[name])?;
+        let found = symbols.iter().find_map(|at| {
+            let (sheet, symbol) = &self.symbols[*at];
+            find_pin(&pins_of(symbol), number).map(|p| (*sheet, p))
+        });
+        found.ok_or_else(|| invalid(format!("{name} has no pin {number} on a placed unit")))
+    }
+
+    /// The highest number used after each prefix of a reference.
+    fn highest(&self) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for (_, symbol) in &self.symbols {
+            if let Some((prefix, number)) = split_reference(reference(symbol)) {
+                let highest = out.entry(prefix.to_owned()).or_insert(0);
+                *highest = number.max(*highest);
+            }
+        }
+        out
+    }
+}
+
+fn find_pin(pins: &[Pin], number: &str) -> Option<Pin> {
+    let is = |p: &&Pin| p.number == number || numbers(&p.number).iter().any(|n| n == number);
+    pins.iter().find(is).cloned()
+}
+
+/// `R12` as `R` and 12.
+fn split_reference(reference: &str) -> Option<(&str, u32)> {
+    let digits = reference
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .len();
+    let number = reference[digits..].parse().ok()?;
+    Some((&reference[..digits], number))
+}
+
+fn pin_row(pin: &Pin, net: Option<&str>) -> Json {
+    let mut out = json!({ "number": pin.number, "type": pin.kind, "at": at(pin.at),
+        "away": WAYS[pin.away] });
+    if !pin.name.is_empty() && pin.name != "~" {
+        out["name"] = json!(pin.name);
+    }
+    if let Some(net) = net {
+        out["net"] = json!(net);
+    }
+    out
+}
+
+/// The net of every pin by sheet path and the pin's id.
+fn pin_nets(schematic: &Schematic) -> Result<BTreeMap<(String, String), String>, ApiError> {
+    let mut out = BTreeMap::new();
+    for net in schematic.nets(&["KOT_SCH_PIN"])? {
+        for (sheet, ids) in net.items {
+            for id in ids {
+                out.insert((sheet.clone(), id), net.name.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    let mut names = BTreeMap::new();
+    for (sheet, symbol) in &placed.symbols {
+        // Power symbols are how a net is drawn, not what is on it.
+        if reference(symbol).starts_with('#') {
+            continue;
+        }
+        for pin in pins_of(symbol) {
+            let path = placed.sheets[*sheet].path.clone();
+            let name = format!("{}.{}", reference(symbol), pin.number);
+            names.insert((path, pin.id), name);
+        }
+    }
+    let query = args.text("query")?;
+    let (min, max) = (args.number("min_pins")?, args.number("max_pins")?);
+    let mut rows = Vec::new();
+    for net in placed.schematic.nets(&["KOT_SCH_PIN"])? {
+        let mut pins = BTreeSet::new();
+        for (sheet, ids) in &net.items {
+            pins.extend(
+                ids.iter()
+                    .filter_map(|i| names.get(&(sheet.clone(), i.clone()))),
+            );
+        }
+        let count = pins.len() as f64;
+        if query.is_none_or(|q| fits(q, &net.name))
+            && min.is_none_or(|m| count >= m)
+            && max.is_none_or(|m| count <= m)
+        {
+            rows.push(json!({ "name": net.name, "pins": pins }));
+        }
+    }
+    page(args, "nets", rows, 100)
+}
+
+fn pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    let nets = pin_nets(&placed.schematic)?;
+    let rows = placed
+        .named(&args.texts("references")?)?
+        .into_iter()
+        .map(|at| {
+            let (sheet, symbol) = &placed.symbols[at];
+            let path = &placed.sheets[*sheet].path;
+            let mut out = row(symbol);
+            out["sheet"] = json!(placed.sheets[*sheet].names);
+            out["pins"] = pins_of(symbol)
+                .iter()
+                .map(|p| {
+                    let net = nets.get(&(path.clone(), p.id.clone()));
+                    pin_row(p, net.map(String::as_str))
+                })
+                .collect();
+            out
+        });
+    Ok(json!({ "symbols": rows.collect::<Vec<_>>() }))
+}
+
+/// A symbol as KiCad places it, to change before it is made: placing it for real and changing it
+/// afterwards would take two undo steps.
+fn template(
+    schematic: &Schematic,
+    id: &str,
+    place: [f64; 2],
+    angle: u16,
+    unit: u32,
+) -> Result<Message, ApiError> {
+    let (library, name) = library_id(id)?;
+    load_libraries(schematic.client(), LibraryType::Symbol);
+    let mut symbol = None;
+    let dropped = schematic.commit("Look at a symbol", |_| {
+        symbol = Some(schematic.place(library, name, place, angle, unit, None)?);
+        Err::<(), _>(invalid("only looked"))
+    });
+    match (symbol, dropped) {
+        (Some(mut symbol), _) => {
+            symbol.clear("id");
+            Ok(symbol)
+        }
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Err(invalid("KiCad placed no symbol")),
+    }
+}
+
+/// Mirrors a symbol and where its fields are.
+fn mirror(symbol: &mut Message, axis: &str) -> Result<(), ApiError> {
+    let field = match axis {
+        "x" => "transform.mirror_x",
+        "y" => "transform.mirror_y",
+        _ => return Err(invalid("mirror is x or y")),
+    };
+    symbol.set(field, !symbol.flag(field));
+    let [cx, cy] = symbol.message("position").map(point).unwrap_or_default();
+    move_fields(symbol, |[x, y]| {
+        if axis == "x" {
+            [x, 2 * cy - y]
+        } else {
+            [2 * cx - x, y]
+        }
+    });
+    Ok(())
+}
+
+const FIELDS: [&str; 5] = [
+    "reference_field",
+    "value_field",
+    "footprint_field",
+    "datasheet_field",
+    "description_field",
+];
+
+fn move_fields(symbol: &mut Message, to: impl Fn([i64; 2]) -> [i64; 2]) {
+    let change = |field: &mut Message| {
+        let now = field
+            .message("text.position")
+            .map(point)
+            .unwrap_or_default();
+        let [x, y] = to(now);
+        field
+            .set("text.position.x_nm", x)
+            .set("text.position.y_nm", y);
+    };
+    for name in FIELDS {
+        if let Some(field) = symbol.message_mut(name) {
+            change(field);
+        }
+    }
+    for field in symbol.messages_mut("user_fields") {
+        change(field);
+    }
+}
+
+/// Sets a field by its name in KiCad; without a text the field goes.
+fn set_field(symbol: &mut Message, name: &str, text: Option<&str>) -> Result<(), ApiError> {
+    let own = match name {
+        "Reference" => Some("reference_field"),
+        "Value" => Some("value_field"),
+        "Footprint" => Some("footprint_field"),
+        "Datasheet" => Some("datasheet_field"),
+        "Description" => Some("description_field"),
+        _ => None,
+    };
+    if let Some(field) = own {
+        let text = text.ok_or_else(|| invalid(format!("the field {name} cannot be deleted")))?;
+        symbol.set(&format!("{field}.text.text"), text);
+        return Ok(());
+    }
+    let Some(text) = text else {
+        let others: Vec<_> = symbol
+            .messages("user_fields")
+            .filter(|f| f.text("name") != name)
+            .cloned()
+            .collect();
+        symbol.clear("user_fields");
+        for field in others {
+            symbol.push("user_fields", field);
+        }
+        return Ok(());
+    };
+    let known = symbol
+        .messages_mut("user_fields")
+        .find(|f| f.text("name") == name);
+    if let Some(field) = known {
+        field.set("text.text", text);
+        return Ok(());
+    }
+    // A new field is like the footprint's: hidden, on the symbol.
+    let mut field = symbol
+        .message("footprint_field")
+        .cloned()
+        .unwrap_or_else(|| Message::new("schematic.types.SchematicField"));
+    let place = symbol.message("position").cloned();
+    field
+        .set("name", name)
+        .set("text.text", text)
+        .set("visible", false);
+    if let Some(place) = place {
+        field.set("text.position", place);
+    }
+    symbol.push("user_fields", field);
+    Ok(())
+}
+
+/// Puts nets on pins: labels, power symbols and no-connect marks.
+struct Connector<'a> {
+    placed: &'a Placed,
+    label_kind: &'a str,
+    power_library: &'a str,
+    stub: i64,
+    /// The power symbol of each net, `None` for a net that has none.
+    power: BTreeMap<String, Option<Message>>,
+    highest: BTreeMap<String, u32>,
+    in_library: Option<BTreeSet<String>>,
+}
+
+impl<'a> Connector<'a> {
+    fn new(placed: &'a Placed, args: &Args<'a>) -> Result<Self, ApiError> {
+        let label_kind = args.text("label_kind")?.unwrap_or("local");
+        if !["local", "global", "hierarchical"].contains(&label_kind) {
+            return Err(invalid("label_kind is local, global or hierarchical"));
+        }
+        let power_library = args.text("power_library")?.unwrap_or("power");
+        Ok(Self {
+            placed,
+            label_kind,
+            power_library,
+            stub: nm(args.number("stub")?.unwrap_or(0.0)).max(0),
+            power: BTreeMap::new(),
+            highest: placed.highest(),
+            in_library: None,
+        })
+    }
+
+    /// The next free reference for a prefix such as `R`.
+    fn next(&mut self, prefix: &str) -> String {
+        let highest = self.highest.entry(prefix.to_owned()).or_insert(0);
+        *highest += 1;
+        if prefix.starts_with('#') {
+            format!("{prefix}{highest:02}")
+        } else {
+            format!("{prefix}{highest}")
+        }
+    }
+
+    /// The power symbol of a net: one like those already placed, else the library's.
+    fn power_symbol(&mut self, net: &str) -> Result<Option<Message>, ApiError> {
+        if let Some(known) = self.power.get(net) {
+            return Ok(known.clone());
+        }
+        let used = self.placed.symbols.iter().map(|s| &s.1).find(|s| {
+            field_text(s, "value_field") == net
+                && s.enumeration("definition.type") == "SST_GLOBAL_POWER"
+                && pins_of(s).len() == 1
+        });
+        let symbol = if let Some(used) = used {
+            let mut symbol = used.clone();
+            symbol.clear("id").clear("path");
+            Some(symbol)
+        } else {
+            if self.in_library.is_none() {
+                let client = self.placed.schematic.client();
+                let library = [self.power_library];
+                load_libraries(client, LibraryType::Symbol);
+                // A library that is not there has no symbols: labels are used.
+                let items = client.library_items(LibraryType::Symbol, &library);
+                let items = items.unwrap_or_default().into_iter();
+                self.in_library = Some(items.map(|(_, name)| name).collect());
+            }
+            let there = self.in_library.as_ref().is_some_and(|l| l.contains(net));
+            let root = self.placed.schematic.on(&self.placed.sheets[0]);
+            let id = format!("{}:{net}", self.power_library);
+            if there {
+                Some(template(&root, &id, [0.0, 0.0], 0, 1)?)
+            } else {
+                None
+            }
+        };
+        self.power.insert(net.to_owned(), symbol.clone());
+        Ok(symbol)
+    }
+
+    /// The items that put `net` on a pin.
+    fn connect(
+        &mut self,
+        pin: &Pin,
+        net: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<Message>, ApiError> {
+        let [dx, dy] = STEPS[pin.away];
+        let end = [pin.at[0] + dx * self.stub, pin.at[1] + dy * self.stub];
+        let mut out = Vec::new();
+        if self.stub > 0 {
+            out.push(wire(pin.at, end));
+        }
+        let power = match kind {
+            None | Some("power") => self.power_symbol(net)?,
+            _ => None,
+        };
+        if let Some(mut symbol) = power {
+            let old = symbol.message("position").map(point).unwrap_or_default();
+            symbol
+                .set("position.x_nm", end[0])
+                .set("position.y_nm", end[1]);
+            let turned = turned_to(&symbol, pin.away);
+            symbol.set("transform.orientation", orientation(turned)?);
+            symbol
+                .clear("transform.mirror_x")
+                .clear("transform.mirror_y");
+            move_fields(&mut symbol, |[x, y]| {
+                [x - old[0] + end[0], y - old[1] + end[1]]
+            });
+            let prefix = split_reference(reference(&symbol))
+                .map_or("#PWR", |(p, _)| p)
+                .to_owned();
+            let next = self.next(if prefix.is_empty() { "#PWR" } else { &prefix });
+            symbol.set("reference_field.text.text", next);
+            out.push(symbol);
+            return Ok(out);
+        }
+        if kind == Some("power") {
+            return Err(invalid(format!(
+                "the library {} has no power symbol {net}",
+                self.power_library
+            )));
+        }
+        let kind = kind.unwrap_or(self.label_kind);
+        out.push(label(kind, net, end, pin.away, shape_of(&pin.kind)));
+        Ok(out)
+    }
+}
+
+/// The angle at which the body of a one-pin symbol lies in direction `away`.
+fn turned_to(symbol: &Message, away: usize) -> u16 {
+    let mut trial = symbol.clone();
+    trial
+        .clear("transform.mirror_x")
+        .clear("transform.mirror_y");
+    let fits = |angle: &u16| {
+        let mut trial = trial.clone();
+        trial.set(
+            "transform.orientation",
+            orientation(*angle).unwrap_or("SSO_0"),
+        );
+        // The pin leads away from the body, so the body is on the other side.
+        pins_of(&trial)
+            .first()
+            .is_some_and(|p| (p.away + 2) % 4 == away)
+    };
+    [0, 90, 180, 270].into_iter().find(fits).unwrap_or(0)
+}
+
+fn shape_of(pin: &str) -> &'static str {
+    match pin {
+        "input" => "SLSH_INPUT",
+        "output" => "SLSH_OUTPUT",
+        "bidirectional" => "SLSH_BIDI",
+        "tristate" => "SLSH_TRISTATE",
+        _ => "SLSH_PASSIVE",
+    }
+}
+
+fn wire(from: [i64; 2], to: [i64; 2]) -> Message {
+    Message::new("schematic.types.SchematicLine")
+        .with("start.x_nm", from[0])
+        .with("start.y_nm", from[1])
+        .with("end.x_nm", to[0])
+        .with("end.y_nm", to[1])
+        .with("type", "SLT_WIRE")
+}
+
+fn label(kind: &str, net: &str, place: [i64; 2], away: usize, shape: &str) -> Message {
+    let name = match kind {
+        "global" => "schematic.types.GlobalLabel",
+        "hierarchical" => "schematic.types.HierarchicalLabel",
+        _ => "schematic.types.LocalLabel",
+    };
+    let spin = ["SLSS_RIGHT", "SLSS_UP", "SLSS_LEFT", "SLSS_BOTTOM"][away];
+    let mut label = Message::new(name)
+        .with("position.x_nm", place[0])
+        .with("position.y_nm", place[1])
+        .with("text.position.x_nm", place[0])
+        .with("text.position.y_nm", place[1])
+        .with("text.text", net)
+        .with("text.attributes.size", vector(1.27, 1.27))
+        .with("text.attributes.visible", true)
+        .with("spin_style", spin);
+    if label.has_field("shape") {
+        label.set("shape", shape);
+    }
+    label
+}
+
+fn no_connect(place: [i64; 2]) -> Message {
+    Message::new("schematic.types.NoConnectMarker")
+        .with("position.x_nm", place[0])
+        .with("position.y_nm", place[1])
+}
+
+fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    if placed.sheets.is_empty() {
+        return Err(invalid("the schematic has no sheet"));
+    }
+    let mut connector = Connector::new(&placed, args)?;
+    let mut taken: BTreeSet<(String, i64)> = placed
+        .symbols
+        .iter()
+        .map(|(_, s)| (reference(s).to_owned(), s.int("unit.unit").max(1)))
+        .collect();
+    let mut by_sheet: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
+    let mut report = Vec::new();
+    for one in args.objects("symbols")? {
+        let id = one.needs_text("library_id")?;
+        let (Some(x), Some(y)) = (one.number("x")?, one.number("y")?) else {
+            return Err(invalid(format!("{id} has no x and y")));
+        };
+        let at_sheet = placed.sheet(one.text("sheet")?)?;
+        let on = placed.schematic.on(&placed.sheets[at_sheet]);
+        let angle = one.number("angle")?.unwrap_or(0.0) as u16;
+        let unit = one.number("unit")?.unwrap_or(1.0).max(1.0) as u32;
+        let mut symbol = template(&on, id, [x, y], angle, unit)?;
+        if i64::from(unit) > symbol.int("definition.unit_count").max(1) {
+            return Err(invalid(format!("{id} has no unit {unit}")));
+        }
+        if let Some(axis) = one.text("mirror")? {
+            mirror(&mut symbol, axis)?;
+        }
+        let name = if let Some(name) = one.text("reference")? {
+            name.to_owned()
+        } else {
+            let prefix = field_text(&symbol, "reference_field");
+            let prefix = prefix.trim_end_matches(|c: char| c == '?' || c.is_ascii_digit());
+            connector.next(if prefix.is_empty() { "U" } else { prefix })
+        };
+        if !taken.insert((name.clone(), unit.into())) {
+            return Err(invalid(format!("{name} is placed already")));
+        }
+        set_field(&mut symbol, "Reference", Some(&name))?;
+        for (key, field) in [("value", "Value"), ("footprint", "Footprint")] {
+            if let Some(text) = one.text(key)? {
+                set_field(&mut symbol, field, Some(text))?;
+            }
+        }
+        if let Some(fields) = one.object("fields")? {
+            for field in fields.0.keys() {
+                set_field(&mut symbol, field, Some(fields.needs_text(field)?))?;
+            }
+        }
+        if let Some(dnp) = one.flag("dnp")? {
+            symbol.set("attributes.do_not_populate", dnp);
+        }
+        let pins = pins_of(&symbol);
+        let find = |number: &str| {
+            let pin = find_pin(&pins, number);
+            pin.ok_or_else(|| {
+                let all: Vec<_> = pins.iter().map(|p| p.number.as_str()).collect();
+                invalid(format!(
+                    "{id} has no pin {number}; its pins are {}",
+                    all.join(" ")
+                ))
+            })
+        };
+        let mut items = Vec::new();
+        let mut used = BTreeSet::new();
+        if let Some(nets) = one.object("connect")? {
+            for number in nets.0.keys() {
+                let pin = find(number)?;
+                // Stacked pins share one end.
+                if used.insert(pin.at) {
+                    items.extend(connector.connect(&pin, nets.needs_text(number)?, None)?);
+                }
+            }
+        }
+        for number in one.texts("no_connect")? {
+            let pin = find(number)?;
+            if used.insert(pin.at) {
+                items.push(no_connect(pin.at));
+            }
+        }
+        let rows: Vec<_> = pins.iter().map(|p| pin_row(p, None)).collect();
+        report.push(
+            json!({ "reference": name, "sheet": placed.sheets[at_sheet].names, "pins": rows }),
+        );
+        let all = by_sheet.entry(at_sheet).or_default();
+        all.push(symbol);
+        all.extend(items);
+    }
+    if by_sheet.is_empty() {
+        return Err(invalid("there are no symbols to place"));
+    }
+    step(&placed.schematic, args, "Place symbols", || {
+        let mut made = 0;
+        for (sheet, items) in &by_sheet {
+            let on = placed.schematic.on(&placed.sheets[*sheet]);
+            made += on.create(items)?.len();
+        }
+        Ok(json!({ "placed": report, "created_items": made }))
+    })
+}
+
+fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    let nets = pin_nets(&placed.schematic)?;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for net in nets.values() {
+        *counts.entry(net).or_default() += 1;
+    }
+    let mut connector = Connector::new(&placed, args)?;
+    let mut by_sheet: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
+    let mut kept = Vec::new();
+    for one in args.objects("connections")? {
+        let (name, number) = (one.needs_text("reference")?, one.needs_text("pin")?);
+        let (sheet, pin) = placed.pin(name, number)?;
+        let now = nets.get(&(placed.sheets[sheet].path.clone(), pin.id.clone()));
+        let now = now.map(String::as_str).filter(|n| {
+            !n.starts_with("unconnected-") && (counts[n] > 1 || !n.starts_with("Net-("))
+        });
+        let items = if one.flag("no_connect")? == Some(true) {
+            if let Some(now) = now {
+                return Err(invalid(format!("{name}.{number} is connected to {now}")));
+            }
+            vec![no_connect(pin.at)]
+        } else {
+            let net = one.needs_text("net")?;
+            match now {
+                // A local label's net has its sheet in front.
+                Some(now) if now == net || now.rsplit('/').next() == Some(net) => {
+                    kept.push(format!("{name}.{number}"));
+                    continue;
+                }
+                Some(now) if !now.starts_with("Net-(") => {
+                    return Err(invalid(format!(
+                        "{name}.{number} is on {now}: delete what connects it first"
+                    )));
+                }
+                _ => connector.connect(&pin, net, one.text("kind")?)?,
+            }
+        };
+        by_sheet.entry(sheet).or_default().extend(items);
+    }
+    let points_on = placed.sheet(args.text("sheet")?)?;
+    for one in args.objects("wires")? {
+        let end = |key: &str| {
+            let end = one
+                .object(key)?
+                .ok_or_else(|| invalid("a wire has no from or to"))?;
+            if let Some(name) = end.text("reference")? {
+                let (sheet, pin) = placed.pin(name, end.needs_text("pin")?)?;
+                return Ok((Some(sheet), pin.at, Some(pin.away)));
+            }
+            match (end.number("x")?, end.number("y")?) {
+                (Some(x), Some(y)) => Ok((None, [nm(x), nm(y)], None)),
+                _ => Err(invalid("the end of a wire is a pin or a point")),
+            }
+        };
+        let ((sheet_a, a, away_a), (sheet_b, b, away_b)) = (end("from")?, end("to")?);
+        if let (Some(a), Some(b)) = (sheet_a, sheet_b)
+            && a != b
+        {
+            return Err(invalid(
+                "a wire cannot go from one sheet to another: use a label",
+            ));
+        }
+        let sheet = sheet_a.or(sheet_b).unwrap_or(points_on);
+        let items = by_sheet.entry(sheet).or_default();
+        if a[0] == b[0] || a[1] == b[1] {
+            items.push(wire(a, b));
+            continue;
+        }
+        // Leave the first pin, or reach the last one, along its direction.
+        let level = match (away_a, away_b) {
+            (Some(away), _) => away % 2 == 0,
+            (None, Some(away)) => away % 2 == 1,
+            (None, None) => true,
+        };
+        let bend = if level { [b[0], a[1]] } else { [a[0], b[1]] };
+        items.extend([wire(a, bend), wire(bend, b)]);
+    }
+    if by_sheet.values().all(Vec::is_empty) {
+        return Ok(json!({ "applied": false, "already_connected": kept }));
+    }
+    for (sheet, items) in &mut by_sheet {
+        let dots = junctions(&placed, *sheet, items)?;
+        items.extend(dots);
+    }
+    step(&placed.schematic, args, "Connect pins", || {
+        let mut made = Vec::new();
+        for (sheet, items) in &by_sheet {
+            let on = placed.schematic.on(&placed.sheets[*sheet]);
+            made.extend(on.create(items)?);
+        }
+        Ok(json!({ "created": rows(&made), "already_connected": kept }))
+    })
+}
+
+/// The junctions new wires need: where three ends meet, or an end lies on a wire.
+fn junctions(placed: &Placed, sheet: usize, new: &[Message]) -> Result<Vec<Message>, ApiError> {
+    let on = placed.schematic.on(&placed.sheets[sheet]);
+    let line = |m: &Message| {
+        let end = |f: &str| m.message(f).map(point).unwrap_or_default();
+        (m.kind() == "SchematicLine" && m.enumeration("type") == "SLT_WIRE")
+            .then(|| (end("start"), end("end")))
+    };
+    let mut wires: Vec<_> = on
+        .items(&["KOT_SCH_LINE"])?
+        .iter()
+        .filter_map(line)
+        .collect();
+    let added: Vec<_> = new.iter().filter_map(line).collect();
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    wires.extend(&added);
+    let there: BTreeSet<_> = on
+        .items(&["KOT_SCH_JUNCTION"])?
+        .iter()
+        .filter_map(|j| j.message("position").map(point))
+        .collect();
+    let symbols = placed.symbols.iter().filter(|(s, _)| *s == sheet);
+    let pins: Vec<_> = symbols
+        .flat_map(|(_, s)| pins_of(s))
+        .map(|p| p.at)
+        .collect();
+    // Any wire's end counts: a new wire may pass over the end of an old one.
+    let ends: BTreeSet<_> = wires.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    let near_new = |p: &[i64; 2]| added.iter().any(|w| touches(*w, *p));
+    let out = ends
+        .into_iter()
+        .filter(near_new)
+        .filter(|p| !there.contains(p));
+    let out = out.filter(|p| {
+        let ending = wires.iter().filter(|(a, b)| a == p || b == p).count();
+        let passing = wires
+            .iter()
+            .filter(|w| touches(**w, *p) && w.0 != *p && w.1 != *p)
+            .count();
+        ending + 2 * passing + pins.iter().filter(|e| *e == p).count() >= 3
+    });
+    Ok(out
+        .map(|[x, y]| {
+            Message::new("schematic.types.Junction")
+                .with("position.x_nm", x)
+                .with("position.y_nm", y)
+        })
+        .collect())
+}
+
+/// Whether a point is on a line, its ends included.
+fn touches((a, b): ([i64; 2], [i64; 2]), p: [i64; 2]) -> bool {
+    let cross = i128::from(b[0] - a[0]) * i128::from(p[1] - a[1])
+        - i128::from(b[1] - a[1]) * i128::from(p[0] - a[0]);
+    let between = |i: usize| (a[i].min(b[i])..=a[i].max(b[i])).contains(&p[i]);
+    cross == 0 && between(0) && between(1)
+}
+
+fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    let mut changed: BTreeMap<usize, Message> = BTreeMap::new();
+    let mut moved_pins = Vec::new();
+    for change in args.objects("changes")? {
+        let mut names = change.texts("references")?;
+        names.extend(change.text("reference")?);
+        let found = placed.named(&names)?;
+        if found.is_empty() {
+            return Err(invalid("a change names no symbol"));
+        }
+        let parts: BTreeSet<_> = found
+            .iter()
+            .map(|i| reference(&placed.symbols[*i].1))
+            .collect();
+        if let Some(new) = change.text("new_reference")? {
+            if parts.len() > 1 {
+                return Err(invalid("new_reference is for one part at a time"));
+            }
+            let taken = placed.symbols.iter().any(|(_, s)| reference(s) == new);
+            if taken && !parts.contains(new) {
+                return Err(invalid(format!("{new} is used already")));
+            }
+        }
+        let places = ["x", "y", "angle", "mirror"]
+            .iter()
+            .any(|k| change.get(k).is_some());
+        if places && found.len() > 1 {
+            return Err(invalid(
+                "x, y, angle and mirror are for one symbol: give its id",
+            ));
+        }
+        // Values belong to the part: to every unit of it, whichever one was named.
+        let of_part = [
+            "new_reference",
+            "value",
+            "footprint",
+            "datasheet",
+            "fields",
+            "library_id",
+        ];
+        let of_part = of_part.iter().any(|k| change.get(k).is_some());
+        let whole: Vec<_> = if of_part {
+            let same = |s: &Message| parts.contains(reference(s));
+            (0..placed.symbols.len())
+                .filter(|i| same(&placed.symbols[*i].1))
+                .collect()
+        } else {
+            found.clone()
+        };
+        let definition = match change.text("library_id")? {
+            Some(id) => {
+                let (library, name) = library_id(id)?;
+                let client = placed.schematic.client();
+                load_libraries(client, LibraryType::Symbol);
+                let items = [(library, name)];
+                let found = client.library_definitions(
+                    LibraryType::Symbol,
+                    &items,
+                    Some(&placed.schematic),
+                )?;
+                Some((library, name, found[0].clone()))
+            }
+            None => None,
+        };
+        for at_symbol in whole {
+            let old = &placed.symbols[at_symbol].1;
+            let symbol = changed.entry(at_symbol).or_insert_with(|| old.clone());
+            if found.contains(&at_symbol) {
+                move_symbol(symbol, &change)?;
+            }
+            change_symbol(symbol, &change)?;
+            if let Some((library, name, definition)) = &definition {
+                if symbol.int("unit.unit") > definition.int("unit_count").max(1) {
+                    return Err(invalid(format!("{library}:{name} has fewer units")));
+                }
+                let before = pins_of(symbol);
+                symbol
+                    .set("definition", definition.clone())
+                    .set("lib_id.library_nickname", *library)
+                    .set("lib_id.entry_name", *name);
+                let after = pins_of(symbol);
+                for pin in &before {
+                    let now = find_pin(&after, &pin.number);
+                    if now.as_ref().is_none_or(|n| n.at != pin.at) {
+                        moved_pins.push(
+                            json!({ "pin": format!("{}.{}", reference(symbol), pin.number),
+                            "was": at(pin.at), "now": now.map(|n| at(n.at)) }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if changed.is_empty() {
+        return Err(invalid("there is nothing to change"));
+    }
+    let items: Vec<_> = changed.into_values().collect();
+    step(&placed.schematic, args, "Edit symbols", || {
+        let done = update(&placed.schematic, args, items)?;
+        let mut out = json!({ "symbols": rows(&done) });
+        if !moved_pins.is_empty() {
+            out["moved_pins"] = json!(moved_pins);
+        }
+        Ok(out)
+    })
+}
+
+fn move_symbol(symbol: &mut Message, change: &Args) -> Result<(), ApiError> {
+    let [x, y] = symbol.message("position").map(point).unwrap_or_default();
+    let to = |now: i64, set: &str, add: &str| {
+        let set = change.number(set)?.map_or(now, nm);
+        Ok::<_, ApiError>(set + change.number(add)?.map_or(0, nm))
+    };
+    let [dx, dy] = [to(x, "x", "dx")? - x, to(y, "y", "dy")? - y];
+    if [dx, dy] != [0, 0] {
+        symbol
+            .set("position.x_nm", x + dx)
+            .set("position.y_nm", y + dy);
+        move_fields(symbol, |[x, y]| [x + dx, y + dy]);
+    }
+    if let Some(angle) = change.number("angle")? {
+        symbol.set("transform.orientation", orientation(angle as u16)?);
+    }
+    match change.text("mirror")? {
+        Some("none") => {
+            for (axis, field) in [("x", "transform.mirror_x"), ("y", "transform.mirror_y")] {
+                if symbol.flag(field) {
+                    mirror(symbol, axis)?;
+                }
+            }
+        }
+        Some(axis) => {
+            let field = format!("transform.mirror_{axis}");
+            if !["x", "y"].contains(&axis) || !symbol.flag(&field) {
+                mirror(symbol, axis)?;
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn change_symbol(symbol: &mut Message, change: &Args) -> Result<(), ApiError> {
+    for (key, field) in [
+        ("new_reference", "Reference"),
+        ("value", "Value"),
+        ("footprint", "Footprint"),
+        ("datasheet", "Datasheet"),
+    ] {
+        if let Some(text) = change.text(key)? {
+            set_field(symbol, field, Some(text))?;
+        }
+    }
+    if let Some(fields) = change.object("fields")? {
+        for name in fields.0.keys() {
+            set_field(symbol, name, fields.text(name)?)?;
+        }
+    }
+    for (key, field) in [
+        ("dnp", "do_not_populate"),
+        ("exclude_from_bom", "exclude_from_bill_of_materials"),
+        ("exclude_from_board", "exclude_from_board"),
+        ("exclude_from_simulation", "exclude_from_simulation"),
+    ] {
+        if let Some(value) = change.flag(key)? {
+            symbol.set(&format!("attributes.{field}"), value);
+        }
+    }
+    if let Some(locked) = change.flag("locked")? {
+        symbol.set("locked", lock(locked));
+    }
+    Ok(())
+}
+
+/// Checks that a sheet can have this file. KiCad gives a sheet whose file another one uses an empty
+/// page of its own, and saving it would overwrite that file.
+fn new_file(schematic: &Schematic, sheets: &[Sheet], file: &str) -> Result<(), ApiError> {
+    let path = project_path(schematic, file)?;
+    let named = |f: &str| f.replace('\\', "/") == file.replace('\\', "/");
+    if !file.to_ascii_lowercase().ends_with(".kicad_sch") {
+        return Err(invalid(format!("{file} is not a .kicad_sch file")));
+    }
+    if path.exists() || sheets.iter().any(|s| named(&s.file)) {
+        return Err(invalid(format!(
+            "{file} exists already: a new sheet needs a new file"
+        )));
+    }
+    Ok(())
+}
+
+fn sheet_symbol(name: &str, file: &str, [x, y]: [f64; 2], [w, h]: [f64; 2]) -> Message {
+    let field = |text: &str, y: f64, vertical: &str| {
+        Message::new("schematic.types.SchematicField")
+            .with("text.text", text)
+            .with("text.position", vector(x, y))
+            .with("text.attributes.size", vector(1.27, 1.27))
+            .with("text.attributes.horizontal_alignment", "HA_LEFT")
+            .with("text.attributes.vertical_alignment", vertical)
+            .with("text.attributes.visible", true)
+            .with("visible", true)
+    };
+    Message::new("schematic.types.SheetSymbol")
+        .with("position", vector(x, y))
+        .with("size", vector(w, h))
+        .with("border_stroke.width.value_nm", nm(0.1524))
+        .with("border_stroke.style", "SLS_SOLID")
+        .with(
+            "name_field",
+            field(name, y - 0.7, "VA_BOTTOM").with("name", "Sheetname"),
+        )
+        .with(
+            "filename_field",
+            field(file, y + h + 0.6, "VA_TOP").with("name", "Sheetfile"),
+        )
+}
+
+fn add_sheets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let schematic = kicad.schematic()?;
+    let sheets = schematic.sheets()?;
+    let mut items = Vec::new();
+    let mut files = BTreeSet::new();
+    for one in args.objects("sheets")? {
+        let (name, file) = (one.needs_text("name")?, one.needs_text("file")?);
+        new_file(&schematic, &sheets, file)?;
+        if !files.insert(file) {
+            return Err(invalid(format!("{file} is given twice")));
+        }
+        let parent = sheet(&schematic, one.text("parent")?.unwrap_or("/"))?;
+        let (Some(x), Some(y)) = (one.number("x")?, one.number("y")?) else {
+            return Err(invalid(format!("the sheet {name} has no x and y")));
+        };
+        let pins = one.objects("pins")?;
+        let mut rows = [0.0_f64; 2];
+        let width = one.number("width")?.unwrap_or(25.4).max(2.54);
+        let mut made = Vec::new();
+        for pin in &pins {
+            let right = pin.text("side")? == Some("right");
+            rows[usize::from(right)] += 2.54;
+            let place = vector(
+                if right { x + width } else { x },
+                y + rows[usize::from(right)],
+            );
+            made.push(
+                Message::new("schematic.types.SheetPin")
+                    .with("position", place.clone())
+                    .with("text.position", place)
+                    .with("text.text", pin.needs_text("name")?)
+                    .with("text.attributes.size", vector(1.27, 1.27))
+                    .with("text.attributes.visible", true)
+                    .with(
+                        "shape",
+                        shape_of(pin.text("shape")?.unwrap_or("bidirectional")),
+                    )
+                    .with("side", if right { "SHS_RIGHT" } else { "SHS_LEFT" })
+                    .with("spin_style", if right { "SLSS_LEFT" } else { "SLSS_RIGHT" }),
+            );
+        }
+        let least = rows[0].max(rows[1]) + 2.54;
+        let height = one.number("height")?.unwrap_or(12.7).max(least);
+        let symbol = sheet_symbol(name, file, [x, y], [width, height]);
+        items.push((parent, symbol.with_all("pins", made)));
+    }
+    if items.is_empty() {
+        return Err(invalid("there are no sheets to add"));
+    }
+    step(&schematic, args, "Add sheets", || {
+        let mut made = Vec::new();
+        for (parent, item) in &items {
+            made.extend(schematic.on(parent).create(std::slice::from_ref(item))?);
+        }
+        Ok(json!({ "created": rows(&made) }))
+    })
+}
+
+fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let placed = Placed::read(kicad)?;
+    let schematic = &placed.schematic;
+    let source = placed.sheet(Some(args.needs_text("source")?))?;
+    let from = &placed.sheets[source];
+    if from.depth == 0 {
+        return Err(invalid("a root sheet cannot be copied"));
+    }
+    if placed
+        .sheets
+        .iter()
+        .any(|s| s.depth > from.depth && s.path.starts_with(&from.path))
+    {
+        return Err(invalid(format!(
+            "{} has sheets inside; copy those one by one",
+            from.names
+        )));
+    }
+    let (name, file) = (args.needs_text("name")?, args.needs_text("file")?);
+    new_file(schematic, &placed.sheets, file)?;
+    let (Some(x), Some(y)) = (args.number("x")?, args.number("y")?) else {
+        return Err(invalid("x and y are missing"));
+    };
+    let (parent, own) = from.path.rsplit_once('/').unwrap_or_default();
+    let parent = placed.sheets.iter().find(|s| s.path == parent);
+    let parent = parent.ok_or_else(|| invalid("the sheet has no parent"))?;
+    let mut symbol = schematic
+        .items_by_id(&[own])?
+        .pop()
+        .ok_or_else(|| invalid("KiCad does not give the sheet's symbol"))?;
+    let [ox, oy] = symbol.message("position").map(point).unwrap_or_default();
+    let shift = [nm(x) - ox, nm(y) - oy];
+    let motion = super::super::geometry::Motion {
+        center: [0, 0],
+        angle: 0.0,
+        shift,
+    };
+    super::super::geometry::transform(&mut symbol, &motion);
+    symbol.clear("id").clear("path").clear("page_number");
+    symbol
+        .set("name_field.text.text", name)
+        .set("filename_field.text.text", file);
+    for pin in symbol.messages_mut("pins") {
+        pin.clear("id");
+    }
+
+    let on_source: Vec<_> = placed
+        .symbols
+        .iter()
+        .filter(|(s, _)| *s == source)
+        .map(|(_, s)| s)
+        .collect();
+    let mut highest = placed.highest();
+    let taken: BTreeSet<_> = placed.symbols.iter().map(|(_, s)| reference(s)).collect();
+    let renamed = |reference: &str, offset: u32| {
+        split_reference(reference).map(|(p, n)| format!("{p}{}", n.saturating_add(offset)))
+    };
+    let free = |offset: u32| {
+        let real = on_source
+            .iter()
+            .map(|s| reference(s))
+            .filter(|r| !r.starts_with('#'));
+        real.filter_map(|r| renamed(r, offset))
+            .all(|r| !taken.contains(r.as_str()))
+    };
+    let offset = match args.number("reference_offset")? {
+        Some(offset) if free(offset.max(0.0) as u32) => offset.max(0.0) as u32,
+        Some(offset) => {
+            return Err(invalid(format!(
+                "with the offset {offset} a reference would be used twice"
+            )));
+        }
+        None => (1..1000)
+            .map(|n| n * 100)
+            .find(|n| free(*n))
+            .unwrap_or(100_000),
+    };
+    let types: Vec<_> = super::items::types(&[], false)?
+        .into_iter()
+        .filter(|t| !["KOT_SCH_GROUP", "KOT_SCH_SHEET"].contains(t))
+        .collect();
+    let rename = args.object("rename_nets")?;
+    let mut items = schematic.on(from).items(&types)?;
+    let mut references = serde_json::Map::new();
+    for item in &mut items {
+        item.clear("id");
+        match item.kind() {
+            "SchematicSymbolInstance" => {
+                item.clear("path");
+                let old = reference(item).to_owned();
+                let new = match split_reference(&old) {
+                    Some((prefix, _)) if prefix.starts_with('#') => {
+                        let next = highest.entry(prefix.to_owned()).or_insert(0);
+                        *next += 1;
+                        format!("{prefix}{next:02}")
+                    }
+                    _ => {
+                        let new = renamed(&old, offset).unwrap_or_else(|| old.clone());
+                        references.insert(old, json!(new));
+                        new
+                    }
+                };
+                set_field(item, "Reference", Some(&new))?;
+            }
+            "LocalLabel" | "GlobalLabel" | "HierarchicalLabel" => {
+                let new = rename
+                    .as_ref()
+                    .map(|r| r.text(item.text("text.text")))
+                    .transpose()?;
+                if let Some(new) = new.flatten() {
+                    item.set("text.text", new);
+                }
+            }
+            _ => {}
+        }
+    }
+    let first = step(schematic, args, "Copy sheet", || {
+        Ok(json!({ "sheet": rows(&schematic.on(parent).create(&[symbol])?) }))
+    })?;
+    if first["applied"] != json!(true) {
+        return Ok(json!({ "applied": false, "items": items.len(), "references": references }));
+    }
+    let id = first["sheet"][0]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let path = format!("{}/{id}", parent.path);
+    let filled = schematic.sheets().and_then(|sheets| {
+        let sheet = sheets.into_iter().find(|s| s.path == path);
+        let sheet = sheet.ok_or_else(|| invalid("KiCad does not list the new sheet"))?;
+        schematic
+            .on(&sheet)
+            .commit("Copy sheet: contents", |s| s.create(&items))
+    });
+    if let Err(e) = filled {
+        // An empty sheet is not what was asked for.
+        let _ = schematic.commit("Remove the empty copy", |s| s.delete(&[&id]));
+        return Err(e);
+    }
+    Ok(
+        json!({ "applied": true, "sheet": first["sheet"][0], "items": items.len(), "references": references }),
+    )
+}
+
+fn update_from_board(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let switches = [
+        ("references", "", true),
+        ("values", "update_values", true),
+        ("footprints", "update_footprints", true),
+        ("attributes", "update_attributes", true),
+        ("fields", "update_other_fields", false),
+        ("net_names", "update_net_names", false),
+    ];
+    let given = switches.iter().any(|(key, ..)| args.get(key).is_some());
+    let dry_run = args.flag("dry_run")?.unwrap_or(false);
+    let mut settings =
+        Message::new("common.commands.BackAnnotationSettings").with("dry_run", dry_run);
+    for (key, field, usual) in switches {
+        let on = args.flag(key)?.unwrap_or(usual && !given);
+        if !field.is_empty() {
+            settings.set(field, on);
+        } else if on {
+            settings.set("reference_mode", "BARM_UPDATE_REFERENCES");
+        }
+    }
+    let schematic = kicad.schematic()?;
+    let report = schematic.update_from_board(&kicad.board()?, &settings)?;
+    Ok(json!({
+        "applied": !dry_run,
+        "errors": report.int("error_count"),
+        "warnings": report.int("warning_count"),
+        "changes": report.int("change_count"),
+        "report": report.text("report").lines().collect::<Vec<_>>(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_pin_numbers() {
+        assert_eq!(numbers("[1-3,7]"), ["1", "2", "3", "7"]);
+        assert_eq!(numbers("12"), ["12"]);
+        assert_eq!(split_reference("#PWR012"), Some(("#PWR", 12)));
+        assert_eq!(split_reference("TP"), None);
+    }
+
+    fn symbol(orientation: &str, mirror_y: bool) -> Message {
+        let pin = Message::new("schematic.types.SchematicPin")
+            .with("number", "1")
+            .with("orientation", "SPO_RIGHT")
+            .with("position", vector(-5.08, 2.54));
+        let child = Message::new("schematic.types.SchematicSymbolChild").with("item", pin.pack());
+        Message::new("schematic.types.SchematicSymbolInstance")
+            .with("position", vector(100.0, 100.0))
+            .with("transform.orientation", orientation)
+            .with("transform.mirror_y", mirror_y)
+            .with("definition.items", child)
+    }
+
+    /// KT-TOOLS-4.1
+    #[test]
+    fn pins_turn_and_mirror_with_the_symbol() {
+        let end = |o: &str, m: bool| {
+            let pin = pins_of(&symbol(o, m)).remove(0);
+            (pin.at.map(super::super::super::to_mm), pin.away)
+        };
+        assert_eq!(end("SSO_0", false), ([94.92, 102.54], 2));
+        assert_eq!(end("SSO_90", false), ([102.54, 105.08], 3));
+        assert_eq!(end("SSO_180", false), ([105.08, 97.46], 0));
+        assert_eq!(end("SSO_0", true), ([105.08, 102.54], 0));
+    }
+
+    #[test]
+    fn a_point_on_a_wire() {
+        assert!(touches(([0, 0], [10, 0]), [5, 0]) && touches(([0, 0], [10, 10]), [10, 10]));
+        assert!(!touches(([0, 0], [10, 0]), [11, 0]) && !touches(([0, 0], [10, 0]), [5, 1]));
+    }
+}

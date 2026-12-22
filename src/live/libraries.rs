@@ -112,13 +112,15 @@ impl Client {
         Ok(self.call(&command)?.messages("rows").cloned().collect())
     }
 
-    /// Loads every library. Only a KiCad without a window needs it; the editors do it themselves.
+    /// Loads every library and waits for it. Only a KiCad without a window needs it; the editors do it themselves.
     ///
     /// # Errors
     /// As [`Client::call`].
     pub fn load_libraries(&self, kinds: &[LibraryType]) -> Result<(), ApiError> {
         let command = command("LoadAllLibraries").with_all("type", kinds.iter().map(|k| k.name()));
-        done(&self.call_within(&command, super::document::LONG)?)
+        done(&self.call_within(&command, super::document::LONG)?)?;
+        self.wait_for_libraries(kinds, super::document::LONG)
+            .map(drop)
     }
 
     /// Loads libraries again from disk: those named, or all of the table.
