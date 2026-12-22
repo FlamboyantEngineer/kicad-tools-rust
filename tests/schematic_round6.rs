@@ -353,7 +353,7 @@ fn derived_library_symbols_stay_within_the_budget() {
     assert!(pins <= (1 << 19) + count, "{pins}");
     // The symbols past the budget keep their fields.
     let last = design.symbols.last().unwrap();
-    assert!(last.pins.is_empty());
+    assert!(last.pins.is_empty(), "{:?}", last.pins);
     assert_eq!(last.value, format!("V{}", count - 1));
     assert_eq!(design.diagnostics.len(), 1, "{:?}", design.diagnostics);
     assert_eq!(design.diagnostics[0].code, "kicad.sch.unsupported");
