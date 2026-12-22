@@ -198,6 +198,8 @@ fn expect_root(text: &str, expected: &'static str) -> Result<(), LibraryError> {
 
 #[cfg(test)]
 mod tests {
+    use ecad_model::schematic::{SimModel, SimNode};
+
     use super::*;
 
     fn named(name: &str, value: &str) -> SchSymbol {
@@ -228,6 +230,47 @@ mod tests {
         assert_eq!(symbol_names(&four).unwrap(), ["A", "ODD ) (", "B"]);
         let read = crate::read_symbol_library("l.kicad_sym", &four).unwrap();
         assert_eq!(read.symbols[0].value, "3");
+    }
+
+    #[test]
+    fn writes_the_simulation_model_as_fields() {
+        let node = |name: &str, pin: Option<&str>| SimNode {
+            name: name.into(),
+            pin: pin.map(Into::into),
+        };
+        let mut s = named("A", "1");
+        s.properties.insert("Sim.Type".into(), "old".into());
+        s.simulation = Some(SimModel {
+            name: "AMP".into(),
+            kind: "SUBCKT".into(),
+            nodes: vec![
+                node("in", Some("3")),
+                node("temp", None),
+                node("out", Some("1")),
+            ],
+            params: vec![("G".into(), "10k".into()), ("F".into(), "{2 * 3}".into())],
+            file: "lib/AMP.ckt".into(),
+            text: ".subckt AMP in temp out G=1 F=1\n.ends\n".into(),
+            ..SimModel::default()
+        });
+        let text = put_symbol(None, &s, false).unwrap();
+        let read = crate::read_symbol_library("l.kicad_sym", &text).unwrap();
+        let sim: Vec<(&str, &str)> = read.symbols[0]
+            .properties
+            .iter()
+            .filter(|(k, _)| k.starts_with("Sim."))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            sim,
+            [
+                ("Sim.Device", "SUBCKT"),
+                ("Sim.Library", "lib/AMP.ckt"),
+                ("Sim.Name", "AMP"),
+                ("Sim.Params", "G=10k F=\"{2 * 3}\""),
+                ("Sim.Pins", "3=in 1=out"),
+            ]
+        );
     }
 
     #[test]
