@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use ecad_model::geometry::{Coord, Dash, Fill, HAlign, Point, Shape, VAlign};
-use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol};
+use ecad_model::schematic::{Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol, SimModel};
 
 use super::{contour_points, mm, num, quote};
 
@@ -18,6 +18,10 @@ const YES_NO_FLAGS: u32 = 20_231_120;
 /// The symbol is as [`crate::read_symbol_library`] reads it: at the origin, unrotated, its name
 /// in `lib_id` (a `library:` prefix is dropped). Fields keep their place; properties without a
 /// field are written hidden.
+///
+/// A simulation model becomes the `Sim.*` fields. The caller saves its text as the file they
+/// name, relative to the project. It is not embedded in the symbol: KiCad 9 to 11 find a file
+/// inside a symbol in the model dialog, but not when they simulate.
 pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
     let name = symbol
         .lib_id
@@ -58,7 +62,11 @@ pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
         yes_no(!symbol.exclude_from_bom),
         yes_no(!symbol.exclude_from_board)
     );
-    properties(&mut o, symbol, modern);
+    let fields = symbol
+        .simulation
+        .as_ref()
+        .map_or_else(Vec::new, simulation_fields);
+    properties(&mut o, symbol, &fields, modern);
     let mut units = vec![(symbol.unit.max(1), &symbol.graphics, &symbol.pins)];
     units.extend(
         symbol
@@ -81,9 +89,43 @@ pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
     o
 }
 
+/// The fields KiCad's simulator reads a model from.
+fn simulation_fields(m: &SimModel) -> Vec<(&'static str, String)> {
+    let word = |v: &str| {
+        if v.is_empty() || v.contains([' ', '"', '=']) {
+            format!("\"{}\"", v.replace('"', "\\\""))
+        } else {
+            v.to_owned()
+        }
+    };
+    let mut fields = vec![("Sim.Device", m.kind.clone())];
+    if !m.name.is_empty() {
+        fields.push(("Sim.Library", m.file.clone()));
+        fields.push(("Sim.Name", m.name.clone()));
+    }
+    let list = |items: Vec<String>| items.join(" ");
+    let pins = m.nodes.iter().filter_map(|n| {
+        let pin = n.pin.as_ref()?;
+        Some(format!("{}={}", word(pin), word(&n.name)))
+    });
+    fields.push(("Sim.Pins", list(pins.collect())));
+    let params = m.params.iter().map(|(k, v)| format!("{k}={}", word(v)));
+    fields.push(("Sim.Params", list(params.collect())));
+    fields.retain(|(_, v)| !v.is_empty());
+    fields
+}
+
 /// The fields every symbol has, in KiCad's order, then the rest by name.
-fn properties(o: &mut String, symbol: &SchSymbol, modern: bool) {
+fn properties(
+    o: &mut String,
+    symbol: &SchSymbol,
+    simulation: &[(&'static str, String)],
+    modern: bool,
+) {
     let value = |key: &str| -> String {
+        if let Some((_, v)) = simulation.iter().find(|(k, _)| *k == key) {
+            return v.clone();
+        }
         let own = symbol.properties.get(key).cloned();
         match key {
             "Reference" => symbol.designator.clone(),
@@ -106,7 +148,10 @@ fn properties(o: &mut String, symbol: &SchSymbol, modern: bool) {
         .properties
         .keys()
         .map(String::as_str)
-        .filter(|k| !standard.contains(k) && !matches!(*k, "description" | "datasheet"));
+        .filter(|k| !standard.contains(k) && !matches!(*k, "description" | "datasheet"))
+        // A model given here replaces the fields of an earlier one.
+        .filter(|k| simulation.is_empty() || !k.starts_with("Sim."))
+        .chain(simulation.iter().map(|(k, _)| *k));
     for key in standard.into_iter().chain(rest) {
         let field = symbol.fields.iter().find(|f| f.name == key);
         let (at, rotation, visible) = field.map_or((Point::ZERO, 0.0, false), |f| {
