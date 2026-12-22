@@ -1,7 +1,7 @@
 //! Corner cases of the board and footprint readers.
 
 use ecad_model::Design;
-use ecad_model::geometry::mm;
+use ecad_model::geometry::{PathSegment, Point, Shape, mm};
 use ecad_model::layer::{Layer, Side};
 use kicad_tools::{read_board, read_footprint, read_project_with};
 
@@ -181,4 +181,85 @@ fn texts_pads_and_footprints_without_a_known_layer_are_reported() {
           (pad 2 smd rect (at 3 0) (size 1 1) (layers F&B.Cu B.Paste B.Mask)))"
     ));
     assert_eq!(messages(&design), [""; 0]);
+}
+
+/// KP8-11: the lines of a table that is turned, on the board or with its footprint.
+#[test]
+fn the_lines_of_a_turned_table_turn_with_it() {
+    let shapes = |design: Design| -> Vec<Shape> {
+        let graphics = design.board.unwrap().graphics;
+        graphics.into_iter().map(|g| g.shape).collect()
+    };
+    // Three rows of two cells, turned by 90 degrees: the rows follow each other along X.
+    let cells: Vec<_> = [0, 5, 10]
+        .into_iter()
+        .flat_map(|x| [0, -10].map(|y| (x, y)))
+        .map(|(x, y)| {
+            let (x1, y1) = (x + 5, y - 10);
+            format!(
+                r#"(table_cell "c" (pts (xy {x} {y}) (xy {x} {y1}) (xy {x1} {y1}) (xy {x1} {y})) (angle 90) (span 1 1))"#
+            )
+        })
+        .collect();
+    let cells = cells.concat();
+    let table = |lines: [&str; 4]| {
+        let [external, header, rows, cols] = lines;
+        shapes(board(&format!(
+            r#"(version 20241229) {LAYERS} (table (column_count 2) (layer "F.SilkS")
+            (border (external {external}) (header {header})) (separators (rows {rows}) (cols {cols}))
+            (cells {cells}))"#
+        )))
+    };
+    let vertical = |x: f64, y: f64| Shape::Line {
+        start: Point::from_mm(x, y),
+        end: Point::from_mm(x, y + 10.0),
+    };
+    assert_eq!(
+        table(["no", "yes", "no", "no"]),
+        [vertical(5.0, 0.0), vertical(5.0, 10.0)]
+    );
+    let rows = table(["no", "yes", "yes", "no"]);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[2..],
+        [vertical(10.0, 0.0), vertical(10.0, 10.0)],
+        "the last row"
+    );
+    let horizontal = |x: f64| Shape::Line {
+        start: Point::from_mm(x + 5.0, 10.0),
+        end: Point::from_mm(x, 10.0),
+    };
+    assert_eq!(
+        table(["no", "no", "no", "yes"]),
+        [0.0, 5.0, 10.0].map(horizontal)
+    );
+    let outer = table(["yes", "no", "no", "no"]);
+    assert_eq!(outer.len(), 1);
+    let bounds = outer[0].bbox();
+    assert_eq!(bounds.min, Point::ZERO);
+    assert_eq!(bounds.max, Point::from_mm(15.0, 20.0));
+
+    // Two cells side by side in a footprint at 45 degrees.
+    let design = board(&format!(
+        r#"(version 20241229) {LAYERS} (footprint "a" (layer "F.Cu") (at 0 0 45)
+        (table (column_count 2) (layer "F.SilkS") (cells
+          (table_cell "a" (start 0 0) (end 10 5) (span 1 1))
+          (table_cell "b" (start 10 0) (end 20 5) (span 1 1)))))"#
+    ));
+    let turned = |x: f64, y: f64| Point::from_mm(x, y).rotated(Point::ZERO, 45.0);
+    let near = |a: Point, b: Point| (a.x - b.x).abs() <= 3 && (a.y - b.y).abs() <= 3;
+    let [Shape::Line { start, end }, Shape::Polygon(border)] = &shapes(design)[..] else {
+        panic!("one separator and the border")
+    };
+    assert!(near(*start, turned(10.0, -5.0)) && near(*end, turned(10.0, 0.0)));
+    let corners: Vec<_> = border
+        .outline
+        .segments
+        .iter()
+        .map(PathSegment::end)
+        .collect();
+    for corner in [(0.0, 0.0), (20.0, 0.0), (20.0, -5.0), (0.0, -5.0)] {
+        let corner = turned(corner.0, corner.1);
+        assert!(corners.iter().any(|&c| near(c, corner)), "{corners:?}");
+    }
 }

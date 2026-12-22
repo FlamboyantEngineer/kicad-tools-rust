@@ -67,7 +67,8 @@
 - **5.6** Text boxes place their text inside the box by justification and margins, and draw their border when it
   is enabled and has a width. Before version 20230825 a stroke width enables it.
 - **5.7** Dimensions become a text and lines (KT-BOARD-8). `target` becomes a cross and a circle. Tables become
-  their cells, separators and borders; cells covered by a span are left out.
+  their cells, separators and borders; cells covered by a span are left out. The lines of a turned table follow the
+  angle of its first cell: the header line is under the first row as read.
 - **5.8** Text variables expand as in KT-PROJECT-5.
 
 ## KT-BOARD-6 Outline

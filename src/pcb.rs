@@ -1375,14 +1375,14 @@ impl<'d> BoardReader<'d> {
     /// A text box: the text is anchored inside the box by its justification, inset by the
     /// margins, and the border is drawn when enabled. A table cell (`cell` is the table's
     /// layer) takes the table's layer when it names none and never draws its own border.
-    /// Returns the drawn corners of the box.
+    /// Returns the drawn corners of the box and the angle of its text.
     fn read_text_box(
         &mut self,
         n: &Node,
         component: Option<ComponentId>,
         place: Placement,
         cell: Option<Layer>,
-    ) -> Option<Vec<Point>> {
+    ) -> Option<(Vec<Point>, f64)> {
         use ecad_model::geometry::{HAlign, VAlign};
         let layer = match cell {
             Some(table) => self.layer_of(n).unwrap_or(table),
@@ -1487,6 +1487,7 @@ impl<'d> BoardReader<'d> {
             }
         }
         self.expand_vars(&mut text.text, layer, component);
+        let angle = text.rotation;
         self.board.texts.push(BoardText {
             layer,
             text,
@@ -1495,7 +1496,7 @@ impl<'d> BoardReader<'d> {
             knockout: n.flag("knockout"),
             frame: None,
         });
-        Some(corners)
+        Some((corners, angle))
     }
 
     fn read_footprint(&mut self, n: &Node) {
