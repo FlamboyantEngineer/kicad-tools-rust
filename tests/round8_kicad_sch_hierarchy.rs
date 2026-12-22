@@ -168,3 +168,26 @@ fn a_child_sheet_that_is_not_utf8_is_unreadable() {
         ["kicad.sch.unreadable-sheet", "kicad.sch.missing-sheet"]
     );
 }
+
+/// KS8-10: the reader of one sheet applies the instance list of a KiCad 6 root.
+#[test]
+fn a_single_sheet_uses_its_version_6_instance_list() {
+    let text = doc(
+        20_211_123,
+        "U",
+        RESISTOR,
+        r#"(symbol (lib_id "D:R") (at 1 1 0) (unit 1) (uuid "S")
+             (property "Reference" "R?" (at 0 0 0)) (property "Value" "R" (at 0 0 0)))
+           (symbol_instances (path "/S" (reference "R7") (unit 1) (value "10k") (footprint "F"))
+             (path "/OTHER/S" (reference "R8") (unit 1) (value "1k") (footprint "")))"#,
+    );
+    let read = kicad_tools::read_schematic_sheet("a.kicad_sch", &text, &mut Vec::new());
+    let sheet = read.unwrap().sheet;
+    let symbol = &sheet.symbols[0];
+    assert_eq!(
+        (symbol.designator.as_str(), symbol.value.as_str()),
+        ("R7", "10k")
+    );
+    assert_eq!(symbol.footprint.as_deref(), Some("F"));
+    assert_eq!(symbol.instance_designators.len(), 1);
+}

@@ -145,6 +145,15 @@ pub fn read_schematic_sheet(
     let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new())?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
     resolve_instances(&mut read.sheet, &read.links, &roots, |_| true);
+    let instance = SheetInstance {
+        path: "/".to_owned(),
+        ..SheetInstance::default()
+    };
+    apply_legacy_instances(
+        std::slice::from_mut(&mut read.sheet),
+        &[instance],
+        std::slice::from_ref(&read.links),
+    );
     flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
     Ok(read)
 }
