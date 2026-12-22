@@ -327,7 +327,7 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .to_radians();
     let (sin, cos) = angle.sin_cos();
     // From the file's metres, with Y up, into the footprint: turned back, in millimetres. The third
-    // is the height away from the board, from its lower face for now.
+    // is the height away from the board, from its lower face until the thickness is taken off.
     let local = |[px, py, pz]: Point| {
         let (dx, dy) = (px * 1e3 - x, pz * 1e3 - y);
         let height = if back { -py * 1e3 } else { py * 1e3 };

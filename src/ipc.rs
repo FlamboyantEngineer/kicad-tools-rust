@@ -286,6 +286,7 @@ impl Stream for std::os::unix::net::UnixStream {
     fn closer(&self) -> Option<Closer> {
         let stream = self.try_clone().ok()?;
         Some(Box::new(move || {
+            // It fails when the other side closed first, which is what is wanted.
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }))
     }
@@ -680,7 +681,7 @@ fn pipe_path(socket: &Path) -> PathBuf {
     if is_pipe {
         return socket.to_owned();
     }
-    let mut name = std::ffi::OsString::from(PIPE_PREFIX);
+    let mut name = OsString::from(PIPE_PREFIX);
     name.push(socket);
     PathBuf::from(name)
 }

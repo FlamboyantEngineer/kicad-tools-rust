@@ -1261,40 +1261,28 @@ impl<'s> SheetReader<'_, 's> {
 
     /// Reads a table: its cells as text boxes, its border and its row and column separators.
     fn table(&mut self, n: &Node) {
-        let setting = |group: &str, key: &str| {
-            n.child(group)
-                .and_then(|g| g.child(key))
-                .is_none_or(|c| !matches!(c.arg_str(0), Some("no" | "false")))
-        };
-        let (external, header) = (setting("border", "external"), setting("border", "header"));
-        let (rows, cols) = (setting("separators", "rows"), setting("separators", "cols"));
+        let common::TableLines {
+            external,
+            header,
+            rows,
+            cols,
+        } = common::table_lines(n);
         let border = n.child("border").map(common::stroke).unwrap_or_default();
         let separator = n
             .child("separators")
             .map(common::stroke)
             .unwrap_or_default();
         let mut cells = Vec::new();
-        for cell in n
-            .child("cells")
-            .into_iter()
-            .flat_map(|c| c.children("table_cell"))
-        {
-            // Cells covered by a neighbour's span are not drawn.
-            if cell.child("span").is_some_and(|s| {
-                s.arg_f64(0).is_some_and(|c| c < 1.0) || s.arg_f64(1).is_some_and(|r| r < 1.0)
-            }) {
-                continue;
-            }
+        for cell in common::table_cells(n) {
             if let Some(rect) = self.text_box(cell, true) {
                 cells.push(rect);
             }
         }
-        let Some(left) = cells.iter().map(|c| c.0.x).min() else {
+        let Some((Point { x: left, y: bottom }, Point { x: right, y: top })) =
+            common::extent(&cells)
+        else {
             return;
         };
-        let top = cells.iter().map(|c| c.1.y).max().unwrap_or_default();
-        let right = cells.iter().map(|c| c.1.x).max().unwrap_or_default();
-        let bottom = cells.iter().map(|c| c.0.y).min().unwrap_or_default();
         let mut line = |start: Point, end: Point, stroke: Stroke| {
             self.sheet.graphics.push(SchGraphic {
                 shape: Shape::Line { start, end },
@@ -1557,7 +1545,7 @@ impl<'s> SheetReader<'_, 's> {
             });
         let power = def.power;
         let mut sym = SchSymbol {
-            lib_id: lib_id.clone(),
+            lib_id,
             position: origin,
             rotation,
             // Rotate first, then mirror in sheet axes: KiCad's `mirror x` flips Y.

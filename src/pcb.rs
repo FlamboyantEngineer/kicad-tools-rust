@@ -120,7 +120,10 @@ pub(crate) fn read_board_with(
 
 /// KiCad's identifiers of a board's items that are not locked, each list beside the one of the same name in [`Board`].
 #[derive(Debug, Default)]
-#[cfg_attr(not(feature = "live"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "live"),
+    allow(dead_code, reason = "read by the live board only")
+)]
 pub(crate) struct ItemIds {
     pub(crate) components: Vec<Option<String>>,
     pub(crate) tracks: Vec<Option<String>>,

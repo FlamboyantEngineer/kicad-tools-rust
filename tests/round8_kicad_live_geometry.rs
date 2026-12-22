@@ -1,7 +1,6 @@
 //! Moving and turning footprints as messages, on exact values, and the message codec. Nothing here
 //! has been compared with a running KiCad.
 #![cfg(feature = "live")]
-#![allow(clippy::float_cmp)] // Quarter turns are exact.
 
 use serde_json::json;
 

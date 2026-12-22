@@ -1,5 +1,5 @@
 //! A stand-in for KiCad on a socket: a project folder with its open documents. No KiCad runs here.
-#![allow(dead_code, missing_docs)]
+#![allow(dead_code, missing_docs, reason = "each test file uses its own part")]
 use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

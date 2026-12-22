@@ -989,6 +989,7 @@ impl Place {
                     LibraryScope::Project
                 };
                 for client in &self.clients {
+                    // The files are written either way; only what the editor shows is old.
                     let _ = client.reload_libraries(of, scope, &[&row.name]);
                 }
             }

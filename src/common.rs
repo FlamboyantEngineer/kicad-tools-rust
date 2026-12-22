@@ -190,6 +190,53 @@ pub fn line_endings(node: &Node, stroke: &mut Stroke, reversed: bool) {
     stroke.end_ending = end;
 }
 
+/// Which lines of a `table` are drawn. A setting that is absent draws them.
+pub(crate) struct TableLines {
+    /// The border around the table.
+    pub(crate) external: bool,
+    /// The line below the first row.
+    pub(crate) header: bool,
+    /// The lines between rows.
+    pub(crate) rows: bool,
+    /// The lines between columns.
+    pub(crate) cols: bool,
+}
+
+pub(crate) fn table_lines(table: &Node) -> TableLines {
+    let drawn = |group: &str, key: &str| {
+        table
+            .child(group)
+            .and_then(|g| g.child(key))
+            .is_none_or(|c| !matches!(c.arg_str(0), Some("no" | "false")))
+    };
+    TableLines {
+        external: drawn("border", "external"),
+        header: drawn("border", "header"),
+        rows: drawn("separators", "rows"),
+        cols: drawn("separators", "cols"),
+    }
+}
+
+/// The cells of a `table` that are drawn: all but those a neighbour's span covers.
+pub(crate) fn table_cells<'a, 't>(table: &'a Node<'t>) -> impl Iterator<Item = &'a Node<'t>> {
+    let cells = table.child("cells").into_iter();
+    cells.flat_map(|c| c.children("table_cell")).filter(|cell| {
+        !cell.child("span").is_some_and(|s| {
+            s.arg_f64(0).is_some_and(|c| c < 1.0) || s.arg_f64(1).is_some_and(|r| r < 1.0)
+        })
+    })
+}
+
+/// The lowest and highest corner around `cells`, each a lowest and a highest corner itself.
+pub(crate) fn extent(cells: &[(Point, Point)]) -> Option<(Point, Point)> {
+    cells.iter().copied().reduce(|(low, high), (min, max)| {
+        (
+            Point::new(low.x.min(min.x), low.y.min(min.y)),
+            Point::new(high.x.max(max.x), high.y.max(max.y)),
+        )
+    })
+}
+
 /// Whether a shape is open, so that line endings apply to it.
 pub fn is_open(shape: &Shape) -> bool {
     matches!(

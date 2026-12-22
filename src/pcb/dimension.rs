@@ -566,13 +566,12 @@ impl BoardReader<'_> {
         let Some(layer) = self.layer_or_note(n) else {
             return;
         };
-        let setting = |group: &str, key: &str| {
-            n.child(group)
-                .and_then(|g| g.child(key))
-                .is_none_or(|c| !matches!(c.arg_str(0), Some("no" | "false")))
-        };
-        let (external, header) = (setting("border", "external"), setting("border", "header"));
-        let (rows, cols) = (setting("separators", "rows"), setting("separators", "cols"));
+        let common::TableLines {
+            external,
+            header,
+            rows,
+            cols,
+        } = common::table_lines(n);
         let width_of = |group: &str| {
             n.child(group)
                 .map(common::stroke)
@@ -583,18 +582,7 @@ impl BoardReader<'_> {
         let (border, separator) = (width_of("border"), width_of("separators"));
         let mut cells: Vec<(Point, Point)> = Vec::new();
         let mut turn = None;
-        let table_cells: Vec<&Node> = n
-            .child("cells")
-            .into_iter()
-            .flat_map(|c| c.children("table_cell"))
-            .collect();
-        for cell in table_cells {
-            // Cells covered by a neighbour's span are not drawn.
-            if cell.child("span").is_some_and(|s| {
-                s.arg_f64(0).is_some_and(|c| c < 1.0) || s.arg_f64(1).is_some_and(|r| r < 1.0)
-            }) {
-                continue;
-            }
+        for cell in common::table_cells(n) {
             if let Some((corners, angle)) = self.read_text_box(cell, component, place, Some(layer))
                 && !corners.is_empty()
             {
@@ -614,12 +602,11 @@ impl BoardReader<'_> {
                 cells.push((min, max));
             }
         }
-        let Some(left) = cells.iter().map(|c| c.0.x).min() else {
+        let Some((Point { x: left, y: bottom }, Point { x: right, y: top })) =
+            common::extent(&cells)
+        else {
             return;
         };
-        let top = cells.iter().map(|c| c.1.y).max().unwrap_or_default();
-        let right = cells.iter().map(|c| c.1.x).max().unwrap_or_default();
-        let bottom = cells.iter().map(|c| c.0.y).min().unwrap_or_default();
         let turn = turn.unwrap_or(0.0);
         let placed = |x: Coord, y: Coord| Point::new(x, y).rotated(Point::ZERO, turn);
         let line = |x0: Coord, y0: Coord, x1: Coord, y1: Coord| Shape::Line {

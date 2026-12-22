@@ -1,6 +1,6 @@
 //! Library symbols whose change was lost, put in the wrong place or taken twice.
 
-use ecad_model::geometry::{Color, Coord, Fill, Point, Shape, Stroke, Text, mm};
+use ecad_model::geometry::{Color, Fill, Point, Shape, Stroke, Text, mm};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 use kicad_tools::library::{
     LibraryError, put_symbol, put_symbol_with_report, symbol_names, update_symbol,
@@ -528,7 +528,7 @@ fn a_field_given_as_a_text_is_added() {
             name: name.into(),
             text: Text {
                 text: "x".into(),
-                position: Point::new(mm(1.0) as Coord, 0),
+                position: Point::new(mm(1.0), 0),
                 ..s.fields[0].text.clone()
             },
             ..s.fields[0].clone()

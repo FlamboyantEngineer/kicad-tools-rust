@@ -1604,7 +1604,7 @@ fn unused_pad_layers_lose_their_land_where_nothing_connects() {
     let rect = full(PadShape::Rect, 2.0, 1.0);
     let hole = full(PadShape::Circle, 0.8, 0.8);
     // The track ends on the copper and reaches the hole wall on In1; outer layers kept.
-    assert_eq!(copper(0), [rect.clone(), rect.clone(), hole, rect.clone()]);
+    assert_eq!(copper(0), [rect.clone(), rect.clone(), hole, rect]);
     let slot = full(PadShape::Oval, 2.0, 1.0);
     assert_eq!(copper(1), [slot.clone(), slot.clone(), slot.clone(), slot]);
     assert!(

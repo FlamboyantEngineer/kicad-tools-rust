@@ -384,6 +384,7 @@ fn put(path: &Path, new: Option<&[u8]>) -> std::io::Result<()> {
     drop(file);
     let written = written.and_then(|()| {
         if let Ok(old) = fs::metadata(path) {
+            // The new text matters more than its permissions.
             let _ = fs::set_permissions(&temporary, old.permissions());
         }
         fs::rename(&temporary, path)

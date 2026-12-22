@@ -23,7 +23,10 @@ impl Deref for Board {
 
 /// How [`Board::import_netlist`] and [`Board::update_from_schematic`] change the board.
 #[derive(Debug, Clone, Default)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, as in the dialog of KiCad"
+)]
 pub struct ImportOptions {
     /// Report what would change and change nothing.
     pub dry_run: bool,
