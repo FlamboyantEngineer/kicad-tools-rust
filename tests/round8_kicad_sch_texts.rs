@@ -115,3 +115,34 @@ fn an_old_power_symbol_with_an_unnamed_pin_keeps_its_value() {
         assert_eq!(sheet.symbols[0].value, value);
     }
 }
+
+/// KS8-18: the box of an image is ordered, whatever its scale.
+#[test]
+fn a_negative_image_scale_counts_as_one() {
+    let image = |scale: &str| {
+        let gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let body = format!(r#"(image (at 5 5) (scale {scale}) (data "{gif}"))"#);
+        let (sheet, diagnostics) = one(&doc(20_250_114, "U", "", &body));
+        let image = &sheet.images[0];
+        (image.min, image.max, diagnostics.len())
+    };
+    let (min, max, notes) = image("1");
+    assert!(min.x < max.x && min.y < max.y && notes == 0);
+    assert_eq!(image("-2"), (min, max, 1));
+}
+
+/// KS8-18: a page has a positive size or none.
+#[test]
+fn a_page_size_that_is_not_positive_is_ignored() {
+    for (size, expected) in [
+        ("-10 20", None),
+        ("0 0", None),
+        ("", None),
+        ("10 20", Some(0)),
+    ] {
+        let text = format!("(kicad_sch (version 20231120) (paper \"User\" {size}) (lib_symbols))");
+        let (sheet, diagnostics) = one(&text);
+        assert_eq!(sheet.paper.is_some(), expected.is_some(), "{size}");
+        assert_eq!(diagnostics.len(), usize::from(expected.is_none()), "{size}");
+    }
+}

@@ -937,6 +937,12 @@ impl<'s> SheetReader<'_, 's> {
     fn read(&mut self, root: &Node) {
         if let Some(p) = root.child("paper") {
             self.sheet.paper = paper_size(p);
+            if self.sheet.paper.is_none() && p.arg_str(0) == Some("User") {
+                self.note(
+                    UNSUPPORTED,
+                    "page size that is missing or not positive (ignored)",
+                );
+            }
             if let Some(size) = self.sheet.paper {
                 self.sheet.paper_origin = Point::new(0, -size.height);
             }
@@ -1404,6 +1410,12 @@ impl<'s> SheetReader<'_, 's> {
         let (center, _) = common::at(n);
         // KiCad replaces a zero or non-normal scale by 1.
         let scale = n.number("scale").filter(|s| s.is_normal()).unwrap_or(1.0);
+        let scale = if scale > 0.0 {
+            scale
+        } else {
+            self.note(UNSUPPORTED, "image with a negative scale (drawn unscaled)");
+            1.0
+        };
         // KiCad 11 `(rotate a)` turns the image clockwise on its Y-down sheet; the model
         // turns it counter-clockwise about its centre and keeps the unturned box.
         let rotation = n
@@ -3178,7 +3190,8 @@ fn paper_size(p: &Node) -> Option<Size> {
     } else {
         (w, h)
     };
-    Some(Size::new(common::board_mm(w), common::board_mm(h)))
+    let size = Size::new(common::board_mm(w), common::board_mm(h));
+    (size.width > 0 && size.height > 0).then_some(size)
 }
 
 /// What the header of an embedded image says.

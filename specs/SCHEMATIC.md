@@ -6,7 +6,8 @@ sheets ([PROJECT.md](PROJECT.md)).
 ## KT-SCH-1 Sheet
 
 - **1.1** Paper sizes: `A5` to `A0`, `A` to `E`, `USLetter`, `USLegal`, `USLedger`, and `User` with its size.
-  `portrait` swaps width and height. An unknown size gives none.
+  `portrait` swaps width and height. An unknown size gives none, and so does a
+  `User` size that is missing or not positive, with `kicad.sch.unsupported`.
 - **1.2** The page's lower-left corner is `(0, -height)`: the file's origin is the upper-left corner.
 - **1.3** The title block keeps `title`, `date`, `company`, `comment<n>`, and `rev` as `revision`. The reader adds
   `sheet_count`, and `sheet_number` on a sheet used once.
@@ -48,7 +49,8 @@ sheets ([PROJECT.md](PROJECT.md)).
   0.75 of the text height on a sheet, and 0.8 of the text height in a symbol.
 - **3.4** Tables become text boxes, separators and borders. A border or separator is off with `no` or `false`.
 - **3.5** Images are base64 PNG, JPEG, BMP or GIF, sized by their pixels. The density is 300 ppi up to version 20230121,
-  later the image's own, else 300. An image of unknown size is drawn 10 mm square with
+  later the image's own, else 300. A scale of zero counts as 1, and so does a negative one, with
+  `kicad.sch.unsupported`. An image of unknown size is drawn 10 mm square with
   `kicad.sch.unsupported`; invalid base64 gives `kicad.sch.invalid-image`.
 - **3.6** A rule area is kept as an area. Its `dnp`, `in_bom no` and `on_board no` apply to every symbol and sheet symbol
   whose bounding box meets it.
