@@ -21,8 +21,8 @@
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
-| `kicad.project.invalid-project-file` | warning | `.kicad_pro` is not valid JSON |
-| `kicad.project.invalid-rules-file` | warning | `.kicad_dru` is not well-formed |
+| `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
+| `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
@@ -30,7 +30,7 @@
 | `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, a setting out of range |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
-| `kicad.sch.instance-limit` | error | The hierarchy is too large to expand |
+| `kicad.sch.instance-limit` | error | The hierarchy is too large to read or expand |
 | `kicad.sch.invalid-image` | warning | An image is not valid base64 |
 | `kicad.sch.missing-lib-symbol` | warning | A placed symbol has no library symbol in the file |
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
@@ -62,6 +62,7 @@
 | Expanded texts of one board or footprint file | 64 MiB in all (`MAX_EXPANDED_TOTAL`) | Further texts stay as written, `kicad.pcb.unsupported` |
 | Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
 | Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
+| Sheet files of one project | 64 nested folders, 65,536 files, 256 MiB of text (`MAX_SHEET_FOLDERS`, `MAX_SHEET_FILES`, `MAX_SHEET_BYTES`) | Sheet not read, `kicad.sch.instance-limit` |
 
 ## KT-LIMIT-4 Not supported
 

@@ -7,15 +7,16 @@
   relative to that folder, so the files can be in memory.
 - **1.2** A missing schematic gives `kicad.project.no-schematic`, a missing board `kicad.project.no-board`, both as
   information. When both are missing the result is an error.
-- **1.3** A root schematic or board that exists but cannot be parsed fails the whole project.
-- **1.4** A `.kicad_pro` that is not valid JSON, or is nested deeper than 256 levels, is ignored with
+- **1.3** A root schematic or board that exists but cannot be read or parsed fails the whole project.
+- **1.4** A `.kicad_pro` that cannot be read, is not valid JSON, or is nested deeper than 256 levels, is ignored with
   `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
 - **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
 
 - **2.1** `schematic.top_level_sheets` (KiCad 10) lists the roots with file, UUID and name. Without it the root is
-  `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`.
+  `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`. When none of
+  them exists (a renamed project), the root is `<project>.kicad_sch` as well.
 - **2.2** `text_variables`, `schematic.variants`, `schematic.bus_aliases` (which replace the aliases of every sheet) and
   `schematic.drawing.text_offset_ratio` are used. Names and members of aliases lose their escapes, as labels do. A ratio
   outside 0 to 10 is clamped with `kicad.project.unsupported`. Other settings are ignored.
@@ -41,7 +42,8 @@
 - **3.7** `dnp`, `in_bom no` and `on_board no` of a sheet symbol apply to every part below it, per instance where they
   differ.
 - **3.8** More than 65,536 sheet instances, or 64 MiB of paths and names, give the error `kicad.sch.instance-limit`: each
-  sheet is then listed once.
+  sheet is then listed once. In a project a sheet file nested in more than 64 folders, or past 65,536 files or 256 MiB of text,
+  is not read, with the same error once.
 
 ## KT-PROJECT-4 Length rules from `.kicad_dru`
 
@@ -52,6 +54,8 @@
   `A.NetName == '…'` or `A.inDiffPair('…')`. A rule without a condition, or with a blank one, has every net. Any other
   condition gives a rule without nets; its text stays in `scope`.
 - **4.3** A file that is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
+  `A.NetName == '…'` or `A.inDiffPair('…')`. Any other condition gives a rule without nets; its text stays in `scope`.
+- **4.3** A file that cannot be read or is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
   before it count, with the same warning. Other constraints are ignored.
 - **4.4** A later rule overrides an earlier one. `priority` counts the rules from the end of the file, the last is 1: of the
   rules of one kind that have a net, the one with the lowest number applies. The nets stay in every rule.
