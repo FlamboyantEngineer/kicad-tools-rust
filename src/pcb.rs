@@ -2611,6 +2611,51 @@ impl Land {
     }
 }
 
+/// Whether pads of this mode never keep the land of another such pad.
+fn removes(mode: Option<Unconnected>) -> bool {
+    matches!(mode, Some(Unconnected::RemoveAll | Unconnected::KeepEnds))
+}
+
+/// Some lands of one net, sorted by what they can keep, so that a pad passes over those that never
+/// keep it in one step each: any number of pads can lie on one spot.
+#[derive(Default)]
+struct LandList {
+    /// Pads that [`removes`] is true for: they keep vias, but no such pad.
+    removing: Vec<usize>,
+    /// The other pads in runs of one footprint, whose pads never keep each other, and the vias.
+    others: Vec<(Option<ComponentId>, Vec<usize>)>,
+}
+
+impl LandList {
+    /// Adds land `n`. The lands of a footprint come one after the other.
+    fn push(&mut self, land: &Land, n: usize) {
+        if matches!(land.item, LandOf::Pad(_)) && removes(land.mode) {
+            self.removing.push(n);
+        } else if let Some((footprint, run)) = self.others.last_mut()
+            && *footprint == land.footprint
+        {
+            run.push(n);
+        } else {
+            self.others.push((land.footprint, vec![n]));
+        }
+    }
+
+    /// Whether `test` holds for a land that can keep `this`.
+    fn any(&self, this: &Land, test: impl Fn(usize) -> bool) -> bool {
+        let pad = matches!(this.item, LandOf::Pad(_));
+        let own =
+            |footprint: &Option<_>| pad && footprint.is_some() && *footprint == this.footprint;
+        let mut others = self.others.iter().filter(|(footprint, _)| !own(footprint));
+        others.any(|(_, run)| run.iter().any(|&n| test(n)))
+            || (!(pad && removes(this.mode)) && self.removing.iter().any(|&n| test(n)))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.removing.len() + self.others.iter().map(|(_, run)| run.len()).sum::<usize>()
+    }
+}
+
 /// A grid cell of one net's lands.
 type NetCell = (Option<NetId>, (i64, i64));
 
@@ -2622,10 +2667,12 @@ struct Connections {
     traces: HashMap<SignalLayer, Traces>,
     lands: Vec<Land>,
     by_item: HashMap<LandOf, usize>,
-    grid: HashMap<NetCell, Vec<usize>>,
+    grid: HashMap<NetCell, LandList>,
     /// Lands too large for the grid, or past [`MAX_INDEX_CELLS`], by net; every query of that
     /// net scans them.
-    large: HashMap<Option<NetId>, Vec<usize>>,
+    large: HashMap<Option<NetId>, LandList>,
+    /// All lands by net, for queries that cover too many cells.
+    all: HashMap<Option<NetId>, LandList>,
     /// Flattened pad copper, shared across the layers with the same land.
     regions: Vec<Region>,
     zones: HashMap<(Layer, NetId), Vec<Region>>,
@@ -2740,16 +2787,17 @@ impl Connections {
         let mut used: i64 = 0;
         for (n, land) in lands.iter().enumerate() {
             index.by_item.insert(land.item, n);
+            index.all.entry(land.net).or_default().push(land, n);
             let (lo, hi) = (cell(land.lo), cell(land.hi));
             let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
             match cells(lo, hi, MAX_CELLS.min(MAX_INDEX_CELLS - used)) {
                 Some(covered) => {
                     used += count;
                     for c in covered {
-                        index.grid.entry((land.net, c)).or_default().push(n);
+                        index.grid.entry((land.net, c)).or_default().push(land, n);
                     }
                 }
-                None => index.large.entry(land.net).or_default().push(n),
+                None => index.large.entry(land.net).or_default().push(land, n),
             }
         }
         index.lands = lands;
@@ -2799,16 +2847,13 @@ impl Connections {
                 && lo.y <= other.hi.y
                 && self.touches_hole(board, this, other, layer, &hole)
         };
-        let large = self.large.get(&this.net).into_iter().flatten();
+        let among = |lands: Option<&LandList>| lands.is_some_and(|l| l.any(this, test));
         match cells(cell(lo), cell(hi), MAX_CELLS) {
             Some(mut covered) => {
-                covered.any(|c| {
-                    self.grid
-                        .get(&(this.net, c))
-                        .is_some_and(|ys| ys.iter().any(|&y| test(y)))
-                }) || large.into_iter().any(|&y| test(y))
+                covered.any(|c| among(self.grid.get(&(this.net, c))))
+                    || among(self.large.get(&this.net))
             }
-            None => (0..self.lands.len()).any(|y| self.lands[y].net == this.net && test(y)),
+            None => among(self.all.get(&this.net)),
         }
     }
 
@@ -2828,7 +2873,6 @@ impl Connections {
             if this.footprint.is_some() && this.footprint == other.footprint {
                 return false;
             }
-            let removes = |m| matches!(m, Some(Unconnected::RemoveAll | Unconnected::KeepEnds));
             if removes(this.mode) && removes(other.mode) {
                 return false;
             }
@@ -3541,10 +3585,10 @@ mod tests {
         source.push_str("))");
         let board = read_board("c", &source).unwrap().board.unwrap();
         let index = Connections::new(&board, &HashSet::from([None]), &HashMap::new());
-        let entries: usize = index.grid.values().map(Vec::len).sum();
+        let entries: usize = index.grid.values().map(LandList::len).sum();
         assert!(entries as i64 <= MAX_INDEX_CELLS, "{entries}");
         assert!(entries > 200 * 3000, "{entries}");
-        let large = index.large.get(&None).map_or(0, Vec::len);
+        let large = index.large.get(&None).map_or(0, LandList::len);
         assert!((1..100).contains(&large), "{large}");
         // One shared outline per pad, not one per layer.
         assert_eq!(index.regions.len(), 300);
