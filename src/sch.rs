@@ -1065,11 +1065,12 @@ impl<'s> SheetReader<'_, 's> {
                                     .iter()
                                     .skip(1)
                                     .filter_map(Node::as_str)
-                                    .map(str::to_owned)
+                                    .map(common::unescape_text)
                                     .collect()
                             })
                             .unwrap_or_default();
-                        self.sheet.bus_aliases.insert(name.to_owned(), members);
+                        let name = common::unescape_text(name);
+                        self.sheet.bus_aliases.insert(name, members);
                     }
                 }
                 head if SHEET_METADATA.contains(&head) => {}
@@ -1298,7 +1299,7 @@ impl<'s> SheetReader<'_, 's> {
             let t = sch_text(p, v, self.version);
             match p.arg_str(0) {
                 Some("Sheetname" | "Sheet name") => {
-                    name = v.to_owned();
+                    name = common::unescape_text(v);
                     name_text = Some(t);
                 }
                 Some("Sheetfile" | "Sheet file") => {

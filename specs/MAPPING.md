@@ -41,7 +41,7 @@
   20260826 the thickness of bold text in the stroke font is multiplied by 1.6. A thickness of 1 nm or
   less means automatic.
 - **4.4** `{slash}`, `{backslash}`, `{dblquote}`, `{quote}`, `{lt}`, `{gt}`, `{colon}`, `{space}`, `{tab}`,
-  `{return}` and `{brace}` are replaced by their characters. Pin names are kept as written.
+  `{return}` and `{brace}` are replaced by their characters, also in the names of sheets, bus aliases and their members. Pin names are kept as written.
 - **4.5** In boards and footprints before version 20210606, `~` switches an overbar on and off: `~CS~` becomes
   `~{CS}`. A space, `)` or `}` also ends the overbar and stays outside it, as does the end of the text. `~~` is a
   tilde and switches nothing; of three, the first two are the tilde. A text that has `~{` anywhere is in
