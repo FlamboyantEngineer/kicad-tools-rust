@@ -99,3 +99,19 @@ fn label_and_sheet_fields_show_their_names() {
     assert_eq!(texts(&sheet), ["Netclass: HV", "X", "Owner: Ann", "T"]);
     assert_eq!(sheet.labels[0].parameters["Netclass"], "HV");
 }
+
+/// KS8-13: a hidden power pin without a name does not take the symbol's net away.
+#[test]
+fn an_old_power_symbol_with_an_unnamed_pin_keeps_its_value() {
+    for (name, value) in [("~", "+3V3"), ("", "+3V3"), ("VDD", "VDD")] {
+        let lib = format!(
+            r#"(symbol "P:VCC" (power) (symbol "VCC_1_1"
+                 (pin power_in line (at 0 0 90) (length 0) hide (name "{name}") (number "1"))))"#
+        );
+        let body =
+            r#"(symbol (lib_id "P:VCC") (at 1 1 0) (unit 1) (property "Value" "+3V3" (at 0 0 0)))"#;
+        let (sheet, _) = one(&doc(20_211_123, "U", &lib, body));
+        assert_eq!(sheet.labels[0].text.text, value);
+        assert_eq!(sheet.symbols[0].value, value);
+    }
+}

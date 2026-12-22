@@ -1523,7 +1523,9 @@ impl<'s> SheetReader<'_, 's> {
         let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
             sym.pins
                 .first()
-                .filter(|p| p.electrical == PinElectrical::PowerIn && p.hidden)
+                .filter(|p| {
+                    p.electrical == PinElectrical::PowerIn && p.hidden && !p.name.is_empty()
+                })
                 .map(|p| p.name.clone())
         } else {
             None

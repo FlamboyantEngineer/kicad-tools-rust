@@ -36,7 +36,7 @@ sheets ([PROJECT.md](PROJECT.md)).
 - **2.6** Every power-input pin of a power symbol makes a hidden label with the symbol's value: a power label, or a
   local label with a power bar for `(power local)`. Pins at one place make one label.
 - **2.7** Before version 20230221, a power symbol whose first pin is a hidden power input takes that pin's name as
-  its value. When the two differ, `kicad.sch.unsupported` says so.
+  its value; a pin without a name changes nothing. When the two differ, `kicad.sch.unsupported` says so.
 
 ## KT-SCH-3 Drawings and text
 
