@@ -150,3 +150,35 @@ fn copper_layers_resolve_by_name_in_a_table_of_any_order() {
     );
     assert_eq!(design.board.unwrap().components[0].side, Side::Bottom);
 }
+
+/// KP8-12: what a layer name leaves out is reported.
+#[test]
+fn texts_pads_and_footprints_without_a_known_layer_are_reported() {
+    let design = board(&format!(
+        r#"(version 20241229) {LAYERS} (gr_text "x" (at 0 0))
+        (footprint "a" (layer "X.Cu") (at 0 0)
+          (pad "1" smd rect (at 0 0) (size 1 1) (layers "In5.Cu" "F.Foo"))
+          (pad "2" thru_hole circle (at 3 0) (size 1 1) (drill 0.5) (layers "*In.Cu" "F.Cu")))"#
+    ));
+    assert!(
+        design
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "kicad.pcb.unknown-layer")
+    );
+    assert_eq!(
+        messages(&design),
+        [
+            "footprint on unknown layer `X.Cu` (placed on the top): 1 item(s)",
+            "item on unknown layer ``: 1 item(s)",
+            "unknown pad layer `F.Foo`: 1 item(s)",
+            "unknown pad layer `In5.Cu`: 1 item(s)",
+        ]
+    );
+    let design = board(&format!(
+        r"(version 20171130) {LAYERS} (module a (layer B.Cu) (at 0 0)
+          (pad 1 thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers *.Cu *.Mask F.SilkS))
+          (pad 2 smd rect (at 3 0) (size 1 1) (layers F&B.Cu B.Paste B.Mask)))"
+    ));
+    assert_eq!(messages(&design), [""; 0]);
+}

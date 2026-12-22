@@ -1255,13 +1255,10 @@ impl<'d> BoardReader<'d> {
         role: TextRole,
         content: Option<&str>,
     ) {
-        let Some(layer_node) = n.child("layer") else {
-            return;
-        };
         let Some(layer) = self.layer_or_note(n) else {
             return;
         };
-        let knockout = layer_node.has_atom("knockout");
+        let knockout = n.child("layer").is_some_and(|l| l.has_atom("knockout"));
         let raw = self.overbars(content.or_else(|| n.arg_str(0)).unwrap_or(""));
         let mut text = common::text(n, &raw, self.version);
         legacy_text_size(n, &mut text);
@@ -1437,7 +1434,13 @@ impl<'d> BoardReader<'d> {
             None => (None, lib_id.to_owned()),
         };
         // KiCad 5 writes the board's own name for the layer, such as `Bottom`.
-        let side = match n.value("layer").and_then(|name| self.layers.layer(name)) {
+        let named = n.value("layer");
+        let layer = named.and_then(|name| self.layers.layer(name));
+        if let (Some(name), None) = (named, layer) {
+            let what = format!("footprint on unknown layer `{name}` (placed on the top)");
+            self.note(UNKNOWN_LAYER, &what);
+        }
+        let side = match layer {
             Some(Layer::BOTTOM_COPPER) => Side::Bottom,
             _ => Side::Top,
         };
@@ -1643,7 +1646,12 @@ impl<'d> BoardReader<'d> {
         let mut paste = [false; 2];
         if let Some(ls) = n.child("layers") {
             for name in (0..).map_while(|i| ls.arg_str(i)) {
-                for l in self.layers.expand(name) {
+                let expanded = self.layers.expand(name);
+                // A two-layer board has no inner layers for `*In.Cu`.
+                if expanded.is_empty() && name != "*In.Cu" {
+                    self.note(UNKNOWN_LAYER, &format!("unknown pad layer `{name}`"));
+                }
+                for l in expanded {
                     match l {
                         Layer::Copper(_) if !copper_layers.contains(&l) => copper_layers.push(l),
                         Layer::SolderMask(s) => mask[s as usize] = true,
