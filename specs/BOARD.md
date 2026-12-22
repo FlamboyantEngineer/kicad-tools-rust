@@ -32,7 +32,9 @@
 - **3.2** A via spans its two layers only when it is `blind`, `buried` or `micro`; every other via is through. A
   via whose layers are not known copper, or a typed via with twice the same layer, is skipped with
   `kicad.pcb.unknown-layer`.
-- **3.3** A via without a drill gets 0 and `kicad.pcb.unsupported`. A padstack gives layers their own land.
+- **3.3** A via without a drill takes `via_drill` (a `micro` via `uvia_drill`) of its net's `net_class` in the file, else
+  of the class `Default` there. Without either it gets 0 and `kicad.pcb.unsupported`. A padstack gives layers their
+  own land.
 - **3.4** A via opens the mask on an outer side it reaches unless it is tented there: by its own `tenting`, else
   the board's, else (older files) `viasonmask` in the plot settings, else tented. The opening is the
   land grown by `pad_to_mask_clearance`.

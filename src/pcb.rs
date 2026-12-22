@@ -483,6 +483,15 @@ const FOOTPRINT_SETTINGS: &[&str] = &[
     "zone_connect",
 ];
 
+/// The via drills of a KiCad 5 net class, for vias that leave their own out.
+#[derive(Clone, Copy, Default)]
+struct ClassDrills {
+    /// `via_drill`.
+    via: Option<Coord>,
+    /// `uvia_drill`, for `micro` vias.
+    micro: Option<Coord>,
+}
+
 /// What board texts may refer to as `${NAME}`, besides the fields of their footprint.
 struct BoardVars {
     /// The board's title block, with the keys of [`common::title_block`].
@@ -508,6 +517,8 @@ struct BoardReader<'d> {
     /// Net ids by the name as the file spells it (still escaped), so that repeated lookups
     /// neither unescape nor allocate.
     raw_nets: HashMap<String, Option<NetId>>,
+    /// The via drills of the file's `net_class` items by class name (KiCad 5 and older).
+    class_drills: HashMap<String, ClassDrills>,
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
     pad_margins: PadMargins,
@@ -543,6 +554,7 @@ impl<'d> BoardReader<'d> {
             net_numbers: HashMap::new(),
             nets: NetInterner::default(),
             raw_nets: HashMap::new(),
+            class_drills: HashMap::new(),
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
             pad_margins: PadMargins::default(),
@@ -701,6 +713,24 @@ impl<'d> BoardReader<'d> {
                 self.intern_net(name);
             }
         }
+        // KiCad 5 net classes, before the vias that take their drill from them; later versions
+        // keep the classes in the project file.
+        for n in root.children("net_class") {
+            let Some(class) = n.arg_str(0) else { continue };
+            for member in n.children("add_net").filter_map(|a| a.arg_str(0)) {
+                if let Some(id) = self.intern_net(member) {
+                    self.board.nets[id].class = Some(class.to_owned());
+                }
+            }
+            let drill = |name| common::length(n, name).filter(|&d| d > 0);
+            self.class_drills.insert(
+                class.to_owned(),
+                ClassDrills {
+                    via: drill("via_drill"),
+                    micro: drill("uvia_drill"),
+                },
+            );
+        }
         for n in root.lists() {
             match n.head().unwrap_or("") {
                 "footprint" | "module" => self.read_footprint(n),
@@ -723,17 +753,7 @@ impl<'d> BoardReader<'d> {
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
                 | "generator" | "generator_version" | "host" | "page" | "property"
-                | "embedded_fonts" | "embedded_files" | "generated" | "net" => {}
-                // KiCad 5 net classes; later versions keep them in the project file.
-                "net_class" => {
-                    if let Some(class) = n.arg_str(0) {
-                        for member in n.children("add_net").filter_map(|a| a.arg_str(0)) {
-                            if let Some(id) = self.intern_net(member) {
-                                self.board.nets[id].class = Some(class.to_owned());
-                            }
-                        }
-                    }
-                }
+                | "embedded_fonts" | "embedded_files" | "generated" | "net" | "net_class" => {}
                 other => self.note(SKIPPED, other),
             }
         }
@@ -888,6 +908,16 @@ impl<'d> BoardReader<'d> {
         }
     }
 
+    /// The drill a via without its own takes from the file's net classes: that of its net's
+    /// class, else that of `Default`.
+    fn class_drill(&self, net: Option<NetId>, micro: bool) -> Option<Coord> {
+        let class = net.and_then(|id| self.board.nets.get(id)?.class.as_deref());
+        class.into_iter().chain(["Default"]).find_map(|name| {
+            let drills = self.class_drills.get(name)?;
+            if micro { drills.micro } else { drills.via }
+        })
+    }
+
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
         // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
@@ -915,13 +945,16 @@ impl<'d> BoardReader<'d> {
             LayerSpan::THROUGH
         };
         let diameter = common::length(n, "size").unwrap_or(0);
-        let drill = common::length(n, "drill").unwrap_or_else(|| {
-            self.note(
-                UNSUPPORTED,
-                "via without a drill (net class default unknown, 0 used)",
-            );
-            0
-        });
+        let net = self.net(n);
+        let drill = common::length(n, "drill")
+            .or_else(|| self.class_drill(net, n.has_atom("micro")))
+            .unwrap_or_else(|| {
+                self.note(
+                    UNSUPPORTED,
+                    "via without a drill (net class default unknown, 0 used)",
+                );
+                0
+            });
         // A via padstack gives other copper layers their own land size; `"Inner"` stands for
         // every inner layer.
         let mut layer_diameters: Vec<(Layer, Coord)> = Vec::new();
@@ -938,7 +971,6 @@ impl<'d> BoardReader<'d> {
                 }
             }
         }
-        let net = self.net(n);
         let mut via = Via {
             position,
             diameter,
