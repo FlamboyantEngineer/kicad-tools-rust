@@ -74,8 +74,11 @@
 
 - **6.1** `Edge.Cuts` drawings of the board and its footprints are joined where their ends are within 10 µm, giving
   outlines and cut-outs. The drawings are kept as graphics too.
-- **6.2** Drawings that do not close give the warning `kicad.pcb.open-outline`. When no closed outline spans them
-  all, their bounding box becomes the outline and closed shapes inside it cut-outs.
+- **6.2** Drawings that do not close give the warning `kicad.pcb.open-outline`. When no closed outline is around them,
+  their bounding box becomes an outline and closed shapes inside it cut-outs. Closed outlines beside the box stay
+  boards. A single straight line makes a box only when nothing closes.
+- **6.3** An arc whose start and end are one point, with another point as `mid`, is a circle. A closed shape without an
+  area is left out with `kicad.pcb.unsupported`.
 
 ## KT-BOARD-7 Not read
 

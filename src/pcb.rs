@@ -2026,10 +2026,14 @@ impl<'d> BoardReader<'d> {
 
     fn finish(mut self) -> Board {
         self.remove_unused_layers();
-        let o = ecad_model::outline::assemble(
+        let (o, flat) = ecad_model::outline::assemble_counted(
             &self.edge_shapes,
             ecad_model::outline::DEFAULT_TOLERANCE,
         );
+        if flat > 0 {
+            let what = "Edge.Cuts shape without an area (not in the outline)";
+            self.note_n(UNSUPPORTED, what, flat);
+        }
         let (mut outlines, mut cutouts) = (o.outlines, o.cutouts);
         if o.open_segments > 0 {
             self.diagnostics.push(Diagnostic::warning(
@@ -2039,27 +2043,7 @@ impl<'d> BoardReader<'d> {
                     o.open_segments, o.open_chains
                 ),
             ));
-            // KiCad falls back to the bounding box of the edge drawings when they do not
-            // close. Closed shapes inside it (mounting holes) stay holes, not the board.
-            let mut bbox = ecad_model::geometry::BBox::default();
-            for shape in &self.edge_shapes {
-                bbox.union(&shape.bbox());
-            }
-            let tol = ecad_model::outline::DEFAULT_TOLERANCE;
-            let spans_all = |c: &Contour| {
-                let b = c.bbox();
-                b.min.x <= bbox.min.x + tol
-                    && b.min.y <= bbox.min.y + tol
-                    && b.max.x >= bbox.max.x - tol
-                    && b.max.y >= bbox.max.y - tol
-            };
-            if !bbox.is_empty() && !outlines.iter().any(spans_all) {
-                let islands = std::mem::take(&mut cutouts);
-                cutouts = std::mem::take(&mut outlines);
-                outlines = std::iter::once(Contour::rect(bbox.min, bbox.max))
-                    .chain(islands)
-                    .collect();
-            }
+            close_with_box(&self.edge_shapes, &mut outlines, &mut cutouts);
         }
         self.board.outlines = outlines;
         self.board.cutouts = cutouts;
@@ -2073,6 +2057,75 @@ impl<'d> BoardReader<'d> {
         }
         self.board
     }
+}
+
+/// The board of edge drawings that do not close: their bounding box, as KiCad falls back to. Closed
+/// shapes inside it (mounting holes) are its cut-outs; those beside it stay boards of their own.
+/// Nothing changes when a closed outline is around the open drawings: they are stray lines.
+fn close_with_box(shapes: &[Shape], outlines: &mut Vec<Contour>, cutouts: &mut Vec<Contour>) {
+    use ecad_model::geometry::{BBox, PathSegment};
+    // Cells of twice the joining tolerance around the corners of the closed contours. A drawing
+    // with both ends there is part of one, or crosses it.
+    let side = 2 * ecad_model::outline::DEFAULT_TOLERANCE;
+    let corner = |p: Point| (p.x.div_euclid(side), p.y.div_euclid(side));
+    let mut corners: HashSet<(i64, i64)> = HashSet::new();
+    for contour in outlines.iter().chain(cutouts.iter()) {
+        let ends = contour.segments.iter().map(PathSegment::end);
+        corners.extend(ends.chain([contour.start]).map(corner));
+    }
+    let joined = |p: Point| {
+        let (x, y) = corner(p);
+        (x - 1..=x + 1).any(|x| (y - 1..=y + 1).any(|y| corners.contains(&(x, y))))
+    };
+    let mut open = BBox::default();
+    for shape in shapes {
+        let ends = match shape {
+            Shape::Line { start, end } => (*start, *end),
+            Shape::Arc {
+                center,
+                radius,
+                start_angle,
+                sweep,
+            } if sweep.abs() < 359.999 => {
+                let at = |degrees: f64| {
+                    Point::new(center.x.saturating_add(*radius), center.y).rotated(*center, degrees)
+                };
+                (at(*start_angle), at(start_angle + sweep))
+            }
+            Shape::Polyline { points } => match (points.first(), points.last()) {
+                (Some(&a), Some(&b)) => (a, b),
+                _ => continue,
+            },
+            Shape::Bezier { points } => (points[0], points[3]),
+            _ => continue,
+        };
+        if !(joined(ends.0) && joined(ends.1)) {
+            open.union(&shape.bbox());
+        }
+    }
+    let area = |b: &BBox| b.width() as f64 * b.height() as f64;
+    let holds = |outer: &BBox, inner: &BBox| {
+        let c = inner.center();
+        area(outer) >= area(inner)
+            && (outer.min.x..=outer.max.x).contains(&c.x)
+            && (outer.min.y..=outer.max.y).contains(&c.y)
+    };
+    if open.is_empty() || outlines.iter().any(|c| holds(&c.bbox(), &open)) {
+        return;
+    }
+    // A single straight line beside a closed board is no board.
+    if area(&open) == 0.0 && !outlines.is_empty() {
+        return;
+    }
+    // Inside the box every closed shape is one level deeper than it was found.
+    let inside = |c: &Contour| holds(&open, &c.bbox());
+    let (holes, mut boards): (Vec<_>, Vec<_>) = outlines.drain(..).partition(inside);
+    let (islands, mut kept): (Vec<_>, Vec<_>) = cutouts.drain(..).partition(inside);
+    outlines.push(Contour::rect(open.min, open.max));
+    outlines.append(&mut boards);
+    outlines.extend(islands);
+    cutouts.extend(holes);
+    cutouts.append(&mut kept);
 }
 
 /// The rule-area restrictions of a zone: `(keepout …)` says per item kind whether it is
