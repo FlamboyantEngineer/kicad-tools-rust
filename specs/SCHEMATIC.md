@@ -31,7 +31,8 @@ sheets ([PROJECT.md](PROJECT.md)).
   | `rectangle` | Open | 0.4064 mm | 0.8128 mm |
 
   Any other shape draws nothing.
-- **2.5** Visible fields of a label, except `Intersheetrefs`, become sheet texts.
+- **2.5** Visible fields of a label, except `Intersheetrefs` (`Intersheet References` in KiCad 6), become sheet texts. With
+  `show_name` the text is `name: value`.
 - **2.6** Every power-input pin of a power symbol makes a hidden label with the symbol's value: a power label, or a
   local label with a power bar for `(power local)`. Pins at one place make one label.
 - **2.7** Before version 20230221, a power symbol whose first pin is a hidden power input takes that pin's name as
@@ -69,7 +70,7 @@ sheets ([PROJECT.md](PROJECT.md)).
 ## KT-SCH-5 Sheet symbols
 
 - **5.1** Position, size, name, file, pins, stroke, fill color and the texts of name and file are kept. Other visible
-  fields become sheet texts.
+  fields become sheet texts, with `show_name` as `name: value`.
 - **5.2** Sheet pins point into the sheet: the file's angle turned by 180 degrees.
 
 ## KT-SCH-6 Not read

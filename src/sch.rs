@@ -1174,13 +1174,13 @@ impl<'s> SheetReader<'_, 's> {
             let (Some(k), Some(v)) = (p.arg_str(0), p.arg_str(1)) else {
                 continue;
             };
-            if kind == LabelKind::Directive && k != "Intersheetrefs" {
+            if kind == LabelKind::Directive && !is_intersheet_refs(k) {
                 parameters.insert(k.to_owned(), common::unescape_text(v));
             }
-            if k == "Intersheetrefs" || v.is_empty() {
+            if is_intersheet_refs(k) || v.is_empty() {
                 continue;
             }
-            let t = sch_text(p, v, self.version);
+            let t = sch_text(p, &shown_value(p, k, v), self.version);
             if t.visible {
                 self.sheet.texts.push(t);
             }
@@ -1306,9 +1306,10 @@ impl<'s> SheetReader<'_, 's> {
                     file_name = v.to_owned();
                     file_text = Some(t);
                 }
-                _ => {
+                key => {
                     if t.visible && !v.is_empty() {
-                        fields.push(t);
+                        let shown = shown_value(p, key.unwrap_or(""), v);
+                        fields.push(sch_text(p, &shown, self.version));
                     }
                 }
             }
@@ -2940,6 +2941,22 @@ fn sch_text(n: &Node, content: &str, version: u32) -> Text {
     let mut t = common::text(n, content, u64::from(version));
     t.style.mirrored = false;
     t
+}
+
+/// Whether a label's field holds the pages the label appears on, which KiCad fills in itself.
+/// KiCad 6 spelled the name out.
+fn is_intersheet_refs(name: &str) -> bool {
+    matches!(name, "Intersheetrefs" | "Intersheet References")
+}
+
+/// What a field of a label or a sheet shows: its value, after its name when it says so. These
+/// fields become plain texts, which have no flag for it.
+fn shown_value<'a>(p: &Node, name: &str, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if p.flag("show_name") {
+        format!("{name}: {value}").into()
+    } else {
+        value.into()
+    }
 }
 
 /// The text of a symbol field: the value alone, already unescaped. A field that shows its

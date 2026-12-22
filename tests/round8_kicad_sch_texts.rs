@@ -33,6 +33,10 @@ fn sheet(uid: &str, name: &str, file: &str) -> String {
     )
 }
 
+fn texts(sheet: &Sheet) -> Vec<&str> {
+    sheet.texts.iter().map(|t| t.text.as_str()).collect()
+}
+
 /// KS8-2: a sheet name is unescaped, so nets below the sheet agree with the board.
 #[test]
 fn sheet_names_are_unescaped() {
@@ -70,4 +74,28 @@ fn bus_aliases_are_unescaped() {
     ));
     assert_eq!(sheet.bus_aliases["C/D"], ["RD/WR", "CS"]);
     assert_eq!(sheet.labels[0].text.text, "RD/WR");
+}
+
+/// KS8-4: KiCad 6 called the field of the inter-sheet references by another name.
+#[test]
+fn intersheet_references_of_version_6_are_not_a_text() {
+    let field = r#"(property "Intersheet References" "${INTERSHEET_REFS}" (id 0) (at 20 10 0))"#;
+    let body = format!(
+        r#"(global_label "SDA" (shape input) (at 10 10 0) {field}) (netclass_flag "" (at 5 5 0) {field})"#
+    );
+    let (sheet, _) = one(&doc(20_211_123, "U", "", &body));
+    assert_eq!(texts(&sheet), [""; 0]);
+    assert_eq!(sheet.labels[1].parameters.len(), 0);
+}
+
+/// KS8-8: fields of labels and sheets that show their name keep it.
+#[test]
+fn label_and_sheet_fields_show_their_names() {
+    let body = r#"(directive_label "" (length 2.54) (shape round) (at 5 5 0)
+        (property "Netclass" "HV" (at 5 1 0) (show_name yes)) (property "Class" "X" (at 5 1 0)))
+      (sheet (at 1 1) (size 5 5) (property "Sheetname" "n" (at 0 0 0)) (property "Sheetfile" "" (at 0 0 0))
+        (property "Owner" "Ann" (at 0 9 0) (show_name yes)) (property "Team" "T" (at 0 9 0) (show_name no)))"#;
+    let (sheet, _) = one(&doc(20_250_114, "U", "", body));
+    assert_eq!(texts(&sheet), ["Netclass: HV", "X", "Owner: Ann", "T"]);
+    assert_eq!(sheet.labels[0].parameters["Netclass"], "HV");
 }
