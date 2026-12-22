@@ -62,8 +62,7 @@
 - **5.5** Board text is always visible and keeps its angle. `knockout` is kept.
 - **5.6** Text boxes place their text inside the box by justification and margins, and draw their border when it
   is enabled and has a width. Before version 20230825 a stroke width enables it.
-- **5.7** Dimensions become a text and lines. KiCad 5 stores the lines; later ones are rebuilt from points and
-  style, with an estimated gap around the text. `target` becomes a cross and a circle. Tables become
+- **5.7** Dimensions become a text and lines (KT-BOARD-8). `target` becomes a cross and a circle. Tables become
   their cells, separators and borders; cells covered by a span are left out.
 - **5.8** Text variables expand as in KT-PROJECT-5.
 
@@ -81,3 +80,36 @@
 - **7.2** An item on an unknown layer is dropped with `kicad.pcb.unknown-layer`.
 - **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and plot settings other
   than `viasonmask` are ignored without a diagnostic.
+
+## KT-BOARD-8 Dimensions
+
+Points and directions below are as the file writes them, in board coordinates, also inside a footprint.
+L is `arrow_length` (default 1.27 mm). Lines have the style's `thickness` (default 0.2 mm) and the layer of the
+dimension; a line of no length is left out.
+
+- **8.1** The text is drawn as written: the file stores its value, place and angle. A KiCad 5 dimension stores its
+  seven lines too, and they are drawn as stored. The lines of later versions follow from 8.2 to 8.9.
+- **8.2** An arrowhead is two strokes of length L from its tip, each opened 27.5° from the arrow's direction.
+- **8.3** `aligned` measures from the first point to the second. Its bar joins the two points after both are moved
+  by `height` at right angles to the measured line: for a line to the right, a positive height is down.
+- **8.4** `orthogonal` measures along X (`orientation` 0) or along Y. Its bar runs in that direction, `height` away
+  from the first point, below it or to its right when positive, and ends level with the second point.
+- **8.5** In both, an extension line runs from each measured point to its end of the bar. It starts
+  `extension_offset` (default 0) away from the point and goes `extension_height` (default L sin 27.5°) past the bar.
+  A point on the bar has no such line in `orthogonal`; in `aligned` (`height` 0) it has one on the side of negative
+  heights.
+- **8.6** In both, an arrowhead has its tip at each end of the bar. `outward` arrows open towards the other end.
+  `inward` arrows open away from it, and have a tail of 2 L in that direction.
+- **8.7** `leader` has an arrowhead at the first point, opening towards the second. Its line starts `extension_offset`
+  from the first point, passes the second and heads for the position of the text. It ends where it first meets the
+  text box. Text frames 1 and 3 draw the box. Frame 2 draws a circle about its centre, as wide as the box is long,
+  and the line ends at the circle. With no text the line ends at the second point.
+- **8.8** `center` is a cross about the first point. The second point is the end of one of its four equal arms.
+- **8.9** `radial` has a cross with arms of length L along X and Y at its first point, the centre. From the second
+  point, on the curve, a line goes on in the direction of the radius for `leader_length` (default 3 L), then turns
+  to the position of the text. An arrowhead at the second point opens along that line.
+- **8.10** The bar of 8.3 and 8.4 and both lines of 8.9 are left out inside the text box. The box is an estimate about
+  the position of the text, at its angle. Along the text it is as long as the longest line, at 0.6 widths a
+  character, and one pen and one text width more. Across, it is 1.17 times the text height and pen, and 2 pens
+  less for `aligned`, 2 more for `orthogonal` and `radial`, and 4 more for `leader`. An automatic pen counts as an
+  eighth of the smaller text size.

@@ -229,51 +229,40 @@ pub fn ellipse_arc_points(
         .collect()
 }
 
-/// KiCad's `ConvertToNewOverbarNotation`, for files before format 20210606: a `~` toggles an
-/// overbar (`~{…}`), which a space, `}` or `)` also closes; `~~` is a literal tilde; a `~{`
-/// means the text is already converted and stays as written, as does the lone `"~"`.
+/// Rewrites the overbars of files before format 20210606 (`~CS~`) in the later notation
+/// (`~{CS}`), by the rules of KT-MAP-4.5.
 pub fn convert_overbars(old: &str) -> String {
-    if old == "~" || !old.contains('~') {
+    if old == "~" || old.contains("~{") {
         return old.to_owned();
     }
-    let mut out = String::with_capacity(old.len() + 4);
-    let mut in_bar = false;
-    let chars: Vec<char> = old.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '~' {
-            match chars.get(i + 1) {
-                Some('~') => {
-                    if chars.get(i + 2) == Some(&'{') {
-                        // The following brace must not start an overbar.
-                        out.push_str("~~{}");
-                        i += 1;
-                        continue;
-                    }
-                    out.push('~');
-                    i += 2;
-                    continue;
-                }
-                Some('{') => return old.to_owned(),
-                _ => {
-                    out.push_str(if in_bar { "}" } else { "~{" });
-                    in_bar = !in_bar;
-                    i += 1;
-                    continue;
-                }
-            }
-        } else if matches!(c, ' ' | '}' | ')') && in_bar {
-            out.push('}');
-            in_bar = false;
+    // Doubled tildes are text and split first, from the left. Every tilde left in the parts
+    // between them switches the overbar.
+    let mut converted = String::with_capacity(old.len() + 4);
+    let mut barred = false;
+    for (doubled, part) in old.split("~~").enumerate() {
+        if doubled > 0 {
+            converted.push('~');
         }
-        out.push(c);
-        i += 1;
+        for (switches, run) in part.split('~').enumerate() {
+            if switches > 0 {
+                barred = !barred;
+                converted.push_str(if barred { "~{" } else { "}" });
+            }
+            // An overbar that is on ends before the first space or closing bracket.
+            match run.find([' ', ')', '}']).filter(|_| barred) {
+                Some(end) => {
+                    let (under, after) = run.split_at(end);
+                    converted.extend([under, "}", after]);
+                    barred = false;
+                }
+                None => converted.push_str(run),
+            }
+        }
     }
-    if in_bar {
-        out.push('}');
+    if barred {
+        converted.push('}');
     }
-    out
+    converted
 }
 
 /// Reads a schematic `(fill (type …) (color …))`.
@@ -875,7 +864,7 @@ mod tests {
         assert!((effects(&n, u64::MAX).0.line_spacing - 1.0).abs() < 1e-12);
     }
 
-    /// K5-5: KiCad's `ConvertToNewOverbarNotation`.
+    /// K5-5: overbars of old files.
     #[test]
     fn legacy_overbars_convert_like_kicad() {
         assert_eq!(convert_overbars("~CS~ x"), "~{CS} x");

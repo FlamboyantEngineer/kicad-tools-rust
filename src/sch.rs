@@ -2816,79 +2816,60 @@ fn apply_property(sym: &mut SchSymbol, key: &str, value: &str) {
 
 /// KiCad's default stem length of a directive label, 100 mil.
 const DIRECTIVE_PIN_LENGTH: Coord = 2_540_000;
-/// KiCad's directive flag size (`m_symbolSize`), 20 mil.
-const DIRECTIVE_SYMBOL_SIZE: Coord = 508_000;
+/// The size of a directive label's flag, 20 mil. The flags are given in it.
+const DIRECTIVE_FLAG: f64 = 508_000.0;
 
-/// The stem and flag of a directive label at `anchor`, as
-/// `SCH_DIRECTIVE_LABEL::CreateGraphicShape` and the painter draw them: a stem of `length`,
-/// then a filled dot (`dot`), an open circle (`round`), a diamond or a rectangle. The flag
-/// points up for the file angle 0, left for 90, down for 180 and right for 270.
+/// The stem and the flag of a directive label at `anchor` (KT-SCH-2.4): a line, then a closed
+/// figure `length` away, up for the direction 0, left for 90, down for 180, right for 270.
 fn directive_flag(anchor: Point, angle: f64, shape: &str, length: Coord) -> Vec<SchGraphic> {
-    let size = DIRECTIVE_SYMBOL_SIZE as f64;
-    let len = length as f64;
-    // KiCad's points are in a Y-down frame pointing down (spin LEFT, file angle 180); the
-    // model flips Y and turns by `angle - 180`.
-    let turn = (angle / 90.0).round() * 90.0 - 180.0;
-    let at = |x: f64, y: f64| (anchor + Point::from_f64(x, -y)).rotated(anchor, turn);
+    // Half sizes along and across the stem, and the corners in them; none for a circle.
+    let (along, across, corners, fill): (f64, f64, &[(f64, f64)], Fill) = match shape {
+        "round" => (1.0, 1.0, &[], Fill::None),
+        "dot" => (0.7, 0.7, &[], Fill::Outline),
+        "diamond" => {
+            let tips = &[(-1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, -1.0)];
+            (1.0, 2.0, tips, Fill::None)
+        }
+        "rectangle" => {
+            let corners = &[(-1.0, -1.0), (-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)];
+            (0.8, 1.6, corners, Fill::None)
+        }
+        _ => return Vec::new(),
+    };
+    let (along, across) = (along * DIRECTIVE_FLAG, across * DIRECTIVE_FLAG);
+    let direction = (angle / 90.0).round() * 90.0;
+    let centre = length as f64;
+    // A point by its distance along the stem and to the right of it.
+    let at = |forward: f64, right: f64| {
+        anchor + Point::from_f64(right, forward).rotated(Point::ZERO, direction)
+    };
+    let stem = Shape::Polyline {
+        points: vec![anchor, at(centre - along, 0.0)],
+    };
+    let flag = if corners.is_empty() {
+        Shape::Circle {
+            center: at(centre, 0.0),
+            radius: along.round() as Coord,
+        }
+    } else {
+        let closed = corners.iter().chain(corners.first());
+        Shape::Polyline {
+            points: closed
+                .map(|&(a, b)| at(centre + a * along, b * across))
+                .collect(),
+        }
+    };
     let stroke = Stroke {
         width: DEFAULT_LINE_WIDTH,
         ..Stroke::default()
     };
-    let graphic = |shape: Shape, fill: Fill| SchGraphic {
-        shape,
-        stroke,
-        fill,
-    };
-    let polyline = |pts: &[(f64, f64)]| {
-        graphic(
-            Shape::Polyline {
-                points: pts.iter().map(|&(x, y)| at(x, y)).collect(),
-            },
-            Fill::None,
-        )
-    };
-    match shape {
-        "dot" | "round" => {
-            let (r, fill) = if shape == "dot" {
-                ((size * 0.7).round(), Fill::Outline)
-            } else {
-                (size, Fill::None)
-            };
-            vec![
-                polyline(&[(0.0, 0.0), (0.0, len - r)]),
-                graphic(
-                    Shape::Circle {
-                        center: at(0.0, len),
-                        radius: r as Coord,
-                    },
-                    fill,
-                ),
-            ]
-        }
-        "diamond" => vec![polyline(&[
-            (0.0, 0.0),
-            (0.0, len - size),
-            (-2.0 * size, len),
-            (0.0, len + size),
-            (2.0 * size, len),
-            (0.0, len - size),
-            (0.0, 0.0),
-        ])],
-        "rectangle" => {
-            let r = (size * 0.8).round();
-            vec![polyline(&[
-                (0.0, 0.0),
-                (0.0, len - r),
-                (-2.0 * r, len - r),
-                (-2.0 * r, len + r),
-                (2.0 * r, len + r),
-                (2.0 * r, len - r),
-                (0.0, len - r),
-                (0.0, 0.0),
-            ])]
-        }
-        _ => Vec::new(),
-    }
+    [(stem, Fill::None), (flag, fill)]
+        .map(|(shape, fill)| SchGraphic {
+            shape,
+            stroke,
+            fill,
+        })
+        .into()
 }
 
 /// The outline of a label, global label or sheet pin.

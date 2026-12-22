@@ -1,5 +1,5 @@
-//! KiCad dimensions, targets and tables, drawn as the ordinary lines, circles and texts KiCad
-//! plots for them on their layer.
+//! Dimensions, alignment targets and tables, drawn as ordinary lines, circles and texts on
+//! their layer. What a dimension draws is specified in KT-BOARD-8.
 
 use ecad_model::board::{ComponentId, Graphic, TextRole};
 use ecad_model::geometry::{Coord, Point, Shape, Stroke, Text};
@@ -9,66 +9,92 @@ use super::{BoardReader, DEFAULT_LINE_WIDTH, SKIPPED};
 use crate::common::{self, Placement};
 use crate::sexpr::Node;
 
-/// Half the opening of a dimension arrowhead (`s_arrowAngle`).
-const ARROW_ANGLE: f64 = 27.5;
-/// KiCad's default dimension line thickness, 0.2 mm.
+/// The angle between an arrowhead's direction and each of its strokes, degrees.
+const BARB_ANGLE: f64 = 27.5;
+/// Line thickness where the style gives none, mm.
 const DEFAULT_THICKNESS: f64 = 0.2;
-/// KiCad's default arrow length, 50 mil.
+/// Arrow length where the style gives none, 50 mil in mm.
 const DEFAULT_ARROW_LENGTH: f64 = 1.27;
-/// Inward arrows have a tail this many times the arrow length.
-const INWARD_TAIL_RATIO: f64 = 2.0;
+/// Length of an inward arrow's tail, in arrow lengths.
+const TAIL_LENGTHS: f64 = 2.0;
+/// Leader of a radial dimension that gives none, in arrow lengths.
+const RADIAL_LEADER_LENGTHS: f64 = 3.0;
+/// A point this close to the bar of its dimension lies on it: a tenth of the model's nanometre, mm.
+const ON_BAR: f64 = 1e-7;
 
-/// A point or vector in the file's frame: millimetres, Y down.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct V(f64, f64);
+/// A point or a direction in the file's frame: millimetres, Y down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct V {
+    x: f64,
+    y: f64,
+}
+
+impl std::ops::Neg for V {
+    type Output = V;
+
+    fn neg(self) -> V {
+        V {
+            x: -self.x,
+            y: -self.y,
+        }
+    }
+}
 
 impl V {
-    fn add(self, o: V) -> V {
-        V(self.0 + o.0, self.1 + o.1)
-    }
+    const RIGHT: V = V { x: 1.0, y: 0.0 };
+    const DOWN: V = V { x: 0.0, y: 1.0 };
 
-    fn sub(self, o: V) -> V {
-        V(self.0 - o.0, self.1 - o.1)
-    }
-
-    fn scale(self, k: f64) -> V {
-        V(self.0 * k, self.1 * k)
-    }
-
-    fn norm(self) -> f64 {
-        self.0.hypot(self.1)
-    }
-
-    /// The vector with length `len` (KiCad's `Resize`); a zero vector stays zero.
-    fn resize(self, len: f64) -> V {
-        let n = self.norm();
-        if n > 0.0 {
-            self.scale(len / n)
-        } else {
-            V(0.0, 0.0)
+    /// The point `distance` away along `direction`.
+    fn along(self, direction: V, distance: f64) -> V {
+        V {
+            x: self.x + direction.x * distance,
+            y: self.y + direction.y * distance,
         }
     }
 
-    /// The angle of the vector in the file frame, degrees (`EDA_ANGLE(vector)`).
-    fn angle(self) -> f64 {
-        self.1.atan2(self.0).to_degrees()
+    /// The unit vector from here to `to`, if they differ.
+    fn towards(self, to: V) -> Option<V> {
+        let (x, y) = (to.x - self.x, to.y - self.y);
+        let length = x.hypot(y);
+        (length > 0.0).then(|| V {
+            x: x / length,
+            y: y / length,
+        })
     }
 
-    /// A vector of length `len` at file-frame angle `deg`.
-    fn polar(len: f64, deg: f64) -> V {
-        let (s, c) = deg.to_radians().sin_cos();
-        V(len * c, len * s)
+    /// The vector turned from +X towards +Y by an angle in degrees.
+    fn turned(self, degrees: f64) -> V {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        V {
+            x: self.x * cos - self.y * sin,
+            y: self.x * sin + self.y * cos,
+        }
+    }
+
+    /// How far `to` is from here along the unit vector `axis`.
+    fn distance_along(self, axis: V, to: V) -> f64 {
+        (to.x - self.x) * axis.x + (to.y - self.y) * axis.y
     }
 
     fn model(self) -> Point {
-        Point::new(common::board_mm(self.0), -common::board_mm(self.1))
+        Point::new(common::board_mm(self.x), -common::board_mm(self.y))
+    }
+
+    fn from_model(p: Point) -> V {
+        V {
+            x: p.x as f64 / 1e6,
+            y: -p.y as f64 / 1e6,
+        }
     }
 }
 
 /// Reads `(xy x y)` number `i` of a `(pts …)` child.
 fn pt(n: &Node, i: usize) -> Option<V> {
     let xy = n.child("pts")?.lists().filter(|c| c.is("xy")).nth(i)?;
-    Some(V(xy.arg_f64(0)?, xy.arg_f64(1)?))
+    Some(V {
+        x: xy.arg_f64(0)?,
+        y: xy.arg_f64(1)?,
+    })
 }
 
 /// A number in millimetres, if finite.
@@ -76,8 +102,8 @@ fn num(n: Option<&Node>, name: &str) -> Option<f64> {
     n?.number(name).filter(|v| v.is_finite())
 }
 
-/// The box KiCad knocks dimension lines out of around the text (`GetTextBox` inflated), in
-/// the model frame: centre, half sizes along and across the text, and the text angle.
+/// The box around a dimension's text that its lines stay out of (KT-BOARD-8.10), in the
+/// model frame: centre, half sizes along and across the text, and the text angle.
 #[derive(Debug, Clone, Copy)]
 struct TextBox {
     centre: (f64, f64),
@@ -86,10 +112,9 @@ struct TextBox {
 }
 
 impl TextBox {
-    /// Estimates the box of a centred stroke text: KiCad's string extent (advances, plus a
-    /// 17 % fudge on the height), grown by half the text width along and by `grow_pen` times
-    /// the pen across. The advances are the model's average stroke-font advance, so the box
-    /// is an estimate.
+    /// Estimates the box: as long as the longest line's advances with one pen and one text
+    /// width more, and 1.17 times the text height and pen across, with `grow_pen` pens more on
+    /// both sides. The model's average stroke-font advance stands for the real ones.
     fn of(t: &Text, grow_pen: f64) -> Option<TextBox> {
         let chars = t.text.lines().map(|l| l.chars().count()).max()?;
         if chars == 0 {
@@ -147,6 +172,28 @@ impl TextBox {
         Some((t0, t1))
     }
 
+    /// The pieces of segment `a`–`b` outside the box.
+    fn outside(&self, a: Point, b: Point) -> Vec<(Point, Point)> {
+        let Some((enter, leave)) = self.clip(a, b) else {
+            return vec![(a, b)];
+        };
+        [(0.0, enter), (leave, 1.0)]
+            .into_iter()
+            .filter(|(from, to)| from < to)
+            .map(|(from, to)| (lerp(a, b, from), lerp(a, b, to)))
+            .collect()
+    }
+
+    /// Where segment `a`–`b` first meets the text's frame: the circle about the box when
+    /// `round`, else the box, which must not hold `a`.
+    fn entry(&self, a: Point, b: Point, round: bool) -> Option<Point> {
+        if round {
+            return circle_hit(a, b, self.centre, self.half.0);
+        }
+        let (enter, _) = self.clip(a, b)?;
+        (enter > 0.0).then(|| lerp(a, b, enter))
+    }
+
     /// The four corners in the model frame.
     fn corners(&self) -> Vec<Point> {
         let (s, c) = self.angle.to_radians().sin_cos();
@@ -167,208 +214,213 @@ fn lerp(a: Point, b: Point, t: f64) -> Point {
     )
 }
 
-/// The lines of one dimension, as KiCad's `updateGeometry` builds them.
+fn line((start, end): (Point, Point)) -> Option<Shape> {
+    (start != end).then_some(Shape::Line { start, end })
+}
+
+/// The `(style …)` of a dimension.
+struct Style {
+    arrow: f64,
+    offset: f64,
+    /// How far extension lines pass the bar.
+    past: f64,
+    inward: bool,
+    frame: i64,
+}
+
+impl Style {
+    fn read(n: Option<&Node>) -> Style {
+        let arrow = num(n, "arrow_length").unwrap_or(DEFAULT_ARROW_LENGTH);
+        Style {
+            arrow,
+            offset: num(n, "extension_offset").unwrap_or(0.0),
+            past: num(n, "extension_height")
+                .unwrap_or_else(|| arrow * BARB_ANGLE.to_radians().sin()),
+            inward: n.and_then(|s| s.value("arrow_direction")) == Some("inward"),
+            frame: num(n, "text_frame").unwrap_or(0.0) as i64,
+        }
+    }
+}
+
+/// What a dimension draws, before its text cuts into it.
 #[derive(Default)]
-struct Lines {
-    shapes: Vec<Shape>,
+struct Sketch {
+    /// Lines drawn whole.
+    whole: Vec<(V, V)>,
+    /// Lines left out inside the text box.
+    broken: Vec<(V, V)>,
+    /// Tip and direction of the arrowheads.
+    arrows: Vec<(V, V)>,
+    /// Pens by which the text box is larger on both sides.
+    box_pens: f64,
 }
 
-impl Lines {
-    fn line(&mut self, a: Point, b: Point) {
-        if a != b {
-            self.shapes.push(Shape::Line { start: a, end: b });
-        }
-    }
-
-    fn seg(&mut self, a: V, b: V) {
-        self.line(a.model(), b.model());
-    }
-
-    /// A segment with the part inside `knockout` left out (`CollectKnockedOutSegments`).
-    fn knocked_out(&mut self, a: V, b: V, knockout: Option<&TextBox>) {
-        let (a, b) = (a.model(), b.model());
-        match knockout.and_then(|k| k.clip(a, b)) {
-            None => self.line(a, b),
-            Some((t0, t1)) => {
-                if t0 > 0.0 {
-                    self.line(a, lerp(a, b, t0));
-                }
-                if t1 < 1.0 {
-                    self.line(lerp(a, b, t1), b);
-                }
+impl Sketch {
+    /// `aligned` and `orthogonal`. `up` is the direction of positive heights, `rises` are the
+    /// distances of the two measured points from the bar in it, and `level` is the side of the
+    /// extension line of a point on the bar, if it has one.
+    fn linear(points: [V; 2], up: V, rises: [f64; 2], level: Option<f64>, s: &Style) -> Sketch {
+        let mut sketch = Sketch::default();
+        let feet = [(points[0], rises[0]), (points[1], rises[1])];
+        for (point, rise) in feet {
+            let side = if rise.abs() < ON_BAR {
+                level
+            } else {
+                Some(rise.signum())
+            };
+            if let Some(side) = side {
+                sketch.whole.push((
+                    point.along(up, side * s.offset),
+                    point.along(up, rise + side * s.past),
+                ));
             }
         }
+        let [from, to] = feet.map(|(point, rise)| point.along(up, rise));
+        let ahead = from.towards(to).unwrap_or(V::RIGHT);
+        let opening = if s.inward { -ahead } else { ahead };
+        sketch.broken.push((from, to));
+        sketch.arrows.extend([(from, opening), (to, -opening)]);
+        if s.inward {
+            let tail = TAIL_LENGTHS * s.arrow;
+            sketch.whole.extend([
+                (from, from.along(opening, tail)),
+                (to, to.along(-opening, tail)),
+            ]);
+        }
+        sketch
     }
 
-    /// An arrowhead at `at` opening towards file-frame angle `deg`, with a tail of `tail`
-    /// (`drawAnArrow`).
-    fn arrow(&mut self, at: V, deg: f64, length: f64, tail: f64) {
-        if tail > 0.0 {
-            self.seg(at, at.add(V::polar(tail, deg)));
-        }
-        self.seg(at, at.add(V::polar(length, deg + ARROW_ANGLE)));
-        self.seg(at, at.add(V::polar(length, deg - ARROW_ANGLE)));
+    /// The sketch of a dimension between `points`; a leader's line is not in it, because its
+    /// text decides where that ends.
+    fn new(n: &Node, kind: &str, points: [V; 2], s: &Style, text: Option<&Text>) -> Option<Sketch> {
+        let [first, second] = points;
+        let ahead = first.towards(second);
+        let height = num(Some(n), "height").unwrap_or(0.0);
+        Some(match kind {
+            "aligned" => {
+                let up = ahead.map_or(V { x: 0.0, y: 0.0 }, |a| V { x: -a.y, y: a.x });
+                Sketch {
+                    box_pens: -1.0,
+                    ..Sketch::linear(points, up, [height; 2], Some(-1.0), s)
+                }
+            }
+            "orthogonal" => {
+                let along_x = n.number("orientation").unwrap_or(0.0) == 0.0;
+                let up = if along_x { V::DOWN } else { V::RIGHT };
+                let rises = [height, second.distance_along(up, first) + height];
+                Sketch {
+                    box_pens: 1.0,
+                    ..Sketch::linear(points, up, rises, None, s)
+                }
+            }
+            "leader" => Sketch {
+                arrows: vec![(first, ahead.unwrap_or(V::RIGHT))],
+                box_pens: 2.0,
+                ..Sketch::default()
+            },
+            "center" => {
+                let arm = V {
+                    x: second.x - first.x,
+                    y: second.y - first.y,
+                };
+                Sketch {
+                    whole: cross(first, arm, 1.0).into(),
+                    ..Sketch::default()
+                }
+            }
+            "radial" => {
+                let length =
+                    num(Some(n), "leader_length").unwrap_or(RADIAL_LEADER_LENGTHS * s.arrow);
+                let knee = ahead.map_or(second, |a| second.along(a, length));
+                let text = text.map(|t| (knee, V::from_model(t.position)));
+                Sketch {
+                    whole: cross(first, V::RIGHT, s.arrow).into(),
+                    broken: [(second, knee)].into_iter().chain(text).collect(),
+                    arrows: vec![(second, second.towards(knee).unwrap_or(V::RIGHT))],
+                    box_pens: 1.0,
+                }
+            }
+            _ => return None,
+        })
     }
 }
 
-/// The geometry of a KiCad 6+ dimension (`(type …)`), with `text` its text in the model frame.
-fn dimension_lines(n: &Node, text: Option<&Text>) -> Option<Lines> {
+/// Two crossing lines about `centre`, with arms of `length` times `arm` and at right angles.
+fn cross(centre: V, arm: V, length: f64) -> [(V, V); 2] {
+    [
+        arm,
+        V {
+            x: -arm.y,
+            y: arm.x,
+        },
+    ]
+    .map(|arm| (centre.along(arm, -length), centre.along(arm, length)))
+}
+
+/// The line of a leader and the frame around its text.
+fn leader_line([first, second]: [V; 2], s: &Style, text: Option<TextBox>) -> Vec<Shape> {
+    let mut route = vec![first.model(), second.model()];
+    let mut shapes = Vec::new();
+    if let Some(text) = text {
+        let round = s.frame == 2;
+        let centre = Point::from_f64(text.centre.0, text.centre.1);
+        route.push(centre);
+        let stop = (1..)
+            .zip(route.windows(2))
+            .find_map(|(legs, leg)| match *leg {
+                [a, b] => Some((legs, text.entry(a, b, round)?)),
+                _ => None,
+            });
+        match stop {
+            Some((legs, at)) => {
+                route.truncate(legs);
+                route.push(at);
+            }
+            None => route.truncate(2),
+        }
+        if round {
+            shapes.push(Shape::Circle {
+                center: centre,
+                radius: text.half.0.round() as Coord,
+            });
+        } else if matches!(s.frame, 1 | 3) {
+            let corners = text.corners();
+            let next = corners.iter().cycle().skip(1);
+            shapes.extend(corners.iter().zip(next).filter_map(|(&a, &b)| line((a, b))));
+        }
+    }
+    if let (Some(start), Some(ahead)) = (route.first_mut(), first.towards(second)) {
+        *start = first.along(ahead, s.offset).model();
+    }
+    shapes.extend(route.windows(2).filter_map(|leg| line((leg[0], leg[1]))));
+    shapes
+}
+
+/// The lines of a dimension of version 6 and later (`(type …)`), with `text` its text in the
+/// model frame. `None` without a known type and a point.
+fn dimension_lines(n: &Node, text: Option<&Text>) -> Option<Vec<Shape>> {
     let kind = n.child("type").and_then(|t| t.arg_str(0))?;
-    let style = n.child("style");
-    let arrow_length = num(style, "arrow_length").unwrap_or(DEFAULT_ARROW_LENGTH);
-    let extension_offset = num(style, "extension_offset").unwrap_or(0.0);
-    let inward = style
-        .and_then(|s| s.value("arrow_direction"))
-        .is_some_and(|d| d == "inward");
-    let start = pt(n, 0)?;
-    let end = pt(n, 1).unwrap_or(start);
-    let mut lines = Lines::default();
-    let tail = if inward {
-        arrow_length * INWARD_TAIL_RATIO
-    } else {
-        0.0
-    };
-    let box_with = |grow_pen: f64| text.and_then(|t| TextBox::of(t, grow_pen));
-    match kind {
-        "aligned" | "orthogonal" => {
-            let height = n.number("height").filter(|h| h.is_finite()).unwrap_or(0.0);
-            let extension_height = num(style, "extension_height")
-                .unwrap_or(arrow_length * ARROW_ANGLE.to_radians().sin());
-            let sign = if height > 0.0 {
-                1.0
-            } else if height < 0.0 {
-                -1.0
-            } else {
-                0.0
-            };
-            let (bar_start, bar_end);
-            if kind == "aligned" {
-                let d = end.sub(start);
-                let ext = if height > 0.0 {
-                    V(-d.1, d.0)
-                } else {
-                    V(d.1, -d.0)
-                };
-                let ext_len = height.abs() - extension_offset + extension_height;
-                for p in [start, end] {
-                    let s = p.add(ext.resize(extension_offset));
-                    lines.seg(s, s.add(ext.resize(ext_len)));
-                }
-                let bar = ext.resize(height).scale(sign);
-                bar_start = start.add(bar);
-                bar_end = end.add(bar);
-            } else {
-                let horizontal = n.number("orientation").unwrap_or(0.0) == 0.0;
-                let ext = if horizontal {
-                    V(0.0, height)
-                } else {
-                    V(height, 0.0)
-                };
-                let ext_len = height.abs() - extension_offset + extension_height;
-                let s = start.add(ext.resize(extension_offset));
-                lines.seg(s, s.add(ext.resize(ext_len)));
-                bar_start = start.add(ext.resize(height).scale(sign));
-                bar_end = if horizontal {
-                    V(end.0, bar_start.1)
-                } else {
-                    V(bar_start.0, end.1)
-                };
-                let ext2 = if horizontal {
-                    V(0.0, end.1 - bar_end.1)
-                } else {
-                    V(end.0 - bar_end.0, 0.0)
-                };
-                let ext2_len = ext2.norm() - extension_offset + extension_height;
-                let s = bar_end.sub(ext2.resize(extension_height));
-                lines.seg(s, s.add(ext2.resize(ext2_len)));
-            }
-            let grow = if kind == "aligned" { -1.0 } else { 1.0 };
-            lines.knocked_out(bar_start, bar_end, box_with(grow).as_ref());
-            let angle = bar_end.sub(bar_start).angle();
-            if inward {
-                lines.arrow(bar_start, angle + 180.0, arrow_length, tail);
-                lines.arrow(bar_end, angle, arrow_length, tail);
-            } else {
-                lines.arrow(bar_start, angle, arrow_length, 0.0);
-                lines.arrow(bar_end, angle + 180.0, arrow_length, 0.0);
-            }
-        }
-        "leader" => {
-            let frame = style.and_then(|s| s.number("text_frame")).unwrap_or(0.0) as i64;
-            let tb = box_with(2.0);
-            let first = end.sub(start);
-            let from = start.add(first.resize(extension_offset));
-            let (m_start, m_end) = (start.model(), end.model());
-            let text_pos = text.map(|t| t.position);
-            // Where a segment first meets the text frame, from its start.
-            let meet = |a: Point, b: Point| -> Option<Point> {
-                let tb = tb.as_ref()?;
-                if frame == 2 {
-                    circle_hit(a, b, tb.centre, tb.half.0)
-                } else {
-                    tb.clip(a, b).filter(|r| r.0 > 0.0).map(|r| lerp(a, b, r.0))
-                }
-            };
-            let arrow_end = meet(m_start, m_end);
-            lines.line(from.model(), arrow_end.unwrap_or(m_end));
-            lines.arrow(start, first.angle(), arrow_length, 0.0);
-            if let (Some(tb), Some(t)) = (tb.as_ref(), text)
-                && !t.text.is_empty()
-            {
-                match frame {
-                    1 | 3 => {
-                        let c = tb.corners();
-                        for i in 0..4 {
-                            lines.line(c[i], c[(i + 1) % 4]);
-                        }
-                    }
-                    2 => lines.shapes.push(Shape::Circle {
-                        center: Point::from_f64(tb.centre.0, tb.centre.1),
-                        radius: tb.half.0.round() as Coord,
-                    }),
-                    _ => {}
-                }
-            }
-            if arrow_end.is_none()
-                && let Some(tp) = text_pos
-                && let Some(hit) = meet(m_end, tp)
-            {
-                lines.line(m_end, hit);
-            }
-        }
-        "center" => {
-            let arm = end.sub(start);
-            let turned = V(arm.1, -arm.0);
-            lines.seg(start.sub(arm), start.add(arm));
-            lines.seg(start.sub(turned), start.add(turned));
-        }
-        "radial" => {
-            let arm = V(0.0, arrow_length);
-            lines.seg(start.sub(arm), start.add(arm));
-            let arm = V(arrow_length, 0.0);
-            lines.seg(start.sub(arm), start.add(arm));
-            let leader = n
-                .number("leader_length")
-                .filter(|l| l.is_finite())
-                .unwrap_or(arrow_length * 3.0);
-            let radial = end.sub(start).resize(leader);
-            let knee = end.add(radial);
-            let tb = box_with(1.0);
-            lines.knocked_out(end, knee, tb.as_ref());
-            if let Some(t) = text {
-                let tp = t.position;
-                let (k, a) = (knee.model(), tp);
-                match tb.as_ref().and_then(|b| b.clip(k, a)) {
-                    None => lines.line(k, a),
-                    Some((t0, _)) if t0 > 0.0 => lines.line(k, lerp(k, a, t0)),
-                    Some(_) => {}
-                }
-            }
-            lines.arrow(end, radial.angle(), arrow_length, 0.0);
-        }
-        _ => return None,
+    let style = Style::read(n.child("style"));
+    let first = pt(n, 0)?;
+    let points = [first, pt(n, 1).unwrap_or(first)];
+    let sketch = Sketch::new(n, kind, points, &style, text)?;
+    let text_box = text.and_then(|t| TextBox::of(t, sketch.box_pens));
+
+    let barbs = sketch.arrows.iter().flat_map(|&(tip, direction)| {
+        [BARB_ANGLE, -BARB_ANGLE].map(|a| (tip, tip.along(direction.turned(a), style.arrow)))
+    });
+    let model = |(a, b): (V, V)| (a.model(), b.model());
+    let whole = sketch.whole.iter().copied().chain(barbs).map(model);
+    let broken = sketch.broken.iter().copied().map(model);
+    let pieces = broken.flat_map(|(a, b)| match &text_box {
+        Some(text) => text.outside(a, b),
+        None => vec![(a, b)],
+    });
+    let mut shapes: Vec<Shape> = whole.chain(pieces).filter_map(line).collect();
+    if kind == "leader" {
+        shapes.extend(leader_line(points, &style, text_box));
     }
-    Some(lines)
+    Some(shapes)
 }
 
 /// Where segment `a`–`b` first crosses the circle of `radius` about `centre` (model frame).
@@ -419,10 +471,8 @@ impl BoardReader<'_> {
     }
 
     /// A dimension: its text as written (the file stores the computed value, position and
-    /// angle) and its lines. KiCad keeps dimensions in board coordinates, also inside
-    /// footprints. KiCad 5 dimensions store every line; later ones are rebuilt from their
-    /// points and style as KiCad does. The knock-out around the text uses an estimate of the
-    /// text's width.
+    /// angle) and its lines, in board coordinates also inside footprints. KiCad 5
+    /// dimensions store every line; those of later ones follow from their points and style.
     pub(super) fn read_dimension(&mut self, n: &Node, component: Option<ComponentId>) {
         let Some(layer) = self.layer_or_note(n) else {
             return;
@@ -462,11 +512,11 @@ impl BoardReader<'_> {
         let width =
             common::board_mm(num(n.child("style"), "thickness").unwrap_or(DEFAULT_THICKNESS))
                 .max(0);
-        self.push_lines(lines.shapes, layer, width, component);
+        self.push_lines(lines, layer, width, component);
     }
 
-    /// A layer-alignment target: a cross (`plus`) or a turned cross (`x`) and a circle, as
-    /// `PCB_PAINTER::draw( PCB_TARGET )` draws them.
+    /// A layer-alignment target: a cross (`plus`) or a turned cross (`x`) and a circle, sized
+    /// as KiCad draws them.
     pub(super) fn read_target(&mut self, n: &Node) {
         let Some(layer) = self.layer_or_note(n) else {
             return;

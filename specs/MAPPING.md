@@ -42,8 +42,10 @@
   less means automatic.
 - **4.4** `{slash}`, `{backslash}`, `{dblquote}`, `{quote}`, `{lt}`, `{gt}`, `{colon}`, `{space}`, `{tab}`,
   `{return}` and `{brace}` are replaced by their characters. Pin names are kept as written.
-- **4.5** In boards and footprints before version 20210606, `~text~` becomes the overbar `~{text}`, and `~~` a
-  tilde.
+- **4.5** In boards and footprints before version 20210606, `~` switches an overbar on and off: `~CS~` becomes
+  `~{CS}`. A space, `)` or `}` also ends the overbar and stays outside it, as does the end of the text. `~~` is a
+  tilde and switches nothing; of three, the first two are the tilde. A text that has `~{` anywhere is in
+  the new notation and is kept as written, and so is a lone `~`.
 
 ## KT-MAP-5 Layers
 
