@@ -142,7 +142,7 @@ pub fn read_schematic_sheet(
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<SheetRead, Error> {
-    let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new())?;
+    let mut read = read_sheet_raw(file_name, text, diagnostics, &HashMap::new(), &mut 0)?;
     let roots = root_map(&[(read.uuid.clone(), "/".to_owned())]);
     resolve_instances(&mut read.sheet, &read.links, &roots, |_| true);
     let instance = SheetInstance {
@@ -159,12 +159,14 @@ pub fn read_schematic_sheet(
 }
 
 /// Reads one sheet file. `legacy_units` holds, by symbol uuid, the units that KiCad 6 root
-/// `symbol_instances` lists already read give its symbols.
+/// `symbol_instances` lists already read give its symbols. `placed` counts the body items of all
+/// sheets, against [`MAX_PLACED_ITEMS`].
 fn read_sheet_raw(
     file_name: &str,
     text: &str,
     diagnostics: &mut Vec<Diagnostic>,
     legacy_units: &HashMap<String, BTreeSet<u32>>,
+    placed: &mut usize,
 ) -> Result<SheetRead, Error> {
     let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
@@ -193,6 +195,7 @@ fn read_sheet_raw(
         version: file_version(&root),
         legacy_units: units,
         expanded: 0,
+        placed,
         unit_one_overrides: unit_one_overrides(&root),
     };
     reader.sheet.file_name = file_name.to_owned();
@@ -309,6 +312,7 @@ pub(crate) fn read_hierarchy(
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
     let mut files = SheetFiles::default();
+    let mut placed = 0;
     // Units that KiCad 6 root instance lists give symbols in the sheets below them.
     let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
     for root in roots {
@@ -324,7 +328,13 @@ pub(crate) fn read_hierarchy(
                 continue;
             }
         };
-        let mut read = match read_sheet_raw(&file, &text, &mut design.diagnostics, &legacy_units) {
+        let mut read = match read_sheet_raw(
+            &file,
+            &text,
+            &mut design.diagnostics,
+            &legacy_units,
+            &mut placed,
+        ) {
             Ok(read) => read,
             Err(e) if reads.is_empty() => return Err(e),
             Err(e) => {
@@ -375,8 +385,13 @@ pub(crate) fn read_hierarchy(
                 match files.open(&child, load) {
                     SheetFile::Known => {}
                     SheetFile::New(text) => {
-                        match read_sheet_raw(&child, &text, &mut design.diagnostics, &legacy_units)
-                        {
+                        match read_sheet_raw(
+                            &child,
+                            &text,
+                            &mut design.diagnostics,
+                            &legacy_units,
+                            &mut placed,
+                        ) {
                             Ok(read) => queue.push(read),
                             Err(e) => design.diagnostics.push(Diagnostic::error(
                                 "kicad.sch.unreadable-sheet",
@@ -723,6 +738,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut lib = SymbolLibrary::index(Some(&root), &mut design.diagnostics);
     let names = std::mem::take(&mut lib.names);
+    let mut placed = 0;
     let mut reader = SheetReader {
         lib,
         diagnostics: &mut design.diagnostics,
@@ -732,6 +748,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         version: file_version(&root),
         legacy_units: std::borrow::Cow::Owned(HashMap::new()),
         expanded: 0,
+        placed: &mut placed,
         unit_one_overrides: HashMap::new(),
     };
     let mut symbols = Vec::new();
@@ -905,6 +922,8 @@ struct SheetReader<'d, 's> {
     /// Pins and unit-body items made so far from this file, against
     /// [`MAX_EXPANDED_ITEMS`].
     expanded: usize,
+    /// Body items of the symbols placed so far in all sheets, against [`MAX_PLACED_ITEMS`].
+    placed: &'d mut usize,
     /// The `pin_map_override` of each unit-1 placement on this sheet, by reference, for the
     /// other units that delegate to it.
     unit_one_overrides: HashMap<&'s str, &'s Node<'s>>,
@@ -1529,7 +1548,20 @@ impl<'s> SheetReader<'_, 's> {
             ..SchSymbol::default()
         };
         let selection = self.pin_selection(&def, n);
-        self.instantiate(&def, &mut sym, xf, unit, style, &selection);
+        // Every placement copies its body, so a small file can describe a huge sheet. Past the
+        // budget a symbol keeps its own fields only.
+        let full = *self.placed < MAX_PLACED_ITEMS;
+        if full {
+            self.instantiate(&def, &mut sym, xf, unit, style, &selection);
+            let texts = sym.fields.iter().map(|f| &f.text);
+            let texts = texts.chain(sym.text_boxes.iter().map(|b| &b.text));
+            *self.placed += body_items(&sym.graphics, &sym.pins)
+                + pin_items(&sym.pins)
+                + texts.map(|t| 1 + text_items(&t.text)).sum::<usize>();
+        } else {
+            sym.unit_count = def.unit_count;
+            self.note(UNSUPPORTED, PLACED_BUDGET);
+        }
         // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
         // still renames the value of such an old symbol to that pin's name when loading it.
         let legacy_power_name = if self.version < POWER_VALUE_FIX_BEFORE && power.is_some() {
@@ -1597,7 +1629,9 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(units) = sym.uid.as_ref().and_then(|u| self.legacy_units.get(u)) {
             other_units.extend(units);
         }
-        self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
+        if full {
+            self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
+        }
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
         }
@@ -1758,12 +1792,7 @@ impl<'s> SheetReader<'_, 's> {
     /// Counts a body against [`MAX_EXPANDED_ITEMS`]: its graphics by their points, and long
     /// pin texts; [`Self::push_pin`] has counted the pins.
     fn charge(&mut self, graphics: &[SchGraphic], pins: &[Pin]) {
-        let points = |g: &SchGraphic| match &g.shape {
-            Shape::Polyline { points } => points.len().max(1),
-            _ => 1,
-        };
-        self.expanded += graphics.iter().map(points).sum::<usize>();
-        self.expanded += pins.iter().map(|p| text_items(&p.name)).sum::<usize>();
+        self.expanded += body_items(graphics, pins);
     }
 
     /// Adds the bodies of `units` to `sym`, placed like the symbol itself.
@@ -1780,13 +1809,14 @@ impl<'s> SheetReader<'_, 's> {
             if other == sym.unit || other > sym.unit_count {
                 continue;
             }
-            if self.expanded >= MAX_EXPANDED_ITEMS {
+            if self.expanded >= MAX_EXPANDED_ITEMS || *self.placed >= MAX_PLACED_ITEMS {
                 self.note(UNSUPPORTED, EXPANSION_BUDGET);
                 break;
             }
             let mut body = SchSymbol::default();
             self.instantiate(def, &mut body, xf, other, style, selection);
             self.charge(&body.graphics, &body.pins);
+            *self.placed += body_items(&body.graphics, &body.pins) + pin_items(&body.pins);
             sym.other_units.push(UnitBody {
                 unit: other,
                 graphics: body.graphics,
@@ -2876,11 +2906,17 @@ const MAX_STACKED_PINS: usize = 4096;
 /// are left out. In a symbol library every body and field counts, and past it a symbol is read
 /// without its body.
 const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+/// Most body items (points of drawings, pins and pads, texts) that the placed symbols of a
+/// schematic may have together, all its sheets counted. Several times what large real designs draw, and
+/// a few hundred megabytes.
+const MAX_PLACED_ITEMS: usize = 1 << 21;
 /// Bytes of text that count as one item of [`MAX_EXPANDED_ITEMS`], about the size of a point or
 /// a short text; shorter texts count with their pin or field.
 const TEXT_ITEM: usize = 64;
 /// The note for symbols of a library past [`MAX_EXPANDED_ITEMS`].
 const LIBRARY_BUDGET: &str = "symbol bodies over the file's budget omitted";
+/// The note for [`MAX_PLACED_ITEMS`].
+const PLACED_BUDGET: &str = "placed symbol bodies over the schematic's budget omitted";
 /// The note for [`MAX_EXPANDED_ITEMS`].
 const EXPANSION_BUDGET: &str = "pin and unit expansion over the file's budget (stacked pins kept as written, unit bodies omitted)";
 /// Up to this format (KiCad 6), library arcs over 180° are redrawn the short way round.
@@ -2913,6 +2949,22 @@ fn file_version(root: &Node) -> u32 {
 /// What a text adds to [`MAX_EXPANDED_ITEMS`] beside its pin or field.
 fn text_items(text: &str) -> usize {
     text.len() / TEXT_ITEM
+}
+
+/// The items of a body without its pins: its graphics by their points, and long pin names.
+fn body_items(graphics: &[SchGraphic], pins: &[Pin]) -> usize {
+    let points = |g: &SchGraphic| match &g.shape {
+        Shape::Polyline { points } => points.len().max(1),
+        Shape::Polygon(p) => p.outline.segments.len().max(1),
+        _ => 1,
+    };
+    graphics.iter().map(points).sum::<usize>()
+        + pins.iter().map(|p| text_items(&p.name)).sum::<usize>()
+}
+
+/// The pins and the pads each is mapped to.
+fn pin_items(pins: &[Pin]) -> usize {
+    pins.iter().map(|p| 1 + p.pad_numbers.len()).sum()
 }
 
 /// Turns the counted notes into one diagnostic per kind.
