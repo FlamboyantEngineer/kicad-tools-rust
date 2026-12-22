@@ -97,6 +97,19 @@ pub fn pts(node: &Node) -> Vec<Point> {
     out
 }
 
+/// [`pts`] with only the start, middle and end of each arc.
+pub(crate) fn coarse_pts(node: &Node) -> Vec<Point> {
+    let items = node.child("pts").into_iter().flat_map(Node::lists);
+    items
+        .flat_map(|item| {
+            let arc = item.is("arc");
+            let ends = ["start", "mid", "end"].map(|p| point(item, p).filter(|_| arc));
+            let xy = item.is("xy").then(|| xy_at(item, 0));
+            ends.into_iter().flatten().chain(xy)
+        })
+        .collect()
+}
+
 /// Reads a KiCad color `(color r g b a)` with alpha in `[0, 1]`. All zeros means "default".
 pub fn color(node: &Node) -> Option<Color> {
     let c = node.child("color")?;

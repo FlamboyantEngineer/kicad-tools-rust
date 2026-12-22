@@ -411,6 +411,10 @@ const MAX_EXPANDED_TOTAL: usize = 64 << 20;
 /// flattened arcs, and copies of custom pads for inner layers. A few bytes give hundreds of them.
 const MAX_DERIVED_SHAPES: usize = 1 << 21;
 
+/// Most points that arcs may add to the outlines and fills of the zones of one file, counted on every
+/// layer that gets a copy. 45 bytes of an arc give up to 720 points, on up to 32 layers.
+const MAX_ZONE_ARC_POINTS: usize = 1 << 23;
+
 /// What a file may still ask for beyond its own size.
 #[derive(Clone, Copy)]
 struct Budget {
@@ -420,6 +424,8 @@ struct Budget {
     expansion: common::Expansion,
     /// Shapes of [`MAX_DERIVED_SHAPES`].
     shapes: usize,
+    /// Points of [`MAX_ZONE_ARC_POINTS`].
+    zone_points: usize,
 }
 
 impl Default for Budget {
@@ -428,6 +434,7 @@ impl Default for Budget {
             text: MAX_EXPANDED_TOTAL,
             expansion: common::Expansion::default(),
             shapes: MAX_DERIVED_SHAPES,
+            zone_points: MAX_ZONE_ARC_POINTS,
         }
     }
 }
@@ -1092,6 +1099,22 @@ impl<'d> BoardReader<'d> {
         self.board.vias.push(via);
     }
 
+    /// The points of an outline or fill of a zone that `copies` layers get. Past
+    /// [`MAX_ZONE_ARC_POINTS`] its arcs become two straight lines each.
+    fn zone_points(&mut self, node: &Node, copies: usize) -> Vec<Point> {
+        let points = common::pts(node);
+        let added = added_points(node, points.len()).saturating_mul(copies);
+        if let Some(left) = self.budget.zone_points.checked_sub(added) {
+            self.budget.zone_points = left;
+            return points;
+        }
+        self.note(
+            UNSUPPORTED,
+            "arcs of a zone drawn as straight lines (too many points)",
+        );
+        common::coarse_pts(node)
+    }
+
     /// Reads a zone. `place` moves the outline of footprint zones of files that store it in
     /// the footprint's own frame (version 20260616 and later); older files store it in board
     /// coordinates. Fills are in board coordinates in every version.
@@ -1123,10 +1146,11 @@ impl<'d> BoardReader<'d> {
         }
         // The first `polygon` is the outline, later ones are holes in it.
         let mut polygons = n.children("polygon");
-        let outline_pts = polygons.next().map(common::pts).unwrap_or_default();
-        let mut outline = Contour::from_points(&placed(outline_pts));
+        let outline_pts = polygons.next();
+        let outline_pts = outline_pts.map(|p| self.zone_points(p, layers.len()));
+        let mut outline = Contour::from_points(&placed(outline_pts.unwrap_or_default()));
         let mut holes: Vec<Contour> = polygons
-            .map(|p| placed(common::pts(p)))
+            .map(|p| placed(self.zone_points(p, layers.len())))
             .filter(|pts| pts.len() >= 3)
             .map(|pts| Contour::from_points(&pts))
             .collect();
@@ -1158,7 +1182,7 @@ impl<'d> BoardReader<'d> {
                 layers[0]
             };
             // Fills are always in board coordinates: KiCad fills from the placed outline.
-            let pts = common::pts(f);
+            let pts = self.zone_points(f, 1);
             if pts.len() >= 3 {
                 let fill = fills.entry(layer).or_default();
                 if half_stroke > 0 && !self.budget.take_shapes(added_points(f, pts.len())) {

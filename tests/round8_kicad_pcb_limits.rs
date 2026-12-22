@@ -177,3 +177,30 @@ fn hatch_lines_past_the_limit_are_left_out() {
     assert_eq!(design.diagnostics.len(), 1);
     assert!(messages(&design)[0].starts_with("hatch lines left out (too many shapes)"));
 }
+
+/// KT-LIMIT-3: an arc of a zone has hundreds of points, and every layer gets a copy of them.
+#[test]
+fn arcs_of_zones_have_a_total() {
+    let points = |design: &Design| -> usize {
+        let zones = &design.board.as_ref().unwrap().zones;
+        zones.iter().map(|z| z.outline.segments.len()).sum()
+    };
+    let zone = |arcs: usize| {
+        let arc = "(arc (start 0 0) (mid 900 900) (end 1800 0))";
+        let arcs = arc.repeat(arcs);
+        format!(
+            r#"(zone (net 0) (layers "F.Cu" "In1.Cu" "B.Cu") (polygon (pts {arcs} (xy 0 -9))))"#
+        )
+    };
+    let one = board(20_241_229, &zone(1));
+    assert!(points(&one) > 300, "{}", points(&one));
+    assert!(messages(&one).is_empty(), "{:?}", messages(&one));
+    let many = board(20_241_229, &zone(20_000));
+    let total = points(&many);
+    assert!((60_000..9_000_000).contains(&total), "{total}");
+    assert!(
+        messages(&many).iter().any(|m| m.contains("arcs of a zone")),
+        "{:?}",
+        messages(&many)
+    );
+}

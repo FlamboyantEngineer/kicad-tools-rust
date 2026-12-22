@@ -60,6 +60,7 @@
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
 | Sheet names in page paths | 16 MiB | Further display paths are empty |
 | Shapes a board or footprint file gives beyond those it writes: hatch lines, strokes around arcs, custom pads copied to inner layers | 2,097,152 (`MAX_DERIVED_SHAPES`) | Hatch lines and strokes are left out, a copied pad is its anchor, `kicad.pcb.unsupported` |
+| Points that arcs add to the outlines and fills of the zones of one board or footprint file, on every layer | 8,388,608 (`MAX_ZONE_ARC_POINTS`) | Further arcs become two straight lines, `kicad.pcb.unsupported` |
 | Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
 | Sheet files of one project or schematic | 64 nested folders, 65,536 files, 256 MiB of text (`MAX_SHEET_FOLDERS`, `MAX_SHEET_FILES`, `MAX_SHEET_BYTES`) | Sheet not read, `kicad.sch.instance-limit` |
 | Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live` (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
