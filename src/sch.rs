@@ -655,9 +655,32 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    read_schematic_with(&name, &text, |rel| {
-        std::fs::read_to_string(dir.join(rel)).ok()
-    })
+    // The loader can only say that there is no text; remember the files that are there.
+    let mut unreadable: Vec<(String, std::io::Error)> = Vec::new();
+    let mut design = read_schematic_with(&name, &text, |rel| {
+        match std::fs::read_to_string(dir.join(rel)) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    unreadable.push((rel.to_owned(), e));
+                }
+                None
+            }
+        }
+    })?;
+    for (file, e) in unreadable {
+        let missing = missing_sheet(&file);
+        let found = Diagnostic::error("kicad.sch.unreadable-sheet", format!("{file}: {e}"));
+        let reported = design.diagnostics.iter_mut().find(|d| {
+            (d.code.as_str(), d.message.as_str())
+                == (missing.code.as_str(), missing.message.as_str())
+        });
+        match reported {
+            Some(d) => *d = found,
+            None => design.diagnostics.push(found),
+        }
+    }
+    Ok(design)
 }
 
 /// Reads a `.kicad_sym` library. Each symbol is placed at the origin with unit 1, its

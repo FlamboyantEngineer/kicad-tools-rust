@@ -37,7 +37,7 @@
 | `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
 | `kicad.sch.skipped` | info | Items the reader does not know |
 | `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
-| `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be parsed |
+| `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be read or parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
 
 ## KT-LIMIT-3 Limits
