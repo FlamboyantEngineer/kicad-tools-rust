@@ -49,6 +49,7 @@
 | Coordinates and lengths | ±2,147.483637 mm | Clamped |
 | Footprint scale | 0.001 to 1000 (`common::SCALE_RANGE`) | Clamped |
 | Expanded text | 1 MiB (`MAX_EXPANDED_TEXT`) | Text stays as written |
+| Expanded text of a schematic | 16 MiB added (`MAX_EXPANDED_TEXTS`) | Further texts stay as written |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
 | Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
 | Fields of the derived symbols of a library, inherited ones included | 524,288 (`MAX_EXPANDED_ITEMS`) | Further derived symbols keep their own fields only, `kicad.sch.unsupported` |

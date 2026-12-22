@@ -257,3 +257,54 @@ fn old_overbars_survive_a_change_in_place() {
     assert_eq!(new, library.replace("~CS~", "~{WR}"));
     assert_eq!(read(&new).pins, symbol.pins);
 }
+
+/// KS8-1: a designator that depends on the instance is left to the drawing.
+#[test]
+fn the_reference_variable_stays_when_instances_differ() {
+    let read = |second: &str| {
+        let lib =
+            r#"(symbol "D:R" (symbol "R_1_1" (text_box "${REFERENCE}" (at 0 0 0) (size 5 5))))"#;
+        let body = format!(
+            r#"(symbol (lib_id "D:R") (at 1 1 0) (unit 1) (uuid "S")
+                 (property "Reference" "R1" (at 0 0 0)) (property "Label" "TP_${{reference}}" (at 0 0 0))
+                 (property "Value" "${{Label}}!" (at 0 0 0))
+                 (instances (project "p" (path "/ROOT/A" (reference "R1") (unit 1))
+                                         (path "/ROOT/B" (reference "{second}") (unit 1)))))"#
+        );
+        let root = sheet("A", "a", "c.kicad_sch") + &sheet("B", "b", "c.kicad_sch");
+        let design = project(&[
+            ("p.kicad_sch", doc(20_250_114, "ROOT", "", &root)),
+            ("c.kicad_sch", doc(20_250_114, "CH", lib, &body)),
+        ]);
+        let symbol = design.schematic.unwrap().sheets[1].symbols.remove(0);
+        let mut texts: Vec<_> = symbol.fields.into_iter().map(|f| f.text.text).collect();
+        texts.push(symbol.text_boxes[0].text.text.clone());
+        texts
+    };
+    assert_eq!(read("R1"), ["R1", "TP_R1", "TP_R1!", "R1"]);
+    assert_eq!(
+        read("R2"),
+        ["R1", "TP_${reference}", "TP_${reference}!", "${REFERENCE}"]
+    );
+}
+
+/// KS8-9, KS8-16: title block fields see each other, and a field that is not set is blank.
+#[test]
+fn title_block_variables_know_every_field() {
+    let pro = r#"{"text_variables": {"COMPANY": "ACME"}}"#;
+    let body = r#"(title_block (title "Board rev ${REVISION}") (rev "C") (comment 1 "${COMMENT1}")
+        (comment 2 "${TITLE}, p${#}/${##} ${FILENAME}"))
+      (text "${COMMENT2}: ${COMMENT3}|${ISSUE_DATE}|${COMPANY}|${COMMENT10}|${OTHER}" (at 1 1 0))
+      (sheet_instances (path "/" (page "3")))"#;
+    let design = project(&[
+        ("p.kicad_pro", pro.into()),
+        ("p.kicad_sch", doc(20_250_114, "U", "", body)),
+    ]);
+    let sheet = &design.schematic.unwrap().sheets[0];
+    assert_eq!(sheet.title_block["title"], "Board rev C");
+    assert_eq!(sheet.title_block["comment1"], "${COMMENT1}");
+    assert_eq!(
+        texts(sheet),
+        ["Board rev C, p3/1 p.kicad_sch: ||ACME|${COMMENT10}|${OTHER}"]
+    );
+}

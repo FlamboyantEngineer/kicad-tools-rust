@@ -2641,12 +2641,69 @@ fn number_pages(
     }
 }
 
+/// The names KiCad gives the fields of every title block.
+fn is_title_block_var(name: &str) -> bool {
+    matches!(name, "TITLE" | "REVISION" | "ISSUE_DATE" | "COMPANY")
+        || name
+            .strip_prefix("COMMENT")
+            .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+}
+
+/// The value of a text variable on a sheet with the title block `tb`, in the file `file`.
+fn sheet_var<'a, 'p: 'a>(
+    tb: &'a BTreeMap<String, String>,
+    file: &'a str,
+    project: &dyn Fn(&str) -> Option<&'p str>,
+    name: &str,
+) -> Option<&'a str> {
+    match name {
+        "#" => tb.get("sheet_number").map(String::as_str),
+        "##" => tb.get("sheet_count").map(String::as_str),
+        "FILENAME" => Some(file),
+        // Files leave out the title block fields that are not set, so these are known and blank.
+        _ => common::title_block_var(tb, name)
+            .filter(|value| !value.is_empty())
+            .or_else(|| project(name))
+            .or_else(|| is_title_block_var(name).then_some("")),
+    }
+}
+
+/// Expands the texts of a schematic within one budget.
+struct Expansion {
+    /// What texts may still grow by, in bytes.
+    left: usize,
+    /// Texts left as written because of a limit.
+    too_large: usize,
+}
+
+impl Expansion {
+    fn expand<'a>(&mut self, text: &mut String, lookup: &dyn Fn(&str) -> Option<&'a str>) {
+        if self.left == 0 {
+            self.too_large += usize::from(text.contains("${"));
+            return;
+        }
+        let refused = self.too_large;
+        let expanded = common::expand_vars(text, lookup, &mut self.too_large);
+        let grown = match &expanded {
+            Some(new) => new.len().saturating_sub(text.len()),
+            // The work was done all the same.
+            None if self.too_large > refused => common::MAX_EXPANDED_TEXT,
+            None => 0,
+        };
+        self.left = self.left.saturating_sub(grown);
+        if let Some(new) = expanded {
+            *text = new;
+        }
+    }
+}
+
 /// Resolves text variables where the answer does not depend on the sheet instance: project
-/// variables (`.kicad_pro` `text_variables`) and `${PROJECTNAME}` in title blocks; those plus
-/// the title block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`,
-/// `${COMMENT1}`…), `${FILENAME}`, `${##}` and, for a sheet used once, `${#}` in free text and
-/// text boxes; and in symbol fields, the symbol's own fields by name first. Unknown variables
-/// (`${SHEETNAME}`, `${INTERSHEET_REFS}`, …) stay as written for an instance-aware consumer.
+/// variables (`.kicad_pro` `text_variables`), `${PROJECTNAME}`, the title block (`${TITLE}`,
+/// `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT1}`…), `${FILENAME}`, `${##}` and,
+/// for a sheet used once, `${#}` in title blocks, free text and text boxes; and in symbol
+/// fields, the symbol's own fields by name first. Unknown variables (`${SHEETNAME}`,
+/// `${INTERSHEET_REFS}`, …) stay as written for an instance-aware consumer, and so does
+/// `${REFERENCE}` of a symbol whose instances have different designators.
 /// Labels are not changed: their text is the net name.
 fn expand_text_variables(
     schematic: &mut Schematic,
@@ -2654,7 +2711,10 @@ fn expand_text_variables(
     variables: &BTreeMap<String, String>,
     notes: &mut BTreeMap<(&'static str, String), usize>,
 ) {
-    let mut too_large = 0;
+    let mut texts = Expansion {
+        left: MAX_EXPANDED_TEXTS,
+        too_large: 0,
+    };
     let project = |name: &str| -> Option<&str> {
         if name == "PROJECTNAME" {
             return Some(project_name);
@@ -2662,60 +2722,58 @@ fn expand_text_variables(
         variables.get(name).map(String::as_str)
     };
     for sheet in &mut schematic.sheets {
-        for value in sheet.title_block.values_mut() {
-            if let Some(v) = common::expand_vars(value, &project, &mut too_large) {
-                *value = v;
-            }
-        }
-        let tb = &sheet.title_block;
         let file = sheet
             .file_name
             .rsplit('/')
             .next()
             .unwrap_or(&sheet.file_name);
-        let sheet_vars = |name: &str| -> Option<&str> {
-            match name {
-                "#" => tb.get("sheet_number").map(String::as_str),
-                "##" => tb.get("sheet_count").map(String::as_str),
-                "FILENAME" => Some(file),
-                _ => common::title_block_var(tb, name).or_else(|| project(name)),
-            }
-        };
-        let texts = sheet
+        // Its fields see each other as written; a field that names itself ends after a few rounds.
+        let written = sheet.title_block.clone();
+        let tb = &written;
+        let written_vars = |name: &str| sheet_var(tb, file, &project, name);
+        for value in sheet.title_block.values_mut() {
+            texts.expand(value, &written_vars);
+        }
+        let tb = &sheet.title_block;
+        let sheet_vars = |name: &str| sheet_var(tb, file, &project, name);
+        let drawn = sheet
             .texts
             .iter_mut()
             .chain(sheet.hyperlinks.iter_mut().map(|h| &mut h.text))
             .chain(sheet.text_boxes.iter_mut().map(|b| &mut b.text));
-        for t in texts {
-            if let Some(v) = common::expand_vars(&t.text, &sheet_vars, &mut too_large) {
-                t.text = v;
-            }
+        for t in drawn {
+            texts.expand(&mut t.text, &sheet_vars);
         }
         for sym in &mut sheet.symbols {
             let properties = &sym.properties;
+            // The drawing knows the instance, and fills the designator in there.
+            let mut designators = sym.instance_designators.values();
+            let first = designators.next();
+            let several = designators.any(|d| Some(d) != first);
             let lookup = |name: &str| -> Option<&str> {
+                if several && name.eq_ignore_ascii_case("REFERENCE") {
+                    return None;
+                }
                 properties
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(name))
                     .map(|(_, v)| v.as_str())
                     .or_else(|| sheet_vars(name))
             };
-            let texts = sym
+            let drawn = sym
                 .fields
                 .iter_mut()
                 .map(|f| &mut f.text)
                 .chain(sym.text_boxes.iter_mut().map(|b| &mut b.text));
-            for t in texts {
-                if let Some(v) = common::expand_vars(&t.text, &lookup, &mut too_large) {
-                    t.text = v;
-                }
+            for t in drawn {
+                texts.expand(&mut t.text, &lookup);
             }
         }
     }
-    if too_large > 0 {
+    if texts.too_large > 0 {
         *notes
             .entry((UNSUPPORTED, "text variable expansion too large".to_owned()))
-            .or_default() += too_large;
+            .or_default() += texts.too_large;
     }
 }
 
@@ -2932,6 +2990,9 @@ const MAX_EXPANDED_ITEMS: usize = 1 << 19;
 /// schematic may have together, all its sheets counted. Several times what large real designs draw, and
 /// a few hundred megabytes.
 const MAX_PLACED_ITEMS: usize = 1 << 21;
+/// Most bytes that text variables may add to a schematic. Each text has its own limit
+/// ([`common::MAX_EXPANDED_TEXT`]), but many texts can name one long variable.
+const MAX_EXPANDED_TEXTS: usize = 16 << 20;
 /// Bytes of text that count as one item of [`MAX_EXPANDED_ITEMS`], about the size of a point or
 /// a short text; shorter texts count with their pin or field.
 const TEXT_ITEM: usize = 64;

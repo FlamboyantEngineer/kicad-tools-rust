@@ -92,3 +92,23 @@ fn a_chain_of_derived_symbols_has_a_budget() {
     let inherited = "inherited symbol fields over the file's budget omitted: 2975 item(s)";
     assert_eq!(unsupported(&design.diagnostics)[0], inherited);
 }
+
+/// KS8-6: many texts that name one long variable share a budget.
+#[test]
+fn expanded_texts_have_a_budget_per_schematic() {
+    let long = "x".repeat(100_000);
+    let body = format!(
+        r#"(title_block (comment 1 "{long}")) {}"#,
+        r#"(text "${COMMENT1}" (at 1 1 0))"#.repeat(1_000)
+    );
+    let design = read(&doc("U", "", &body));
+    let sheet = &design.schematic.as_ref().unwrap().sheets[0];
+    let bytes: usize = sheet.texts.iter().map(|t| t.text.len()).sum();
+    assert!(bytes < 18 << 20, "{bytes} bytes");
+    assert_eq!(sheet.texts[0].text, long);
+    assert_eq!(sheet.texts[999].text, "${COMMENT1}");
+    assert_eq!(
+        unsupported(&design.diagnostics),
+        ["text variable expansion too large: 832 item(s)"]
+    );
+}

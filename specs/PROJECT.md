@@ -62,9 +62,11 @@
   variables, then the copies of them that the board stores as top-level `property` items, and in a footprint its own
   fields first.
 - **5.3** Sheets know the same except `LAYER`, and `##` (sheet count) and `#` (sheet number, on a sheet used once). Symbol
-  texts look in the symbol's own fields first, whatever their case.
+  texts look in the symbol's own fields first, whatever their case. The fields of a title block see each other. On a sheet, a title
+  block field that neither the file nor the project sets is blank. `REFERENCE` stays as written when the instances of the symbol
+  have different designators; the drawing of an instance fills it in.
 - **5.4** Labels are not expanded: their text is the net name.
-- **5.5** A result over 1 MiB leaves the text as written and gives `kicad.pcb.unsupported` or `kicad.sch.unsupported`.
+- **5.5** A result over 1 MiB, or a schematic that grows by more than 16 MiB, leaves the text as written and gives `kicad.pcb.unsupported` or `kicad.sch.unsupported`.
 
 ## KT-PROJECT-6 Variants
 
