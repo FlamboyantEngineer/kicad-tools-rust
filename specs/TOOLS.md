@@ -125,9 +125,11 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   project's folder without `outside`.
 - **7.5** `dry_run` makes the same checks and reports the files that would change.
 - **7.6** All files change or none: when one cannot be written, those before it are put back. The old files are first copied to
-  `library-backups` in the project's folder.
+  `library-backups` in the project's folder. Each file is written beside the old one under a free name and then takes its place. A link stays a
+  link, and the file it leads to changes. Nothing is written when a file is read-only, or changed after it was read.
 - **7.7** `restore_library_backup` puts them back byte for byte. It refuses when a file changed since, without `force`, and makes a backup
-  itself.
+  itself. A backup names the project's files from its folder, so that it stays right in a project that was moved or copied. Without `force`
+  it changes nothing outside that folder, by name or through a link.
 - **7.8** Afterwards KiCad reads the changed designs and libraries again, which ends their undo history. 11.0.0-rc1 reads a changed
   table only when the project is opened again; the answer says so.
 - **7.9** `compare_footprints` compares footprints of the same names in two libraries. Ids, the program's version, the order of items and
