@@ -2,6 +2,7 @@
 
 use ecad_model::Design;
 use ecad_model::geometry::mm;
+use ecad_model::layer::{Layer, Side};
 use kicad_tools::{read_board, read_footprint, read_project_with};
 
 /// The layer table of a two-layer board.
@@ -107,4 +108,45 @@ fn text_variables_stored_in_the_board_are_used() {
         _ => None,
     });
     assert_eq!(shown(project.unwrap()), "Rev D T ${NONE}");
+}
+
+/// KP8-5: a copper layer is known by its name; only renamed ones go by their place in the table.
+#[test]
+fn copper_layers_resolve_by_name_in_a_table_of_any_order() {
+    let resolved = |table: &[&str], names: &[&str]| -> Vec<Layer> {
+        let entries: Vec<_> = table
+            .iter()
+            .map(|n| format!("(0 \"{n}\" signal)"))
+            .collect();
+        let entries = entries.concat();
+        let tracks: Vec<_> = names
+            .iter()
+            .map(|n| format!("(segment (start 0 0) (end 1 0) (width 0.2) (layer \"{n}\"))"))
+            .collect();
+        let tracks = tracks.concat();
+        let design = board(&format!("(version 20241229) (layers {entries}) {tracks}"));
+        assert_eq!(messages(&design), [""; 0], "{table:?}");
+        let tracks = design.board.unwrap().tracks;
+        tracks.iter().map(|t| t.layer).collect()
+    };
+    let (top, bottom) = (Layer::TOP_COPPER, Layer::BOTTOM_COPPER);
+    let sorted = ["F.Cu", "B.Cu", "In1.Cu", "In2.Cu"];
+    assert_eq!(
+        resolved(&sorted, &sorted),
+        [top, bottom, Layer::Copper(1), Layer::Copper(2)]
+    );
+    let renamed = ["Front", "GND", "In1.Cu", "Back"];
+    assert_eq!(
+        resolved(&renamed, &renamed),
+        [top, Layer::Copper(2), Layer::Copper(1), bottom]
+    );
+    let bottom_first = ["B.Cu", "Inside", "Front"];
+    assert_eq!(
+        resolved(&bottom_first, &bottom_first),
+        [bottom, Layer::Copper(1), top]
+    );
+    let design = board(
+        r#"(version 20241229) (layers (2 "B.Cu" signal)) (footprint "a" (layer "B.Cu") (at 0 0))"#,
+    );
+    assert_eq!(design.board.unwrap().components[0].side, Side::Bottom);
 }

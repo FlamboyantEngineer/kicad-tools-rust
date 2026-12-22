@@ -2892,10 +2892,10 @@ fn footprint_placement(node: &Node) -> Placement {
 /// Reads the `(layers …)` table: the layer map, with the names the file uses for its copper
 /// layers, and the layers to list on the board.
 ///
-/// Copper layers are the entries typed `signal`, `power`, `mixed` or `jumper`, in table order:
-/// the first is the top, the last the bottom, the others inner layers (by their canonical
-/// `In{n}.Cu` name, else by position). KiCad 5 let users rename copper layers and wrote the
-/// new name everywhere, so every copper entry's name resolves to its layer.
+/// Copper layers are the entries typed `signal`, `power`, `mixed` or `jumper`. An entry with a
+/// canonical name (`F.Cu`, `B.Cu`, `In{n}.Cu`) is that layer wherever it stands. KiCad 5 let users
+/// rename copper layers and wrote the new name everywhere; such entries take the layers still free
+/// by their place in the table: the first is the top, the last the bottom, the others go inwards.
 fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
     let entries: Vec<&Node> = root
         .child("layers")
@@ -2910,21 +2910,42 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
         .collect();
     let copper_count = u8::try_from(copper.len()).unwrap_or(u8::MAX).max(2);
     let mut map = LayerMap::new(copper_count);
-    let last = copper.len().saturating_sub(1);
-    let mut aliases = Vec::new();
-    for (i, &name) in copper.iter().enumerate() {
-        let layer = if i == 0 {
-            Layer::TOP_COPPER
-        } else if i == last {
-            Layer::BOTTOM_COPPER
-        } else {
-            match map.layer(name) {
-                Some(l @ Layer::Copper(_)) => l,
-                _ => Layer::Copper(u8::try_from(i).unwrap_or(u8::MAX - 1)),
-            }
-        };
-        aliases.push((name.to_owned(), layer));
+    let mut found: Vec<Option<Layer>> = Vec::with_capacity(copper.len());
+    let mut taken = HashSet::new();
+    for &name in &copper {
+        let layer = map.layer(name);
+        found.push(layer.filter(|&l| matches!(l, Layer::Copper(_)) && taken.insert(l)));
     }
+    let last = copper.len().saturating_sub(1);
+    // Every inner layer before this one is taken.
+    let mut inner = 1;
+    for (i, layer) in found.iter_mut().enumerate() {
+        if layer.is_some() {
+            continue;
+        }
+        let end = match i {
+            0 => Some(Layer::TOP_COPPER),
+            _ if i == last => Some(Layer::BOTTOM_COPPER),
+            _ => None,
+        };
+        *layer = end.filter(|l| !taken.contains(l)).or_else(|| {
+            while inner + 1 < copper_count && taken.contains(&Layer::Copper(inner)) {
+                inner += 1;
+            }
+            let ends = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER];
+            (inner + 1 < copper_count)
+                .then_some(Layer::Copper(inner))
+                .into_iter()
+                .chain(ends)
+                .find(|l| !taken.contains(l))
+        });
+        taken.extend(*layer);
+    }
+    let aliases = copper
+        .iter()
+        .zip(found)
+        .filter_map(|(&name, layer)| Some((name.to_owned(), layer?)))
+        .collect();
     map.aliases = aliases;
     let mut infos = Vec::new();
     for l in &entries {

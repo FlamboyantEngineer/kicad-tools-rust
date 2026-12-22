@@ -4,10 +4,11 @@
 
 ## KT-BOARD-1 Layers and stack-up
 
-- **1.1** Copper layers are the table entries of type `signal`, `power`, `mixed` or `jumper`, in table order:
-  the first is the top, the last the bottom. There are at least two. `User.1` to `User.45` are none, although
-  development versions of KiCad 9 gave them the type `signal`. A renamed copper layer (KiCad 5)
-  resolves by its new name everywhere.
+- **1.1** Copper layers are the table entries of type `signal`, `power`, `mixed` or `jumper`. There are at least two.
+  `User.1` to `User.45` are none, although development versions of KiCad 9 gave them the type `signal`. An entry
+  named `F.Cu`, `B.Cu` or `In<n>.Cu` is that layer, wherever it stands in the table. Renamed copper layers (KiCad 5)
+  take the layers still free: the first entry of the table is the top, the last the bottom, the others the inner
+  layers in table order. They resolve by their new names everywhere.
 - **1.2** The board lists every known table entry, with its user name when one is quoted and the version is
   20200922 or later.
 - **1.3** Thickness is `general/thickness`, else 1.6 mm.
