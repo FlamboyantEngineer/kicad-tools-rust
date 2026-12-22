@@ -12,6 +12,16 @@
 //! The API of KiCad 11.0 declares commands that change library tables but does not handle
 //! them, so a new library is listed by changing the table file
 //! ([`crate::library::put_table_row`]); an open KiCad shows it once the project is opened again.
+//!
+//! ```no_run
+//! use kicad_tools::{ipc, library::LibraryKind};
+//!
+//! let path = std::path::Path::new("parts.kicad_sym");
+//! let mut kicad = ipc::prepare(path, LibraryKind::Symbol)?;
+//! // Write the library here.
+//! kicad.reload()?;
+//! # Ok::<(), ipc::IpcError>(())
+//! ```
 
 mod wire;
 

@@ -7,6 +7,22 @@
 //!
 //! [`symbol`] writes a library symbol as [`crate::read_symbol_library`] reads it;
 //! [`crate::library`] puts it into a library.
+//!
+//! The functions ending in `_with_report` return a [`Written`], which also lists what was given and
+//! has no form in the file.
+//!
+//! ```
+//! use kicad_tools::write::{FootprintOptions, footprint_with_report};
+//!
+//! let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+//! let part = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
+//! let board = &part.footprints[0];
+//! let file = footprint_with_report(board, &FootprintOptions::default())?;
+//! assert!(file.left_out.is_empty());
+//! let again = kicad_tools::read_footprint(path, &file.text)?.footprints.remove(0);
+//! assert_eq!(again.pads, board.pads);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod embed;
 pub(crate) mod patch;

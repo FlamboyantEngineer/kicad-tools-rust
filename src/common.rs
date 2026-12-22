@@ -1,4 +1,8 @@
 //! Pieces shared by the board and schematic readers: units, layers, strokes, fills and text.
+//!
+//! The functions take a [`Node`] of the file and return a value of [`ecad_model`]: millimetres
+//! become nanometres and Y points up. [`LayerMap`] turns layer names into [`Layer`]s, and
+//! [`Placement`] moves the items of a footprint to their place on the board.
 
 use ecad_model::geometry::{
     Color, Coord, Dash, Fill, HAlign, LineEnding, LineEndingStyle, Point, Shape, Stroke, Text,

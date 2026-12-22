@@ -1,4 +1,14 @@
 //! Reads `.kicad_pcb` boards and `.kicad_mod` footprints.
+//!
+//! [`read_board`] fills `Design::board`. [`read_footprint`] and [`read_footprints`] fill
+//! `Design::footprints`: each is a board with one component at the origin, which is also what
+//! [`crate::write::footprint`] takes.
+//!
+//! KiCad's Y axis points down and the model's up, so every coordinate changes sign in Y. Pads,
+//! drawings and texts of a footprint come out in board coordinates and point back at their component.
+//!
+//! A board read alone knows nothing of its project. [`crate::read_project`] adds net classes, length
+//! rules and text variables. [`hidden_copper_layers`] reads the view settings beside a project.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -82,6 +92,17 @@ fn local_copper_visibility_uses_kicad_layer_ids() {
 /// # Errors
 ///
 /// Fails when the text is not an S-expression or not a KiCad board.
+///
+/// # Examples
+///
+/// ```
+/// let path = "docs/samples/sensor-module.kicad_pcb";
+/// let design = kicad_tools::read_board(path, &std::fs::read_to_string(path)?)?;
+/// let board = design.board.expect("a board");
+/// assert_eq!(board.copper_layer_count, 2);
+/// assert_eq!(board.outlines.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
     read_board_with(file_name, text, &ProjectText::default(), None, None)
 }
@@ -175,6 +196,17 @@ fn weighted(layer: &Node, key: &str) -> Option<f64> {
 /// # Errors
 ///
 /// Fails when the text is not an S-expression or not a KiCad footprint.
+///
+/// # Examples
+///
+/// ```
+/// let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
+/// let design = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
+/// let board = &design.footprints[0];
+/// assert_eq!(board.components.len(), 1);
+/// assert!(board.pads.iter().any(|pad| pad.number == "17"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
     let root = sexpr::parse(text)?;
     // Nightly .kicad_mod files wrap the one definition in a library header.

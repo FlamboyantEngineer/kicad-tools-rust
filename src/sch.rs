@@ -2,6 +2,11 @@
 //!
 //! KiCad stores sheets Y-down but library symbols Y-up; both end up Y-up in the model. Symbol
 //! bodies, pins and fields are transformed into sheet coordinates here, so viewers only draw.
+//!
+//! [`read_schematic`] follows child sheets on disk and [`read_schematic_with`] asks a function for
+//! them. Both read each file once and list its placements in `Schematic::instances`.
+//! [`read_schematic_sheet`] reads one file and names its children. [`read_symbol_library`] fills
+//! `Design::symbols`. [`image_info`] tells the size of an image embedded in a sheet.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -496,6 +501,15 @@ fn normalize_path(path: &str) -> String {
 /// # Errors
 ///
 /// Fails when the root file cannot be read or is not a KiCad schematic.
+///
+/// # Examples
+///
+/// ```
+/// let design = kicad_tools::read_schematic("docs/samples/sensor-module.kicad_sch".as_ref())?;
+/// let schematic = design.schematic.expect("a schematic");
+/// assert_eq!(schematic.instances.len(), 1);
+/// # Ok::<(), kicad_tools::Error>(())
+/// ```
 pub fn read_schematic(path: &Path) -> Result<Design, Error> {
     let text =
         std::fs::read_to_string(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
@@ -515,6 +529,18 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
 /// # Errors
 ///
 /// Fails when the text is not a KiCad symbol library.
+///
+/// # Examples
+///
+/// ```
+/// let path = "docs/samples/parts.kicad_sym";
+/// let design = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
+/// for symbol in &design.symbols {
+///     println!("{}: {} pins", symbol.lib_id, symbol.pins.len());
+/// }
+/// # assert_eq!(design.symbols.len(), 7);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error> {
     let root = sexpr::parse(text)?;
     if !root.is("kicad_symbol_lib") {
