@@ -46,6 +46,9 @@ const ELLIPSES: u32 = 20_260_508;
 /// Line endings.
 const LINE_ENDINGS: u32 = 20_260_710;
 
+/// The version of a library that states none: all the newest rules hold, as for the reader.
+pub(crate) const NEWEST: u32 = u32::MAX;
+
 /// KiCad's default text size, 50 mil.
 const TEXT_SIZE: Coord = 1_270_000;
 /// KiCad's unit of length in schematics.

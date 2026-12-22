@@ -65,15 +65,20 @@ KiCad refuses a library with a token it does not know, so each form is written f
 - **5.1** Only what differs between the symbol that was read and the given one is written, in the version of the library. Everything else
   keeps its bytes: other symbols, comments, and inside the changed symbol the UUIDs, alternate functions, settings this library does not
   know, and the spelling of numbers. A symbol given back unchanged gives the same text.
-- **5.2** Pins are matched by number, then by place. A pin whose number changes at the same place keeps its other settings. New pins go
-  after the last pin of their unit.
-- **5.3** Fields are matched by name. A new one goes after the last; in a library before version 20220914 it gets a free `id`, and the
-  others keep theirs. A changed `description` or `datasheet` also changes the field it was read from.
+- **5.2** Pins are matched by number and name, then by place and name, then by number, and in place also by place alone. So a pin whose number
+  changes at the same place keeps its other settings, also when two pins exchange their numbers. New pins go after the last pin of their
+  unit; all new pins of a unit without a body share one.
+- **5.3** Fields are matched by name. A new one goes after the last; in a library before version 20220914 it gets a free `id` of its own, and the
+  others keep theirs. A fact held in several places is changed in all of them, by the first that changed: `value`, `designator` or
+  `footprint`, then the property, then `description` or `datasheet`, then the text of the field. A removed property takes its field along; a
+  field every symbol has becomes empty.
 - **5.4** Of the drawings only rectangles can change. Adding or removing drawings or units, changes of pins or drawings of a derived symbol,
   of a symbol with a second body style, and of stacked pins (`[1,2]`) give `LibraryError::Unsupported`.
 - **5.5** An item belongs to its unit: the same pin or rectangle in another unit is left alone. An item of all units (unit 0) has to
   change in each of them, else the result is `Unsupported`.
 - **5.6** The new text is read again before it is returned. If the symbol is not the one that was asked for, the result is `Unsupported`
   instead of a text. Values are compared to within 0.00001 mm.
-- **5.7** Not reported: what `write::symbol_with_report` would leave out, and values changed only in `properties` or in the text of a field
-  when `value`, `designator` or `footprint` say otherwise.
+- **5.7** A change that `write::symbol_with_report` would leave out gives `Unsupported`, and so do a place on a sheet, `do_not_populate` and an
+  angle that is not finite. What it leaves out of the unchanged symbol is no error. Not reported: changed ids and instances.
+- **5.8** In a library without a version the newest rules hold (KT-SEXPR-4.3). New lines end like the first line of the file. Renaming a symbol
+  that is defined more than once removes the earlier definitions, which the reader hides.

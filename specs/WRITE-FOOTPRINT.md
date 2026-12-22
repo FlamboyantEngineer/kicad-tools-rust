@@ -70,16 +70,20 @@ what the file does not hold. `write::footprint` returns the text alone.
 `library::update_footprint` takes the board as `read_footprint` gave it, with changes, and applies the difference to the file.
 
 - **7.1** Only what differs is written; the rest keeps its bytes, whether the reader knows it or not. A board given back unchanged gives
-  the same text. A library header around the one footprint, and comments before it, stay.
+  the same text. A library header around the one footprint, and comments before it, stay. New lines end like the first line of the file.
 - **7.2** Pads are matched by number, then by place; drawings and other items by order. A changed item keeps its UUID, thermal
   settings and entries this library does not know. A new corner of a polygon keeps its place in the outline.
 - **7.3** Kept beside a change: words of `attr` the reader does not take (such as `exclude_from_pos_files`), drawing layers of a pad,
-  `locked` and `unlocked`, and embedded files that are not 3D models.
+  `locked` and `unlocked`, and embedded files that are not 3D models. A new embedded file goes into the table the file has.
 - **7.4** A changed or removed property takes its text along. A changed `description` or `datasheet` also changes the field it was read
-  from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there.
-- **7.5** The file keeps its version, but new entries are spelled as in version 20241229 (KiCad 9). A changed older file may not open in the
+  from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there. A text that shows the designator or the value through a variable keeps the variable and follows
+  the change; one that holds the same letters keeps them. A changed `description` adds no `Description` field.
+- **7.5** The file keeps its version, but new entries are spelled as in version 20241229 (KiCad 9), with the pen of bold text and
+  zero margins by the rules of the file's version. A changed older file may not open in the
   KiCad version it came from.
 - **7.6** `LibraryError::Unsupported` is returned when the file holds the items of a changed kind in another number than the reader gives
   (the lines of text boxes and tables, for example), when a pad has no form in KiCad, and when the new text, read again, is not the
   footprint that was asked for. Values are compared to within 0.00001 mm.
-- **7.7** Not reported: what `write::footprint_with_report` would leave out. Tracks, zones and keep-out areas of the file stay as they are.
+  A pad the caller left alone has to read as before, so one of two pads at one place is not taken for the other.
+- **7.7** A change that `write::footprint_with_report` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
+  is no error. Not reported: a changed `library` or `uid`. Tracks, zones and keep-out areas of the file stay as they are.
