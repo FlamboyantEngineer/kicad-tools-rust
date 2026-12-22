@@ -108,6 +108,9 @@ fn via(
         Layer::Copper(n) => usize::from(n),
         _ => usize::MAX,
     };
+    if span.from == span.to {
+        return Err(invalid("a via needs two copper layers".to_owned()));
+    }
     let span = if depth(span.from) <= depth(span.to) {
         span
     } else {
@@ -415,6 +418,11 @@ mod tests {
         let item = via(Point::ZERO, 600_000, 300_000, backwards, None).unwrap();
         assert_eq!(item.enumeration("type"), "VT_THROUGH");
         assert_eq!(item.enumeration("pad_stack.drill.start_layer"), "BL_F_Cu");
+        let none = LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::TOP_COPPER,
+        };
+        assert!(via(Point::ZERO, 600_000, 300_000, none, None).is_err());
         assert!(
             track(
                 Layer::SolderPaste(ecad_model::layer::Side::Top),
