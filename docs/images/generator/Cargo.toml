@@ -1,5 +1,6 @@
-# Draws the pictures of the README. Copy this folder beside the checkouts and build it there (see
-# docs/images/README.md): builds inside this repository go through scripts/clean-build.py.
+# The renderer is a separate workspace, built in place with the repository runner.
+[workspace]
+
 [package]
 name = "kicad-tools-pictures"
 version = "0.0.0"
@@ -8,9 +9,9 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
-ecad-raster = { path = "../pcb-viewer-rust/crates/ecad-raster" }
-ecad-svg = { path = "../pcb-viewer-rust/crates/ecad-svg", features = ["liberation-fonts"] }
-kicad-tools = { path = "../kicad-tools-rust" }
+ecad-model = { path = "../../../../pcb-viewer-rust/crates/ecad-model" }
+ecad-raster = { path = "../../../../pcb-viewer-rust/crates/ecad-raster" }
+ecad-svg = { path = "../../../../pcb-viewer-rust/crates/ecad-svg", features = ["liberation-fonts"] }
+kicad-tools = { path = "../../.." }
 resvg = { version = "0.45", default-features = false }
 

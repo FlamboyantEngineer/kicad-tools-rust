@@ -1,5 +1,7 @@
 //! Exercise a KiCad round trip without writing to the source project.
 
+mod fixture;
+
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
@@ -72,9 +74,8 @@ fn interrupted_comparison_then_board_round_trip() {
     let tree = sexpr::parse(&text).unwrap();
     let mut compact = String::new();
     encode(&tree, &mut compact);
-    let temp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(temp).unwrap();
-    let scratch = temp.join(format!("roundtrip-{}.tmp", std::process::id()));
+    let temp = fixture::Fixture::new();
+    let scratch = temp.join("roundtrip.tmp");
 
     let error = reload(&scratch, compact.as_bytes(), true).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);

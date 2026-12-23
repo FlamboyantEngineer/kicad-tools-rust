@@ -1,7 +1,7 @@
 //! Draws the pictures of the README from `docs/samples`. See `docs/images/README.md`.
 //!
 //! ```sh
-//! cargo run --release -- <repository> <output directory>
+//! python3 ../../../scripts/clean-build.py run --release --locked -- ../../.. ..
 //! ```
 
 use std::collections::BTreeSet;

@@ -1,25 +1,18 @@
-## Local incremental development (PCB suite)
-
-When ../pcb-dev.py is installed, it supersedes the cold-only development
-instructions below for local check, build, test, run and Clippy. From this
-repository use python ../pcb-dev.py kicad check or python ../pcb-dev.py kicad test.
-Group related stages with :::. The libraries share .pcb-cache outside Git.
-Use the existing clean-build.py for explicit cold verification, CI and release
-gates. Its private target is separate from the incremental cache. Do not run
-cargo clean against shared outputs. No automatic retries after a safety error.
-
 # Build instructions
 
-- Use Python 3.11+ and Rust 1.95+ from this repository root. Cargo needs
-  `../pcb-viewer-rust/crates/ecad-model`. Read the commands in [README.md](README.md).
-- Run every top-level compile, check, test, lint, example, benchmark, release
-  and WASM build through `python scripts/clean-build.py` (use `python3` on Linux
-  and WSL). It runs the script of the same name in `../pcb-viewer-rust` for this
-  checkout; change and test it there. Direct Cargo bypasses cleanup. Only formatting and other
-  non-compiling inspections can run directly.
+- Use Python 3.11+ and Rust 1.95+ with `../pcb-viewer-rust` beside this checkout.
+  See [README.md](README.md). Use `python3` on Linux and WSL.
+- Check `python ../pcb-dev.py --help` for v2 and the `kicad` alias. For ordinary
+  development use `python ../pcb-dev.py kicad check ::: test --features live`.
+  Keep related stages together. Only PCB Copilot maintains the launcher and
+  `../.pcb-cache`. Never run `cargo clean` against shared outputs.
+- For CI, a release gate or explicit fallback when the launcher is absent, use
+  `python scripts/clean-build.py`. It passes `WORKSPACE` to the sibling viewer
+  runner with `runpy` and cleans this checkout's private `target` once per call.
+  Use `--preview` before the first stage to inspect the plan. Never fall back
+  after a failed safety check. Direct Cargo is for formatting and inspection only.
 - Run `python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: clippy --locked --all-targets --features live -- -D warnings ::: test --locked --features live`
-  for parser verification. This runs both Cargo stages under one lock. Every
-  new invocation cleans the private `target` again.
+  for cold parser verification under one lock.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or
   clean a sibling target. Keep verification reports outside `target`.
@@ -28,3 +21,5 @@ cargo clean against shared outputs. No automatic retries after a safety error.
 - A change of behaviour updates its requirement in [specs/](specs/README.md) and its tests in the same
   pull request.
 - Keep projects, installed KiCad files, `Documents/kicad-libs`, submodules, models and `tests/samples` read-only. Use a scoped temporary location for round-trip comparisons and clean it on interruption.
+
+Use `tests/fixture` for comparison copies, including interrupted writes. Preserve `verify-devmerge-diff` evidence.

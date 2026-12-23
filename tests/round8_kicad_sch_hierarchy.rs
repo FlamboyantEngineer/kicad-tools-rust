@@ -1,5 +1,7 @@
 //! Round 8: hierarchy of schematics (instance paths, file names, cycles, unreadable sheets).
 
+mod fixture;
+
 use std::collections::HashMap;
 
 use ecad_model::Design;
@@ -153,8 +155,7 @@ fn a_sheet_inside_itself_is_reported() {
 /// KS8-17: a file that is there but is not UTF-8 is unreadable, not missing.
 #[test]
 fn a_child_sheet_that_is_not_utf8_is_unreadable() {
-    let dir = std::env::temp_dir().join(format!("round8-kicad-sch-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let children = sheet("A", "a", "c.kicad_sch") + &sheet("B", "b", "none.kicad_sch");
     let root = doc(20_250_114, "ROOT", "", &children);
     std::fs::write(dir.join("r.kicad_sch"), root).unwrap();
@@ -162,7 +163,6 @@ fn a_child_sheet_that_is_not_utf8_is_unreadable() {
     *child.iter_mut().find(|b| **b == b'X').unwrap() = 0xB5;
     std::fs::write(dir.join("c.kicad_sch"), &child).unwrap();
     let design = kicad_tools::read_schematic(&dir.join("r.kicad_sch"));
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(
         codes(&design.unwrap()),
         ["kicad.sch.unreadable-sheet", "kicad.sch.missing-sheet"]

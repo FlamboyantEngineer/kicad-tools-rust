@@ -143,6 +143,36 @@ loose wire ends, and `add_symbol` changes a library while KiCad is open.
 
 ## Build and test
 
+### Local development
+
+Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
+the repositories, use the following commands (`python3` on Linux and WSL).
+
+```sh
+python ../pcb-dev.py preview
+python ../pcb-dev.py kicad check ::: test --features live
+```
+
+The launcher checks disk space and locks the shared `../.pcb-cache` through the
+last stage. It reuses compatible Cargo outputs across invocations and supplies
+`--locked`. Dev builds are incremental and tests are nonincremental. Both use
+`debug = 0`. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1`
+when debugging. Release settings are unchanged. Only PCB Copilot maintains the
+shared cache. If the launcher is absent, explicitly choose the cold workflow
+below. Resolve safety errors before retrying.
+
+Run `test --test input_integrity --test write_roundtrip --test symbol_roundtrip`
+for project and library comparisons. Never modify installed libraries,
+`Documents/kicad-libs`, models, submodules or original project files. Keep prior
+`verify-devmerge-diff` snapshots and logs in `target/evidence`.
+
+The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
+tests. Tests hold a shared file lock. The runner removes known outputs on
+success or failure and checks interrupted runs again on the next test.
+Busy, redirected, unmarked or unexpected files stay in place.
+
+### Cold verification and CI
+
 You need Python 3.11 or newer. Builds go through a script that starts each one with a clean `target`.
 It is a launcher for the one in the `pcb-viewer-rust` checkout next to this folder.
 On Windows write `python` for `python3`.

@@ -14,13 +14,12 @@ Every picture is drawn from the files in [../samples](../samples) by the program
 
 ## Making them again
 
-The generator needs a renderer that the library does not, so it is not part of this workspace.
-Copy it beside the checkouts of this repository and of pcb-viewer-rust, and build it there:
+Run from the repository root. The generator has its own manifest and lockfile.
+The cold runner still checks and cleans only this repository's private `target`.
 
 ```sh
-cp -r docs/images/generator ../kicad-tools-pictures
-cd ../kicad-tools-pictures
-cargo run --release --locked -- ../kicad-tools-rust ../kicad-tools-rust/docs/images
+cd docs/images/generator
+python3 ../../../scripts/clean-build.py run --release --locked -- ../../.. ..
 ```
 
-Look at each picture before you commit it, then delete the copy.
+Review the regenerated images in `docs/images` before committing them.
