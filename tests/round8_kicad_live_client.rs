@@ -1,6 +1,8 @@
 //! The commands of `live` against a stand-in for KiCad on a Unix socket. No KiCad has seen them.
 #![cfg(all(feature = "live", unix))]
 
+mod fixture;
+
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -740,7 +742,7 @@ fn labels(dir: &Path, middle: &str, inner: &str) -> (Vec<PathBuf>, Vec<String>, 
 /// KT-LIVE-3.2
 #[test]
 fn a_design_has_the_open_sheets_whatever_they_are_named_from() {
-    let dir = std::env::temp_dir().join(format!("kt-r8-sheets-{}", std::process::id()));
+    let dir = fixture::Fixture::new();
     std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
     for file in ["p.kicad_sch", "sub/x.kicad_sch", "sub/deep/y.kicad_sch"] {
         std::fs::write(dir.join(file), sheet("SAVED", None)).unwrap();
@@ -774,7 +776,6 @@ fn a_design_has_the_open_sheets_whatever_they_are_named_from() {
     let (_, found, codes) = labels(&dir, "sub/x.kicad_sch", &upwards);
     assert_eq!(found, ["OPEN0", "OPEN1", "OPEN2"]);
     assert!(codes.is_empty(), "{codes:?}");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// KT-LIVE-1.2: a script in the place of an older kicad-cli.
@@ -788,8 +789,7 @@ fn a_server_that_is_too_old_is_told_at_once() {
         eprintln!("skipped: no python3 to pose as kicad-cli");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("kt-r8-cli-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fixture::Fixture::new();
     let cli = dir.join("kicad-cli");
     let version = m("common.commands.GetVersionResponse")
         .with("version.major", 10)
@@ -818,7 +818,6 @@ while True:
     let start = Instant::now();
     let e = Server::start(&cli, None).unwrap_err();
     let took = start.elapsed();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(e, ApiError::TooOld("10.0.1".into()));
     assert!(took < Duration::from_secs(45), "{took:?}");
 }

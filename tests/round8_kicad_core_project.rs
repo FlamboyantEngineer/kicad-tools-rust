@@ -1,5 +1,7 @@
 //! Projects whose files are renamed, damaged or endless.
 
+mod fixture;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -19,26 +21,17 @@ fn project(files: &[(&str, &str)], name: &str) -> Result<Design, Error> {
 }
 
 /// A folder of its own for one test, removed at the end.
-struct Folder(PathBuf);
+struct Folder(fixture::Fixture);
 
 impl Folder {
-    fn new(name: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("round8-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
+    fn new() -> Self {
+        Self(fixture::Fixture::new())
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -96,7 +89,7 @@ fn a_renamed_project_reads_the_sheet_of_its_own_name() {
 /// KC8-5, KT-PROJECT-1.3: a file that is there but cannot be read is not "missing".
 #[test]
 fn an_unreadable_half_fails_the_project_with_its_path() {
-    let dir = Folder::new("half");
+    let dir = Folder::new();
     let board = dir.write("p.kicad_pcb", &latin1(PCB));
     let sheet = dir.write("p.kicad_sch", SCH.as_bytes());
     let failure = |path: &PathBuf| match read_project(path) {
@@ -125,7 +118,7 @@ fn an_unreadable_half_fails_the_project_with_its_path() {
 /// KC8-5 and KS8-17, KT-PROJECT-1.4, 3.2 and 4.3: the rest is read, with the right diagnostic.
 #[test]
 fn unreadable_settings_and_child_sheets_are_reported() {
-    let dir = Folder::new("rest");
+    let dir = Folder::new();
     let child = |n: u32| {
         format!(
             r#"(sheet (at 0 0) (size 9 9) (uuid "{n}") (property "Sheetname" "c{n}") (property "Sheetfile" "c{n}.kicad_sch"))"#
