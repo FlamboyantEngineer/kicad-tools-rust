@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde_json::{Value as Json, json};
 
 use crate::library::LibraryKind;
+use crate::sch::sheet_names;
 use crate::sexpr::{Node, parse, root_lists};
 use crate::write::quote;
 
@@ -17,7 +18,7 @@ use super::super::{ApiError, Board, Document, Schematic, Server, find_cli, item_
 use super::board::named;
 use super::files::{Changes, plain};
 use super::items::{job, layers};
-use super::librarian::{Place, good_name, sheet_names, shown};
+use super::librarian::{Place, good_name, shown};
 use super::review::extent;
 use super::schematic::Placed;
 use super::{Args, Effect, Entry, Toolbox, invalid, library_id};

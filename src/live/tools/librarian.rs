@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
 use serde_json::{Value as Json, json};
@@ -11,7 +10,8 @@ use crate::library::{
     self, LibraryError, LibraryKind, Link, SymbolCopy, TableRow, change_table_row, put_table_row,
     relink, table_rows,
 };
-use crate::sexpr::{Node, parse, root_keyword, root_lists};
+use crate::sch::sheet_names;
+use crate::sexpr::{Node, parse, root_lists};
 use crate::write::{SYMBOL_VERSION, quote};
 
 use super::super::{ApiError, Client, Document, LibraryScope, LibraryType, Schematic, Sheet};
@@ -1156,36 +1156,6 @@ fn address(path: &Path, global: bool, project: &Path) -> String {
 fn is_design(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e == "kicad_sch" || e == "kicad_pcb")
-}
-
-/// The names of the sheets below a `.kicad_sch`, with the places of their quoted texts. `None` when it
-/// is no such file.
-pub(super) fn sheet_names(text: &str) -> Option<Vec<(Range<usize>, String)>> {
-    if root_keyword(text) != "kicad_sch" {
-        return None;
-    }
-    let mut out = Vec::new();
-    for (sheet, _) in root_lists(text)
-        .ok()?
-        .lists
-        .iter()
-        .filter(|(_, n)| n.is("sheet"))
-    {
-        for (field, node) in root_lists(&text[sheet.clone()]).ok()?.lists {
-            let name = node.arg_str(0);
-            if !node.is("property") || !matches!(name, Some("Sheetfile" | "Sheet file")) {
-                continue;
-            }
-            let start = sheet.start + field.start;
-            let atoms = root_lists(&text[start..sheet.start + field.end])
-                .ok()?
-                .atoms;
-            if let (Some(file), Some((range, _))) = (node.arg_str(1), atoms.get(2)) {
-                out.push((start + range.start..start + range.end, file.to_owned()));
-            }
-        }
-    }
-    Some(out)
 }
 
 /// The entries of a folder that are not hidden, saved copies or links to folders.

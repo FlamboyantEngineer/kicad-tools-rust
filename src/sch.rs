@@ -323,7 +323,7 @@ pub(crate) fn read_hierarchy(
     // Index into `reads` of each root, with its instance path prefix.
     let mut root_reads: Vec<(usize, String)> = Vec::new();
     let mut files = SheetFiles::default();
-    let folder = parent_dir(&normalize_path(design_name)).to_owned();
+    let folder = folder_of(design_name);
     let mut placed = 0;
     // Units that KiCad 6 root instance lists give symbols in the sheets below them.
     let mut legacy_units: HashMap<String, BTreeSet<u32>> = HashMap::new();
@@ -672,6 +672,81 @@ fn normalize_path(path: &str) -> String {
         }
     }
     out.join("/")
+}
+
+/// The folder of a design named `name`, from which its sheets are resolved.
+pub(crate) fn folder_of(name: &str) -> String {
+    parent_dir(&normalize_path(name)).to_owned()
+}
+
+/// Adds the files of `roots` and of all sheets below them to `out`, each once, by the rules of
+/// [`read_hierarchy`], without reading what is on them.
+pub(crate) fn sheet_paths(
+    folder: &str,
+    roots: &[RootSheet],
+    load: &mut dyn FnMut(&str) -> Option<String>,
+    out: &mut crate::ProjectFiles,
+) {
+    let mut files = SheetFiles::default();
+    let roots = roots.iter().rev().map(|r| normalize_path(&r.file));
+    let mut queue: Vec<String> = roots.collect();
+    while let Some(file) = queue.pop() {
+        match files.open(&file, load) {
+            SheetFile::Known => {}
+            SheetFile::Missing => out.missing.push(file),
+            SheetFile::New(text) => {
+                let dir = parent_dir(&file);
+                let children = sheet_files(&text).into_iter().rev();
+                queue.extend(children.map(|name| resolve_path(folder, dir, &name)));
+                out.sheets.push(file);
+            }
+        }
+    }
+}
+
+/// The files of the sheets that the `.kicad_sch` file `text` places, as it names them: from its own folder,
+/// or with `${KIPRJMOD}`. Nothing for another file or one that is not well-formed.
+///
+/// ```
+/// let text = r#"(kicad_sch (sheet (property "Sheetname" "Power") (property "Sheetfile" "sub/power.kicad_sch")))"#;
+/// assert_eq!(kicad_tools::sch::sheet_files(text), ["sub/power.kicad_sch"]);
+/// ```
+pub fn sheet_files(text: &str) -> Vec<String> {
+    let names = sheet_names(text).unwrap_or_default().into_iter();
+    names
+        .map(|(_, name)| name)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// The names of the sheets below a `.kicad_sch`, with the places of their quoted texts. `None` when it
+/// is no such file.
+pub(crate) fn sheet_names(text: &str) -> Option<Vec<(std::ops::Range<usize>, String)>> {
+    if sexpr::root_keyword(text) != "kicad_sch" {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (sheet, _) in sexpr::root_lists(text)
+        .ok()?
+        .lists
+        .iter()
+        .filter(|(_, n)| n.is("sheet"))
+    {
+        for (field, node) in sexpr::root_lists(&text[sheet.clone()]).ok()?.lists {
+            let name = node.arg_str(0);
+            if !node.is("property") || !matches!(name, Some("Sheetfile" | "Sheet file")) {
+                continue;
+            }
+            let start = sheet.start + field.start;
+            let atoms = sexpr::root_lists(&text[start..sheet.start + field.end])
+                .ok()?
+                .atoms;
+            if let (Some(file), Some((range, _))) = (node.arg_str(1), atoms.get(2)) {
+                out.push((start + range.start..start + range.end, file.to_owned()));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Reads a hierarchical schematic from disk, following child sheets.
