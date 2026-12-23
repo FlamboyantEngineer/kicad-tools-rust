@@ -1162,6 +1162,39 @@ fn zones_and_rule_areas() {
     assert!(rule.flag("rule_area_settings.keepout_vias"));
 }
 
+/// KT-TOOLS-3.9: a plane that goes around another one.
+#[test]
+fn a_zone_keeps_its_holes() {
+    let kicad = KiCad::new(board());
+    let outline = json!([[0, 0], [10, 0], [10, 10], [0, 10]]);
+    let hole = json!([[2, 2], [4, 2], [4, 4], [2, 2]]);
+    let zone = |holes: Json| json!({"zones": [{"net": "GND", "layers": ["F.Cu"], "outline": outline, "holes": holes}]});
+    kicad.run("add_zones", zone(json!([hole])));
+    let item = kicad.item("new-1");
+    assert_eq!(item.list("outline.polygons").len(), 1);
+    assert_eq!(item.list("outline.polygons.outline.nodes").len(), 4);
+    let holes: Vec<_> = item.messages("outline.polygons.holes").collect();
+    assert_eq!(holes.len(), 1);
+    assert!(holes[0].flag("closed"));
+    let first = holes[0].messages("nodes").next().unwrap();
+    assert_eq!(first.message("point"), Some(&vector(2.0, 2.0)));
+    assert_eq!(holes[0].list("nodes").len(), 3);
+
+    for (holes, says) in [
+        (
+            json!([[[1, 1], [2, 2]]]),
+            "holes[0]: an outline needs three corners",
+        ),
+        (
+            json!([hole, [[1, 1], [2, 2], [3, 3]]]),
+            "holes[1]: the outline has no area",
+        ),
+    ] {
+        let error = kicad.refusal("add_zones", zone(holes));
+        assert!(error.contains(says), "{error}");
+    }
+}
+
 // ---- Footprints ----
 
 /// KT-TOOLS-3.1

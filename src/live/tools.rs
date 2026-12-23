@@ -607,6 +607,14 @@ impl<'a> Args<'a> {
         Ok(points.unwrap_or_default())
     }
 
+    /// Several lists of points, such as the holes of an area.
+    fn point_lists(&self, key: &str) -> Result<Vec<Vec<[f64; 2]>>, ApiError> {
+        let list = |v: &Json| v.as_array()?.iter().map(point).collect::<Option<Vec<_>>>();
+        let read = |v: &Json| v.as_array()?.iter().map(list).collect();
+        let lists = self.typed(key, "a list of lists of points [x, y]", read)?;
+        Ok(lists.unwrap_or_default())
+    }
+
     /// `[left, top, right, bottom]` in millimetres.
     fn region(&self, key: &str) -> Result<Option<[f64; 4]>, ApiError> {
         self.typed(key, "a region [left, top, right, bottom]", |v| {

@@ -13,8 +13,8 @@ use super::items::{
 };
 use super::{
     Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
-    invalid, is_dry, library_id, load_libraries, nanometres, on_document, page, step, update,
-    vector_nm,
+    invalid, is_dry, library_id, load_libraries, nanometres, nanometres_of, on_document, page,
+    step, update, vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -132,6 +132,7 @@ pub(super) const TOOLS: &[Entry] = &[
                 "keep_out": {"type": "array", "items": {"enum": ["copper", "tracks", "vias", "pads", "footprints"]}, "description": "Makes it a rule area."},
                 "layers": {"type": "array", "items": {"type": "string"}},
                 "outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Corners [x, y] in mm."},
+                "holes": {"type": "array", "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "description": "Areas inside the outline that are not part of the zone, each as its corners."},
                 "name": {"type": "string"}, "priority": {"type": "integer", "description": "From 0, the default. The higher one is filled first."},
                 "clearance": {"type": "number"}, "min_width": {"type": "number"},
                 "pads": {"enum": ["thermal", "solid", "none", "thermal_for_through_holes"]},
@@ -1069,14 +1070,31 @@ fn corners(given: Vec<[i64; 2]>) -> Result<Vec<[i64; 2]>, ApiError> {
     Ok(points)
 }
 
-fn outline(points: &[[i64; 2]]) -> Message {
+fn closed_line(points: &[[i64; 2]]) -> Message {
     let nodes = points
         .iter()
         .map(|p| Message::new("common.types.PolyLineNode").with("point", vector_nm(*p)));
-    let line = Message::new("common.types.PolyLine")
+    Message::new("common.types.PolyLine")
         .with_all("nodes", nodes)
-        .with("closed", true);
-    Message::new("common.types.PolygonWithHoles").with("outline", line)
+        .with("closed", true)
+}
+
+fn outline(points: &[[i64; 2]]) -> Message {
+    Message::new("common.types.PolygonWithHoles").with("outline", closed_line(points))
+}
+
+/// The holes of a zone. An error says which one is none.
+fn holes(zone: &Args) -> Result<Vec<Message>, ApiError> {
+    let given = zone.point_lists("holes")?.into_iter().enumerate();
+    given
+        .map(|(at, points)| {
+            let key = format!("holes[{at}]");
+            let points = points.into_iter().map(|p| nanometres_of(&key, p));
+            let points = points.collect::<Result<Vec<_>, _>>()?;
+            let points = corners(points).map_err(|e| invalid(format!("{key}: {e}")))?;
+            Ok(closed_line(&points))
+        })
+        .collect()
 }
 
 fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -1094,7 +1112,10 @@ fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         };
         let mut item = Message::new("board.types.Zone")
             .with_all("layers", on)
-            .with("outline.polygons", outline(&points))
+            .with(
+                "outline.polygons",
+                outline(&points).with_all("holes", holes(&zone)?),
+            )
             .with("border.style", "ZBS_DIAGONAL_EDGE")
             .with("border.pitch.value_nm", nm(0.5));
         if let Some(name) = zone.text("name")? {

@@ -75,7 +75,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   footprint has stays with its text and place, also when the library has one of that name.
 - **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
   buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.
-- **3.9** An outline needs an area. `keep_out` does not go with what is for copper.
+- **3.9** An outline needs an area, and so does each of a zone's `holes`: areas inside the outline that are not part of the zone, such as
+  the place of another net's plane. `keep_out` does not go with what is for copper.
 
 ## KT-TOOLS-4 Schematic
 
