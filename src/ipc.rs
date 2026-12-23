@@ -983,12 +983,14 @@ mod tests {
     fn a_late_answer_is_not_the_next_one() {
         let (mut session, _) = kicad(|name, _| {
             if name == "Slow" {
+                // anti-slop: allow(sleep-in-test) -- KiCad answers after the limit
                 std::thread::sleep(Duration::from_millis(200));
             }
             (1, version(11))
         });
         session.timeout = Duration::from_millis(20);
         assert!(session.call("Slow", &Message::default()).is_err());
+        // anti-slop: allow(sleep-in-test) -- the late answer has come by then
         std::thread::sleep(Duration::from_millis(400));
         assert!(session.call("GetVersion", &Message::default()).is_err());
     }
@@ -1044,6 +1046,7 @@ mod tests {
             let end = std::time::Instant::now() + Duration::from_secs(20);
             while thread.strong_count() > 0 {
                 assert!(std::time::Instant::now() < end, "the thread goes on");
+                // anti-slop: allow(sleep-in-test) -- asks again until the limit above
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1069,6 +1072,7 @@ mod tests {
         let end = std::time::Instant::now() + Duration::from_secs(20);
         while abandoned.is_full() {
             assert!(std::time::Instant::now() < end, "the threads go on");
+            // anti-slop: allow(sleep-in-test) -- asks again until the limit above
             std::thread::sleep(Duration::from_millis(5));
         }
     }

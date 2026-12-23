@@ -49,6 +49,14 @@ jobs:
       - name: Check the code quality rules
         working-directory: kicad-tools-rust
         run: python3 scripts/check-slop.py
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
+      - name: Check licenses, advisories and unused dependencies
+        working-directory: kicad-tools-rust
+        run: |
+          cargo deny --config ../pcb-viewer-rust/deny.toml --locked check
+          cargo machete
       - name: Lint and test the reader in one clean build
         working-directory: kicad-tools-rust
         run: >-

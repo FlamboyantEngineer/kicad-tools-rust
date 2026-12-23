@@ -811,6 +811,7 @@ fn finish(folder: Scratch, file: &Path, region: Option<[f64; 4]>) -> Result<Json
     if !file.is_file() {
         return Err(invalid("KiCad made no picture"));
     }
+    #[expect(clippy::mem_forget, reason = "dropping it would delete the picture")]
     std::mem::forget(folder);
     Ok(out)
 }

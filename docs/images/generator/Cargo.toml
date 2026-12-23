@@ -8,7 +8,6 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-ecad-draw = { path = "../pcb-viewer-rust/crates/ecad-draw" }
 ecad-model = { path = "../pcb-viewer-rust/crates/ecad-model" }
 ecad-raster = { path = "../pcb-viewer-rust/crates/ecad-raster" }
 ecad-svg = { path = "../pcb-viewer-rust/crates/ecad-svg", features = ["liberation-fonts"] }
