@@ -205,7 +205,6 @@ dependencies = [
 name = "kicad-tools-pictures"
 version = "0.0.0"
 dependencies = [
- "ecad-draw",
  "ecad-model",
  "ecad-raster",
  "ecad-svg",

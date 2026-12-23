@@ -53,6 +53,7 @@ fn serve(mut stream: UnixStream, answer: &impl Fn(&Message) -> Answer, log: &Log
             Bare => ok,
             Status(status) => reply.with("status.status", status),
             Late(wait, message) => {
+                // anti-slop: allow(sleep-in-test) -- the answer is late on purpose
                 std::thread::sleep(wait);
                 ok.with("message", message.pack())
             }
@@ -606,6 +607,7 @@ fn a_kicad_that_hangs_costs_no_connections() {
     while open.load(Ordering::SeqCst) > 0 {
         let left = open.load(Ordering::SeqCst);
         assert!(Instant::now() < end, "{left} connections stay open");
+        // anti-slop: allow(sleep-in-test) -- asks again until the limit above
         std::thread::sleep(Duration::from_millis(10));
     }
     let _ = std::fs::remove_file(&path);

@@ -260,6 +260,7 @@ impl Case {
             if client.is_ok() {
                 break;
             }
+            // anti-slop: allow(sleep-in-test) -- tries again, 50 times at most
             std::thread::sleep(Duration::from_millis(20));
             client = Client::open(&socket, options.clone());
         }
