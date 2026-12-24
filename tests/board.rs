@@ -1,6 +1,6 @@
 //! Board placement and layer settings across KiCad file generations.
 
-use ecad_model::board::KeepOut;
+use ecad_model::board::{KeepOut, ViaProtection};
 use ecad_model::geometry::{Contour, PathSegment, Point, Shape, mm};
 use ecad_model::layer::Side;
 use kicad_tools::{read_any, read_board, read_footprint};
@@ -289,6 +289,41 @@ fn via_tenting_none_uses_the_board_default() {
     let source = r"(kicad_pcb (setup (tenting (front yes))) (via (at 1 1) (size 0.6)))";
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
     assert_eq!(tented_sides(&board.vias[0]), [true, false]);
+}
+
+/// KT-BOARD-3.6
+#[test]
+fn vias_are_filled_capped_plugged_and_covered_as_they_or_the_board_say() {
+    let read = |version: u32| {
+        let source = format!(
+            r"(kicad_pcb (version {version})
+          (setup (covering (front no) (back yes)) (plugging (front no) (back no)) (capping no) (filling yes))
+          (via (at 1 1) (size 0.6))
+          (via (at 2 2) (size 0.6) (covering (front none) (back none)) (plugging (front none) (back none))
+            (capping none) (filling none))
+          (via (at 3 3) (size 0.6) (covering (front yes) (back no)) (plugging (front yes) (back none))
+            (capping yes) (filling no)))"
+        );
+        let board = read_board("test.kicad_pcb", &source)
+            .unwrap()
+            .board
+            .unwrap();
+        board.vias.iter().map(|v| v.protection).collect::<Vec<_>>()
+    };
+    let default = ViaProtection {
+        filled: true,
+        covered: [false, true],
+        ..ViaProtection::default()
+    };
+    let own = ViaProtection {
+        filled: false,
+        capped: true,
+        plugged: [true, false],
+        covered: [true, false],
+    };
+    assert_eq!(read(20_250_228), [default, default, own]);
+    // KiCad turns them off in files that are older than the settings.
+    assert_eq!(read(20_250_227), [ViaProtection::default(); 3]);
 }
 
 #[test]

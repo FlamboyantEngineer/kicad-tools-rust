@@ -44,6 +44,9 @@
   names that layer in `zone_layer_connections`; if the file has no such list, when a zone of the net surrounds
   the hole. `keep_end_layers` keeps both end layers, `start_end_only` only those. A lost land has the size of
   the hole.
+- **3.6** A via is filled, capped, plugged or covered (its `protection`) by its own `filling`, `capping`,
+  `plugging` and `covering`, else by those of the board's `setup`, else not. `none` counts as missing, and each
+  side is decided on its own. Before version 20250228 all are off, as in KiCad.
 
 ## KT-BOARD-4 Zones
 

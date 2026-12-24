@@ -15,7 +15,8 @@ use std::rc::Rc;
 
 use ecad_model::board::{
     Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
-    Pad, PadCopper, PadKind, PadShape, PinLength, TextRole, Track, ValueSource, Via, ViaMask, Zone,
+    Pad, PadCopper, PadKind, PadShape, PinLength, TextRole, Track, ValueSource, Via, ViaMask,
+    ViaProtection, Zone,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
@@ -460,6 +461,8 @@ fn added_points(node: &Node, points: usize) -> usize {
     points.saturating_sub(written)
 }
 
+/// The first file version whose vias can be filled, capped, plugged or covered.
+const VIA_PROTECTION_VERSION: u64 = 20_250_228;
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
 const FIRST_NEW_OVERBARS: u64 = 20_210_606;
 
@@ -596,6 +599,8 @@ struct BoardReader<'d> {
     class_drills: HashMap<String, ClassDrills>,
     edge_shapes: Vec<Shape>,
     default_tented: [bool; 2],
+    /// What closes the vias that make no choice of their own.
+    default_protection: ViaProtection,
     pad_margins: PadMargins,
     /// The file format version (`YYYYMMDD`); `u64::MAX` when the file has none.
     version: u64,
@@ -633,6 +638,7 @@ impl<'d> BoardReader<'d> {
             class_drills: HashMap::new(),
             edge_shapes: Vec::new(),
             default_tented: [true; 2],
+            default_protection: ViaProtection::default(),
             pad_margins: PadMargins::default(),
             version,
             board_mask_margin: None,
@@ -650,7 +656,7 @@ impl<'d> BoardReader<'d> {
         // A side the board setting leaves out is not tented.
         // Files older than the `tenting` token keep the choice in the plot settings.
         if setup.child("tenting").is_some() {
-            self.default_tented = tenting(setup).map(|t| t.unwrap_or(false));
+            self.default_tented = sides(setup, "tenting").map(|t| t.unwrap_or(false));
         } else if let Some(on_mask) = setup
             .child("pcbplotparams")
             .and_then(|p| p.value("viasonmask"))
@@ -658,6 +664,12 @@ impl<'d> BoardReader<'d> {
             let tent = !matches!(on_mask, "true" | "yes");
             self.default_tented = [tent; 2];
         }
+        self.default_protection = ViaProtection {
+            filled: yes(setup, "filling").unwrap_or(false),
+            capped: yes(setup, "capping").unwrap_or(false),
+            plugged: sides(setup, "plugging").map(|s| s.unwrap_or(false)),
+            covered: sides(setup, "covering").map(|s| s.unwrap_or(false)),
+        };
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
@@ -1015,6 +1027,25 @@ impl<'d> BoardReader<'d> {
         })
     }
 
+    /// What closes a via besides its tenting: its own choices, else those of the board. Files
+    /// older than these features leave them all off.
+    fn via_protection(&self, n: &Node) -> ViaProtection {
+        if self.version < VIA_PROTECTION_VERSION {
+            return ViaProtection::default();
+        }
+        let board = self.default_protection;
+        let own = |name, default: [bool; 2]| {
+            let [front, back] = sides(n, name);
+            [front.unwrap_or(default[0]), back.unwrap_or(default[1])]
+        };
+        ViaProtection {
+            filled: yes(n, "filling").unwrap_or(board.filled),
+            capped: yes(n, "capping").unwrap_or(board.capped),
+            plugged: own("plugging", board.plugged),
+            covered: own("covering", board.covered),
+        }
+    }
+
     fn read_via(&mut self, n: &Node) {
         let (position, _) = common::at(n);
         // KiCad reads the span from `(layers …)` only for a typed via; a via without a type
@@ -1076,10 +1107,11 @@ impl<'d> BoardReader<'d> {
             net,
             mask: [ViaMask::Covered; 2],
             layer_diameters,
+            protection: self.via_protection(n),
         };
         // A via opens the mask on a side it reaches unless tented there: its land grown by
         // the board's mask expansion, which never shrinks it below nothing.
-        let [front, back] = tenting(n);
+        let [front, back] = sides(n, "tenting");
         let tented = [
             front.unwrap_or(self.default_tented[0]),
             back.unwrap_or(self.default_tented[1]),
@@ -3229,24 +3261,28 @@ fn file_version(root: &Node) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Reads a `(tenting …)` node as per-side optional flags.
+/// Reads a `(tenting …)`, `(plugging …)` or `(covering …)` child as per-side optional flags.
 ///
 /// The nested form `(tenting (front yes|no|none) (back …))` sets each side; `none` and a missing
-/// side leave it unset. The KiCad 9 bare-atom form names the complete set: `(tenting front)` is
-/// front covered and back open, `(tenting none)` both open.
-fn tenting(node: &Node) -> [Option<bool>; 2] {
-    let Some(t) = node.child("tenting") else {
+/// side leave it unset. The KiCad 9 bare-atom form, written for tenting only, names the complete
+/// set: `(tenting front)` is front covered and back open, `(tenting none)` both open.
+fn sides(node: &Node, name: &str) -> [Option<bool>; 2] {
+    let Some(t) = node.child(name) else {
         return [None; 2];
     };
     if t.has_atom("front") || t.has_atom("back") || t.has_atom("none") {
         return [Some(t.has_atom("front")), Some(t.has_atom("back"))];
     }
-    let side = |name| match t.child(name)?.arg_str(0)? {
+    ["front", "back"].map(|side| yes(t, side))
+}
+
+/// The value of a `(name yes|no|none)` child; `none` and a missing child are unset.
+fn yes(node: &Node, name: &str) -> Option<bool> {
+    match node.child(name)?.arg_str(0)? {
         "yes" | "true" => Some(true),
         "no" | "false" => Some(false),
         _ => None,
-    };
-    [side("front"), side("back")]
+    }
 }
 
 /// Whether a rectangular pad is chamfered: a positive `chamfer_ratio`, or `(chamfer …)` naming
