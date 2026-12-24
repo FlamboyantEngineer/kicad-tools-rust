@@ -3,6 +3,8 @@
 //! tested here.
 #![cfg(all(unix, feature = "live"))]
 
+mod scratch;
+
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -678,12 +680,11 @@ fn a_net_of_local_power_symbols_goes_on() {
 
 // ---- New sheets
 
-struct Dir(PathBuf);
+struct Dir(scratch::Project);
 impl Dir {
     fn new(n: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("round8-lts-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let d = scratch::Project::new(n);
+        std::fs::create_dir(d.join("sub")).unwrap();
         Self(d)
     }
     fn put(&self, n: &str, t: &str) {
@@ -691,11 +692,6 @@ impl Dir {
     }
     fn get(&self, n: &str) -> String {
         std::fs::read_to_string(self.0.join(n)).unwrap()
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

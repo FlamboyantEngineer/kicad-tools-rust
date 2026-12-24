@@ -2,6 +2,8 @@
 //! `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live --test live -- --ignored`.
 #![cfg(feature = "live")]
 
+mod scratch;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -14,12 +16,11 @@ use kicad_tools::live::{
 };
 
 /// A copy of the sample project, gone with this value.
-struct Sample(PathBuf);
+struct Sample(scratch::Project);
 
 impl Sample {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("kicad-live-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch::Project::new(name);
         for ext in ["kicad_pro", "kicad_pcb", "kicad_sch"] {
             let file = format!("sensor-module.{ext}");
             let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/samples");
@@ -33,12 +34,6 @@ impl Sample {
         let cli = cli.or_else(find_cli).expect("KICAD_CLI names a kicad-cli");
         let file = self.0.join(format!("sensor-module.{ext}"));
         Server::start(&cli, Some(&file)).unwrap()
-    }
-}
-
-impl Drop for Sample {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
