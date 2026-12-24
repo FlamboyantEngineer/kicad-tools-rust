@@ -65,28 +65,17 @@ fn layer_code(layer: Layer) -> Result<String, ApiError> {
 }
 
 fn track(layer: Layer, width: i64, shape: &Shape, net: Option<&str>) -> Result<Message, ApiError> {
-    let mut item = match shape {
-        Shape::Line { start, end } => Message::new("board.types.Track")
-            .with("start", place(*start))
-            .with("end", place(*end)),
-        Shape::Arc {
-            center,
-            radius,
-            start_angle,
-            sweep,
-        } => {
-            let on = |part: f64| {
-                let (sin, cos) = (start_angle + sweep * part).to_radians().sin_cos();
-                let radius = *radius as f64;
-                place(*center + Point::from_f64(radius * cos, radius * sin))
-            };
-            Message::new("board.types.Arc")
-                .with("start", on(0.0))
-                .with("mid", on(0.5))
-                .with("end", on(1.0))
-        }
-        _ => return Err(invalid("a track is a line or an arc".to_owned())),
+    let ends = shape
+        .start_mid_end()
+        .ok_or_else(|| invalid("a track is a line or an arc".to_owned()))?;
+    let [start, mid, end] = ends.map(place);
+    let mut item = if matches!(shape, Shape::Arc { .. }) {
+        Message::new("board.types.Arc").with("mid", mid)
+    } else {
+        Message::new("board.types.Track")
     };
+    item.set("start", start);
+    item.set("end", end);
     item.set("width.value_nm", width);
     item.set("layer", layer_code(layer)?);
     if let Some(net) = net {
@@ -216,44 +205,6 @@ impl BurstBoard {
         Ok(out)
     }
 
-    /// The changes that KiCad has no form for, by their places in `changes`, each with what is in its
-    /// way: a footprint that would not stay whole, or copper that is no track or via. The others can
-    /// be applied without them. Nothing is changed.
-    ///
-    /// `expected` is the board the changes are for. A part that is gone by now is not told here: a
-    /// merge finds that.
-    ///
-    /// # Errors
-    /// When KiCad does not give the footprints.
-    pub fn unsupported(
-        &self,
-        expected: &Snapshot,
-        changes: &[Change],
-    ) -> Result<Vec<(usize, String)>, ApiError> {
-        let steps: Vec<_> = changes.iter().map(step).collect();
-        let moves = steps.iter().filter_map(|s| match s {
-            Ok(Step::Move { id, .. }) => Some(*id),
-            _ => None,
-        });
-        let items = self.items_of(&moves.collect::<Vec<_>>())?;
-        let mut out = Vec::new();
-        for (at, step) in steps.into_iter().enumerate() {
-            let failed = match step {
-                Err(e) => Some(e),
-                Ok(Step::Move {
-                    id,
-                    position,
-                    rotation,
-                }) => items
-                    .get(id)
-                    .and_then(|item| moved(item, expected, id, position, rotation).err()),
-                Ok(_) => None,
-            };
-            out.extend(failed.map(|e| (at, e.to_string())));
-        }
-        Ok(out)
-    }
-
     /// The items with these ids that are there.
     fn items_of(&self, ids: &[&str]) -> Result<BTreeMap<String, Message>, ApiError> {
         if ids.is_empty() {
@@ -326,10 +277,7 @@ fn step(change: &Change) -> Result<Step<'_>, ApiError> {
             net,
         } => {
             let item = track(*layer, *width, shape, net.as_deref());
-            let start = match shape {
-                Shape::Line { start, .. } => Some(*start),
-                _ => None,
-            };
+            let start = shape.start_mid_end().map(|[start, ..]| start);
             Step::Create(item.map_err(|e| about("track", net.as_deref(), start, &e))?)
         }
         Change::AddVia {
@@ -416,6 +364,37 @@ impl Target for BurstBoard {
             ..BoardIds::default()
         };
         Ok(Snapshot::new(board, ids, rules))
+    }
+
+    /// The changes that KiCad has no form for: a footprint that would not stay whole, or copper that is no
+    /// track or via. Each reason names the part or the net. A part that is gone by now is not told here: a
+    /// merge finds that.
+    fn unsupported(&mut self, board: &Snapshot, changes: &[Change]) -> Vec<(usize, String)> {
+        let steps: Vec<_> = changes.iter().map(step).collect();
+        let moves = steps.iter().filter_map(|s| match s {
+            Ok(Step::Move { id, .. }) => Some(*id),
+            _ => None,
+        });
+        // When KiCad does not give the footprints, applying asks for them again and has the error.
+        let items = self
+            .items_of(&moves.collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (at, step) in steps.into_iter().enumerate() {
+            let failed = match step {
+                Err(e) => Some(e),
+                Ok(Step::Move {
+                    id,
+                    position,
+                    rotation,
+                }) => items
+                    .get(id)
+                    .and_then(|item| moved(item, board, id, position, rotation).err()),
+                Ok(Step::Create(_) | Step::Delete(_)) => None,
+            };
+            out.extend(failed.map(|e| (at, e.to_string())));
+        }
+        out
     }
 
     /// Adds, deletes and moves in one undo step, then fills the zones again.

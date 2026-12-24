@@ -688,7 +688,7 @@ fn a_footprint_that_cannot_turn_whole_is_refused() {
 /// changes of the burst can still be made.
 #[test]
 fn a_burst_names_what_kicad_cannot_take() {
-    use ecad_edit::{ApplyError, Change, Target};
+    use ecad_edit::{ApplyError, Change, Target, preview};
     use ecad_model::geometry::Point;
     use ecad_model::layer::{Layer, LayerSpan};
     let mut world = board();
@@ -718,7 +718,7 @@ fn a_burst_names_what_kicad_cannot_take() {
         net: Some("GND".to_owned()),
     };
     let changes = [turned("f2", 45.0), turned("f1", 45.0), via];
-    let found = target.unsupported(&read, &changes).unwrap();
+    let found = target.unsupported(&read, &changes);
     assert_eq!(found.len(), 2, "{found:?}");
     assert_eq!((found[0].0, found[1].0), (1, 2));
     assert!(
@@ -737,9 +737,18 @@ fn a_burst_names_what_kicad_cannot_take() {
     assert!(e.to_string().starts_with("U1: "), "{e}");
     assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
 
+    // A whole round leaves that part out, and moves the other.
+    let options = ecad_edit::Options::default();
+    let planned = changes[..2].to_vec();
+    let report = preview(&mut target, &read, planned, &options, |_, _| Vec::new());
+    let report = report.unwrap();
+    assert_eq!(report.applied, changes[..1]);
+    let why = report.conflicts.iter().map(|c| c.reason.to_string());
+    assert_eq!(why.collect::<Vec<_>>(), [found[0].1.as_str()]);
+
     // Quarter turns go, and so does the other part.
     let fitting = [turned("f2", 45.0), turned("f1", 90.0)];
-    assert_eq!(target.unsupported(&read, &fitting).unwrap(), []);
+    assert_eq!(target.unsupported(&read, &fitting), []);
     target.apply("Turn", &read, &fitting).unwrap();
     assert_eq!(
         kicad.item("f1").message("position"),

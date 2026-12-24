@@ -105,8 +105,9 @@ pcb-viewer-rust.
   a burst that cannot be made leaves no trace.
 - **10.5** The errors that count for taking a burst back are those about copper, holes and parts in each other's way. Open
   connections and findings about looks do not count.
-- **10.6** `BurstBoard::unsupported` lists the changes KiCad has no form for (5.2, 5.7, a via between a layer and itself) with the reference
-  or the net they are about, and changes nothing. A burst with such a change fails as a whole, with the same text.
+- **10.6** The changes KiCad has no form for (5.2, 5.7, a via between a layer and itself) are left out of a burst as conflicts, with the
+  reference or the net they are about, and the rest is applied. `apply` alone, given such a change, fails as a whole with the same
+  text.
 
 ## KT-LIVE-11 Opening an editor
 
