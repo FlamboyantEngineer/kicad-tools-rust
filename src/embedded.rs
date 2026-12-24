@@ -1,4 +1,5 @@
-//! Read KiCad's embedded model store without decompressing unrelated attachments.
+//! Read KiCad's embedded model store without decompressing unrelated attachments, and tell the
+//! models for analysis in it by their names.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -6,12 +7,91 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ecad_model::Diagnostic;
-use ecad_model::board::{Board, Component, ModelFormat, ModelSource};
+use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSource};
 use ruzstd::decoding::StreamingDecoder;
 
 use crate::sexpr::Node;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
+/// The scheme of a model path that names a file inside the footprint or board.
+pub(crate) const EMBEDDED: &str = "kicad-embed://";
+/// What the name of a model for analysis has before its extension.
+pub(crate) const ANALYSIS: &str = ".analysis";
+/// The footprint property that says where the models for analysis are, when that is not where the
+/// first model for rendering is.
+pub(crate) const PLACEMENT: &str = "Analysis model placement";
+
+/// The parts of the name of a model for analysis, `<part>.analysis.<extension>`.
+pub(crate) fn analysis_name(name: &str) -> Option<(&str, &str)> {
+    let (stem, extension) = name.rsplit_once('.')?;
+    let at = stem.len().checked_sub(ANALYSIS.len())?;
+    let (part, mark) = (stem.get(..at)?, stem.get(at..)?);
+    let model = ModelFormat::from_path(name) != ModelFormat::Unknown;
+    (model && mark.eq_ignore_ascii_case(ANALYSIS)).then_some((part, extension))
+}
+
+/// Reads a [`PLACEMENT`]: `offset x y z rotate x y z scale x y z`, each as in the `(model …)` of a
+/// footprint. A part that is left out keeps its value in `model`.
+fn place(model: &mut Model3d, placement: &str) -> Option<()> {
+    let words: Vec<&str> = placement.split_ascii_whitespace().collect();
+    let (parts, []) = words.as_chunks::<4>() else {
+        return None;
+    };
+    for [what, numbers @ ..] in parts {
+        let mut v = [0.0; 3];
+        for (v, text) in v.iter_mut().zip(numbers) {
+            *v = text.parse().ok().filter(|n: &f64| n.is_finite())?;
+        }
+        match *what {
+            "offset" => model.offset = crate::pcb::model_offset(v),
+            "rotate" => model.rotation = v.map(|angle| -angle),
+            "scale" => model.scale = v,
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+/// Adds the models for analysis that the store of `footprint` names. On a board, KiCad keeps the
+/// names in the footprint and the data in the store of the board. A file that a model of the
+/// footprint shows is one for rendering, whatever its name.
+fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut Vec<Diagnostic>) {
+    let files = footprint
+        .children("embedded_files")
+        .flat_map(|table| table.children("file"));
+    let mut found: Vec<Model3d> = Vec::new();
+    for file in files.filter(|file| file.value("type") == Some("model")) {
+        let Some(name) = file.value("name").filter(|n| analysis_name(n).is_some()) else {
+            continue;
+        };
+        let path = format!("{EMBEDDED}{name}");
+        let source = ModelSource::Path { path: path.clone() };
+        let mut known = component.models.iter().chain(&found);
+        if !known.any(|m| m.source == source) {
+            found.push(Model3d::from_path(&path));
+        }
+    }
+    let placement = component.properties.get(PLACEMENT);
+    for model in &mut found {
+        if let Some(shown) = component.models.first() {
+            model.offset = shown.offset;
+            model.rotation = shown.rotation;
+            model.scale = shown.scale;
+        }
+        if let Some(text) = placement
+            && place(&mut *model, text).is_none()
+        {
+            diagnostics.push(Diagnostic::warning(
+                "kicad.pcb.embedded-model",
+                format!(
+                    "the {PLACEMENT:?} {text:?} of {} is not understood",
+                    component.footprint
+                ),
+            ));
+        }
+    }
+    component.analysis_models = found;
+}
 
 /// Model records by file name, from the `embedded_files` tables of `parent`; the first
 /// record of a name wins.
@@ -34,7 +114,9 @@ fn records<'n, 'a>(parent: &'n Node<'a>) -> HashMap<&'n str, &'n Node<'a>> {
 /// Decoded payloads shared by every model that names the same record, with the total budget
 /// charged once per distinct record, whether or not its frame turns out to be damaged.
 struct Payloads<'n, 'd> {
-    budget: usize,
+    /// Left for the models for rendering and for those for analysis, so that no detailed model
+    /// takes the place of one to show.
+    budgets: [usize; 2],
     cache: HashMap<*const Node<'n>, Option<Arc<[u8]>>>,
     diagnostics: &'d mut Vec<Diagnostic>,
     /// The models already reported.
@@ -44,7 +126,7 @@ struct Payloads<'n, 'd> {
 impl<'n, 'd> Payloads<'n, 'd> {
     fn new(diagnostics: &'d mut Vec<Diagnostic>) -> Self {
         Self {
-            budget: 4 * MAX_BYTES,
+            budgets: [4 * MAX_BYTES; 2],
             cache: HashMap::new(),
             diagnostics,
             reported: HashSet::new(),
@@ -62,11 +144,13 @@ impl<'n, 'd> Payloads<'n, 'd> {
 
     /// Resolve each model in the scope of the footprint that requested it.
     fn apply(&mut self, component: &mut Component, find: impl Fn(&str) -> Option<&'n Node<'n>>) {
-        for model in &mut component.models {
+        let [shown, detailed] = [component.models.len(), component.analysis_models.len()];
+        let sets = std::iter::repeat_n(0, shown).chain(std::iter::repeat_n(1, detailed));
+        for (model, set) in component.all_models_mut().zip(sets) {
             let ModelSource::Path { path } = &model.source else {
                 continue;
             };
-            let Some(name) = path.strip_prefix("kicad-embed://") else {
+            let Some(name) = path.strip_prefix(EMBEDDED) else {
                 continue;
             };
             if model.format == ModelFormat::Unknown || !model.visible {
@@ -76,7 +160,9 @@ impl<'n, 'd> Payloads<'n, 'd> {
                 self.report(name, "is not in the file");
                 continue;
             };
-            let budget = &mut self.budget;
+            let Some(budget) = self.budgets.get_mut(set) else {
+                continue;
+            };
             let bytes = self
                 .cache
                 .entry(std::ptr::from_ref(record))
@@ -109,6 +195,9 @@ pub(crate) fn resolve(root: &Node, board: &mut Board, diagnostics: &mut Vec<Diag
         .filter(|n| n.is("footprint") || n.is("module"))
         .enumerate()
     {
+        if let Some(component) = board.components.get_mut(i) {
+            add_analysis(fp, component, diagnostics);
+        }
         for (name, data) in records(fp) {
             if !header.contains_key(name) {
                 let candidate = shared.entry(name).or_insert(Some(data));
@@ -139,6 +228,11 @@ pub(crate) fn resolve_footprints<'n>(
     boards: &mut [Board],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    for (footprint, board) in footprints.iter().zip(&mut *boards) {
+        for component in &mut board.components {
+            add_analysis(footprint, component, diagnostics);
+        }
+    }
     let mut payloads = Payloads::new(diagnostics);
     // Index the library header once, independent of how many definitions use it.
     let header = records(root);

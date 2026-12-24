@@ -3555,6 +3555,12 @@ pub fn stadium(start: Point, end: Point, half_width: Coord) -> Contour {
     }
 }
 
+/// The offset of a model, from millimetres.
+pub(crate) fn model_offset(at: [f64; 3]) -> Point3 {
+    let [x, y, z] = at.map(common::board_mm);
+    Point3 { x, y, z }
+}
+
 fn read_model(m: &Node) -> Option<Model3d> {
     let path = m.arg_str(0)?;
     let mut model = Model3d::from_path(path);
@@ -3569,11 +3575,7 @@ fn read_model(m: &Node) -> Option<Model3d> {
         } else {
             25.4
         };
-        model.offset = Point3 {
-            x: common::board_mm(x * scale),
-            y: common::board_mm(y * scale),
-            z: common::board_mm(z * scale),
-        };
+        model.offset = model_offset([x, y, z].map(|v| v * scale));
     }
     if let Some(s) = xyz("scale") {
         model.scale = s;
