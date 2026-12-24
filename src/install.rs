@@ -1,4 +1,4 @@
-//! The KiCad on this computer: its versions, programs, folders and settings, and starting its editors.
+//! The KiCad on this computer: its versions, programs and folders, and starting its editors.
 //!
 //! What is found depends on the environment of this program and on the folders that are there.
 //! [`Environment::current`] is the real one; [`Environment::new`] takes other ones, for a test.
@@ -14,20 +14,15 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::files::FileKind;
-use crate::json::Json;
-use crate::paths::{model_library_version, without_prefix};
+use crate::paths::without_prefix;
 
-/// Most bytes of a settings file that are read. KiCad's is some kilobytes.
-const MAX_SETTINGS: u64 = 4 << 20;
 /// How long `kicad-cli version` may take. A broken installation can wait for an answer to a dialog.
 const VERSION_LIMIT: Duration = Duration::from_secs(10);
 /// The folder of the 3D models among KiCad's shared files.
@@ -132,13 +127,34 @@ impl Install {
     }
 }
 
-/// The variables of a user's KiCad settings, set under Preferences, Configure Paths.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Settings {
-    /// The version the settings are of, `[9, 0]`.
-    pub version: [u32; 2],
-    /// The variables.
-    pub variables: BTreeMap<String, String>,
+/// Where this computer can have 3D models and the paths a user has set for them. The fields are those of
+/// `pcb_scene3d::kicad::Places`, whose `ModelLibrary` has the rule which folder a variable such as
+/// `${KICAD8_3DMODEL_DIR}` stands for.
+///
+/// ```
+/// use kicad_tools::install::Environment;
+/// use pcb_scene3d::kicad::{ModelLibrary, Places};
+///
+/// let here = Environment::current().model_places();
+/// let library = ModelLibrary::find(&Places {
+///     installs: here.installs,
+///     models: here.models,
+///     settings: here.settings,
+///     variables: here.variables,
+/// });
+/// # let _ = library;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelPlaces {
+    /// Folders with one folder for each installed version, such as `C:/Program Files/KiCad`.
+    pub installs: Vec<PathBuf>,
+    /// Folders of models: those of each KiCad that [`Environment::installs`] finds, and those of the package
+    /// that Linux has for them, which can be there without the programs.
+    pub models: Vec<PathBuf>,
+    /// Folders with one folder for each version that holds the user's `kicad_common.json`.
+    pub settings: Vec<PathBuf>,
+    /// The variables of the environment that name KiCad's library of 3D models.
+    pub variables: Vec<(String, String)>,
 }
 
 /// What finding KiCad depends on.
@@ -221,21 +237,9 @@ impl Environment {
                 folders.extend(["usr/local/bin", "usr/bin"].map(|p| self.root.join(p)));
             }
             System::Windows => {
-                // The installer offers "only for me", which goes below the user's own programs.
-                let places = [
-                    ("ProgramW6432", ""),
-                    ("ProgramFiles", ""),
-                    ("ProgramFiles(x86)", ""),
-                    ("LOCALAPPDATA", "Programs"),
-                ];
-                for (variable, below) in places {
-                    let Some(base) = self.folder(variable) else {
-                        continue;
-                    };
-                    let versions = base.join(below).join("KiCad").read_dir().into_iter();
-                    let versions = versions.flatten().flatten();
-                    folders.extend(versions.map(|e| e.path().join("bin")));
-                }
+                let versions = self.version_folders().into_iter();
+                let versions = versions.filter_map(|p| p.read_dir().ok()).flatten();
+                folders.extend(versions.flatten().map(|e| e.path().join("bin")));
             }
         }
         let mut out: Vec<Install> = Vec::new();
@@ -259,88 +263,63 @@ impl Environment {
         self.installs().iter().find_map(|i| i.program(program))
     }
 
-    /// The path variables in the user's settings of each KiCad, those of the newest major version first.
-    pub fn settings(&self) -> Vec<Settings> {
-        let base = self.folder("KICAD_CONFIG_HOME").or_else(|| {
-            let base = match self.system {
-                System::Windows => self.folder("APPDATA")?,
-                System::MacOs => self.folder("HOME")?.join("Library/Preferences"),
-                System::Linux => self
-                    .folder("XDG_CONFIG_HOME")
-                    .or_else(|| Some(self.folder("HOME")?.join(".config")))?,
-            };
-            Some(base.join("kicad"))
-        });
-        let entries = base
-            .and_then(|p| p.read_dir().ok())
-            .into_iter()
-            .flatten()
-            .flatten();
-        let mut out: Vec<Settings> = entries
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let (major, minor) = name.to_str()?.split_once('.')?;
-                Some(Settings {
-                    version: [major.parse().ok()?, minor.parse().ok()?],
-                    variables: path_variables(&entry.path().join("kicad_common.json"))?,
-                })
-            })
-            .collect();
-        // Of one major version the release comes before its development versions, 10.99.
-        out.sort_by_key(|s| (Reverse(s.version[0]), s.version[1]));
+    /// The folders in which the installer for Windows makes one for each version. None on other systems.
+    fn version_folders(&self) -> Vec<PathBuf> {
+        if self.system != System::Windows {
+            return Vec::new();
+        }
+        // The installer offers "only for me", which goes below the user's own programs.
+        let places = [
+            ("ProgramW6432", ""),
+            ("ProgramFiles", ""),
+            ("ProgramFiles(x86)", ""),
+            ("LOCALAPPDATA", "Programs"),
+        ];
+        let mut out = Vec::new();
+        for (variable, below) in places {
+            let folder = self.folder(variable).map(|p| p.join(below).join("KiCad"));
+            out.extend(folder.filter(|p| !out.contains(p)));
+        }
         out
     }
 
-    /// The folders that a variable in the path of a 3D model may stand for, the best first. Only folders that
-    /// are there.
-    ///
-    /// The user's settings count for every variable, those of version `major` before the others: that is the
-    /// version of the design, when it is known. For the variables of KiCad's own library
-    /// ([`model_library_version`]) the environment counts too, then the KiCad of the variable's version, and
-    /// then the libraries of all others, the newest first: like KiCad, which finds the models of a board made
-    /// with version 8 when only version 10 is there.
-    ///
-    /// Folders on a network that the settings name are left out: looking there would tell the user's account
-    /// to another computer. Which files may be read is up to the caller. A variable that the project itself
-    /// sets must not be asked for here, since it would then name places outside the project.
-    pub fn model_folders(&self, name: &str, major: Option<u32>) -> Vec<PathBuf> {
-        let version = model_library_version(name);
-        let mut settings = self.settings();
-        let wanted = major.or(version);
-        settings.sort_by_key(|s| Some(s.version[0]) != wanted);
-        let of_settings = |s: &Settings, name: &str| {
-            let path = s.variables.get(name)?;
-            let network = path.starts_with(r"\\") || path.starts_with("//");
-            (!network).then(|| PathBuf::from(path))
+    /// The folder with the user's settings of each version.
+    fn settings_folder(&self) -> Option<PathBuf> {
+        if let Some(own) = self.folder("KICAD_CONFIG_HOME") {
+            return Some(own);
+        }
+        let base = match self.system {
+            System::Windows => self.folder("APPDATA"),
+            System::MacOs => self.folder("HOME").map(|p| p.join("Library/Preferences")),
+            System::Linux => self
+                .folder("XDG_CONFIG_HOME")
+                .or_else(|| self.folder("HOME").map(|p| p.join(".config"))),
         };
-        let mut out: Vec<PathBuf> = settings
-            .iter()
-            .filter_map(|s| of_settings(s, name))
-            .collect();
-        if let Some(version) = version {
-            out.extend(self.folder(name));
-            let installs = self.installs();
-            let own = installs
-                .iter()
-                .filter(|i| i.version.first() == Some(&version));
-            out.extend(own.filter_map(Install::models));
-            // The variables of other versions, wherever they are set.
-            for set in &settings {
-                let others = newest_models(set.variables.keys().map(String::as_str));
-                out.extend(others.into_iter().filter_map(|n| of_settings(set, n)));
-            }
-            let others = newest_models(self.variables.iter().map(|(k, _)| k.as_str()));
-            out.extend(others.into_iter().filter_map(|n| self.folder(n)));
-            out.extend(installs.iter().filter_map(Install::models));
-            if self.system == System::Linux {
-                // The models are a package of their own, which can be there without the programs.
-                let shared = ["usr/share/kicad", "usr/local/share/kicad"];
-                out.extend(shared.map(|p| self.root.join(p).join(MODELS)));
+        base.map(|p| p.join("kicad"))
+    }
+
+    /// Where the 3D models of KiCad's library can be, for a reader of model files.
+    pub fn model_places(&self) -> ModelPlaces {
+        let installs = self.installs();
+        let mut models: Vec<PathBuf> = installs.iter().filter_map(Install::models).collect();
+        if self.system == System::Linux {
+            let shared = ["usr/share/kicad", "usr/local/share/kicad"];
+            for folder in shared.map(|p| self.root.join(p).join(MODELS)) {
+                if folder.is_dir() && !models.contains(&folder) {
+                    models.push(folder);
+                }
             }
         }
-        let mut seen = std::collections::BTreeSet::new();
-        out.retain(|p| p.is_absolute() && p.is_dir() && seen.insert(p.clone()));
-        out
+        let variables = self.variables.iter();
+        let variables = variables.filter(|(name, _)| is_model_variable(name));
+        ModelPlaces {
+            installs: self.version_folders(),
+            models,
+            settings: self.settings_folder().into_iter().collect(),
+            variables: variables
+                .filter_map(|(name, value)| Some((name.clone(), value.to_str()?.to_owned())))
+                .collect(),
+        }
     }
 
     /// Opens a file in a program of the newest KiCad that has it, as a process of its own that goes on when
@@ -371,16 +350,12 @@ fn counts(name: &str) -> bool {
         "ProgramFiles",
         "ProgramFiles(x86)",
     ];
-    model_library_version(name).is_some() || PLACES.iter().any(|p| p.eq_ignore_ascii_case(name))
+    is_model_variable(name) || PLACES.iter().any(|p| p.eq_ignore_ascii_case(name))
 }
 
-/// The variables for the library of 3D models among `names`, the newest version first.
-fn newest_models<'n>(names: impl Iterator<Item = &'n str>) -> Vec<&'n str> {
-    let mut found: Vec<_> = names
-        .filter(|n| model_library_version(n).is_some())
-        .collect();
-    found.sort_by_key(|n| Reverse(model_library_version(n)));
-    found
+/// Whether a variable names KiCad's library of 3D models: `KICAD<n>_3DMODEL_DIR`, or `KISYS3DMOD` of KiCad 5.
+fn is_model_variable(name: &str) -> bool {
+    name == "KISYS3DMOD" || (name.starts_with("KICAD") && name.ends_with("_3DMODEL_DIR"))
 }
 
 /// The version in the name of the folder above `bin`, such as `KiCad/11.0/bin`.
@@ -389,17 +364,6 @@ fn version_of(bin: &Path) -> Vec<u32> {
     let folder = folder.to_string_lossy();
     let numbers = folder.split(['.', '-']);
     numbers.map_while(|n| n.parse().ok()).collect()
-}
-
-/// `environment.vars` of a `kicad_common.json`.
-fn path_variables(file: &Path) -> Option<BTreeMap<String, String>> {
-    let mut text = String::new();
-    let file = std::fs::File::open(file).ok()?;
-    file.take(MAX_SETTINGS).read_to_string(&mut text).ok()?;
-    let settings = Json::parse(&text)?;
-    let variables = settings.path(&["environment", "vars"])?.members().iter();
-    let variables = variables.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())));
-    Some(variables.collect())
 }
 
 /// What `kicad-cli version` says, such as `11.0.0`.
@@ -509,6 +473,8 @@ pub(crate) fn hide_window(command: &mut Command) {
 mod tests {
     use std::fs;
 
+    use pcb_scene3d::kicad::{ModelLibrary, Places};
+
     use super::*;
 
     /// A folder that stands for the disk of a computer, removed at the end.
@@ -548,8 +514,8 @@ mod tests {
             Environment::new(system, &self.0, variables)
         }
 
-        /// Settings of a version with these variables.
-        fn settings(&self, version: &str, variables: &[(&str, &Path)]) {
+        /// The settings of one version, in its folder, with these variables.
+        fn settings(&self, folder: &str, variables: &[(&str, &Path)]) {
             let variables = variables.iter().map(|(name, path)| {
                 let path = path.display().to_string().replace('\\', r"\\");
                 format!(r#""{name}": "{path}""#)
@@ -559,8 +525,21 @@ mod tests {
                 r#"{{"environment": {{"vars": {{{}}}}}}}"#,
                 variables.join(",")
             );
-            self.write(&format!("config/{version}/kicad_common.json"), &text);
+            self.write(&format!("{folder}/kicad_common.json"), &text);
         }
+    }
+
+    /// The folders that the reader of model files takes for a variable, of a board of version `major`.
+    fn model_folders(here: &Environment, name: &str, major: Option<u32>) -> Vec<PathBuf> {
+        let places = here.model_places();
+        let mut library = ModelLibrary::find(&Places {
+            installs: places.installs,
+            models: places.models,
+            settings: places.settings,
+            variables: places.variables,
+        });
+        library.version = major;
+        library.folders(name)
     }
 
     impl Drop for Disk {
@@ -650,12 +629,12 @@ mod tests {
         let models = disk.folder(&format!("{app}/SharedSupport/3dmodels"));
         let here = disk.with(System::MacOs, &[]);
         assert_eq!(here.program(Program::Board), Some(editor));
-        assert_eq!(here.model_folders("KICAD9_3DMODEL_DIR", None), [models]);
+        assert_eq!(model_folders(&here, "KICAD9_3DMODEL_DIR", None), [models]);
     }
 
-    /// KT-INSTALL-2.1
+    /// KT-INSTALL-2.1, KT-INSTALL-2.2
     #[test]
-    fn settings_are_read_from_the_folder_of_each_system() {
+    fn a_path_set_in_kicad_is_found_in_the_folder_of_each_system() {
         for (system, variable, folder) in [
             (System::Windows, "APPDATA", "kicad"),
             (System::MacOs, "HOME", "Library/Preferences/kicad"),
@@ -665,20 +644,21 @@ mod tests {
         ] {
             let disk = Disk::new();
             for version in ["9.0", "10.99", "10.0", "scripting"] {
-                let file = format!("base/{folder}/{version}/kicad_common.json");
-                let text = r#"{"environment": {"vars": {"PARTS": "/p", "NUMBER": 1}}}"#;
-                disk.write(&file, text);
+                let folder = format!("base/{folder}/{version}");
+                disk.settings(&folder, &[("PARTS", &disk.at(version))]);
             }
-            disk.write(&format!("base/{folder}/8.0/kicad_common.json"), "{ damaged");
-            let settings = disk.with(system, &[(variable, "base")]).settings();
-            let versions: Vec<_> = settings.iter().map(|s| s.version).collect();
-            assert_eq!(
-                versions,
-                [[10, 0], [10, 99], [9, 0]],
-                "{system:?} {variable}"
+            disk.write(
+                &format!("base/{folder}/11.0/kicad_common.json"),
+                "{ damaged",
             );
-            assert_eq!(settings[0].variables.len(), 1);
-            assert_eq!(settings[0].variables["PARTS"], "/p");
+            let here = disk.with(system, &[(variable, "base")]);
+            for (major, version) in [(None, "10.0"), (Some(9), "9.0")] {
+                assert_eq!(
+                    model_folders(&here, "PARTS", major),
+                    [disk.at(version)],
+                    "{system:?} {variable}"
+                );
+            }
         }
     }
 
@@ -686,76 +666,53 @@ mod tests {
     #[test]
     fn a_variable_of_an_older_version_finds_the_models_that_are_there() {
         let disk = Disk::new();
-        disk.write("Programs/KiCad/10.0/bin/kicad.exe", "");
-        disk.write("Programs/KiCad/9.0/bin/kicad.exe", "");
+        disk.write("Old/KiCad/9.0/bin/kicad.exe", "");
         let ten = disk.folder("Programs/KiCad/10.0/share/kicad/3dmodels");
-        let nine = disk.folder("Programs/KiCad/9.0/share/kicad/3dmodels");
+        let nine = disk.folder("Old/KiCad/9.0/share/kicad/3dmodels");
         let own = disk.folder("own");
         let variables = [
             ("ProgramFiles", "Programs"),
+            ("ProgramFiles(x86)", "Old"),
             ("KICAD_CONFIG_HOME", "config"),
         ];
         let here = disk.with(System::Windows, &variables);
         for name in ["KISYS3DMOD", "KICAD6_3DMODEL_DIR", "KICAD10_3DMODEL_DIR"] {
             assert_eq!(
-                here.model_folders(name, None),
+                model_folders(&here, name, None),
                 [ten.clone(), nine.clone()],
                 "{name}"
             );
         }
-        let found = here.model_folders("KICAD9_3DMODEL_DIR", None);
+        let found = model_folders(&here, "KICAD9_3DMODEL_DIR", None);
         assert_eq!(found, [nine.clone(), ten.clone()]);
 
-        // What the user set goes first, for the variable itself and then for that of another version.
-        let gone = disk.at("gone");
-        disk.settings(
-            "10.0",
-            &[("KICAD10_3DMODEL_DIR", &own), ("KICAD9_3DMODEL_DIR", &gone)],
-        );
-        let found = here.model_folders("KICAD10_3DMODEL_DIR", None);
-        assert_eq!(found, [own.clone(), ten.clone(), nine.clone()]);
-        assert_eq!(
-            here.model_folders("KICAD9_3DMODEL_DIR", None),
-            [nine, own, ten]
-        );
+        disk.settings("config/10.0", &[("KICAD10_3DMODEL_DIR", &own)]);
+        let found = model_folders(&here, "KICAD10_3DMODEL_DIR", None);
+        assert_eq!(found, [own, ten, nine]);
     }
 
     /// KT-INSTALL-2.2
     #[test]
-    fn a_users_own_variable_counts_from_the_settings_alone() {
+    fn models_are_found_beside_the_programs_on_the_path_and_as_a_package() {
         let disk = Disk::new();
-        let (nine, ten, env) = (disk.folder("nine"), disk.folder("ten"), disk.folder("env"));
-        disk.settings(
-            "9.0",
-            &[("PARTS", &nine), ("SHARE", Path::new("//server/share"))],
-        );
-        disk.settings("10.0", &[("PARTS", &ten), ("RELATIVE", Path::new("env"))]);
+        disk.write("opt/kicad/bin/kicad", "");
+        let beside = disk.folder("opt/kicad/share/kicad/3dmodels");
+        let package = disk.folder("usr/share/kicad/3dmodels");
+        let env = disk.folder("env");
         let variables = [
-            ("KICAD_CONFIG_HOME", "config"),
-            ("PARTS", "env"),
-            ("OTHER", "env"),
+            ("PATH", "opt/kicad/bin"),
             ("KICAD8_3DMODEL_DIR", "env"),
+            ("OTHER", "env"),
         ];
         let here = disk.with(System::Linux, &variables);
         assert_eq!(
-            here.model_folders("PARTS", None),
-            [ten.clone(), nine.clone()]
+            model_folders(&here, "KISYS3DMOD", None),
+            [env, beside, package]
         );
-        assert_eq!(here.model_folders("PARTS", Some(9)), [nine, ten]);
-        for name in ["OTHER", "SHARE", "RELATIVE", "HOME"] {
-            assert_eq!(
-                here.model_folders(name, None),
-                Vec::<PathBuf>::new(),
-                "{name}"
-            );
-        }
         assert_eq!(
-            here.model_folders("KICAD8_3DMODEL_DIR", None),
-            std::slice::from_ref(&env)
+            model_folders(&here, "OTHER", None),
+            [""; 0].map(PathBuf::from)
         );
-        // Linux has the models as a package of their own.
-        let shared = disk.folder("usr/share/kicad/3dmodels");
-        assert_eq!(here.model_folders("KISYS3DMOD", None), [env, shared]);
     }
 
     #[cfg(unix)]

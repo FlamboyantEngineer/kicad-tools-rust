@@ -118,7 +118,7 @@ copy of what the reader gives, and only what differs is written into the file.
 `library::FootprintFolder` tells which files of a `.pretty` folder a change writes.
 
 `project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
-`install` finds the installed KiCad, its programs, settings and 3D models.
+`install` finds the installed KiCad, its programs, and where its 3D models and settings are.
 
 With the feature `live`, work on the board that is open in KiCad 11:
 

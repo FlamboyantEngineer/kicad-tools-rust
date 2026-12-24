@@ -3,31 +3,9 @@
 //! These functions work on text, so they serve files in memory too.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-
-use crate::json::Json;
 
 /// How often a variable may stand for a text with variables. More is one that names itself.
 const MAX_ROUNDS: usize = 8;
-
-/// The variable that a path starts with, and the path below it.
-///
-/// ```
-/// use kicad_tools::paths::split_variable;
-///
-/// assert_eq!(split_variable("${PARTS}/r/0603.step"), (Some("PARTS"), "r/0603.step"));
-/// assert_eq!(split_variable("$(PARTS)/0603.step"), (Some("PARTS"), "0603.step"));
-/// assert_eq!(split_variable("r/0603.step"), (None, "r/0603.step"));
-/// ```
-pub fn split_variable(path: &str) -> (Option<&str>, &str) {
-    let split = [("${", '}'), ("$(", ')')]
-        .into_iter()
-        .find_map(|(open, close)| {
-            let (name, rest) = path.strip_prefix(open)?.split_once(close)?;
-            Some((name, rest.strip_prefix(['/', '\\'])?))
-        });
-    split.map_or((None, path), |(name, rest)| (Some(name), rest))
-}
 
 /// `text` with every `${NAME}` and `$(NAME)` replaced by what `value` gives for it, which may have variables
 /// itself. `None` when one is not known.
@@ -68,48 +46,6 @@ pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Option<Stri
         text = out;
     }
     None
-}
-
-/// The text variables that the `.kicad_pro` file `project` sets. Values that are no text are left out, and a
-/// file that is not valid JSON has none.
-///
-/// ```
-/// let project = r#"{"text_variables": {"PARTS": "${KIPRJMOD}/parts", "COUNT": 3}}"#;
-/// let variables = kicad_tools::paths::text_variables(project);
-/// assert_eq!(variables.len(), 1);
-/// assert_eq!(variables["PARTS"], "${KIPRJMOD}/parts");
-/// ```
-pub fn text_variables(project: &str) -> BTreeMap<String, String> {
-    text_variables_of(Json::parse(project).as_ref())
-        .into_iter()
-        .collect()
-}
-
-pub(crate) fn text_variables_of(project: Option<&Json>) -> Vec<(String, String)> {
-    project
-        .and_then(|p| p.get("text_variables"))
-        .map(Json::members)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect()
-}
-
-/// The KiCad version whose variable for the library of 3D models `name` is: 8 for `KICAD8_3DMODEL_DIR`, 0 for
-/// one that names none (`KISYS3DMOD` of KiCad 5, `KICAD_3DMODEL_DIR`). `None` for any other variable.
-///
-/// KiCad keeps these names when a board is saved by a newer version, and lets each stand for the library it
-/// has.
-pub fn model_library_version(name: &str) -> Option<u32> {
-    if name == "KISYS3DMOD" {
-        return Some(0);
-    }
-    let version = name.strip_prefix("KICAD")?.strip_suffix("_3DMODEL_DIR")?;
-    if version.is_empty() {
-        return Some(0);
-    }
-    let digits = version.bytes().all(|b| b.is_ascii_digit());
-    digits.then(|| version.parse().ok()).flatten()
 }
 
 /// `path` without the prefix `\\?\` that Windows gives a path when its links are followed. Programs with
@@ -155,26 +91,9 @@ mod tests {
         for unknown in ["${B}", "${A", "$(A}", "${LOOP}"] {
             assert_eq!(expand(unknown, value), None, "{unknown}");
         }
-        assert_eq!(split_variable("${A}"), (None, "${A}"));
     }
 
     /// KT-PATHS-1.2
-    #[test]
-    fn model_variables_of_every_version_are_known() {
-        for (name, version) in [
-            ("KICAD8_3DMODEL_DIR", Some(8)),
-            ("KICAD10_3DMODEL_DIR", Some(10)),
-            ("KICAD_3DMODEL_DIR", Some(0)),
-            ("KISYS3DMOD", Some(0)),
-            ("KICAD_BAD_3DMODEL_DIR", None),
-            ("KICAD8_SYMBOL_DIR", None),
-            ("HOME", None),
-        ] {
-            assert_eq!(model_library_version(name), version, "{name}");
-        }
-    }
-
-    /// KT-PATHS-1.3
     #[test]
     fn only_the_extended_prefix_goes() {
         for same in [
