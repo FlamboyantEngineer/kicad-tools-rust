@@ -26,8 +26,8 @@ pub struct Listed {
     pub nickname: String,
     /// The table's new text. `None` when it lists the library already.
     pub table: Option<String>,
-    /// Nicknames of rows that may be this library too: they have its file name, below a variable that is
-    /// not known.
+    /// Nicknames of rows that may be this library too: its path ends in what they have after a variable that
+    /// is not known.
     pub unclear: Vec<String>,
 }
 
@@ -129,6 +129,16 @@ impl LibraryPlace<'_> {
             Same::No
         })
     }
+
+    /// Whether the library's path ends in what follows the last variable of `uri`, in any case.
+    fn ends_like(&self, uri: &str) -> bool {
+        let rest = uri.rsplit(['}', ')']).next().unwrap_or_default();
+        let rest = plain(rest).to_lowercase();
+        let rest = rest.trim_matches('/');
+        let library = self.full(self.library).to_lowercase();
+        let before = library.trim_end_matches('/').strip_suffix(rest);
+        !rest.is_empty() && before.is_some_and(|b| b.is_empty() || b.ends_with('/'))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,10 +187,8 @@ pub fn list_library(
     let rows = table.map_or(Ok(Vec::new()), |text| table_rows(text, kind))?;
     let same: Vec<_> = rows.iter().map(|r| at.is(&r.uri, &variables)).collect();
     let file = file_name(at.library.trim_end_matches(['/', '\\']));
-    let unclear = rows.iter().zip(&same).filter(|(row, same)| {
-        let name = file_name(row.uri.trim_end_matches(['/', '\\']));
-        same.is_none() && name.eq_ignore_ascii_case(file)
-    });
+    let unclear = rows.iter().zip(&same);
+    let unclear = unclear.filter(|(row, same)| same.is_none() && at.ends_like(&row.uri));
     let unclear = unclear.map(|(row, _)| row.name.clone()).collect();
     let find = |wanted| same.iter().position(|s| *s == Some(wanted));
     if let Some(row) = find(Same::Exactly).or_else(|| find(Same::ButForCase)) {
@@ -314,6 +322,18 @@ mod tests {
         let rows = table_rows(&found.table.unwrap(), LibraryKind::Symbol).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2].uri, "${KIPRJMOD}/Parts.kicad_sym");
+
+        // Below no folder at all does this row lead to the library.
+        for (uri, may_be) in [
+            ("${UNKNOWN}/demo/parts.kicad_sym", true),
+            (r"$(UNKNOWN)\Parts.kicad_sym", true),
+            ("${UNKNOWN}/other/Parts.kicad_sym", false),
+            ("${UNKNOWN}/MyParts.kicad_sym", false),
+        ] {
+            let text = table(&[("Parts", uri)]);
+            let found = list_library(Some(&text), LibraryKind::Symbol, &at, |_| None).unwrap();
+            assert_eq!(!found.unclear.is_empty(), may_be, "{uri}");
+        }
 
         let wrong = list_library(Some("(fp_lib_table)"), LibraryKind::Symbol, &at, |_| None);
         assert!(matches!(wrong, Err(LibraryError::WrongFile { .. })));

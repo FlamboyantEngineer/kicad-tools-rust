@@ -1,9 +1,13 @@
 //! A `.pretty` folder: one library with a file for each footprint.
 
-use ecad_model::board::Board;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+use ecad_model::board::{Board, Component};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::files::{FileKind, file_name, stem};
+use crate::sexpr::root_lists;
 use crate::write::{self, FootprintOptions};
 
 use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint_item};
@@ -62,6 +66,60 @@ fn set_name(board: &mut Board, name: &str) {
     if let Some(component) = board.components.first_mut() {
         name.clone_into(&mut component.footprint);
     }
+}
+
+/// What a list of footprints says of one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct FootprintSummary {
+    /// The name written inside. KiCad goes by the name of the file.
+    pub name: String,
+    /// One line on what it is, empty when the file has none.
+    pub description: String,
+    /// How many different numbers its pads have: thermal vias and split pads share one.
+    pub contacts: usize,
+}
+
+/// Reads what a list says of the footprint in the `.kicad_mod` file `text`, without decoding the 3D models and
+/// other files embedded in it, which are most of the work of [`read_footprint`](crate::read_footprint).
+///
+/// ```
+/// use kicad_tools::library::footprint_summary;
+///
+/// let text = r#"(footprint "R" (descr "Resistor") (pad "1" smd rect (size 1 1)) (pad "1" smd rect (size 2 1)))"#;
+/// let found = footprint_summary(text)?;
+/// assert_eq!((found.description.as_str(), found.contacts), ("Resistor", 1));
+/// # Ok::<(), kicad_tools::Error>(())
+/// ```
+///
+/// # Errors
+/// When `text` is not one footprint.
+pub fn footprint_summary(text: &str) -> Result<FootprintSummary, crate::Error> {
+    let read = crate::read_footprint("", &without_embedded(text))?;
+    let Some(board) = read.footprints.first() else {
+        return Ok(FootprintSummary::default());
+    };
+    let component = board.components.first();
+    let numbers = board.pads.iter().map(|p| p.number.as_str());
+    let numbers: BTreeSet<&str> = numbers.filter(|n| !n.is_empty()).collect();
+    Ok(FootprintSummary {
+        name: component.map_or("", base_name).to_owned(),
+        description: component.map_or("", Component::description).to_owned(),
+        contacts: numbers.len(),
+    })
+}
+
+/// `text` without the files embedded in it. One that does not parse stays, for the reader to refuse.
+fn without_embedded(text: &str) -> Cow<'_, str> {
+    let root = root_lists(text).ok();
+    let lists = root.iter().flat_map(|root| &root.lists);
+    let embedded = lists.filter(|(_, n)| n.is("embedded_files"));
+    let mut out = Cow::Borrowed(text);
+    // From the end, so that the places before stay as they are.
+    for (range, _) in embedded.collect::<Vec<_>>().into_iter().rev() {
+        out.to_mut().replace_range(range.clone(), "");
+    }
+    out
 }
 
 /// The names of the files in a `.pretty` folder, from which it is told what a change does to them. It does
@@ -219,6 +277,8 @@ fn moved(old: Option<&str>, name: &str, text: String) -> Vec<(String, Option<Str
 
 #[cfg(test)]
 mod tests {
+    use ecad_model::board::{Model3d, ModelSource};
+
     use super::*;
 
     fn text(name: &str) -> String {
@@ -270,6 +330,53 @@ mod tests {
         assert!(messages[0].starts_with("bad.kicad_mod: "), "{messages:?}");
         assert!(messages[1].starts_with("board.kicad_mod: "), "{messages:?}");
         assert_eq!(messages.len(), 2);
+    }
+
+    /// KT-TABLE-5.4
+    #[test]
+    fn a_summary_says_what_the_whole_footprint_does() {
+        let folder = "docs/samples/parts.pretty";
+        let mut embedded = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let whole = crate::read_footprint("", &text)
+                .unwrap()
+                .footprints
+                .remove(0);
+            let model = write::footprint_with_report(
+                &Board {
+                    components: vec![Component {
+                        models: vec![Model3d {
+                            source: ModelSource::Embedded {
+                                name: "a.step".into(),
+                                data: b"ISO-10303-21;".to_vec().into(),
+                            },
+                            ..Model3d::from_path("a.step")
+                        }],
+                        ..whole.components[0].clone()
+                    }],
+                    ..whole.clone()
+                },
+                &FootprintOptions {
+                    embed_models: true,
+                    ..FootprintOptions::default()
+                },
+            );
+            let with_model = model.unwrap().text;
+            embedded += usize::from(with_model.contains("(embedded_files"));
+            assert!(!without_embedded(&with_model).contains("embedded_files"));
+            let numbers: BTreeSet<_> = whole.pads.iter().map(|p| &p.number).collect();
+            let expected = FootprintSummary {
+                name: whole.components[0].footprint.clone(),
+                description: whole.components[0].description().to_owned(),
+                contacts: numbers.iter().filter(|n| !n.is_empty()).count(),
+            };
+            assert_eq!(footprint_summary(&text).unwrap(), expected);
+            assert_eq!(footprint_summary(&with_model).unwrap(), expected);
+        }
+        assert!(embedded > 0);
+        assert!(footprint_summary("(footprint").is_err());
+        assert!(footprint_summary("(kicad_pcb)").is_err());
     }
 
     /// KT-TABLE-5.2
