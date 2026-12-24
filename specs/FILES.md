@@ -20,7 +20,8 @@
   program folders of Windows and the user's own, the bundle in `/Applications`, and `/usr/bin`. The newest comes first;
   without a version in the folder, the order of the path counts. Editors on macOS are bundles inside the bundle.
 - **1.2** `cli_version` asks a `kicad-cli` for its version and gives up after ten seconds.
-- **1.3** What is found depends only on the system, the variables and the root folder that an `Environment` has.
+- **1.3** What is found depends only on the system, the variables and the root folder that an `Environment` has. It keeps no variable that it
+  does not need, so that printing one tells no secret.
 
 ## KT-INSTALL-2 Settings and 3D models
 

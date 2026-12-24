@@ -84,7 +84,7 @@ fn a_captured_picture_leaves_no_file() {
     assert_eq!(view.with_background("#fff").bytes, b"PNG");
 
     assert!(kicad.capture(&json!({"view": "4d"})).is_err());
-    assert_eq!(folders(), [PathBuf::new(); 0]);
+    assert_eq!(folders(), Vec::<PathBuf>::new());
 
     // The tool leaves the file for the agent.
     let kept = kicad.call("capture_image", &args).unwrap();

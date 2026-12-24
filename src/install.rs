@@ -174,9 +174,11 @@ impl Environment {
         variables: impl IntoIterator<Item = (K, V)>,
     ) -> Self {
         let variables = variables.into_iter();
+        let variables = variables.map(|(k, v)| (k.into(), v.into()));
         Self {
             system,
-            variables: variables.map(|(k, v)| (k.into(), v.into())).collect(),
+            // Others can hold secrets, which a printed value would tell.
+            variables: variables.filter(|(name, _)| counts(name)).collect(),
             root: root.to_owned(),
         }
     }
@@ -354,6 +356,22 @@ impl Environment {
         reap(start(&found, file)?);
         Ok(())
     }
+}
+
+/// Whether finding KiCad looks at the variable `name`.
+fn counts(name: &str) -> bool {
+    const PLACES: [&str; 9] = [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "KICAD_CONFIG_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramW6432",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ];
+    model_library_version(name).is_some() || PLACES.iter().any(|p| p.eq_ignore_ascii_case(name))
 }
 
 /// The variables for the library of 3D models among `names`, the newest version first.
@@ -611,7 +629,9 @@ mod tests {
         );
         assert_eq!(here.installs().len(), 3);
 
-        let nothing = Environment::new(System::Linux, &disk.at("empty"), [("PATH", "relative")]);
+        let variables = [("PATH", "relative"), ("SECRET", "hidden")];
+        let nothing = Environment::new(System::Linux, &disk.at("empty"), variables);
+        assert!(!format!("{nothing:?}").contains("hidden"));
         assert_eq!(nothing.installs(), []);
         let failed = nothing
             .open(Program::Board, "a.kicad_pcb".as_ref())
