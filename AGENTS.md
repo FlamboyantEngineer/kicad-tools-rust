@@ -23,3 +23,5 @@
 - Keep projects, installed KiCad files, `Documents/kicad-libs`, submodules, models and `tests/samples` read-only. Use a scoped temporary location for round-trip comparisons and clean it on interruption.
 
 Use `tests/fixture` for comparison copies, including interrupted writes. Preserve `verify-devmerge-diff` evidence.
+For live test projects use `tests/scratch::Project`. Create the guard before
+copying samples or starting a socket. Never clear a previous process's project.

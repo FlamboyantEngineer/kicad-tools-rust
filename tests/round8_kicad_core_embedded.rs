@@ -35,6 +35,7 @@ fn found(design: &Design) -> Vec<bool> {
 }
 
 /// States 8 bytes, and holds a raw block of 8 bytes and one block of `n` matches of 65,539 bytes.
+#[cfg(target_os = "linux")]
 fn block_bomb(n: usize) -> Vec<u8> {
     let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 8];
     frame.extend([8 << 3, 0, 0]);

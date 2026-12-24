@@ -170,6 +170,12 @@ for project and library comparisons. Never modify installed libraries,
 `Documents/kicad-libs`, models, submodules or original project files. Keep prior
 `verify-devmerge-diff` snapshots and logs in `target/evidence`.
 
+Live project tests allocate separate temporary directories before copying
+samples or opening sockets. The test owns each copy through setup and teardown.
+Run `python ../pcb-dev.py kicad test --test input_integrity` to check interrupted
+writes and cleanup after setup fails without starting KiCad. An older project
+in the temporary directory is never reused or removed by name.
+
 The viewer runner creates a marked `.pcb-test-*` directory for synthetic file
 tests. Tests hold a shared file lock. The runner removes known outputs on
 success or failure and checks interrupted runs again on the next test.

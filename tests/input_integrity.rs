@@ -1,6 +1,7 @@
 //! Exercise a KiCad round trip without writing to the source project.
 
 mod fixture;
+mod scratch;
 
 use std::fs;
 use std::hash::{DefaultHasher, Hasher};
@@ -16,6 +17,37 @@ fn checksum(bytes: &[u8]) -> u64 {
     let mut hash = DefaultHasher::new();
     hash.write(bytes);
     hash.finish()
+}
+
+#[test]
+fn changed_owner_keeps_the_project() {
+    let job = scratch::Project::new("comparison");
+    let marker = job.join(".owner");
+    fs::write(&marker, b"other owner").unwrap();
+    drop(job);
+    assert_eq!(fs::read(&marker).unwrap(), b"other owner");
+    fs::remove_file(&marker).unwrap();
+    fs::remove_dir(marker.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_project_setup_removes_only_its_own_files() {
+    let kept = scratch::Project::new("comparison");
+    let board = kept.join("p.kicad_pcb");
+    fs::write(&board, b"original").unwrap();
+    let copy;
+    {
+        let job = scratch::Project::new("comparison");
+        copy = job.join("roundtrip.tmp");
+        fs::copy(&board, &copy).unwrap();
+        assert_eq!(
+            reload(&copy, b"replacement", false).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&copy).unwrap(), b"original");
+    }
+    assert!(!copy.parent().unwrap().exists());
+    assert_eq!(fs::read(board).unwrap(), b"original");
 }
 
 // The reader has no exporter. Serialize the parsed test tree in a compact form

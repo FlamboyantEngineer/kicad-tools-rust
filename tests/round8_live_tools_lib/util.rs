@@ -1,5 +1,8 @@
 //! A stand-in for KiCad on a socket: a project folder with its open documents. No KiCad runs here.
 #![allow(dead_code, missing_docs, reason = "each test file uses its own part")]
+#[path = "../scratch/mod.rs"]
+mod scratch;
+
 use std::borrow::Borrow;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -214,9 +217,9 @@ pub fn listen(
 
 /// A folder `<root>/work/proj` with a project `a`, and `<root>/settings`, `<root>/stock`.
 pub struct Case {
-    pub root: PathBuf,
     pub world: Shared,
     pub kicad: Toolbox,
+    pub root: scratch::Project,
 }
 
 impl Case {
@@ -225,8 +228,7 @@ impl Case {
     }
     pub fn with(name: &str, folder: &str) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!("round8-ltl-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = scratch::Project::new(name);
         let folder = root.join("work").join(folder);
         for d in [
             &folder,
@@ -291,11 +293,6 @@ impl Case {
             println!("{name} {args}: {e}");
         }
         r
-    }
-}
-impl Drop for Case {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
