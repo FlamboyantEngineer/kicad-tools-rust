@@ -110,7 +110,7 @@ pcb-viewer-rust.
 
 ## KT-LIVE-11 Opening an editor
 
-- **11.1** `open_in_editor` first asks the KiCads that run. A design that is open there is used. Another design in an editor of that kind,
+- **11.1** `open_in_editor` first asks every KiCad that run. A design that is open there is used. Another design in an editor of that kind,
   the same board in two, or KiCad's lock file (`~<name>.lck`) beside a design that no API names, is an error, and nothing starts.
 - **11.2** Otherwise the editor of the newest KiCad starts (KT-INSTALL-3), when `kicad-cli version` says at least 11.
 - **11.3** It then waits until the API names the file, 30 seconds unless told otherwise. An editor that is busy or still loading is asked again; one

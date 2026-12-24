@@ -127,7 +127,7 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// The document of `file` in one of these KiCads. `None` when none has a design of that kind open.
+/// The document of `file` in one of these instances of KiCad. `None` when none has a design of that kind open.
 ///
 /// # Errors
 /// [`OpenError::OtherDesign`] when one has another design open, or the same board is open twice: which one
@@ -186,7 +186,7 @@ pub fn open(editor: Editor, file: &Path, options: &OpenOptions) -> Result<Opened
     open_among(editor, file, options, &|| Client::connect_all(&probe))
 }
 
-/// [`open`] with the running KiCads that `running` gives.
+/// [`open`] with the instances of KiCad that `running` gives.
 fn open_among(
     editor: Editor,
     file: &Path,
@@ -198,12 +198,12 @@ fn open_among(
     if let Some(document) = find(&clients, editor, &file)? {
         return connected(&document, options, false);
     }
-    if lock_of(&file).try_exists().map_err(failed)? {
+    if lock_of(&file).try_exists().map_err(|e| failed(&e))? {
         return Err(OpenError::Locked);
     }
     let program = program(editor, &options.environment)?;
-    let marker = marked(&clients).map_err(failed)?;
-    let mut process = start(&program, &file).map_err(failed)?;
+    let marker = marked(&clients).map_err(|e| failed(&e))?;
+    let mut process = start(&program, &file).map_err(|e| failed(&e))?;
     let document = wait(editor, &file, options.wait, &mut process, running);
     drop(marker);
     reap(process);
@@ -238,7 +238,7 @@ fn wait(
             Ok(None) | Err(OpenError::Api(_)) => {}
             Err(e) => return Err(e),
         }
-        if let Some(status) = process.try_wait().map_err(failed)? {
+        if let Some(status) = process.try_wait().map_err(|e| failed(&e))? {
             return Err(OpenError::Failed(format!("the editor ended with {status}")));
         }
         if is_over(end) {
@@ -256,7 +256,7 @@ fn program(editor: Editor, environment: &Environment) -> Result<PathBuf, OpenErr
     let (install, program) = found.ok_or(OpenError::NotInstalled)?;
     // Without it the version cannot be asked for. A KiCad that is too old then has no API to answer.
     if let Some(cli) = install.program(Program::Cli) {
-        let version = cli_version(&cli).map_err(failed)?;
+        let version = cli_version(&cli).map_err(|e| failed(&e))?;
         let major = version
             .split('.')
             .next()
@@ -282,7 +282,7 @@ fn real(file: &Path) -> Result<PathBuf, OpenError> {
     })
 }
 
-fn failed(e: io::Error) -> OpenError {
+fn failed(e: &io::Error) -> OpenError {
     OpenError::Failed(e.to_string())
 }
 
@@ -407,16 +407,16 @@ mod tests {
         /// A KiCad with the board `name` of this folder open.
         fn kicad(&self, name: &'static str) -> (Client, Socket) {
             let folder = self.folder.to_str().unwrap().to_owned();
-            let (client, _, socket) = kicad(move |command| match command.kind() {
-                "GetVersion" => version(11),
-                _ => {
-                    let document = Message::new("common.types.DocumentSpecifier")
-                        .with("type", "DOCTYPE_PCB")
-                        .with("project.path", folder.as_str())
-                        .with("board_filename", name);
-                    let reply = Message::new("common.commands.GetOpenDocumentsResponse");
-                    Answer::Reply("AS_OK", reply.with_all("documents", [document]))
+            let (client, _, socket) = kicad(move |command| {
+                if command.kind() == "GetVersion" {
+                    return version(11);
                 }
+                let document = Message::new("common.types.DocumentSpecifier")
+                    .with("type", "DOCTYPE_PCB")
+                    .with("project.path", folder.as_str())
+                    .with("board_filename", name);
+                let reply = Message::new("common.commands.GetOpenDocumentsResponse");
+                Answer::Reply("AS_OK", reply.with_all("documents", [document]))
             });
             (client.unwrap(), socket)
         }

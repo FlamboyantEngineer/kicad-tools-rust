@@ -216,7 +216,7 @@ impl Environment {
                 );
             }
             System::Linux => {
-                folders.extend(["usr/local/bin", "usr/bin"].map(|p| self.root.join(p)))
+                folders.extend(["usr/local/bin", "usr/bin"].map(|p| self.root.join(p)));
             }
             System::Windows => {
                 // The installer offers "only for me", which goes below the user's own programs.
@@ -725,13 +725,13 @@ mod tests {
         for name in ["OTHER", "SHARE", "RELATIVE", "HOME"] {
             assert_eq!(
                 here.model_folders(name, None),
-                [PathBuf::new(); 0],
+                Vec::<PathBuf>::new(),
                 "{name}"
             );
         }
         assert_eq!(
             here.model_folders("KICAD8_3DMODEL_DIR", None),
-            [env.clone()]
+            std::slice::from_ref(&env)
         );
         // Linux has the models as a package of their own.
         let shared = disk.folder("usr/share/kicad/3dmodels");
