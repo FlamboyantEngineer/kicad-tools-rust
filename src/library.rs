@@ -11,10 +11,11 @@
 //! | Change or rename a footprint | [`update_footprint`], [`rename_footprint`] |
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
-//! | Read one symbol | [`read_symbol`] |
+//! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`symbol_text`] |
 //! | List a library in a project, or find its nickname | [`list_library`] |
 //! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
 //! | Read or change a `.pretty` folder, with a file for each footprint | [`read_footprint_folder`], [`FootprintFolder`] |
+//! | List a footprint without its 3D models | [`footprint_summary`] |
 //!
 //! [`put_symbol`] with `replace` writes the whole symbol in this crate's words and carries over
 //! what it can. [`update_symbol`] and [`update_footprint`] compare what the reader gave with the
@@ -69,7 +70,9 @@ mod folder;
 mod listing;
 
 pub use crate::links::{Link, links, relink};
-pub use folder::{FolderChange, FootprintFolder, read_footprint_folder};
+pub use folder::{
+    FolderChange, FootprintFolder, FootprintSummary, footprint_summary, read_footprint_folder,
+};
 pub use listing::{LibraryPlace, Listed, library_uri, list_library, relative_path};
 
 use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
@@ -268,16 +271,9 @@ pub(crate) fn read_symbol_of(
     if let Some((range, _)) = root.lists.iter().find(|(_, n)| n.is("version")) {
         small.push_str(&text[range.clone()]);
     }
-    // The last definition of a name is the one that counts.
-    let mut last = std::collections::HashMap::new();
-    let symbols = root.lists.iter().filter(|(_, n)| n.is("symbol"));
-    last.extend(symbols.filter_map(|(range, n)| Some((n.arg_str(0)?, (range, n)))));
-    let mut next = Some(name);
-    // Taking each out ends a circle too.
-    while let Some((range, node)) = next.and_then(|n| last.remove(n)) {
+    for part in symbol_ranges(root, name) {
         small.push('\n');
-        small.push_str(&text[range.clone()]);
-        next = node.value("extends");
+        small.push_str(&text[part]);
     }
     small.push(')');
     let read = crate::read_symbol_library("", &small);
@@ -286,6 +282,48 @@ pub(crate) fn read_symbol_of(
         .into_iter()
         .find(|s| s.lib_id == name)
         .ok_or_else(missing)
+}
+
+/// Where the symbol `name` is in the text of a library, and then those it is derived from. Empty when
+/// there is no such symbol.
+fn symbol_ranges(root: &RootLists<'_>, name: &str) -> Vec<std::ops::Range<usize>> {
+    // The last definition of a name is the one that counts.
+    let mut last = std::collections::HashMap::new();
+    let symbols = root.lists.iter().filter(|(_, n)| n.is("symbol"));
+    last.extend(symbols.filter_map(|(range, n)| Some((n.arg_str(0)?, (range, n)))));
+    let mut next = Some(name);
+    let mut out = Vec::new();
+    // Taking each out ends a circle too.
+    while let Some((range, node)) = next.and_then(|n| last.remove(n)) {
+        out.push(range.clone());
+        next = node.value("extends");
+    }
+    out
+}
+
+/// The symbol `name` as the `.kicad_sym` library `text` spells it, and after it those it is derived
+/// from. It differs when anything in the symbol changed, also what this crate does not read, and stays
+/// when another symbol did: to tell later whether the symbol is still the same.
+///
+/// # Errors
+/// When `text` is not a symbol library or has no such symbol.
+///
+/// # Examples
+///
+/// ```
+/// let library = r#"(kicad_symbol_lib (symbol "A" (new_token 1)) (symbol "B" (extends "A")))"#;
+/// let text = kicad_tools::library::symbol_text(library, "B")?;
+/// assert_eq!(text, "(symbol \"B\" (extends \"A\"))\n(symbol \"A\" (new_token 1))");
+/// # Ok::<(), kicad_tools::library::LibraryError>(())
+/// ```
+pub fn symbol_text(text: &str, name: &str) -> Result<String, LibraryError> {
+    let root = read_root(text, "kicad_symbol_lib")?;
+    let ranges = symbol_ranges(&root, name).into_iter();
+    let parts: Vec<&str> = ranges.map(|range| &text[range]).collect();
+    if parts.is_empty() {
+        return Err(LibraryError::Missing(name.to_owned()));
+    }
+    Ok(parts.join("\n"))
 }
 
 /// Removes the symbol `name` from the `.kicad_sym` library `text`, with every definition of it
@@ -656,6 +694,32 @@ mod tests {
         assert_eq!(symbol_names(&four).unwrap(), ["A", "ODD ) (", "B"]);
         let read = crate::read_symbol_library("l.kicad_sym", &four).unwrap();
         assert_eq!(read.symbols[0].value, "3");
+    }
+
+    /// KT-TABLE-2.9
+    #[test]
+    fn the_text_of_a_symbol_changes_with_it_alone() {
+        let library = |a: &str, b: &str, c: &str| {
+            format!("(kicad_symbol_lib (version 20241209) {a}\n{b} {c})")
+        };
+        let a = r#"(symbol "A" (future_token "x )" 1))"#;
+        let (b, c) = (r#"(symbol "B" (extends "A"))"#, r#"(symbol "C")"#);
+        let text = library(a, b, c);
+        assert_eq!(symbol_text(&text, "A").unwrap(), a);
+        assert_eq!(symbol_text(&text, "B").unwrap(), format!("{b}\n{a}"));
+        let other = library(a, b, r#"(symbol "C" (new 1))"#);
+        assert_eq!(symbol_text(&other, "B"), symbol_text(&text, "B"));
+        // A symbol draws what the one it is derived from has.
+        let base = library(&a.replace("1)", "2)"), b, c);
+        assert_ne!(symbol_text(&base, "B"), symbol_text(&text, "B"));
+        // Two that are derived from each other end.
+        let circle = library(r#"(symbol "A" (extends "B"))"#, b, "");
+        assert_eq!(symbol_text(&circle, "B").unwrap().lines().count(), 2);
+        assert_eq!(
+            symbol_text(&text, "a"),
+            Err(LibraryError::Missing("a".into()))
+        );
+        assert!(symbol_text("(footprint)", "A").is_err());
     }
 
     #[test]
