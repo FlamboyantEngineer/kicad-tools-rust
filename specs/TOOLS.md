@@ -36,6 +36,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **1.9** `list_items` with a `region` gives the items placed in it, tracks and arcs when they lie inside whole. Zones, shapes, groups,
   dimensions and tables have no place of their own: they are given with their `box` when it reaches into the region. Those KiCad has no
   box for are counted in `without_place`.
+- **1.10** `Toolbox::refresh` lets go of a KiCad that was closed or started anew and takes in new ones. A connection to one that still runs, also one that
+  is busy or gives no answer, stays with its snapshots. `board`, `schematic` and `clients` give what the tools work on.
 
 ## KT-TOOLS-2 Editing
 
@@ -190,6 +192,8 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
 - **8.6** KiCad is asked for a sheet by its page number. Without one, or when another sheet has the same, a picture of it is an error.
 - **8.7** An argument of `capture_image` that does not go with the view or the document is an error, as is an item with nothing to show. A
   region may have its corners in any order.
+- **8.8** `Toolbox::capture` takes the same picture and returns its bytes, its format, and what the tool says of it. No file or folder stays.
+  `Picture::with_background` puts a color behind a drawing.
 
 ## Not covered
 

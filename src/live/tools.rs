@@ -35,6 +35,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 
+pub use pictures::{Picture, PictureFormat};
+
+use super::client::renewed;
 use super::proto::Message;
 use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
 
@@ -145,12 +148,7 @@ impl Toolbox {
     /// # Errors
     /// When none answers.
     pub fn connect() -> Result<Self, ApiError> {
-        let clients = Client::connect_all(&Options::default());
-        if clients.is_empty() {
-            // For the reason.
-            return Client::connect().map(|c| Self::new(vec![c]));
-        }
-        Ok(Self::new(clients))
+        Client::connect_any(&Options::default()).map(Self::new)
     }
 
     /// Uses these instances, such as the one of a [`Server`](super::Server).
@@ -159,6 +157,22 @@ impl Toolbox {
             clients,
             snapshots: Arc::default(),
         }
+    }
+
+    /// The connections, one for each KiCad.
+    pub fn clients(&self) -> &[Client] {
+        &self.clients
+    }
+
+    /// Lets go of every KiCad that was closed and takes in those that were opened since. A connection to
+    /// one that still runs stays, with what [`Toolbox::call`] remembers for comparing, also when that KiCad is
+    /// busy or gives no answer just now.
+    ///
+    /// # Errors
+    /// When no KiCad is left. The toolbox then stays as it is, so that it can be tried again.
+    pub fn refresh(&mut self) -> Result<(), ApiError> {
+        self.clients = renewed(&self.clients, &crate::ipc::sockets())?;
+        Ok(())
     }
 
     /// Runs a tool.
@@ -171,14 +185,29 @@ impl Toolbox {
         let Some(tool) = entries.find(|e| e.name == name) else {
             return Err(invalid(format!("there is no tool {name}")));
         };
-        let empty = Map::new();
-        let map = match arguments {
-            Json::Null => &empty,
-            Json::Object(map) => map,
-            _ => return Err(invalid("the arguments are not an object")),
-        };
-        arguments::check(name, &schema(tool), map)?;
-        (tool.run)(self, &Args(map))
+        with_args(tool, arguments, |args| (tool.run)(self, args))
+    }
+
+    /// Takes the picture that the tool `capture_image` with these arguments takes, and returns it instead of
+    /// a file. No file stays.
+    ///
+    /// # Errors
+    /// As [`Toolbox::call`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use kicad_tools::live::tools::Toolbox;
+    /// use serde_json::json;
+    ///
+    /// let picture = Toolbox::connect()?.capture(&json!({"document": "pcb"}))?;
+    /// std::fs::write("board.svg", picture.with_background("#fff").bytes).unwrap();
+    /// # Ok::<(), kicad_tools::live::ApiError>(())
+    /// ```
+    pub fn capture(&self, arguments: &Json) -> Result<Picture, ApiError> {
+        with_args(&pictures::CAPTURE, arguments, |args| {
+            pictures::take(self, args)?.read()
+        })
     }
 
     /// Asks every KiCad that still runs. One that was closed takes its documents with it, so it does not
@@ -204,11 +233,19 @@ impl Toolbox {
         Ok(self.each(|c| c.documents(kind))?.concat())
     }
 
-    fn board(&self) -> Result<Board, ApiError> {
+    /// The open board, such as for a [`BurstBoard`](super::BurstBoard).
+    ///
+    /// # Errors
+    /// When none or more than one is open, or a KiCad is busy or gives no answer.
+    pub fn board(&self) -> Result<Board, ApiError> {
         only_board(self.find("DOCTYPE_PCB")?)
     }
 
-    fn schematic(&self) -> Result<Schematic, ApiError> {
+    /// The open schematic.
+    ///
+    /// # Errors
+    /// As [`Toolbox::board`].
+    pub fn schematic(&self) -> Result<Schematic, ApiError> {
         only_schematic(self.find("DOCTYPE_SCHEMATIC")?)
     }
 
@@ -236,6 +273,22 @@ impl Toolbox {
             }
         }
     }
+}
+
+/// Runs `run` with the arguments of a tool once they fit its schema.
+fn with_args<T>(
+    tool: &Entry,
+    arguments: &Json,
+    run: impl FnOnce(&Args) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    let empty = Map::new();
+    let map = match arguments {
+        Json::Null => &empty,
+        Json::Object(map) => map,
+        _ => return Err(invalid("the arguments are not an object")),
+    };
+    arguments::check(tool.name, &schema(tool), map)?;
+    run(&Args(map))
 }
 
 fn only_board(mut found: Vec<Document>) -> Result<Board, ApiError> {

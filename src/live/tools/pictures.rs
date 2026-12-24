@@ -23,7 +23,9 @@ use super::review::extent;
 use super::schematic::Placed;
 use super::{Args, Effect, Entry, Toolbox, invalid, library_id};
 
-pub(super) const TOOLS: &[Entry] = &[Entry {
+pub(super) const TOOLS: &[Entry] = &[CAPTURE];
+
+pub(super) const CAPTURE: Entry = Entry {
     name: "capture_image",
     description: "A picture of the board, of one sheet, or of one footprint alone, to look at. Drawings are SVG files, 3D views PNG files, in a temporary folder. Unsaved changes show; zone fills are as they were last filled. Measure with the data tools, not in pictures.",
     effect: Effect::Reads,
@@ -41,7 +43,84 @@ pub(super) const TOOLS: &[Entry] = &[Entry {
             "zoom": {"type": "number", "description": "For 3d, above 0 and at most 100. Default 1."}"#,
     required: &[],
     run: capture,
-}];
+};
+
+/// A picture of a design.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    /// What `bytes` are.
+    pub format: PictureFormat,
+    /// The picture as a file has it.
+    pub bytes: Vec<u8>,
+    /// What the tool `capture_image` says of it, such as `region` and `sheet`.
+    pub about: Json,
+}
+
+/// The format of a [`Picture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureFormat {
+    /// A drawing.
+    Svg,
+    /// A 3D view.
+    Png,
+}
+
+impl Picture {
+    /// The picture with `color`, such as `#fff`, behind a drawing. KiCad's have nothing there, which many
+    /// programs show as black. A 3D view stays as it is.
+    #[must_use]
+    pub fn with_background(mut self, color: &str) -> Self {
+        let Some(start) = self.bytes.windows(4).position(|w| w == b"<svg") else {
+            return self;
+        };
+        let end = self.bytes[start..].iter().position(|b| *b == b'>');
+        if let (PictureFormat::Svg, Some(end)) = (self.format, end) {
+            let color = color
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
+            // Larger than any document of KiCad's.
+            let paper = format!(
+                r#"<rect x="-10000" y="-10000" width="20000" height="20000" fill="{color}"/>"#
+            );
+            let at = start + end + 1;
+            self.bytes.splice(at..at, paper.into_bytes());
+        }
+        self
+    }
+}
+
+/// A picture in a file of its folder, which is gone with this value.
+pub(super) struct Shot {
+    folder: Scratch,
+    file: PathBuf,
+    about: Json,
+}
+
+impl Shot {
+    /// The picture itself.
+    pub(super) fn read(self) -> Result<Picture, ApiError> {
+        let is_svg = self.file.extension().is_some_and(|e| e == "svg");
+        Ok(Picture {
+            format: if is_svg {
+                PictureFormat::Svg
+            } else {
+                PictureFormat::Png
+            },
+            bytes: std::fs::read(&self.file).map_err(io(&self.file))?,
+            about: self.about,
+        })
+    }
+
+    /// Leaves the file where it is and names it.
+    fn keep(self) -> Json {
+        let mut out = self.about;
+        out["image"] = json!(shown(&self.file));
+        #[expect(clippy::mem_forget, reason = "dropping it would delete the picture")]
+        std::mem::forget(self.folder);
+        out
+    }
+}
 
 /// A folder that is gone with this value, unless it is kept.
 struct Scratch(PathBuf);
@@ -521,6 +600,10 @@ fn around(mut boxes: impl Iterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
 }
 
 fn capture(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    take(kicad, args).map(Shot::keep)
+}
+
+pub(super) fn take(kicad: &Toolbox, args: &Args) -> Result<Shot, ApiError> {
     let margin = args.number("margin")?.unwrap_or(3.0);
     if !(0.0..=LARGEST).contains(&margin) {
         return Err(invalid(format!("margin is not from 0 to {LARGEST} mm")));
@@ -716,7 +799,7 @@ fn view_of(args: &Args) -> Result<Json, ApiError> {
     Ok(options)
 }
 
-fn render(board: &Document, args: &Args) -> Result<Json, ApiError> {
+fn render(board: &Document, args: &Args) -> Result<Shot, ApiError> {
     let folder = Scratch::new()?;
     let file = folder.0.join("board.png");
     picture(board, "render", &view_of(args)?, &file)?;
@@ -729,7 +812,7 @@ fn sheet(
     items: &[&str],
     region: Option<[f64; 4]>,
     margin: f64,
-) -> Result<Json, ApiError> {
+) -> Result<Shot, ApiError> {
     let schematic: Schematic = kicad.schematic()?;
     let mut sheet = super::sheet(&schematic, args.text("sheet")?.unwrap_or("/"))?;
     let mut region = region;
@@ -797,24 +880,26 @@ fn sheet(
         }
     };
     let mut out = finish(folder, file, region)?;
-    out["sheet"] = json!(sheet.names);
+    out.about["sheet"] = json!(sheet.names);
     Ok(out)
 }
 
-/// Cuts a drawing to a region and reports the file, which stays.
-fn finish(folder: Scratch, file: &Path, region: Option<[f64; 4]>) -> Result<Json, ApiError> {
-    let mut out = json!({ "image": shown(file) });
+/// Cuts a drawing to a region.
+fn finish(folder: Scratch, file: &Path, region: Option<[f64; 4]>) -> Result<Shot, ApiError> {
+    let mut about = json!({});
     if let Some(region) = region {
         let svg = std::fs::read_to_string(file).map_err(io(file))?;
         std::fs::write(file, cut(&svg, region)?).map_err(io(file))?;
-        out["region"] = json!(region);
+        about["region"] = json!(region);
     }
     if !file.is_file() {
         return Err(invalid("KiCad made no picture"));
     }
-    #[expect(clippy::mem_forget, reason = "dropping it would delete the picture")]
-    std::mem::forget(folder);
-    Ok(out)
+    Ok(Shot {
+        folder,
+        file: file.to_owned(),
+        about,
+    })
 }
 
 /// KiCad draws in the millimetres of the document, so another view box shows a part of it.
