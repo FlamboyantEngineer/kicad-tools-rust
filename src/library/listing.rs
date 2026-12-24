@@ -255,7 +255,7 @@ mod tests {
                 ("own", None),
                 "{uri}"
             );
-            assert!(found.unclear.is_empty());
+            assert_eq!(found.unclear, [""; 0]);
         }
         // A share, as Windows gives it when links are followed.
         let share = LibraryPlace {

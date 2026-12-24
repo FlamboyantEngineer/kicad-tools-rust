@@ -176,6 +176,7 @@ pub(crate) fn read_board_and_ids(
     dru: Option<&str>,
 ) -> Result<(Design, ItemIds), Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
+    design.source.board_file = Some(file_name.to_owned());
     let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     if !root.is("kicad_pcb") {
         return Err(Error::NotKicad {

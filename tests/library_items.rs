@@ -24,7 +24,7 @@ fn samples(extension: &str) -> Vec<PathBuf> {
     for folder in ["docs/samples", "tests"] {
         collect(Path::new(folder), extension, &mut out);
     }
-    assert!(!out.is_empty());
+    assert_ne!(out, [""; 0].map(PathBuf::from));
     out
 }
 

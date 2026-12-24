@@ -78,9 +78,7 @@ pub mod write;
 use std::fmt;
 
 pub use pcb::{read_board, read_footprint, read_footprints};
-pub use project::{
-    ProjectFiles, ProjectRead, project_files, read_project_from, read_project_sheets_from,
-};
+pub use project::{ProjectFiles, project_files, read_project_from, read_project_sheets_from};
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Compiles and runs the examples of the README.
@@ -202,9 +200,8 @@ pub fn read_project(path: &std::path::Path) -> Result<ecad_model::Design, Error>
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut load = |rel: &str| Ok(read_if_present(&dir.join(rel))?.map(project::boxed));
-    let read = read_project_dyn(&name, true, &mut load);
-    read.map(|read| read.design).map_err(|e| match e {
+    let mut load = |rel: &str| Ok(read_if_present(&dir.join(rel))?.map(String::into_bytes));
+    read_project_dyn(&name, true, &mut load).map_err(|e| match e {
         Error::Io(_, io) if io.kind() == std::io::ErrorKind::NotFound => {
             Error::Io(path.display().to_string(), io)
         }
@@ -363,8 +360,8 @@ pub fn read_project_with(
     mut load: impl FnMut(&str) -> Option<String>,
 ) -> Result<ecad_model::Design, Error> {
     // A thin generic shell: the body is compiled once, not once per caller's loader.
-    let load = &mut |path: &str| Ok(load(path).map(project::boxed));
-    Ok(read_project_dyn(name, true, load)?.design)
+    let load = &mut |path: &str| Ok(load(path).map(String::into_bytes));
+    read_project_dyn(name, true, load)
 }
 
 /// Largest `text_offset_ratio` of a project, in text heights: more only moves labels off the sheet.
@@ -373,13 +370,12 @@ const MAX_TEXT_OFFSET_RATIO: f64 = 10.0;
 fn read_project_dyn(
     name: &str,
     with_board: bool,
-    load: &mut project::Load<'_, '_>,
-) -> Result<ProjectRead, Error> {
+    source: &mut dyn ecad_model::files::SourceFiles,
+) -> Result<ecad_model::Design, Error> {
     use ecad_model::{Design, Diagnostic, SourceFormat, Variant};
     let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
     let pcb_name = format!("{stem}.kicad_pcb");
     let mut design = Design::new(SourceFormat::KiCad, name);
-    let mut files = ProjectFiles::default();
     let mut decoder = project::Decoder::default();
     let mut invalid_project = |why: &str| {
         design.diagnostics.push(Diagnostic::warning(
@@ -388,9 +384,9 @@ fn read_project_dyn(
         ));
     };
     let project_name = format!("{stem}.kicad_pro");
-    let project = match load(&project_name) {
+    let project = match source.read(&project_name) {
         Ok(text) => text.and_then(|text| {
-            let parsed = json::Json::parse(&decoder.text(&project_name, (*text).as_ref()));
+            let parsed = json::Json::parse(&decoder.text(&project_name, &text));
             if parsed.is_none() {
                 invalid_project("is not valid JSON");
             }
@@ -464,15 +460,8 @@ fn read_project_dyn(
         });
     let mut found = false;
     let mut load_sheet = |path: &str| {
-        let text = load(path)?;
-        let text = text.map(|text| decoder.text(path, (*text).as_ref()).into_owned());
-        let list = if text.is_some() {
-            &mut files.sheets
-        } else {
-            &mut files.missing
-        };
-        list.push(path.to_owned());
-        Ok(text)
+        let text = source.read(path)?;
+        Ok(text.map(|text| decoder.owned(path, text)))
     };
     let mut sheets = SheetLoader::new(&mut load_sheet);
     let mut read = |roots: &[sch::RootSheet]| {
@@ -554,33 +543,40 @@ fn read_project_dyn(
         Err(e) => return Err(e),
     }
     sheets.correct(&mut design.diagnostics);
+    // Before the board, which is lent and has to be done with before another file is read.
+    let rules_name = format!("{stem}.kicad_dru");
+    let rules = if with_board {
+        let text = source.read(&rules_name);
+        text.map(|text| text.map(std::borrow::Cow::into_owned))
+    } else {
+        Ok(None)
+    };
     let board = if with_board {
-        load(&pcb_name).map_err(|e| Error::Io(pcb_name.clone(), e))?
+        source
+            .read(&pcb_name)
+            .map_err(|e| Error::Io(pcb_name.clone(), e))?
     } else {
         None
     };
     if let Some(text) = board {
-        files.board = Some(pcb_name.clone());
-        let rules_name = format!("{stem}.kicad_dru");
-        let dru = load(&rules_name).unwrap_or_else(|e| {
+        let rules = rules.unwrap_or_else(|e| {
             design.diagnostics.push(Diagnostic::warning(
                 "kicad.project.invalid-rules-file",
                 format!("{rules_name} cannot be read ({e}); its rules are ignored"),
             ));
             None
         });
-        let dru = dru
-            .as_ref()
-            .map(|t| decoder.text(&rules_name, (**t).as_ref()));
-        let text = decoder.text(&pcb_name, (*text).as_ref());
+        let rules = rules.map(|text| decoder.owned(&rules_name, text.into()));
+        let text = decoder.text(&pcb_name, &text);
         let pcb = pcb::read_board_with(
             &pcb_name,
             &text,
             &project_text,
             project.as_ref(),
-            dru.as_deref(),
+            rules.as_deref(),
         )?;
         design.board = pcb.board;
+        design.source.board_file = pcb.source.board_file;
         design.diagnostics.extend(pcb.diagnostics);
         if design.source.version.is_none() {
             design.source.version = pcb.source.version;
@@ -594,9 +590,8 @@ fn read_project_dyn(
         ));
     }
     decoder.report(&mut design.diagnostics);
-    files.settle(design.schematic.as_ref());
     if found {
-        Ok(ProjectRead { design, files })
+        Ok(design)
     } else {
         Err(Error::Io(
             name.to_owned(),
