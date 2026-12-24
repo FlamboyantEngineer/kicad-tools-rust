@@ -33,6 +33,8 @@
   `update_footprint_item` also return the changed item as the new file reads.
 - **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have.
   `safe_name` puts `_` in their place.
+- **2.9** `symbol_text` gives the text of one symbol and of those it is derived from. It is the same as long as nobody changes them, whatever
+  happens to the other symbols and whether the reader sees the change or not.
 
 ## KT-TABLE-3 Uses
 
@@ -46,7 +48,7 @@
 - **4.1** `list_library` finds the row of a library by its place: with `${KIPRJMOD}` or `$(KIPRJMOD)`, another variable the caller knows, `/` or
   `\`, or a full path when the caller says where its folder is. A row that differs in letter case alone counts when none fits to the letter.
 - **4.2** A library without a row gets one, under the name of its file, or that with `_2`, `_3` and so on when the nickname is taken. Rows with
-  its file name below an unknown variable are named in `unclear`: they may be the library.
+  a variable that is not known are named in `unclear` when the library's path ends in what follows the variable: they may be the library.
 - **4.3** `library_uri` writes the place from the project's folder with `${KIPRJMOD}`, so that both can move together. A full path stays when it is more
   than two folders up, or shares nothing with the project but the root, the drive or the network share.
 
@@ -57,3 +59,5 @@
 - **5.2** `FootprintFolder` tells which files a change writes and deletes. A name is found to the letter first, then in another case. The new file comes
   before the deletion of the old one; where they differ in case alone, which can be one file, the deletion comes first.
 - **5.3** A name that another footprint has, in any case, gives `Exists`; one that `check_name` refuses is refused.
+- **5.4** `footprint_summary` gives the name, the description and the number of contacts of a footprint file as the reader does, without
+  decoding the files embedded in it.
