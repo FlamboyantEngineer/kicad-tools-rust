@@ -16,6 +16,8 @@ candidate running without a window.
 - **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
   crashed program left open does not block the next one, and with a number for each `Client`, so that two of one program do
   not share a step. The clones of a `Client` do.
+- **1.6** Where no KiCad can be used, `connect`, `connect_any` and `Toolbox::connect` say why: one that is too old, else one that runs and
+  refuses or gives no answer, else that none answers.
 
 ## KT-LIVE-2 Commands
 
@@ -103,3 +105,15 @@ pcb-viewer-rust.
   a burst that cannot be made leaves no trace.
 - **10.5** The errors that count for taking a burst back are those about copper, holes and parts in each other's way. Open
   connections and findings about looks do not count.
+- **10.6** `BurstBoard::unsupported` lists the changes KiCad has no form for (5.2, 5.7, a via between a layer and itself) with the reference
+  or the net they are about, and changes nothing. A burst with such a change fails as a whole, with the same text.
+
+## KT-LIVE-11 Opening an editor
+
+- **11.1** `open_in_editor` first asks every KiCad that run. A design that is open there is used. Another design in an editor of that kind,
+  the same board in two, or KiCad's lock file (`~<name>.lck`) beside a design that no API names, is an error, and nothing starts.
+- **11.2** Otherwise the editor of the newest KiCad starts (KT-INSTALL-3), when `kicad-cli version` says at least 11.
+- **11.3** It then waits until the API names the file, 30 seconds unless told otherwise. An editor that is busy or still loading is asked again; one
+  that ends at once, and one that never names the file, are two errors. The editor is left running.
+- **11.4** On Windows a KiCad that starts beside another gets a pipe of its own only when a file `api.sock` is there. One is made for that
+  time and goes with it; a file that is there already stays.

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
-use kicad_tools::live::{ApiError, Client, Options, geometry, item_id, vector};
+use kicad_tools::live::{ApiError, BurstBoard, Client, Options, geometry, item_id, vector};
 use serde_json::{Value as Json, json};
 
 // ---- The stand-in ----
@@ -31,6 +31,8 @@ struct World {
     refuse: Option<(&'static str, &'static str)>,
     refuse_drop: bool,
     closed: bool,
+    /// The board as a file.
+    text: &'static str,
 }
 
 const TYPES: [(&str, &str); 9] = [
@@ -261,6 +263,11 @@ impl World {
                 m("common.commands.ItemCreationResult").with("item", placed.pack())
             }
             "GetBoardOrigin" => vector(0.0, 0.0),
+            "SaveDocumentToString" => {
+                m("common.commands.SavedDocumentResponse").with("contents", self.text)
+            }
+            "GetBoardDesignRules" => m("board.commands.BoardDesignRulesResponse")
+                .with("rules", m("board.BoardDesignRules")),
             "RevertDocument" => m("google.protobuf.Empty"),
             "StartRefillZonesTask" => {
                 m("common.tasks.StartTaskResponse").with("token.value", "task")
@@ -675,6 +682,69 @@ fn a_footprint_that_cannot_turn_whole_is_refused() {
     assert!(error.contains("U1: it cannot move with its"), "{error}");
     assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
     kicad.call("edit_footprints", &turn(90.0)).unwrap();
+}
+
+/// KT-LIVE-10.6: one part that KiCad cannot turn is named, before anything changes, and the other
+/// changes of the burst can still be made.
+#[test]
+fn a_burst_names_what_kicad_cannot_take() {
+    use ecad_edit::{ApplyError, Change, Target};
+    use ecad_model::geometry::Point;
+    use ecad_model::layer::{Layer, LayerSpan};
+    let mut world = board();
+    world.text = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+        (footprint "A" (layer "F.Cu") (uuid "f1") (at 10 10) (property "Reference" "U1" (at 0 0)))
+        (footprint "B" (layer "F.Cu") (uuid "f2") (at 50 10) (property "Reference" "H1" (at 0 0))))"#;
+    let text_box = m("board.types.BoardTextBox").with("textbox.top_left", vector(9.0, 9.0));
+    let text_box = text_box.with("textbox.bottom_right", vector(11.0, 10.0));
+    world.items[0].push("definition.items", text_box.pack());
+    let kicad = KiCad::new(world);
+    let mut target = BurstBoard::new(kicad.client.board().unwrap());
+    let read = target.read().unwrap();
+    let turned = |id: &str, angle: f64| Change::MoveComponent {
+        id: id.to_owned(),
+        position: Point::from_mm(20.0, -20.0),
+        rotation: angle,
+    };
+    let via = Change::AddVia {
+        position: Point::from_mm(1.0, -2.0),
+        diameter: 600_000,
+        drill: 300_000,
+        span: LayerSpan {
+            from: Layer::TOP_COPPER,
+            to: Layer::TOP_COPPER,
+        },
+        net: Some("GND".to_owned()),
+    };
+    let changes = [turned("f2", 45.0), turned("f1", 45.0), via];
+    let found = target.unsupported(&read, &changes).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!((found[0].0, found[1].0), (1, 2));
+    assert!(
+        found[0].1.starts_with("U1: it cannot move with its"),
+        "{found:?}"
+    );
+    assert_eq!(
+        found[1].1,
+        "the via of GND at (1, 2): a via needs two copper layers"
+    );
+
+    let failed = target.apply("Turn", &read, &changes[..2]);
+    let Err(ApplyError::Failed(e)) = failed else {
+        panic!("{failed:?}")
+    };
+    assert!(e.to_string().starts_with("U1: "), "{e}");
+    assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
+
+    // Quarter turns go, and so does the other part.
+    let fitting = [turned("f2", 45.0), turned("f1", 90.0)];
+    assert_eq!(target.unsupported(&read, &fitting).unwrap(), []);
+    target.apply("Turn", &read, &fitting).unwrap();
+    assert_eq!(
+        kicad.item("f1").message("position"),
+        Some(&vector(20.0, 20.0))
+    );
 }
 
 /// KT-TOOLS-2.5
@@ -1160,6 +1230,39 @@ fn zones_and_rule_areas() {
     );
     assert_eq!(copper.list("outline.polygons.outline.nodes").len(), 3);
     assert!(rule.flag("rule_area_settings.keepout_vias"));
+}
+
+/// KT-TOOLS-3.9: a plane that goes around another one.
+#[test]
+fn a_zone_keeps_its_holes() {
+    let kicad = KiCad::new(board());
+    let outline = json!([[0, 0], [10, 0], [10, 10], [0, 10]]);
+    let hole = json!([[2, 2], [4, 2], [4, 4], [2, 2]]);
+    let zone = |holes: Json| json!({"zones": [{"net": "GND", "layers": ["F.Cu"], "outline": outline, "holes": holes}]});
+    kicad.run("add_zones", zone(json!([hole])));
+    let item = kicad.item("new-1");
+    assert_eq!(item.list("outline.polygons").len(), 1);
+    assert_eq!(item.list("outline.polygons.outline.nodes").len(), 4);
+    let holes: Vec<_> = item.messages("outline.polygons.holes").collect();
+    assert_eq!(holes.len(), 1);
+    assert!(holes[0].flag("closed"));
+    let first = holes[0].messages("nodes").next().unwrap();
+    assert_eq!(first.message("point"), Some(&vector(2.0, 2.0)));
+    assert_eq!(holes[0].list("nodes").len(), 3);
+
+    for (holes, says) in [
+        (
+            json!([[[1, 1], [2, 2]]]),
+            "holes[0]: an outline needs three corners",
+        ),
+        (
+            json!([hole, [[1, 1], [2, 2], [3, 3]]]),
+            "holes[1]: the outline has no area",
+        ),
+    ] {
+        let error = kicad.refusal("add_zones", zone(holes));
+        assert!(error.contains(says), "{error}");
+    }
 }
 
 // ---- Footprints ----

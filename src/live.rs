@@ -3,7 +3,7 @@
 //!
 //! [`Client`] sends any command of KiCad's API. [`Board`], [`Schematic`] and [`Project`] name the
 //! commands of one open document; items are [`proto::Message`]s. [`Server`] starts a KiCad without
-//! a window for a file that is not open.
+//! a window for a file that is not open, and [`open_in_editor`] an editor with one.
 //!
 //! Only KiCad 11 and later are supported. A command a KiCad lacks fails with
 //! [`ApiError::is_unsupported`].
@@ -29,6 +29,7 @@ mod burst;
 mod checks;
 mod client;
 mod document;
+mod editor;
 pub mod geometry;
 mod libraries;
 mod project;
@@ -42,6 +43,9 @@ pub use burst::BurstBoard;
 pub use checks::{Check, Diagnostic, Severity};
 pub use client::{ApiError, Client, Options, Version};
 pub use document::{Document, JobReport, id, item_id, nm, to_mm, vector};
+pub use editor::{
+    Editor, OpenError, OpenOptions, Opened, find as find_in_editors, open as open_in_editor,
+};
 pub use libraries::{LibraryScope, LibraryType};
 pub use project::Project;
 pub use schematic::{Net, Schematic, Sheet};
