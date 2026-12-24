@@ -25,3 +25,11 @@
 Use `tests/fixture` for comparison copies, including interrupted writes. Preserve `verify-devmerge-diff` evidence.
 For live test projects use `tests/scratch::Project`. Create the guard before
 copying samples or starting a socket. Never clear a previous process's project.
+
+## Local storage
+
+Local launcher v2.2 runs incremental dev and test builds without debugging symbols.
+Use `python ../pcb-dev.py kicad --full-debug test` for breakpoints.
+Inspect `python ../pcb-dev.py storage` or `python ../pcb-dev.py doctor` for cache
+pressure. Keep the managed lease through all consumers. Use the normal launcher
+for linked checkouts. Reserve private cold builds for explicit verification or CI.
