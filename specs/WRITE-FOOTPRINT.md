@@ -52,7 +52,7 @@ what the file does not hold. `write::footprint` returns the text alone.
 ## KT-WFOOT-5 Models
 
 - **5.1** Models with a path are written with it. Embedded models are stored in the file with `embed_models`
-  ([EMBEDDED.md](EMBEDDED.md)).
+  ([EMBEDDED.md](EMBEDDED.md)). Models for analysis always are (KT-EMBED-3).
 - **5.2** Models without a path take the next one of `FootprintOptions::model_paths`; without one they are left out and reported.
 - **5.3** An embedded model whose name does not have the extension of its format gets it (`SOT23.step`). One without data is left out and
   reported.

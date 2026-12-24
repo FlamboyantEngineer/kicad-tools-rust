@@ -41,11 +41,12 @@ use ecad_model::board::{
     PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
-    Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Polygon, Shape, Size, Stroke, Text,
-    TextStyle, VAlign, normalize_degrees,
+    Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
+    Text, TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
+use crate::embedded::{ANALYSIS, EMBEDDED, PLACEMENT, analysis_name};
 use crate::pcb;
 
 /// The file format version written: KiCad 9.
@@ -140,6 +141,9 @@ pub struct FootprintOptions {
     pub model_paths: Vec<String>,
     /// Stores the data of embedded 3D models inside the footprint file, so it needs no model
     /// file beside it. Takes precedence over `model_paths` for those models.
+    ///
+    /// The models for analysis are stored in the file with or without this, since KiCad has no
+    /// other place for a model it does not show.
     pub embed_models: bool,
 }
 
@@ -291,9 +295,15 @@ pub(crate) fn footprint_as(
     // goes back with that text's place. KiCad has no property without a text since format
     // 20230620, so the rest are hidden texts, as KiCad writes them.
     let hidden = unplaced(Layer::Fabrication(comp.side), false);
-    for (key, value) in &comp.properties {
+    let placement = analysis_placement(comp);
+    let place = placement.iter().map(|p| (PLACEMENT, p));
+    let others = comp
+        .properties
+        .iter()
+        .map(|(key, value)| (key.as_str(), value));
+    for (key, value) in others.chain(place.filter(|_| !comp.properties.contains_key(PLACEMENT))) {
         if matches!(
-            key.as_str(),
+            key,
             "Reference" | "Value" | "description" | "datasheet" | "tags"
         ) {
             continue;
@@ -304,6 +314,19 @@ pub(crate) fn footprint_as(
                 && t.component == Some(0)
                 && t.text.text == *value
         });
+        // The place of the models for analysis is a fact of the models: a property that was read
+        // with others gives way to it.
+        let value = if key == PLACEMENT && !comp.analysis_models.is_empty() {
+            let Some(placement) = &placement else {
+                if let Some((i, _)) = text {
+                    used[i] = true;
+                }
+                continue;
+            };
+            placement
+        } else {
+            value
+        };
         match text {
             Some((i, t)) => {
                 used[i] = true;
@@ -409,7 +432,7 @@ pub(crate) fn footprint_as(
             }
         }
     }
-    write_models(&mut o, &comp.models, options, &mut lost)?;
+    write_models(&mut o, comp, options, &mut lost)?;
     for (count, what) in [
         (board.tracks.len(), "tracks"),
         (board.vias.len(), "vias"),
@@ -489,7 +512,7 @@ fn not_finite(board: &Board, comp: &Component) -> Option<String> {
         let [x, y, z] = m.scale;
         [a, b, c, x, y, z, m.opacity]
     };
-    let mut models = comp.models.iter();
+    let mut models = comp.all_models();
     models
         .any(|m| !numbers(m).iter().all(|v| v.is_finite()))
         .then(|| "a 3D model".to_owned())
@@ -1253,19 +1276,16 @@ fn write_pad(
     Ok(())
 }
 
-/// The scheme of a model path that names a file inside the footprint.
-const EMBEDDED: &str = "kicad-embed://";
-
 /// Writes the 3D models and the table of those stored in the file.
 fn write_models(
     o: &mut String,
-    models: &[Model3d],
+    comp: &Component,
     options: &FootprintOptions,
     lost: &mut Vec<String>,
 ) -> Result<(), WriteError> {
     let mut paths = options.model_paths.iter();
     let mut embedded: Vec<(String, &[u8])> = Vec::new();
-    for m in models {
+    for m in &comp.models {
         let path = match &m.source {
             // The reader leaves this path when it has not decoded the data, so there is
             // nothing to store under the name.
@@ -1316,7 +1336,61 @@ fn write_models(
             num(-m.rotation[2])
         );
     }
+    for m in &comp.analysis_models {
+        let (name, data) = match &m.source {
+            ModelSource::Embedded { name, data } if !data.is_empty() => (name, data),
+            ModelSource::Embedded { name: path, .. } | ModelSource::Path { path } => {
+                lost.push(format!(
+                    "the 3D model for analysis {path} (it holds no data)"
+                ));
+                continue;
+            }
+            ModelSource::Extruded { .. } => {
+                lost.push("a generated 3D body for analysis".to_owned());
+                continue;
+            }
+        };
+        // KiCad has no place for a model that it does not show, so the name tells it.
+        let mut name = with_extension(name, m.format, data);
+        if analysis_name(&name).is_none() {
+            let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, "step"));
+            name = format!("{stem}{ANALYSIS}.{extension}");
+        }
+        if comp
+            .analysis_models
+            .first()
+            .is_some_and(|first| place_of(first) != place_of(m))
+        {
+            lost.push(format!(
+                "the place of {name}, which is not that of the first model for analysis"
+            ));
+        }
+        embed_as(&mut embedded, &name, data);
+    }
     embed::write_models(o, &embedded)
+}
+
+/// The offset, turn and scale of a model.
+fn place_of(m: &Model3d) -> (Point3, [f64; 3], [f64; 3]) {
+    (m.offset, m.rotation, m.scale)
+}
+
+/// The value of the property [`PLACEMENT`], when the reader would not find the models for analysis
+/// where they are without it.
+fn analysis_placement(comp: &Component) -> Option<String> {
+    let first = comp.analysis_models.first()?;
+    let plain = Model3d::from_path("");
+    if place_of(first) == place_of(comp.models.first().unwrap_or(&plain)) {
+        return None;
+    }
+    let (offset, rotate, scale) = place_of(first);
+    let three = |v: [String; 3]| v.join(" ");
+    Some(format!(
+        "offset {} rotate {} scale {}",
+        three([offset.x, offset.y, offset.z].map(mm)),
+        three(rotate.map(|angle| num(-angle))),
+        three(scale.map(num))
+    ))
 }
 
 /// `name`, with the extension of `format` when its own does not stand for that: KiCad and the
@@ -1342,9 +1416,10 @@ fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
 /// Adds a model to the table and returns its name there: another one when `name` already
 /// holds other data.
 fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8]) -> String {
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) => (stem, format!(".{extension}")),
-        None => (name, String::new()),
+    let (stem, extension) = match (analysis_name(name), name.rsplit_once('.')) {
+        (Some((stem, extension)), _) => (stem, format!("{ANALYSIS}.{extension}")),
+        (None, Some((stem, extension))) => (stem, format!(".{extension}")),
+        (None, None) => (name, String::new()),
     };
     let mut unique = name.to_owned();
     let mut n = 1;
