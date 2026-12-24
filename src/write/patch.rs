@@ -13,7 +13,7 @@ use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
 use super::symbol::NEWEST;
 use super::{FootprintOptions, Form, quote};
-use crate::library::{LibraryError, wrong_file};
+use crate::library::{LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -819,7 +819,7 @@ fn follow_names(before: &Board, renamed: &Board, after: &mut Board) {
 }
 
 /// See [`crate::library::update_footprint`].
-pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
+pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), LibraryError> {
     let design = crate::read_footprint("", text).map_err(|e| match e {
         crate::Error::Syntax(e) => LibraryError::Syntax(e),
         _ => wrong_file(text, "footprint"),
@@ -882,8 +882,8 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
     let (b, a) = (b.text, a.text);
     let new = patch(&entry, &b, &a)?;
     let new = format!("{head}{new}{tail}");
+    let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
     if a != b {
-        let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
         check(&write(&result)?, &a, || write(&read(&a)?).ok())?;
         same_pads_stay(&before, &after, &result)?;
     } else if !same_pads(&before, &after) {
@@ -891,7 +891,7 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<String, LibraryErro
             "the file cannot hold what changed in a pad".to_owned(),
         ));
     }
-    Ok(new)
+    Ok((new, result))
 }
 
 /// Fails unless the pads that `after` has from `before` are in `result` as they were. Two pads at
@@ -943,20 +943,20 @@ fn units(s: &SchSymbol) -> Vec<(u32, &[Pin], &[SchGraphic])> {
 }
 
 /// See [`crate::library::update_symbol`].
-pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
+pub(crate) fn symbol(
+    text: &str,
+    name: &str,
+    after: &SchSymbol,
+) -> Result<(String, SchSymbol), LibraryError> {
     let unsupported = |why: String| Err(LibraryError::Unsupported(why));
     let missing = || LibraryError::Missing(name.to_owned());
-    let design =
-        crate::read_symbol_library("", text).map_err(|_| wrong_file(text, "kicad_symbol_lib"))?;
-    let before = design.symbols.iter().find(|s| s.lib_id == name);
-    let before = before.ok_or_else(missing)?;
-    let root = root_lists(text)?;
+    let root = read_root(text, "kicad_symbol_lib")?;
+    let before = &read_symbol_of(text, &root, name)?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
     let (range, node) = symbols()
         .rfind(|(_, n)| n.arg_str(0) == Some(name))
         .ok_or_else(missing)?;
-    let version = design.source.version.as_ref();
-    let version = version.and_then(|v| v.parse().ok()).unwrap_or(NEWEST);
+    let version = crate::library::version(&root);
     let line_end = line_end(text);
     let entry = &text[range.clone()];
     let new_name = super::base_name(after);
@@ -1172,30 +1172,22 @@ pub(crate) fn symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String
     }
     let new = out.apply(text);
     let wanted = super::symbol(after, version);
+    let result = read_symbol(&new, new_name).map_err(|_| Unmatched("symbol".to_owned()))?;
     if wanted == super::symbol(before, version) {
         let pins = |s: &SchSymbol| -> Vec<[Coord; 2]> {
             let pins = units(s).into_iter().flat_map(|(_, pins, _)| pins);
             pins.map(|p| [p.name_size, p.number_size]).collect()
         };
-        let read = || {
-            let design = crate::read_symbol_library("", &new).ok()?;
-            design.symbols.into_iter().find(|s| s.lib_id == new_name)
-        };
-        if pins(before) != pins(after) && read().is_none_or(|s| pins(&s) != pins(after)) {
+        if pins(before) != pins(after) && pins(&result) != pins(after) {
             return unsupported("the file cannot hold the text size of a pin".to_owned());
         }
     } else {
-        let write = |t: &str| {
-            let design = crate::read_symbol_library("", t).ok()?;
-            let symbol = design.symbols.iter().find(|s| s.lib_id == new_name)?;
-            Some(super::symbol(symbol, version))
-        };
-        let result = write(&new).ok_or_else(|| Unmatched("symbol".to_owned()))?;
-        check(&result, &wanted, || {
-            write(&format!("(kicad_symbol_lib (version {version}) {wanted})"))
+        check(&super::symbol(&result, version), &wanted, || {
+            let alone = format!("(kicad_symbol_lib (version {version}) {wanted})");
+            Some(super::symbol(&read_symbol(&alone, new_name).ok()?, version))
         })?;
     }
-    Ok(new)
+    Ok((new, result))
 }
 
 /// The symbol `entry` and its units under a new name.

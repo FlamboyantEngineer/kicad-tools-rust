@@ -7,9 +7,10 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use serde_json::{Value as Json, json};
 
 use crate::library::{
-    self, LibraryError, LibraryKind, Link, SymbolCopy, TableRow, change_table_row, put_table_row,
-    relink, table_rows,
+    self, LibraryError, LibraryKind, Link, SymbolCopy, TableRow, change_table_row, check_name,
+    library_uri, put_table_row, relink, table_rows,
 };
+use crate::paths::{expand, without_prefix};
 use crate::sch::sheet_names;
 use crate::sexpr::{Node, parse, root_lists};
 use crate::write::{SYMBOL_VERSION, quote};
@@ -393,20 +394,10 @@ impl Place {
 
     /// A text with its variables filled in.
     fn fill(&self, text: &str, project: Option<&Path>) -> Option<String> {
-        let mut out = String::new();
-        let mut rest = text;
-        while let Some((before, after)) = rest.split_once("${") {
-            let (name, after) = after.split_once('}')?;
-            out.push_str(before);
-            if name == "KIPRJMOD" {
-                out.push_str(&project?.to_string_lossy());
-            } else {
-                out.push_str(self.variables.get(name)?);
-            }
-            rest = after;
-        }
-        out.push_str(rest);
-        Some(out)
+        expand(text, |name| match name {
+            "KIPRJMOD" => Some(project?.to_string_lossy().into_owned()),
+            _ => self.variables.get(name).cloned(),
+        })
     }
 
     /// The place a table's address names.
@@ -1074,11 +1065,10 @@ fn real(path: &Path) -> PathBuf {
             continue;
         };
         // Windows gives a form that not every program reads.
-        let found = match found.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-            Some(share) if share.starts_with("UNC\\") => format!(r"\\{}", &share[4..]).into(),
-            Some(plain) => plain.into(),
-            None => found,
-        };
+        let found = found
+            .to_str()
+            .map(|p| PathBuf::from(&*without_prefix(p)))
+            .unwrap_or(found);
         return match path.strip_prefix(up) {
             Ok(rest) if !rest.as_os_str().is_empty() => found.join(rest),
             _ => found,
@@ -1138,19 +1128,11 @@ pub(super) fn shown(path: &Path) -> String {
 
 /// `path` as a table writes it, so that the project can move with its libraries.
 fn address(path: &Path, global: bool, project: &Path) -> String {
-    let text = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    if !global {
-        for (up, base) in project.ancestors().take(3).enumerate() {
-            // Everything is below the root of the file system.
-            if base.parent().is_none() {
-                break;
-            }
-            if let Ok(inside) = path.strip_prefix(base) {
-                return format!("${{KIPRJMOD}}/{}{}", "../".repeat(up), text(inside));
-            }
-        }
+    if global {
+        shown(path).replace('\\', "/")
+    } else {
+        library_uri(&shown(project), &shown(path))
     }
-    text(path)
 }
 
 fn is_design(path: &Path) -> bool {
@@ -1247,14 +1229,8 @@ fn find_uses(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 pub(super) fn good_name(name: &str) -> Result<&str, ApiError> {
-    if name.trim().is_empty()
-        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-        || name.contains(char::is_control)
-    {
-        return Err(invalid(format!(
-            "{name:?} is no name for a library or an item"
-        )));
-    }
+    check_name(name)
+        .map_err(|_| invalid(format!("{name:?} is no name for a library or an item")))?;
     Ok(name)
 }
 

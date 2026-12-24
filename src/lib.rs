@@ -58,6 +58,8 @@
 pub mod common;
 mod embedded;
 pub mod files;
+#[cfg(not(target_family = "wasm"))]
+pub mod install;
 #[cfg(all(feature = "ipc", not(target_family = "wasm")))]
 pub mod ipc;
 mod json;
@@ -65,6 +67,7 @@ pub mod library;
 mod links;
 #[cfg(all(feature = "live", not(target_family = "wasm")))]
 pub mod live;
+pub mod paths;
 pub mod pcb;
 mod project;
 mod rules;

@@ -658,7 +658,7 @@ pub(crate) fn resolve_path(project: &str, dir: &str, name: &str) -> String {
 }
 
 /// Removes `.` segments and folds `name/..` pairs; leading `..` segments stay.
-fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     let path = path.replace('\\', "/");
     let mut out: Vec<&str> = Vec::new();
     for seg in path.split('/') {

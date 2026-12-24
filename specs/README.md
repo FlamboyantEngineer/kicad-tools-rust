@@ -17,7 +17,7 @@ requirement and its tests in the same pull request.
 | [EMBEDDED.md](EMBEDDED.md) | Files stored inside boards and footprints | `tests/models.rs`, `src/write/embed.rs`, `tests/round8_kicad_core_embedded.rs` |
 | [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) | Writing `.kicad_mod`, changing in place | `tests/write_roundtrip.rs`, `src/write.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_footprint.rs` |
 | [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing, changing in place | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_symbol.rs` |
-| [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, copying, renaming and removing symbols, where library items are used | `src/library.rs`, `src/links.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_library.rs` |
+| [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, copying, renaming and removing symbols, where library items are used | `src/library.rs`, `src/library/*.rs`, `tests/library_items.rs`, `src/links.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_library.rs` |
 | [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
 | [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/round8_kicad_live_*.rs`, `tests/live.rs` (needs KiCad) |
 | [TOOLS.md](TOOLS.md) | The open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/round8_live_tools_*.rs`, `tests/live.rs` |

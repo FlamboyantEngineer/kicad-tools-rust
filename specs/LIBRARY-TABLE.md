@@ -29,9 +29,31 @@
   derived from, and must not be of an older format; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
   repeats the name. Earlier symbols of the name, which the reader hides, go.
 
+- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from. `update_symbol_item` and
+  `update_footprint_item` also return the changed item as the new file reads.
+- **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have.
+  `safe_name` puts `_` in their place.
+
 ## KT-TABLE-3 Uses
 
 - **3.1** `links` lists the library ids in a sheet, board or symbol library: the symbols placed, the copies of symbols a sheet
   keeps, footprint fields, and the footprints on a board (`module` up to KiCad 5).
 - **3.2** `relink` changes them by a function from the old id to the new one and leaves the rest of the text. A sheet's copy of a symbol
   gets the new name in its units and its Value too, so that KiCad's check finds no mismatch.
+
+## KT-TABLE-4 Listing a library in a project
+
+- **4.1** `list_library` finds the row of a library by its place: with `${KIPRJMOD}` or `$(KIPRJMOD)`, another variable the caller knows, `/` or
+  `\`, or a full path when the caller says where its folder is. A row that differs in letter case alone counts when none fits to the letter.
+- **4.2** A library without a row gets one, under the name of its file, or that with `_2`, `_3` and so on when the nickname is taken. Rows with
+  its file name below an unknown variable are named in `unclear`: they may be the library.
+- **4.3** `library_uri` writes the place from the project's folder with `${KIPRJMOD}`, so that both can move together. A full path stays when it is more
+  than two folders up, or shares nothing with the project but the root, the drive or the network share.
+
+## KT-TABLE-5 Footprint folders
+
+- **5.1** `read_footprint_folder` reads the `.kicad_mod` files of a `.pretty` folder as one library. Each footprint has the name of its file. A
+  file that does not read gives the error `kicad.lib.unreadable-footprint`, and the others are read.
+- **5.2** `FootprintFolder` tells which files a change writes and deletes. A name is found to the letter first, then in another case. The new file comes
+  before the deletion of the old one; where they differ in case alone, which can be one file, the deletion comes first.
+- **5.3** A name that another footprint has, in any case, gives `Exists`; one that `check_name` refuses is refused.
