@@ -25,6 +25,10 @@ base64 = "0.22"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json = { version = "1", optional = true }
 
+[dev-dependencies]
+# Has the rule for the folders of 3D models. The tests give it the places that `install` finds.
+pcb-scene3d = { path = "../pcb-viewer-rust/crates/pcb-scene3d", version = "0.1.0", features = ["kicad"] }
+
 [features]
 # Talks to a running KiCad through its API socket. Native only; adds no dependency.
 ipc = []

@@ -194,30 +194,95 @@ impl fmt::Debug for Client {
     }
 }
 
+/// Connects to those of `sockets` that answer, and says why the others do not.
+fn answering(sockets: &[PathBuf], options: &Options) -> (Vec<Client>, Vec<ApiError>) {
+    let (mut clients, mut why) = (Vec::new(), Vec::new());
+    for socket in sockets {
+        match Client::open(socket, options.clone()) {
+            Ok(client) => clients.push(client),
+            Err(e) => why.push(e),
+        }
+    }
+    (clients, why)
+}
+
+/// The error that tells most of why no KiCad can be used.
+fn none(why: Vec<ApiError>) -> ApiError {
+    let rank = |e: &ApiError| match e {
+        ApiError::TooOld(_) => 0,
+        ApiError::NotRunning(_) => 2,
+        _ => 1,
+    };
+    let found = why.into_iter().min_by_key(rank);
+    let found = found.filter(|e| rank(e) < 2);
+    found.unwrap_or_else(|| ApiError::NotRunning("its API does not answer".into()))
+}
+
+/// How long to wait for a KiCad when only looking whether it is there.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// `clients` without those that ended, and with those of `sockets` that are new.
+pub(super) fn renewed(clients: &[Client], sockets: &[PathBuf]) -> Result<Vec<Client>, ApiError> {
+    let options = clients.first().map(|c| c.0.options.clone());
+    let options = options.unwrap_or_default();
+    let mut out: Vec<_> = clients.iter().filter(|c| c.still_runs()).cloned().collect();
+    let new = sockets
+        .iter()
+        .filter(|s| !out.iter().any(|c| c.socket() == *s));
+    let new: Vec<PathBuf> = new.cloned().collect();
+    let (new, why) = answering(&new, &options);
+    out.extend(new);
+    if out.is_empty() {
+        return Err(none(why));
+    }
+    Ok(out)
+}
+
 impl Client {
     /// Connects to the running KiCad: the one `KICAD_API_SOCKET` names, else the first that answers.
     ///
     /// # Errors
-    /// When none answers.
+    /// When none answers. The error is the one of [`Client::connect_any`].
     pub fn connect() -> Result<Self, ApiError> {
-        let mut too_old = None;
+        let mut why = Vec::new();
         for socket in ipc::sockets() {
             match Self::open(&socket, Options::default()) {
                 Ok(client) => return Ok(client),
-                Err(e @ ApiError::TooOld(_)) => too_old = Some(e),
-                Err(_) => {}
+                Err(e) => why.push(e),
             }
         }
-        Err(too_old.unwrap_or_else(|| ApiError::NotRunning("its API does not answer".into())))
+        Err(none(why))
     }
 
     /// Connects to every running KiCad that answers. The board and schematic editor of one project
-    /// can run as two instances.
+    /// can run as two instances. [`Client::connect_any`] says why when there is none.
     pub fn connect_all(options: &Options) -> Vec<Self> {
-        ipc::sockets()
-            .iter()
-            .filter_map(|socket| Self::open(socket, options.clone()).ok())
-            .collect()
+        answering(&ipc::sockets(), options).0
+    }
+
+    /// [`Client::connect_all`] for a caller that needs at least one.
+    ///
+    /// # Errors
+    /// When none answers: [`ApiError::TooOld`] when one is older than KiCad 11, else what a KiCad that runs
+    /// said, such as that it is busy, else [`ApiError::NotRunning`].
+    pub fn connect_any(options: &Options) -> Result<Vec<Self>, ApiError> {
+        let (clients, why) = answering(&ipc::sockets(), options);
+        if clients.is_empty() {
+            return Err(none(why));
+        }
+        Ok(clients)
+    }
+
+    /// Asks once, without waiting for a KiCad that is busy, whether this one still runs. One that is busy or
+    /// slow does; another program at the same socket is not the same KiCad.
+    fn still_runs(&self) -> bool {
+        let command = Message::new("common.commands.GetVersion");
+        let limit = self.0.options.timeout.min(LOOK);
+        match self.call_once(&command, limit) {
+            Err(ApiError::NotRunning(_)) => false,
+            Err(ApiError::Refused { status, .. }) => status != "AS_TOKEN_MISMATCH",
+            _ => true,
+        }
     }
 
     /// Connects to the KiCad behind `socket`, a path that may start with `ipc://`.
@@ -513,7 +578,7 @@ impl Client {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -522,7 +587,7 @@ mod tests {
     use super::*;
 
     /// What the stand-in for KiCad does with a command.
-    enum Answer {
+    pub(crate) enum Answer {
         Reply(&'static str, Message),
         Hang,
     }
@@ -531,7 +596,7 @@ mod tests {
         Answer::Reply("AS_OK", Message::new("google.protobuf.Empty"))
     }
 
-    fn version(major: i64) -> Answer {
+    pub(crate) fn version(major: i64) -> Answer {
         let version = Message::new("common.commands.GetVersionResponse");
         Answer::Reply("AS_OK", version.with("version.major", major))
     }
@@ -572,7 +637,7 @@ mod tests {
     }
 
     /// Removes the socket's file.
-    struct Socket(PathBuf);
+    pub(crate) struct Socket(PathBuf);
 
     impl Drop for Socket {
         fn drop(&mut self) {
@@ -581,7 +646,7 @@ mod tests {
     }
 
     /// Connects to a stand-in for KiCad. The commands it gets arrive at the receiver.
-    fn kicad(
+    pub(crate) fn kicad(
         answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
     ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
         static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -694,5 +759,98 @@ mod tests {
         names(&seen);
         board.clear_selection().unwrap();
         assert_eq!(names(&seen), ["ClearSelection"]);
+    }
+
+    fn sockets(sockets: &[&Socket]) -> Vec<PathBuf> {
+        sockets.iter().map(|s| s.0.clone()).collect()
+    }
+
+    /// KT-LIVE-1.6
+    #[test]
+    fn a_client_without_a_kicad_says_why() {
+        let options = Options {
+            timeout: Duration::from_millis(100),
+            busy_wait: Duration::ZERO,
+            ..Options::default()
+        };
+        let why = |all: &[&Socket]| none(answering(&sockets(all), &options).1);
+        let gone = Socket("/nothing/here.sock".into());
+        let (_, _, old) = kicad(|_| version(10));
+        let (_, _, busy) =
+            kicad(|_| Answer::Reply("AS_NOT_READY", Message::new("google.protobuf.Empty")));
+        let (_, _, good) = kicad(|_| version(11));
+        assert!(matches!(why(&[]), ApiError::NotRunning(_)));
+        assert!(matches!(why(&[&gone]), ApiError::NotRunning(_)));
+        assert!(why(&[&gone, &busy]).is_busy());
+        assert!(matches!(why(&[&busy, &old, &gone]), ApiError::TooOld(_)));
+        assert_eq!(
+            answering(&sockets(&[&old, &good, &gone]), &options).0.len(),
+            1
+        );
+    }
+
+    /// KT-TOOLS-1.10
+    #[test]
+    fn a_refresh_keeps_what_runs_and_finds_what_is_new() {
+        let quiet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hangs = quiet.clone();
+        let (slow, _, slow_socket) = kicad(move |_| {
+            if hangs.load(Ordering::Relaxed) {
+                Answer::Hang
+            } else {
+                version(11)
+            }
+        });
+        let (_, _, new) = kicad(|_| version(11));
+        let slow = slow.unwrap();
+        let there = sockets(&[&slow_socket, &new]);
+        let all = renewed(std::slice::from_ref(&slow), &there).unwrap();
+        assert_eq!(all.iter().map(Client::socket).collect::<Vec<_>>(), there);
+        // The same connection, and with it the open undo step.
+        assert!(Arc::ptr_eq(&all[0].0, &slow.0));
+
+        // One that gives no answer may still have the document.
+        quiet.store(true, Ordering::Relaxed);
+        let still = renewed(&all, &[]).unwrap();
+        assert_eq!(still.len(), 2);
+
+        // One that was closed is gone, and another at its socket is another.
+        let gone = Client(Arc::new(Inner {
+            socket: "/nothing/here.sock".into(),
+            options: slow.0.options.clone(),
+            name: "gone".into(),
+            state: Mutex::new(State {
+                session: None,
+                token: String::new(),
+            }),
+        }));
+        assert_eq!(
+            renewed(&[gone.clone(), all[1].clone()], &[]).unwrap().len(),
+            1
+        );
+        assert!(matches!(
+            renewed(&[gone], &[]),
+            Err(ApiError::NotRunning(_))
+        ));
+    }
+
+    /// KT-TOOLS-1.10
+    #[test]
+    fn another_kicad_at_the_same_socket_is_connected_anew() {
+        let restarted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let new = restarted.clone();
+        let (client, _, socket) = kicad(move |_| {
+            // It refuses the old token once.
+            if new.swap(false, Ordering::Relaxed) {
+                Answer::Reply("AS_TOKEN_MISMATCH", Message::new("google.protobuf.Empty"))
+            } else {
+                version(11)
+            }
+        });
+        let client = client.unwrap();
+        restarted.store(true, Ordering::Relaxed);
+        let found = renewed(std::slice::from_ref(&client), &sockets(&[&socket])).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(!Arc::ptr_eq(&found[0].0, &client.0));
     }
 }

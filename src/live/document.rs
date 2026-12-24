@@ -9,6 +9,7 @@ use serde_json::json;
 
 use super::proto::{Message, Value};
 use super::{ApiError, Client, Project};
+use crate::paths::without_prefix;
 
 /// How long exports, checks and loading may take.
 pub(super) const LONG: Duration = Duration::from_mins(10);
@@ -59,12 +60,8 @@ pub(super) fn checked_angle(degrees: f64) -> Result<f64, ApiError> {
 /// A path as KiCad needs it: relative ones start at this program's folder, not at KiCad's.
 pub(super) fn full(path: &Path) -> Result<String, ApiError> {
     let full = std::path::absolute(path).map_err(|e| ApiError::Invalid(e.to_string()))?;
-    full.into_os_string().into_string().map_err(|path| {
-        ApiError::Invalid(format!(
-            "{} is not valid Unicode",
-            Path::new(&path).display()
-        ))
-    })
+    let text = full.to_str().map(|text| without_prefix(text).into_owned());
+    text.ok_or_else(|| ApiError::Invalid(format!("{} is not valid Unicode", full.display())))
 }
 
 /// An identifier to compare: KiCad takes them in capitals too and answers in small letters.

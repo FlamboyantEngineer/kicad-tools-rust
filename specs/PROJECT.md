@@ -11,6 +11,13 @@
 - **1.4** A `.kicad_pro` that cannot be read, is not valid JSON, or is nested deeper than 256 levels, is ignored with
   `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
 - **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
+- **1.6** `read_project_from` reads the same from an `ecad_model::files::SourceFiles`, files held as bytes, and does not copy the board. A
+  file that cannot be loaded is told apart from one that is missing. Bytes that are no UTF-8 are replaced, with the warning
+  `kicad.project.invalid-text`. It also lists the files that were read, and those that were asked for and are not there.
+- **1.7** `project_files` finds the board, the sheets of the whole hierarchy with their folders, each once, and the sheets that are named but
+  missing, without reading more than the project file and the sheet names; the board is only looked for. They are the files that
+  reading the project uses. The board is only ever `<project>.kicad_pcb`, and `SourceInfo::board_file` names it.
+- **1.8** `read_project_sheets_from` reads the schematic alone and does not ask for the board or its rules.
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
 

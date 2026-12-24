@@ -7,7 +7,7 @@ use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::proto::Message;
-use super::{ApiError, Board, Severity, geometry, item_id};
+use super::{ApiError, Board, Severity, geometry, item_id, to_mm};
 
 /// The board open in KiCad as a [`Target`] for bursts of changes: each becomes one undo step. For a
 /// file that is not open, use the board of a [`Server`](super::Server) and
@@ -65,28 +65,17 @@ fn layer_code(layer: Layer) -> Result<String, ApiError> {
 }
 
 fn track(layer: Layer, width: i64, shape: &Shape, net: Option<&str>) -> Result<Message, ApiError> {
-    let mut item = match shape {
-        Shape::Line { start, end } => Message::new("board.types.Track")
-            .with("start", place(*start))
-            .with("end", place(*end)),
-        Shape::Arc {
-            center,
-            radius,
-            start_angle,
-            sweep,
-        } => {
-            let on = |part: f64| {
-                let (sin, cos) = (start_angle + sweep * part).to_radians().sin_cos();
-                let radius = *radius as f64;
-                place(*center + Point::from_f64(radius * cos, radius * sin))
-            };
-            Message::new("board.types.Arc")
-                .with("start", on(0.0))
-                .with("mid", on(0.5))
-                .with("end", on(1.0))
-        }
-        _ => return Err(invalid("a track is a line or an arc".to_owned())),
+    let ends = shape
+        .start_mid_end()
+        .ok_or_else(|| invalid("a track is a line or an arc".to_owned()))?;
+    let [start, mid, end] = ends.map(place);
+    let mut item = if matches!(shape, Shape::Arc { .. }) {
+        Message::new("board.types.Arc").with("mid", mid)
+    } else {
+        Message::new("board.types.Track")
     };
+    item.set("start", start);
+    item.set("end", end);
     item.set("width.value_nm", width);
     item.set("layer", layer_code(layer)?);
     if let Some(net) = net {
@@ -216,6 +205,15 @@ impl BurstBoard {
         Ok(out)
     }
 
+    /// The items with these ids that are there.
+    fn items_of(&self, ids: &[&str]) -> Result<BTreeMap<String, Message>, ApiError> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let items = self.0.items_by_id(ids)?.into_iter();
+        Ok(items.map(|i| (item_id(&i).to_owned(), i)).collect())
+    }
+
     fn commands(&self, expected: &Snapshot, changes: &[Change]) -> Result<Commands, ApiError> {
         let mut out = Commands {
             create: Vec::new(),
@@ -224,47 +222,20 @@ impl BurstBoard {
         };
         let mut moves = Vec::new();
         for change in changes {
-            match change {
-                Change::AddTrack {
-                    layer,
-                    width,
-                    shape,
-                    net,
-                } => out
-                    .create
-                    .push(track(*layer, *width, shape, net.as_deref())?),
-                Change::AddVia {
-                    position,
-                    diameter,
-                    drill,
-                    span,
-                    net,
-                } => {
-                    let via = via(*position, *diameter, *drill, *span, net.as_deref())?;
-                    out.create.push(via);
-                }
-                Change::RemoveTrack { id } | Change::RemoveVia { id } => {
-                    out.delete.push(id.clone());
-                }
-                Change::MoveComponent {
+            match step(change)? {
+                Step::Create(item) => out.create.push(item),
+                Step::Delete(id) => out.delete.push(id.to_owned()),
+                Step::Move {
                     id,
                     position,
                     rotation,
-                } => moves.push((id, *position, *rotation)),
+                } => moves.push((id, position, rotation)),
             }
         }
         // Everything is looked at before the first change: KiCad 11.0.0-rc1 can crash after a dropped one.
         let ids: Vec<&str> = out.delete.iter().map(String::as_str).collect();
-        let ids: Vec<&str> = ids
-            .into_iter()
-            .chain(moves.iter().map(|m| m.0.as_str()))
-            .collect();
-        let items = if ids.is_empty() {
-            Vec::new()
-        } else {
-            self.0.items_by_id(&ids)?
-        };
-        let items: BTreeMap<&str, &Message> = items.iter().map(|i| (item_id(i), i)).collect();
+        let ids: Vec<&str> = ids.into_iter().chain(moves.iter().map(|m| m.0)).collect();
+        let items = self.items_of(&ids)?;
         for id in ids {
             let item = items.get(id);
             let item = item.ok_or_else(|| invalid(format!("there is no item {id}")))?;
@@ -273,18 +244,90 @@ impl BurstBoard {
             }
         }
         for (id, position, rotation) in moves {
-            let known = expected.ids.components.iter();
-            let mut parts = known.zip(&expected.board.components);
-            let part = parts.find(|(i, _)| i.as_ref() == Some(id));
-            let (_, part) = part.ok_or_else(|| invalid(format!("there is no part {id}")))?;
-            let mut footprint = (*items[id.as_str()]).clone();
-            // Both count counterclockwise as seen from the top, but not from the same start on the bottom.
-            let angle = footprint.number("orientation.value_degrees") + rotation - part.rotation;
-            geometry::try_place(&mut footprint, [position.x, -position.y], Some(angle))?;
+            let footprint = moved(&items[id], expected, id, position, rotation)?;
             out.update.push(footprint);
         }
         Ok(out)
     }
+}
+
+/// What one change asks of KiCad.
+enum Step<'c> {
+    Create(Message),
+    Delete(&'c str),
+    Move {
+        id: &'c str,
+        position: Point,
+        rotation: f64,
+    },
+}
+
+/// The step for a change. An error names the copper it is about.
+fn step(change: &Change) -> Result<Step<'_>, ApiError> {
+    let about = |what: &str, net: Option<&str>, at: Option<Point>, e: &ApiError| {
+        let net = net.map(|n| format!(" of {n}")).unwrap_or_default();
+        let at = at.map(|p| format!(" at ({}, {})", to_mm(p.x), to_mm(-p.y)));
+        invalid(format!("the {what}{net}{}: {e}", at.unwrap_or_default()))
+    };
+    Ok(match change {
+        Change::AddTrack {
+            layer,
+            width,
+            shape,
+            net,
+        } => {
+            let item = track(*layer, *width, shape, net.as_deref());
+            let start = shape.start_mid_end().map(|[start, ..]| start);
+            Step::Create(item.map_err(|e| about("track", net.as_deref(), start, &e))?)
+        }
+        Change::AddVia {
+            position,
+            diameter,
+            drill,
+            span,
+            net,
+        } => {
+            let item = via(*position, *diameter, *drill, *span, net.as_deref());
+            Step::Create(item.map_err(|e| about("via", net.as_deref(), Some(*position), &e))?)
+        }
+        Change::RemoveTrack { id } | Change::RemoveVia { id } => Step::Delete(id),
+        Change::MoveComponent {
+            id,
+            position,
+            rotation,
+        } => Step::Move {
+            id,
+            position: *position,
+            rotation: *rotation,
+        },
+    })
+}
+
+/// The footprint `item`, the part `id` of the `expected` board, at its new place. An error names the
+/// part as the user knows it.
+fn moved(
+    item: &Message,
+    expected: &Snapshot,
+    id: &str,
+    position: Point,
+    rotation: f64,
+) -> Result<Message, ApiError> {
+    let known = expected.ids.components.iter();
+    let mut parts = known.zip(&expected.board.components);
+    let part = parts.find(|(i, _)| i.as_deref() == Some(id));
+    let (_, part) = part.ok_or_else(|| invalid(format!("there is no part {id}")))?;
+    let mut footprint = item.clone();
+    // Both count counterclockwise as seen from the top, but not from the same start on the bottom.
+    let angle = footprint.number("orientation.value_degrees") + rotation - part.rotation;
+    geometry::try_place(&mut footprint, [position.x, -position.y], Some(angle)).map_err(|e| {
+        let name = if part.designator.is_empty() {
+            id
+        } else {
+            &part.designator
+        };
+        invalid(format!("{name}: {e}"))
+    })?;
+    Ok(footprint)
 }
 
 impl Target for BurstBoard {
@@ -321,6 +364,37 @@ impl Target for BurstBoard {
             ..BoardIds::default()
         };
         Ok(Snapshot::new(board, ids, rules))
+    }
+
+    /// The changes that KiCad has no form for: a footprint that would not stay whole, or copper that is no
+    /// track or via. Each reason names the part or the net. A part that is gone by now is not told here: a
+    /// merge finds that.
+    fn unsupported(&mut self, board: &Snapshot, changes: &[Change]) -> Vec<(usize, String)> {
+        let steps: Vec<_> = changes.iter().map(step).collect();
+        let moves = steps.iter().filter_map(|s| match s {
+            Ok(Step::Move { id, .. }) => Some(*id),
+            _ => None,
+        });
+        // When KiCad does not give the footprints, applying asks for them again and has the error.
+        let items = self
+            .items_of(&moves.collect::<Vec<_>>())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (at, step) in steps.into_iter().enumerate() {
+            let failed = match step {
+                Err(e) => Some(e),
+                Ok(Step::Move {
+                    id,
+                    position,
+                    rotation,
+                }) => items
+                    .get(id)
+                    .and_then(|item| moved(item, board, id, position, rotation).err()),
+                Ok(Step::Create(_) | Step::Delete(_)) => None,
+            };
+            out.extend(failed.map(|e| (at, e.to_string())));
+        }
+        out
     }
 
     /// Adds, deletes and moves in one undo step, then fills the zones again.

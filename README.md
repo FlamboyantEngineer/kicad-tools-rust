@@ -114,7 +114,11 @@ assert!(library.text.starts_with("(kicad_symbol_lib"));
 
 `library::update_symbol` and `library::update_footprint` change an item that exists: pass a changed
 copy of what the reader gives, and only what differs is written into the file.
-`library::remove_symbol` takes a symbol out.
+`library::remove_symbol` takes a symbol out. `library::list_library` finds or adds a library in a project's table, and
+`library::FootprintFolder` tells which files of a `.pretty` folder a change writes.
+
+`project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
+`install` finds the installed KiCad, its programs, and where its 3D models and settings are.
 
 With the feature `live`, work on the board that is open in KiCad 11:
 

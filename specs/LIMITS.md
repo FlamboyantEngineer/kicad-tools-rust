@@ -21,8 +21,10 @@
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
+| `kicad.lib.unreadable-footprint` | error | A file of a footprint folder could not be read and is left out |
 | `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
 | `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
+| `kicad.project.invalid-text` | warning | A file read from bytes is not all UTF-8; what is not was replaced |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |

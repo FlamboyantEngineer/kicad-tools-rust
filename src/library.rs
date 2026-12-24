@@ -11,10 +11,10 @@
 //! | Change or rename a footprint | [`update_footprint`], [`rename_footprint`] |
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
+//! | Read one symbol | [`read_symbol`] |
+//! | List a library in a project, or find its nickname | [`list_library`] |
 //! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
-//!
-//! A footprint library is a `.pretty` directory with one file per footprint: save the text of
-//! [`crate::write::footprint`] there to add one, and delete the file to remove one.
+//! | Read or change a `.pretty` folder, with a file for each footprint | [`read_footprint_folder`], [`FootprintFolder`] |
 //!
 //! [`put_symbol`] with `replace` writes the whole symbol in this crate's words and carries over
 //! what it can. [`update_symbol`] and [`update_footprint`] compare what the reader gave with the
@@ -62,10 +62,16 @@
 
 use std::fmt::Write as _;
 
-use ecad_model::board::Board;
+use ecad_model::board::{Board, Component};
 use ecad_model::schematic::SchSymbol;
 
+mod folder;
+mod listing;
+
 pub use crate::links::{Link, links, relink};
+pub use folder::{FolderChange, FootprintFolder, read_footprint_folder};
+pub use listing::{LibraryPlace, Listed, library_uri, list_library, relative_path};
+
 use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
 use crate::write::patch::Unmatched;
 use crate::write::{self, SYMBOL_VERSION, Unmodelled, Written, quote};
@@ -207,8 +213,79 @@ pub fn put_symbol_with_report(
 /// other than pins and rectangles, to the pins of a derived symbol or of one with an alternate
 /// body. Also when the changed file would not read as `after`; so an `Ok` holds the change.
 pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
-    read_root(text, "kicad_symbol_lib")?;
-    write::patch::symbol(text, name, after)
+    update_symbol_item(text, name, after).map(|c| c.text)
+}
+
+/// A changed library or footprint file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Changed<T> {
+    /// The new text of the whole file.
+    pub text: String,
+    /// The changed item as the reader gives it from that text.
+    pub item: T,
+}
+
+/// [`update_symbol`], with the symbol as the changed library reads. That was read to check the change, so
+/// the library need not be read again.
+///
+/// # Errors
+/// The same as [`update_symbol`].
+pub fn update_symbol_item(
+    text: &str,
+    name: &str,
+    after: &SchSymbol,
+) -> Result<Changed<SchSymbol>, LibraryError> {
+    let (text, item) = write::patch::symbol(text, name, after)?;
+    Ok(Changed { text, item })
+}
+
+/// Reads the symbol `name` of the `.kicad_sym` library `text` as [`crate::read_symbol_library`] does, without
+/// the others. Only those it is derived from are read too.
+///
+/// # Errors
+/// When `text` is not a symbol library or has no such symbol.
+///
+/// # Examples
+///
+/// ```
+/// let text = std::fs::read_to_string("docs/samples/parts.kicad_sym")?;
+/// let symbol = kicad_tools::library::read_symbol(&text, "SENSOR-QFN16")?;
+/// assert_eq!(symbol.lib_id, "SENSOR-QFN16");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn read_symbol(text: &str, name: &str) -> Result<SchSymbol, LibraryError> {
+    read_symbol_of(text, &read_root(text, "kicad_symbol_lib")?, name)
+}
+
+/// [`read_symbol`] from a library whose lists are known.
+pub(crate) fn read_symbol_of(
+    text: &str,
+    root: &RootLists<'_>,
+    name: &str,
+) -> Result<SchSymbol, LibraryError> {
+    let missing = || LibraryError::Missing(name.to_owned());
+    let mut small = "(kicad_symbol_lib ".to_owned();
+    if let Some((range, _)) = root.lists.iter().find(|(_, n)| n.is("version")) {
+        small.push_str(&text[range.clone()]);
+    }
+    // The last definition of a name is the one that counts.
+    let mut last = std::collections::HashMap::new();
+    let symbols = root.lists.iter().filter(|(_, n)| n.is("symbol"));
+    last.extend(symbols.filter_map(|(range, n)| Some((n.arg_str(0)?, (range, n)))));
+    let mut next = Some(name);
+    // Taking each out ends a circle too.
+    while let Some((range, node)) = next.and_then(|n| last.remove(n)) {
+        small.push('\n');
+        small.push_str(&text[range.clone()]);
+        next = node.value("extends");
+    }
+    small.push(')');
+    let read = crate::read_symbol_library("", &small);
+    let symbols = read.map_err(|_| missing())?.symbols;
+    symbols
+        .into_iter()
+        .find(|s| s.lib_id == name)
+        .ok_or_else(missing)
 }
 
 /// Removes the symbol `name` from the `.kicad_sym` library `text`, with every definition of it
@@ -250,7 +327,73 @@ pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
 /// something changed that the reader and the file do not hold alike, such as the lines of a text
 /// box. Also when the changed file would not read as `after`.
 pub fn update_footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
-    write::patch::footprint(text, after)
+    update_footprint_item(text, after).map(|c| c.text)
+}
+
+/// [`update_footprint`], with the footprint as the changed file reads.
+///
+/// # Errors
+/// The same as [`update_footprint`].
+pub fn update_footprint_item(text: &str, after: &Board) -> Result<Changed<Board>, LibraryError> {
+    let (text, item) = write::patch::footprint(text, after)?;
+    Ok(Changed { text, item })
+}
+
+/// The name of a footprint without its library.
+fn base_name(component: &Component) -> &str {
+    let name = component.footprint.as_str();
+    let library = component.library.as_deref();
+    let own = library.and_then(|l| name.strip_prefix(l)?.strip_prefix(':'));
+    own.unwrap_or(name)
+}
+
+/// Whether a file name can hold `c` on every system KiCad runs on, and KiCad takes it in a name.
+fn fits_a_name(c: char) -> bool {
+    !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()
+}
+
+/// Checks a name for a footprint, which is also the name of its file, or for a library.
+///
+/// # Errors
+/// [`LibraryError::NoName`] for a blank one, [`LibraryError::Unsupported`] for one with a character that a
+/// file name cannot have, such as `/`, `:` or `?`.
+///
+/// # Examples
+///
+/// ```
+/// use kicad_tools::library::check_name;
+///
+/// assert!(check_name("R_0603 1.6x0.8").is_ok());
+/// assert!(check_name("QFN/16").is_err());
+/// ```
+pub fn check_name(name: &str) -> Result<(), LibraryError> {
+    if name.trim().is_empty() {
+        return Err(LibraryError::NoName);
+    }
+    if !name.chars().all(fits_a_name) {
+        return Err(LibraryError::Unsupported(format!(
+            "{name:?} is no name for a library or an item"
+        )));
+    }
+    Ok(())
+}
+
+/// `name` with `_` for each character that [`check_name`] refuses, and for a blank name.
+///
+/// ```
+/// assert_eq!(kicad_tools::library::safe_name("QFN/16: 3x3"), "QFN_16_ 3x3");
+/// ```
+pub fn safe_name(name: &str) -> String {
+    let safe = name
+        .trim()
+        .chars()
+        .map(|c| if fits_a_name(c) { c } else { '_' });
+    let safe: String = safe.collect();
+    if safe.is_empty() {
+        "_".to_owned()
+    } else {
+        safe
+    }
 }
 
 /// A symbol to copy, for [`copy_symbol`].
@@ -322,6 +465,22 @@ impl LibraryKind {
         match self {
             Self::Symbol => "sym-lib-table",
             Self::Footprint => "fp-lib-table",
+        }
+    }
+
+    /// The ending of the name of such a library, without the dot: `kicad_sym` or `pretty`.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Symbol => "kicad_sym",
+            Self::Footprint => "pretty",
+        }
+    }
+
+    /// The ending of the file that holds an item.
+    fn item_extension(self) -> &'static str {
+        match self {
+            Self::Symbol => "kicad_sym",
+            Self::Footprint => "kicad_mod",
         }
     }
 
