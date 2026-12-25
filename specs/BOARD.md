@@ -12,11 +12,13 @@
 - **1.2** The board lists every known table entry, with its user name when one is quoted and the version is
   20200922 or later.
 - **1.3** Thickness is `general/thickness`, else 1.6 mm.
-- **1.4** Stack-up entries keep name, layer, material, thickness, color, permittivity and loss tangent. Paste
-  layers are left out. Sublayer thicknesses are added; permittivity and loss tangent are their
-  thickness-weighted mean, or the plain mean when a thickness is missing.
+- **1.4** A stack-up entry keeps layer, name (for copper the user's name of 1.2), material, thickness and its lock, color,
+  permittivity, loss tangent, the name of the substance, and the frequency and model of the permittivity. A dielectric is
+  a core or a prepreg by its `type`. Each sublayer is an entry of its own, named `<dielectric> (<n>)` from the second on.
+  Paste layers are left out. The material `Not specified` is none.
 - **1.5** Mask and silkscreen colors come from the stack-up, the top one first. Colors are `#RRGGBB`,
   `#RRGGBBAA` or one of the names in KT-BOARD-9; other names give no color. `copper_finish` becomes the finish.
+- **1.6** `dielectric_constraints`, `edge_connector` and `edge_plating` become the build options of the board.
 
 ## KT-BOARD-2 Nets
 
@@ -148,3 +150,24 @@ dimension; a line of no length is left out.
   | Blue | 26, 68, 148 |
   | Purple | 74, 36, 112 |
   | Light Purple | 138, 92, 172 |
+
+## KT-BOARD-10 Changing the stack-up
+
+- **10.1** `pcb::change_stackup(file_name, text, stack)` gives a board file another stack-up, which is a changed
+  `Board::stack()` of the same file. Only the `stackup` item, `general/thickness`, and with changes of copper layers the
+  layer table and names of layers get new text. The rest of the file keeps its bytes.
+- **10.2** An attribute that did not change keeps its text, and so do attributes and items this crate does not know. All
+  dielectrics between two copper layers are written as one item with sublayers, numbered from the top, and paste
+  layers stay. A dielectric with a permittivity or a loss tangent has a material too (`Unnamed` without one, with a note),
+  because KiCad drops the figures otherwise.
+- **10.3** What KiCad has no place for is not written and is listed in `StackupChanged::notes`: thermal and mechanical figures,
+  names of dielectrics, plating, a second finish, and before file version 20260511 the frequency and the model.
+- **10.4** When copper layers are added or removed, the inner layers are named `In1.Cu` and on from the top and get
+  the numbers of the file's version. Tracks, zones, vias, pads and drawings go with their layer. A removed layer must have
+  nothing on it; the error counts what is there. A changed name of a copper layer becomes the user's name in the layer
+  table.
+- **10.5** Refused are an odd number of copper layers, a dielectric outside the outer copper, a second coat of a kind on a side,
+  coverlay, adhesive and stiffener layers, and all that `Stackup::check_change` refuses.
+- **10.6** A file without a stack-up gets one.
+- **10.7** Line ends stay as they are. The result is read again, and an error is returned when its layers are not the new
+  ones or the number of items on the board changed.

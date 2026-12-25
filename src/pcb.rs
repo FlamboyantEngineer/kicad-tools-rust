@@ -21,9 +21,7 @@ use ecad_model::board::{
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
 };
-use ecad_model::layer::{
-    DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side, StackEntry, StackMaterial,
-};
+use ecad_model::layer::{DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
@@ -33,6 +31,9 @@ use crate::sexpr::{self, Node};
 
 mod dimension;
 mod hatch;
+mod stackup;
+
+pub use stackup::{StackupChanged, StackupError, change_stackup};
 
 /// Copper layers hidden in KiCad's local project settings (`.kicad_prl`).
 /// Only the modern 128-bit mask uses these even layer IDs. Missing, malformed
@@ -217,46 +218,6 @@ pub(crate) fn read_board_and_ids(
     crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
     design.board = Some(board);
     Ok((design, ids))
-}
-
-/// A stack-up value of a dielectric with `addsublayer` sublayers: KiCad lists one value per
-/// sublayer next to its thickness, so the result is the thickness-weighted mean (the plain
-/// mean when no thickness is given).
-fn weighted(layer: &Node, key: &str) -> Option<f64> {
-    // Pair each value with its own thickness, even if an earlier sublayer omitted the value.
-    let mut count = 0_u32;
-    let mut sum = 0.0;
-    let mut total = 0.0;
-    let mut weighted_sum = 0.0;
-    let mut complete = true;
-    for part in layer
-        .items()
-        .split(|n| matches!(n, Node::Atom("addsublayer")) || n.is("addsublayer"))
-    {
-        let mut thicknesses = part.iter().filter(|n| n.is("thickness"));
-        for item in part.iter().filter(|n| n.is(key)) {
-            let thickness = thicknesses.next().and_then(|n| n.arg_f64(0));
-            let Some(value) = item.arg_f64(0) else {
-                continue;
-            };
-            count += 1;
-            sum += value;
-            if let Some(t) = thickness.filter(|t| *t >= 0.0) {
-                total += t;
-                weighted_sum += value * t;
-            } else {
-                complete = false;
-            }
-        }
-    }
-    let average = if complete && total > 0.0 {
-        weighted_sum / total
-    } else if count > 0 {
-        sum / f64::from(count)
-    } else {
-        return None;
-    };
-    average.is_finite().then_some(average)
 }
 
 /// Reads a `.kicad_mod` footprint into a board holding just that footprint at the origin.
@@ -682,57 +643,8 @@ impl<'d> BoardReader<'d> {
         let Some(stack) = setup.child("stackup") else {
             return;
         };
-        self.board.finish = stack
-            .value("copper_finish")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        for l in stack.children("layer") {
-            let name = l.arg_str(0).unwrap_or("").to_owned();
-            let kind = l.value("type").unwrap_or("").to_ascii_lowercase();
-            let layer = self.layers.layer(&name);
-            // Canonical layer identity is available even when the descriptive
-            // type is omitted or edited. Do not classify stencil layers as foil.
-            let material = match layer {
-                Some(Layer::SolderMask(_)) => StackMaterial::SolderMask,
-                Some(Layer::Silkscreen(_)) => StackMaterial::Silkscreen,
-                Some(Layer::SolderPaste(_)) => continue,
-                Some(Layer::Copper(_)) => StackMaterial::Copper,
-                _ if name.ends_with(".Cu") || kind == "copper" => StackMaterial::Copper,
-                _ if kind.contains("solder mask") => StackMaterial::SolderMask,
-                _ if kind.contains("silk") => StackMaterial::Silkscreen,
-                _ if kind.contains("paste") => continue,
-                _ => StackMaterial::Dielectric,
-            };
-            let color = l.value("color").map(str::trim).and_then(named_color);
-            if material == StackMaterial::SolderMask
-                && color.is_some()
-                && (layer == Some(Layer::SolderMask(Side::Top)) || self.board.mask_color.is_none())
-            {
-                self.board.mask_color = color;
-            }
-            if material == StackMaterial::Silkscreen
-                && color.is_some()
-                && (layer == Some(Layer::Silkscreen(Side::Top))
-                    || self.board.silkscreen_color.is_none())
-            {
-                self.board.silkscreen_color = color;
-            }
-            self.board.stackup.push(StackEntry {
-                layer,
-                material,
-                // A dielectric with `addsublayer` lists one thickness per sublayer.
-                thickness: l
-                    .children("thickness")
-                    .filter_map(|t| t.arg_f64(0))
-                    .map(common::board_mm)
-                    .sum(),
-                name,
-                color,
-                dielectric_constant: weighted(l, "epsilon_r"),
-                loss_tangent: weighted(l, "loss_tangent"),
-            });
-        }
+        let layers = &self.layers;
+        stackup::read(&mut self.board, stack, &|name| layers.layer(name));
     }
 
     /// Counts one item the model does not carry. Every `(code, what)` pair becomes one
