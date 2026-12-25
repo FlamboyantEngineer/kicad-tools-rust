@@ -1,6 +1,6 @@
 //! Library symbols whose change was lost, put in the wrong place or taken twice.
 
-use ecad_model::geometry::{Color, Fill, Point, Shape, Stroke, Text, mm};
+use ecad_model::geometry::{Color, Contour, Fill, Point, Polygon, Shape, Stroke, Text, mm};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
 use kicad_tools::library::{
     LibraryError, put_symbol, put_symbol_with_report, symbol_names, update_symbol,
@@ -537,4 +537,169 @@ fn a_field_given_as_a_text_is_added() {
     let new = update_symbol(&text, "A", &s).unwrap();
     assert_eq!(a(&new).properties["Description"], "x");
     assert_eq!(a(&new).properties["Maker"], "x");
+}
+
+/// One of every shape a user can draw, away from the origin, some of them filled.
+fn artwork() -> Vec<SchGraphic> {
+    let at = Point::from_mm;
+    let shape = |shape, fill| SchGraphic {
+        shape,
+        fill,
+        stroke: Stroke {
+            width: mm(0.2),
+            ..Stroke::default()
+        },
+    };
+    let triangle = [at(10.0, 1.0), at(12.0, 1.0), at(11.0, 3.0)];
+    vec![
+        shape(
+            Shape::Rect {
+                min: at(5.0, 5.0),
+                max: at(9.0, 8.0),
+                corner_radius: 0,
+            },
+            Fill::Background,
+        ),
+        shape(
+            Shape::Rect {
+                min: at(-9.0, 5.0),
+                max: at(-5.0, 8.0),
+                corner_radius: mm(0.5),
+            },
+            Fill::Outline,
+        ),
+        shape(
+            Shape::Circle {
+                center: at(-4.0, -7.0),
+                radius: mm(1.0),
+            },
+            Fill::Outline,
+        ),
+        shape(
+            Shape::Polygon(Polygon::simple(Contour::from_points(&triangle))),
+            Fill::Outline,
+        ),
+        shape(
+            Shape::Polyline {
+                points: vec![at(3.0, 3.0), at(4.0, 5.0), at(5.0, 3.0)],
+            },
+            Fill::None,
+        ),
+        shape(
+            Shape::Arc {
+                center: at(2.0, -6.0),
+                radius: mm(2.0),
+                start_angle: 10.0,
+                sweep: 200.0,
+            },
+            Fill::None,
+        ),
+    ]
+}
+
+/// KT-WSYM-5.4: drawings are added, changed and removed, and the rest keeps its bytes.
+#[test]
+fn drawings_change_in_place() {
+    let rect = "(rectangle (start -2 3) (end 2.0 -3) (stroke (width 0.254) (type default)) (fill (type background)) (uuid \"kept\"))";
+    let pin = pin("1", "a", 0.0, " (alternate \"x\" input line)");
+    let hidden = "(circle private (center 0 0) (radius 1) (stroke (width 0) (type default)) (fill (type none)))";
+    for version in ["(version 20241209)", "(version 20251024)"] {
+        let text = library(
+            version,
+            &format!("\t\t(symbol \"A_1_1\"\n\t\t\t{hidden}\n\t\t\t{rect}\n\t\t\t{pin}\n\t\t)"),
+        );
+        let before = a(&text);
+        assert_eq!(before.graphics.len(), 1);
+        let mut s = before.clone();
+        s.graphics.extend(artwork());
+        let drawn = update_symbol(&text, "A", &s).unwrap();
+        for kept in [rect, &pin, hidden] {
+            assert!(drawn.contains(kept), "{drawn}");
+        }
+        let read = a(&drawn);
+        assert_eq!(read.graphics.len(), 7, "{drawn}");
+        let fills: Vec<Fill> = read.graphics.iter().map(|g| g.fill).collect();
+        let (none, full, back) = (Fill::None, Fill::Outline, Fill::Background);
+        assert_eq!(fills, [back, back, full, full, full, none, none]);
+        assert_eq!(read.graphics[1], s.graphics[1]);
+        // The new ones lie over the body and before the pins.
+        assert!(drawn.find("(start 5 5)") > drawn.find("(uuid \"kept\")"));
+        assert!(drawn.find("(start 5 5)") < drawn.find("(pin input"));
+
+        // Another shape in the place of one, and all others gone.
+        let mut s = read;
+        s.graphics.truncate(4);
+        s.graphics.remove(1);
+        s.graphics[2].fill = Fill::None;
+        if let Shape::Circle { center, .. } = &mut s.graphics[2].shape {
+            *center = Point::from_mm(20.0, 0.0);
+        }
+        let changed = update_symbol(&drawn, "A", &s).unwrap();
+        assert_eq!(a(&changed).graphics, s.graphics, "{changed}");
+        assert!(changed.contains("(uuid \"kept\")"));
+
+        // Nothing is left of the drawings when all go.
+        s.graphics = before.graphics;
+        assert_eq!(update_symbol(&changed, "A", &s).unwrap(), text);
+        s.graphics.clear();
+        let bare = update_symbol(&text, "A", &s).unwrap();
+        assert_eq!(a(&bare).graphics, []);
+        assert!(bare.contains(hidden) && bare.contains(&pin), "{bare}");
+        // And one can be drawn there again.
+        s.graphics = artwork().split_off(2);
+        let again = update_symbol(&bare, "A", &s).unwrap();
+        assert_eq!(a(&again).graphics.len(), 4, "{again}");
+        assert!(again.contains(&pin), "{again}");
+    }
+}
+
+/// KT-WSYM-5.4: a unit that has no items in the file gets a place for its drawings and pins.
+#[test]
+fn a_unit_without_a_body_gets_its_drawings() {
+    let text = new_library("");
+    let mut s = a(&text);
+    s.graphics = artwork();
+    s.pins = a(&new_library(&format!(
+        "(symbol \"A_1_1\" {})",
+        pin("1", "a", 0.0, "")
+    )))
+    .pins;
+    let new = update_symbol(&text, "A", &s).unwrap();
+    assert_eq!(new.matches("\"A_1_1\"").count(), 1, "{new}");
+    assert_eq!(a(&new).graphics.len(), 6, "{new}");
+    assert_eq!(a(&new).pins, s.pins, "{new}");
+}
+
+/// KT-WSYM-5.5: a drawing of all units goes or changes in all of them, and one of a unit in that unit.
+#[test]
+fn drawings_belong_to_their_units() {
+    let line = |x: u32| {
+        format!(
+            "(polyline (pts (xy {x} 0) (xy {x} 5)) (stroke (width 0.1) (type default)) (fill (type none)))"
+        )
+    };
+    let text = new_library(&format!(
+        "\t\t(symbol \"A_0_1\"\n\t\t\t{}\n\t\t)\n\t\t(symbol \"A_1_1\"\n\t\t\t{}\n\t\t)\n\t\t(symbol \"A_2_1\"\n\t\t\t{}\n\t\t)",
+        line(1),
+        line(2),
+        line(3)
+    ));
+    let before = a(&text);
+    assert_eq!(before.graphics.len(), 2);
+    let mut s = before.clone();
+    s.graphics.remove(0);
+    let error = update_symbol(&text, "A", &s).unwrap_err().to_string();
+    assert!(error.contains("several units share"), "{error}");
+    s.other_units[0].graphics.remove(0);
+    let new = update_symbol(&text, "A", &s).unwrap();
+    assert!(
+        !new.contains("(xy 1 0)") && new.contains("(xy 2 0)"),
+        "{new}"
+    );
+
+    let mut s = before.clone();
+    s.other_units[0].graphics.extend(artwork());
+    let new = update_symbol(&text, "A", &s).unwrap();
+    assert_eq!(a(&new).graphics, before.graphics);
+    assert_eq!(a(&new).other_units[0].graphics.len(), 8, "{new}");
 }

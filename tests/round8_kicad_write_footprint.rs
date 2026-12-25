@@ -4,7 +4,7 @@ use ecad_model::board::{
     Board, BoardText, Component, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadKind,
     PadShape, TextRole,
 };
-use ecad_model::geometry::{BBox, Coord, Point, Shape, Size, Stroke, mm};
+use ecad_model::geometry::{BBox, Contour, Coord, Point, Polygon, Shape, Size, Stroke, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use kicad_tools::library::{LibraryError, update_footprint};
 use kicad_tools::read_footprint;
@@ -556,7 +556,7 @@ fn openings(b: &Board) -> [f64; 2] {
     let mut area = [0.0; 2];
     for p in &b.pads {
         // The anchor of a free-form pad lies inside its outline.
-        let largest = |polygons: Vec<ecad_model::geometry::Polygon>| -> f64 {
+        let largest = |polygons: Vec<Polygon>| -> f64 {
             let areas = polygons.iter().map(|p| p.outline.signed_area().abs());
             areas.fold(0.0, f64::max) / 1e12
         };
@@ -643,4 +643,65 @@ fn a_colon_is_not_part_of_a_name() {
     let mut b = read(&text);
     b.components[0].footprint = "SOT:23".into();
     assert!(update_footprint(&text, &b).is_err());
+}
+
+/// KT-WFOOT-7.2: filled and open drawings anywhere are added to a footprint and removed again, and
+/// what was there keeps its bytes.
+#[test]
+fn drawings_are_added_and_removed_in_place() {
+    let at = Point::from_mm;
+    let text = file(
+        "\t(fp_line (start 0 0) (end 1 0) (stroke (width 0.12) (type solid)) (layer \"F.SilkS\") (uuid \"kept\"))\n\t(fp_text user \"T\" (at 3 3) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))\n\t(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (uuid \"pad\"))",
+    );
+    let before = read(&text);
+    let filled = |shape| Graphic {
+        filled: true,
+        stroke: Stroke::default(),
+        ..silk(shape)
+    };
+    let corners = [at(5.0, 1.0), at(8.0, 1.0), at(6.0, 4.0)];
+    let polygon = Shape::Polygon(Polygon::simple(Contour::from_points(&corners)));
+    let rect = |corner_radius| Shape::Rect {
+        min: at(-9.0, -4.0),
+        max: at(-5.0, -2.0),
+        corner_radius,
+    };
+    let mut b = before;
+    b.graphics.extend([
+        filled(polygon.clone()),
+        silk(polygon),
+        filled(rect(0)),
+        silk(rect(mm(0.4))),
+        filled(rect(mm(0.4))),
+        filled(Shape::Circle {
+            center: at(7.0, -7.0),
+            radius: mm(1.5),
+        }),
+        silk(arc(120.0)),
+        Graphic {
+            layer: Layer::Courtyard(Side::Bottom),
+            ..silk(rect(0))
+        },
+    ]);
+    let new = update_footprint(&text, &b).unwrap();
+    assert!(new.contains("\"kept\"") && new.contains("\"pad\""), "{new}");
+    let mut after = read(&new);
+    assert_eq!(after.graphics.len(), 9, "{new}");
+    // Items of one kind stand together in the file.
+    let kinds = |b: &Board| {
+        let one = |g: &Graphic| (g.shape.bbox(), g.filled, g.layer, g.stroke.width);
+        let mut all: Vec<String> = b.graphics.iter().map(|g| format!("{:?}", one(g))).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(kinds(&after), kinds(&b), "{new}");
+
+    // Two go, the others stay as they are.
+    let mut fewer = after.clone();
+    fewer.graphics.remove(4);
+    fewer.graphics.remove(2);
+    let less = update_footprint(&new, &fewer).unwrap();
+    assert_eq!(read(&less).graphics, fewer.graphics, "{less}");
+    after.graphics.truncate(1);
+    assert_eq!(update_footprint(&new, &after).unwrap(), text);
 }
