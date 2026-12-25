@@ -298,6 +298,17 @@ impl Environment {
         base.map(|p| p.join("kicad"))
     }
 
+    /// Whether the user has KiCad draw curved ratsnest lines: the choice in the newest version whose
+    /// settings of the board editor (`pcbnew.json`) hold one. `None` when there is none.
+    pub fn curved_ratsnest(&self) -> Option<bool> {
+        let folders = self.settings_folder()?.read_dir().ok()?.flatten();
+        let mut files: Vec<PathBuf> = folders.map(|e| e.path().join("pcbnew.json")).collect();
+        files.sort_unstable_by_key(|file| std::cmp::Reverse(version_of(file)));
+        files
+            .into_iter()
+            .find_map(|file| crate::pcb::curved_ratsnest(&std::fs::read_to_string(file).ok()?))
+    }
+
     /// Where the 3D models of KiCad's library can be, for a reader of model files.
     pub fn model_places(&self) -> ModelPlaces {
         let installs = self.installs();
@@ -358,7 +369,7 @@ fn is_model_variable(name: &str) -> bool {
     name == "KISYS3DMOD" || (name.starts_with("KICAD") && name.ends_with("_3DMODEL_DIR"))
 }
 
-/// The version in the name of the folder above `bin`, such as `KiCad/11.0/bin`.
+/// The version in the name of the folder that holds `bin`, such as `KiCad/11.0/bin`.
 fn version_of(bin: &Path) -> Vec<u32> {
     let folder = bin.parent().and_then(Path::file_name).unwrap_or_default();
     let folder = folder.to_string_lossy();
@@ -540,6 +551,23 @@ mod tests {
         });
         library.version = major;
         library.folders(name)
+    }
+
+    /// KT-PROJECT-7.3: the newest version that has a choice counts.
+    #[test]
+    fn the_newest_settings_say_whether_the_ratsnest_is_curved() {
+        let disk = Disk::new();
+        let here = disk.with(System::Linux, &[("HOME", "home")]);
+        assert_eq!(here.curved_ratsnest(), None);
+        let write = |version: &str, text: &str| {
+            disk.write(&format!("home/.config/kicad/{version}/pcbnew.json"), text);
+        };
+        write("9.0", r#"{"pcb_display": {"ratsnest_curved": false}}"#);
+        assert_eq!(here.curved_ratsnest(), Some(false));
+        write("10.0", r#"{"pcb_display": {"ratsnest_curved": true}}"#);
+        assert_eq!(here.curved_ratsnest(), Some(true));
+        write("11.0", "{}");
+        assert_eq!(here.curved_ratsnest(), Some(true));
     }
 
     impl Drop for Disk {

@@ -32,6 +32,9 @@
 - **2.4** Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
   `kicad.project.unsupported`.
 
+- **2.5** `net_settings.net_colors` gives nets the colour of their ratsnest lines, and `pcb_color` of its class gives it to any other
+  net: `Board::net_display`. A colour that is fully transparent stands for none.
+
 ## KT-PROJECT-3 Hierarchy and instances
 
 - **3.1** A child sheet's file is resolved against the folder of the sheet that names it, or against the project's
@@ -92,3 +95,8 @@
 
 - **7.1** `pcb::hidden_copper_layers` gives the copper layers hidden in the text of a `.kicad_prl`. It reads only the 128-bit
   `board.visible_layers`; anything else gives an empty list. `read_project` does not read that file.
+- **7.2** `pcb::apply_ratsnest_settings` takes the choices about the ratsnest from the text of a `.kicad_prl` over into
+  `Board::net_display`: `hidden_nets`, `hidden_netclasses`, a list `visible_items` without `ratsnest`, and `net_color_mode` 0, which switches
+  the colours off. Up to KiCad 8 `visible_items` holds numbers, which are ignored. `read_project` does not read that file.
+- **7.3** `pcb::curved_ratsnest` says whether the text of a `pcbnew.json` asks for curved lines, and
+  `install::Environment::curved_ratsnest` whether that of the newest KiCad version with such a choice does.

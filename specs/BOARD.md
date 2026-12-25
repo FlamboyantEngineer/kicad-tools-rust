@@ -27,6 +27,9 @@
 - **2.2** KiCad 5 `net_class` members set the class of their nets. Other classes come from the project
   ([PROJECT.md](PROJECT.md)).
 - **2.3** Differential pairs are inferred from net names, and routed lengths are computed, for every board.
+- **2.4** Pads of a footprint that one entry of `jumper_pad_groups` names, and with `duplicate_pad_numbers_are_jumpers` pads
+  of one number, are a `Jumper` that is not drawn: they miss no connection. The file holds no ratsnest lines;
+  `ecad_model::ratsnest` works them out.
 
 ## KT-BOARD-3 Tracks and vias
 
