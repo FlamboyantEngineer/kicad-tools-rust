@@ -3292,6 +3292,26 @@ fn label_shape(token: Option<&str>) -> Option<LabelShape> {
     })
 }
 
+/// Whether an item of a library symbol is one of its drawings: one that the reader gives as a graphic.
+pub(crate) fn draws(item: &Node, version: u32) -> bool {
+    let private = item
+        .arg(0)
+        .is_some_and(|a| matches!(a, Node::Atom("private")));
+    let kind = item.head().is_some_and(|head| DRAWINGS.contains(&head));
+    kind && !private && sch_shape(item, true, version).is_some()
+}
+
+/// The items of a library symbol that are drawings.
+const DRAWINGS: [&str; 7] = [
+    "polyline",
+    "rectangle",
+    "circle",
+    "arc",
+    "bezier",
+    "ellipse",
+    "ellipse_arc",
+];
+
 /// The shape of a schematic drawing in the parsed (Y-flipped) frame. Adds what only
 /// schematics have to [`common::shape`]: pre-6.0 library arcs given by centre and end points,
 /// ellipses and elliptical arcs, and KiCad 7's fix of KiCad 6 library arcs. `lib` says whether

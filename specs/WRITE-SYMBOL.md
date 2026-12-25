@@ -73,9 +73,11 @@ KiCad refuses a library with a token it does not know, so each form is written f
   others keep theirs. A fact held in several places is changed in all of them, by the first that changed: `value`, `designator` or
   `footprint`, then the property, then `description` or `datasheet`, then the text of the field. A removed property takes its field along; a
   field every symbol has becomes empty.
-- **5.4** Of the drawings only rectangles can change. Adding or removing drawings or units, changes of pins or drawings of a derived symbol,
-  of a symbol with a second body style, and of stacked pins (`[1,2]`) give `LibraryError::Unsupported`.
-- **5.5** An item belongs to its unit: the same pin or rectangle in another unit is left alone. An item of all units (unit 0) has to
+- **5.4** Drawings of every shape and fill can be added, changed and removed. A changed one stays at its place in the drawing order; a
+  rectangle that keeps its corner radius also keeps its UUID and the order of its corners. New ones go after the last drawing of their
+  unit, or before its pins. Drawings that only the symbol editor shows (`private`) stay. Adding or removing units, changes of pins or
+  drawings of a derived symbol, of a symbol with a second body style, and of stacked pins (`[1,2]`) give `LibraryError::Unsupported`.
+- **5.5** An item belongs to its unit: the same pin or drawing in another unit is left alone. An item of all units (unit 0) has to
   change in each of them, else the result is `Unsupported`.
 - **5.6** The new text is read again before it is returned. If the symbol is not the one that was asked for, the result is `Unsupported`
   instead of a text. Values are compared to within 0.00001 mm.

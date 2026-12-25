@@ -942,6 +942,118 @@ fn units(s: &SchSymbol) -> Vec<(u32, &[Pin], &[SchGraphic])> {
     out
 }
 
+/// Changes the drawings of a unit from `old` to `new`. `shown` holds the items of `entry` that they
+/// were read from, with the unit of each, 0 for all units, and `body` is the place of the unit's own
+/// items. Gives the new drawings of a unit without such a place.
+fn change_drawings(
+    (entry, version): (&str, u32),
+    shown: &[&(Range<usize>, Node<'_>, u32)],
+    body: Option<&Range<usize>>,
+    (old, new): (&[SchGraphic], &[SchGraphic]),
+    kept_elsewhere: impl Fn(&SchGraphic) -> bool,
+    edits: &mut Edits,
+) -> Result<String, LibraryError> {
+    let unsupported = |why: &str| Err(LibraryError::Unsupported(why.to_owned()));
+    if shown.len() != old.len() {
+        return unsupported("the drawings of the symbol could not be matched with the file");
+    }
+    let line_end = line_end(entry);
+    let write = |g: &SchGraphic| with_line_ends(super::symbol::graphic(g, version), line_end);
+    let kind = |b: &SchGraphic, a: &SchGraphic| {
+        std::mem::discriminant(&b.shape) == std::mem::discriminant(&a.shape)
+    };
+    let mut added = Vec::new();
+    for (i, j) in align(old, new, |a, b| a == b, &[&kind]) {
+        let Some((b, (r, node, unit))) = i.and_then(|i| Some((old.get(i)?, *shown.get(i)?))) else {
+            added.extend(j);
+            continue;
+        };
+        let a = j.and_then(|j| new.get(j));
+        if *unit == 0 && kept_elsewhere(b) {
+            return unsupported("a drawing that several units share has to change in all of them");
+        }
+        match a {
+            None => edits.put(&with_line(entry, r), String::new())?,
+            Some(a) => {
+                let text = &entry[r.clone()];
+                let new = match corners_changed(node, b, a) {
+                    Some((b, a)) => patch(text, &write(&b), &write(&a))?,
+                    None => write(a).trim().to_owned(),
+                };
+                edits.put(r, new)?;
+            }
+        }
+    }
+    // What is drawn later covers what is there, so the new ones go after the last one.
+    let text: String = added
+        .iter()
+        .filter_map(|j| new.get(*j))
+        .map(&write)
+        .collect();
+    let Some(body) = body.filter(|_| !text.is_empty()) else {
+        return Ok(text);
+    };
+    let own = shown.iter().filter(|(r, ..)| body.contains(&r.start));
+    let (at, text) = if let Some((r, ..)) = own.max_by_key(|(r, ..)| r.start) {
+        (r.end, line_after(entry, r.start, &text))
+    } else {
+        // Before the pins, as KiCad writes them.
+        let lists = root_lists(&entry[body.clone()])?;
+        match lists.lists.first().map(|(r, _)| body.start + r.start) {
+            Some(at) => {
+                let blank = line_after(entry, at, "");
+                (at, format!("{}{blank}", text.trim()))
+            }
+            None => (body.end - 1, format!("{line_end}{text}\t\t")),
+        }
+    };
+    edits.0.push((at..at, text));
+    Ok(String::new())
+}
+
+/// A rectangle before and after a change of its size or look, both with the corners in the order of
+/// the file, which can start at any of them. `None` for other changes.
+fn corners_changed(
+    node: &Node<'_>,
+    before: &SchGraphic,
+    after: &SchGraphic,
+) -> Option<(SchGraphic, SchGraphic)> {
+    let (
+        Shape::Rect {
+            min,
+            corner_radius: was,
+            ..
+        },
+        Shape::Rect {
+            min: low,
+            max: high,
+            corner_radius: is,
+        },
+    ) = (&before.shape, &after.shape)
+    else {
+        return None;
+    };
+    if was != is {
+        return None;
+    }
+    let (p, q) = point(node, "start").zip(point(node, "end"))?;
+    let with = |g: &SchGraphic, min: Point, max: Point| SchGraphic {
+        shape: Shape::Rect {
+            min,
+            max,
+            corner_radius: *is,
+        },
+        ..g.clone()
+    };
+    let moved = |p: Point| {
+        Point::new(
+            if p.x == min.x { low.x } else { high.x },
+            if p.y == min.y { low.y } else { high.y },
+        )
+    };
+    Some((with(before, p, q), with(after, moved(p), moved(q))))
+}
+
 /// See [`crate::library::update_symbol`].
 pub(crate) fn symbol(
     text: &str,
@@ -1072,62 +1184,30 @@ pub(crate) fn symbol(
                 return unsupported(format!("pin {} was not found in the file", pin.number));
             }
         }
+        if old.2 != new.2 {
+            let elsewhere = old_units.iter().zip(&new_units);
+            let kept_elsewhere = |g: &SchGraphic| {
+                let mut others = elsewhere.clone().filter(|(other, _)| other.0 != old.0);
+                others.any(|(_, other)| other.2.contains(g))
+            };
+            let shown: Vec<_> = inside
+                .iter()
+                .filter(|(_, n, u)| (*u == 0 || *u == old.0) && crate::sch::draws(n, version))
+                .collect();
+            let body = bodies.iter().find(|(_, _, u)| *u == (old.0, 1));
+            new_unit += &change_drawings(
+                (entry, version),
+                &shown,
+                body.map(|(r, _, _)| *r),
+                (old.2, new.2),
+                kept_elsewhere,
+                &mut edits,
+            )?;
+        }
         if !new_unit.is_empty() {
             let name = quote(&format!("{name}_{}_1", old.0));
             let new_unit = format!("\t(symbol {name}{line_end}{new_unit}\t\t){line_end}\t");
             edits.0.push((lists.end..lists.end, new_unit));
-        }
-        if old.2.len() != new.2.len() {
-            return unsupported("drawings cannot be added or removed in place".to_owned());
-        }
-        for (b, a) in old.2.iter().zip(new.2).filter(|(b, a)| b != a) {
-            let (
-                Shape::Rect { min, max, .. },
-                Shape::Rect {
-                    min: low,
-                    max: high,
-                    ..
-                },
-            ) = (&b.shape, &a.shape)
-            else {
-                return unsupported("only rectangles can change in place".to_owned());
-            };
-            let corners = |p: Point, q: Point| -> [Coord; 4] {
-                [p.x.min(q.x), p.y.min(q.y), p.x.max(q.x), p.y.max(q.y)]
-            };
-            let wanted = corners(*min, *max);
-            let write = |g: &SchGraphic, from: Point, to: Point| {
-                let g = SchGraphic {
-                    shape: Shape::Rect {
-                        min: from,
-                        max: to,
-                        corner_radius: 0,
-                    },
-                    ..g.clone()
-                };
-                with_line_ends(super::symbol::graphic(&g, version), line_end)
-            };
-            // The file can start a rectangle at any corner.
-            let moved = |p: Point| {
-                Point::new(
-                    if p.x == min.x { low.x } else { high.x },
-                    if p.y == min.y { low.y } else { high.y },
-                )
-            };
-            let mut found = false;
-            for (r, n, _) in shown().filter(|(_, n, _)| n.is("rectangle")) {
-                let Some((p, q)) = point(n, "start").zip(point(n, "end")) else {
-                    continue;
-                };
-                if corners(p, q) == wanted {
-                    found = true;
-                    let (b, a) = (write(b, p, q), write(a, moved(p), moved(q)));
-                    edits.put(r, patch(&entry[r.clone()], &b, &a)?)?;
-                }
-            }
-            if !found {
-                return unsupported("the body was not found in the file".to_owned());
-            }
         }
     }
     let changed = edits.apply(entry);

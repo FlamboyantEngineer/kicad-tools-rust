@@ -204,7 +204,7 @@ pub fn put_symbol_with_report(
 
 /// Changes the symbol `name` of the `.kicad_sym` library `text` into `after`, a changed copy of
 /// what [`crate::read_symbol_library`] reads. Only what differs is written: fields, pins and
-/// rectangles that stay the same keep their text, and so does everything this crate does not
+/// drawings that stay the same keep their text, and so does everything this crate does not
 /// read. A new `lib_id` renames the symbol, also for the symbols derived from it.
 ///
 /// The value, designator and footprint are taken from their own members, not from `properties`.
@@ -212,9 +212,8 @@ pub fn put_symbol_with_report(
 /// [`write::symbol_with_report`] leaves out is not written here either.
 ///
 /// # Errors
-/// When there is no such symbol, the new name is empty or taken, or the change is to a drawing
-/// other than pins and rectangles, to the pins of a derived symbol or of one with an alternate
-/// body. Also when the changed file would not read as `after`; so an `Ok` holds the change.
+/// When there is no such symbol, the new name is empty or taken, or the change is to the pins
+/// or drawings of a derived symbol or of one with an alternate body. Also when the changed file would not read as `after`; so an `Ok` holds the change.
 pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
     update_symbol_item(text, name, after).map(|c| c.text)
 }
