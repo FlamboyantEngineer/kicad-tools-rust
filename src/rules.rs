@@ -21,6 +21,7 @@ pub(crate) fn finish_board(
     let mut extra = HashMap::new();
     if let Some(settings) = project.and_then(|p| p.get("net_settings")) {
         apply_net_classes(board, settings, dru.map(|_| &mut extra), diagnostics);
+        crate::pcb::ratsnest::read_net_colors(board, settings);
     }
     board.diff_pairs = ecad_model::length::infer_diff_pairs(board);
     if let Some(dru) = dru {

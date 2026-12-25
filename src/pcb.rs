@@ -8,7 +8,8 @@
 //! drawings and texts of a footprint come out in board coordinates and point back at their component.
 //!
 //! A board read alone knows nothing of its project. [`crate::read_project`] adds net classes, length
-//! rules and text variables. [`hidden_copper_layers`] reads the view settings beside a project.
+//! rules and text variables. [`hidden_copper_layers`] and
+//! [`apply_ratsnest_settings`] read the view settings beside a project.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -31,8 +32,10 @@ use crate::sexpr::{self, Node};
 
 mod dimension;
 mod hatch;
+pub(crate) mod ratsnest;
 mod stackup;
 
+pub use ratsnest::{apply_ratsnest_settings, curved_ratsnest};
 pub use stackup::{StackupChanged, StackupError, change_stackup};
 
 /// Copper layers hidden in KiCad's local project settings (`.kicad_prl`).
@@ -1641,6 +1644,7 @@ impl<'d> BoardReader<'d> {
                 other => self.note(SKIPPED, other),
             }
         }
+        ratsnest::read_jumpers(&mut self.board, n, id);
     }
 
     fn read_pad(
