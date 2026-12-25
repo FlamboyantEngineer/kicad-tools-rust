@@ -91,7 +91,7 @@ impl std::fmt::Display for WriteError {
 impl std::error::Error for WriteError {}
 
 /// A length in KiCad millimetres, shortest exact form.
-fn mm(v: Coord) -> String {
+pub(crate) fn mm(v: Coord) -> String {
     num(v as f64 / 1e6)
 }
 
@@ -101,7 +101,7 @@ fn num(v: f64) -> String {
 
 /// `v` with at most `places` decimals, without trailing zeros. What is not finite has no form in
 /// a file and counts as zero.
-fn decimal(v: f64, places: usize) -> String {
+pub(crate) fn decimal(v: f64, places: usize) -> String {
     let v = if v.is_finite() { v } else { 0.0 };
     let s = format!("{v:.places$}");
     let s = s.trim_end_matches('0').trim_end_matches('.');

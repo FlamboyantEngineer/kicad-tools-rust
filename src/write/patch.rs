@@ -34,11 +34,11 @@ impl From<ParseError> for Unmatched {
 
 /// Changes to a text, by byte range.
 #[derive(Default)]
-struct Edits(Vec<(Range<usize>, String)>);
+pub(crate) struct Edits(Vec<(Range<usize>, String)>);
 
 impl Edits {
     /// Fails when something in the range already gets another text.
-    fn put(&mut self, range: &Range<usize>, new: String) -> Result<(), LibraryError> {
+    pub(crate) fn put(&mut self, range: &Range<usize>, new: String) -> Result<(), LibraryError> {
         let overlaps = |r: &Range<usize>| r.start < range.end && range.start < r.end;
         match self.0.iter().find(|(r, _)| overlaps(r)) {
             Some((r, old)) if r == range && *old == new => Ok(()),
@@ -52,7 +52,7 @@ impl Edits {
         }
     }
 
-    fn apply(mut self, text: &str) -> String {
+    pub(crate) fn apply(mut self, text: &str) -> String {
         // Insertions at one place keep their order.
         self.0.sort_by_key(|(r, _)| (r.start, r.end));
         let mut out = String::with_capacity(text.len());

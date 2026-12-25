@@ -29,6 +29,7 @@
 //! # Writing
 //!
 //! - [`write`](mod@write): a footprint file, or one symbol, as text;
+//! - [`pcb::change_stackup`]: the stack-up of a board file, changed in place;
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
 //!

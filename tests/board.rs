@@ -1176,7 +1176,8 @@ fn legacy_details_stackup_sublayers_net_classes_text_size_and_missing_drills() {
     )
     .unwrap();
     let board = design.board.as_ref().unwrap();
-    assert_eq!(board.stackup[1].thickness, mm(0.3));
+    let gap: Vec<_> = board.stackup[1..3].iter().map(|e| e.thickness).collect();
+    assert_eq!(gap, [mm(0.1), mm(0.2)]);
     assert!(
         board
             .nets
@@ -1519,7 +1520,7 @@ fn malformed_or_duplicate_layer_lists_do_not_add_copper() {
 }
 
 #[test]
-fn a_missing_sublayer_property_does_not_shift_the_remaining_weights() {
+fn a_missing_sublayer_property_does_not_shift_the_others() {
     let source = r#"(kicad_pcb (setup (stackup
         (layer "dielectric 1" (type "core") (thickness 0.5) (loss_tangent 0.01)
             addsublayer (thickness 0.25) (epsilon_r 3)
@@ -1528,10 +1529,17 @@ fn a_missing_sublayer_property_does_not_shift_the_remaining_weights() {
         .unwrap()
         .board
         .unwrap();
-    let layer = &board.stackup[0];
-    assert_eq!(layer.thickness, mm(1.5));
-    assert_eq!(layer.dielectric_constant, Some(4.5));
-    assert!((layer.loss_tangent.unwrap() - 0.016).abs() < 1e-12);
+    let read: Vec<_> = board
+        .stackup
+        .iter()
+        .map(|e| (e.thickness, e.dielectric_constant, e.loss_tangent))
+        .collect();
+    let expected = [
+        (mm(0.5), None, Some(0.01)),
+        (mm(0.25), Some(3.0), None),
+        (mm(0.75), Some(5.0), Some(0.02)),
+    ];
+    assert_eq!(read, expected);
 }
 
 #[test]

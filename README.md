@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml)
 
-A Rust library that reads KiCad projects, boards, schematics, footprints and symbols, and writes
-footprints and symbols. Everything it reads becomes one `Design` of
+A Rust library that reads KiCad projects, boards, schematics, footprints and symbols, writes
+footprints and symbols, and changes the stack-up of boards. Everything it reads becomes one `Design` of
 [`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust), a plain data model without
 KiCad specifics: lengths in nanometres, Y up, items placed in board or sheet coordinates. KiCad does
 not have to be installed.
@@ -116,6 +116,9 @@ assert!(library.text.starts_with("(kicad_symbol_lib"));
 copy of what the reader gives, and only what differs is written into the file.
 `library::remove_symbol` takes a symbol out. `library::list_library` finds or adds a library in a project's table, and
 `library::FootprintFolder` tells which files of a `.pretty` folder a change writes.
+
+`pcb::change_stackup` gives a board file another stack-up: materials, thicknesses, finish, and added or removed copper layers.
+It changes the text in place. Refill the zones in KiCad after a change of copper layers.
 
 `project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
 `install` finds the installed KiCad, its programs, and where its 3D models and settings are.
