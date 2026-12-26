@@ -705,11 +705,13 @@ fn table(
         let kind = node.and_then(|n| n.arg_str(1)).unwrap_or("signal");
         // The user's own name, when it is not one that the layer has anyway.
         let wanted = &layer.entry.name;
+        let kept = node.and_then(|n| n.arg_str(2)) == Some(wanted);
         let automatic = wanted.is_empty()
             || is_plain_inner(wanted)
             || wanted == "F.Cu"
             || wanted == "B.Cu"
-            || *wanted == place.key();
+            // Boards of other programs get it, but a user can have chosen it too.
+            || (*wanted == place.key() && !kept);
         let user = if automatic {
             String::new()
         } else {
