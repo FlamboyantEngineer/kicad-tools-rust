@@ -198,6 +198,26 @@ fn copper_added_in_the_middle_moves_what_is_below() {
 }
 
 /// KT-BOARD-10.4
+#[test]
+fn the_names_a_user_gave_the_outer_layers_stay() {
+    // The keys that the model has for these layers, as in KiCad's own `interf_u` example.
+    let named = FOUR
+        .replace(r#""F.Cu" signal)"#, r#""F.Cu" signal "top_copper")"#)
+        .replace(r#""B.Cu" signal)"#, r#""B.Cu" signal "bottom_copper")"#);
+    let mut stack = board(&named).stack();
+    let i = at(&stack, "GND plane") + 1;
+    let added = [
+        new_layer(StackMaterial::Dielectric, 0.1, "x"),
+        new_layer(StackMaterial::Copper, 0.0175, ""),
+        new_layer(StackMaterial::Dielectric, 0.1, "y"),
+        new_layer(StackMaterial::Copper, 0.0175, ""),
+    ];
+    stack.layers.splice(i..i, added);
+    let (text, _) = change(&named, &stack);
+    assert!(text.contains(r#"(0 "F.Cu" signal "top_copper")"#), "{text}");
+    assert!(text.contains(r#"(2 "B.Cu" signal "bottom_copper")"#));
+}
+
 /// KT-BOARD-10.2
 #[test]
 fn paste_stays_without_a_solder_mask() {
