@@ -188,8 +188,9 @@ fn text(at: &str) -> String {
         r#"(gr_text "3.5" (at {at}) (layer "Dwgs.User") (effects (font (size 2 1) (thickness 0.2))))"#
     )
 }
-/// Half the box of [`text`] along it: three advances of 0.6 mm, the pen and one width.
-const HALF_LENGTH: f64 = (3.0 * 0.6 + 0.2 + 1.0) / 2.0;
+/// Half the box of [`text`] along it: the advances of "3.5" (20, 10 and 20 of 21 units), 0.8
+/// widths and three pens.
+const HALF_LENGTH: f64 = (50.0 / 21.0 + 0.8 + 3.0 * 0.2) / 2.0;
 /// Half its height, without the pens that each kind adds.
 const HALF_HEIGHT: f64 = (2.0 + 0.2) * 1.17 / 2.0;
 
