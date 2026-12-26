@@ -32,6 +32,9 @@ hold for the symbols embedded in a schematic.
   unknown shape a line. The length defaults to 2.54 mm, the name offset to 0.508 mm.
 - **3.2** A stacked number such as `[1,2,5-6]` becomes one pin per number at the same place; only the first shows its
   texts. A malformed list, or one of more than 4,096 numbers, stays as written with `kicad.sch.unsupported`.
+- **3.3** `Pin::stack` of that first pin has the list as written, without escapes, and how the sheet shows it:
+  `number_display` and `stack_icon_on_name` (format 20261123), and whether the placed symbol is turned so that KiCad puts
+  a column of numbers on the other side of the pin. An unknown display shows all numbers. A map leaves the list as it is.
 
 ## KT-SYMBOL-4 Pin maps
 

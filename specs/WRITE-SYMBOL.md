@@ -40,7 +40,7 @@ KiCad refuses a library with a token it does not know, so each form is written f
 
 - **3.1** Reference, Value, Footprint, Datasheet and Description come first, then the symbol's other fields, then properties without
   a field, hidden. Reference and Value are shown when the symbol has no such field.
-- **3.2** Pins are written one by one, also those that were stacked. Their direction is rounded to a quarter turn. A
+- **3.2** Pins are written one by one, also those that were stacked: `Pin::stack` is not written. Their direction is rounded to a quarter turn. A
   name or number of text size 0 has no size of its own and gets 1.27 mm, unless the pin that is replaced or changed has 0 in the file.
 - **3.3** A simulation model becomes `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, replacing older `Sim.*` fields.
   The caller saves the model's text as the file that `Sim.Library` names.

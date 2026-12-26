@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use ecad_model::Design;
-use ecad_model::schematic::{FieldRole, PartStates, SchSymbol};
+use ecad_model::schematic::{FieldRole, PartStates, SchSymbol, StackDisplay};
 
 /// A schematic file with the given root uuid and body items.
 fn sheet(uuid: &str, body: &str) -> String {
@@ -1578,6 +1578,83 @@ fn stacked_pin_numbers_become_one_pin_per_number() {
         diagnostics.iter().any(|d| d.message.contains("stacked")),
         "{diagnostics:?}"
     );
+}
+
+/// KT-SYMBOL-3.3: the first pin of a stack says what the sheet shows of it.
+#[test]
+fn a_stacked_pin_keeps_its_list_and_how_it_shows() {
+    let read = |number: &str, more: &str, place: &str| {
+        let lib = format!(
+            r#"(symbol "L:U" (symbol "U_1_1"
+            (pin power_in line (at 0 0 0) (length 2.54) (name "GND") (number "{number}") {more})
+            (pin passive line (at 0 5 90) (length 2.54) (name "A") (number "[21,22]"))
+            (pin passive line (at 0 9 0) (length 2.54) (name "B") (number "3") {more})))"#
+        );
+        let body = format!(
+            r#"(symbol (lib_id "L:U") (at 10 10 {place}) (unit 1) (property "Reference" "U1" (at 0 0 0)))"#
+        );
+        let (sheet, diagnostics) = read_one(&sheet_v(20_261_123, &lib, &body));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        sheet.symbols[0].pins.clone()
+    };
+    let pins = read("[10, 2,5-6,B\\\\,2]", "", "0");
+    let shown = pins[0].stack.as_deref().unwrap();
+    assert_eq!(shown.items, ["10", "2", "5-6", "B,2"]);
+    assert_eq!((shown.count, shown.lowest.as_str()), (5, "2"));
+    assert_eq!(shown.display, StackDisplay::All);
+    assert!(!shown.icon_on_name && !shown.flipped);
+    assert!(pins[1..5].iter().all(|p| p.stack.is_none()));
+    assert!(
+        pins.last().unwrap().stack.is_none(),
+        "one number is no stack"
+    );
+
+    for (word, display) in [
+        ("all", StackDisplay::All),
+        ("first", StackDisplay::First),
+        ("first_and_icon", StackDisplay::FirstAndIcon),
+        ("first_and_count", StackDisplay::FirstAndCount),
+        ("icon_only", StackDisplay::IconOnly),
+    ] {
+        let more = format!("(number_display {word}) (stack_icon_on_name yes)");
+        let pins = read("[1,2]", &more, "0");
+        let shown = pins[0].stack.as_deref().unwrap();
+        assert_eq!(
+            (shown.display, shown.icon_on_name),
+            (display, true),
+            "{word}"
+        );
+    }
+
+    // The level pin and the upright one, whose columns change sides on their own.
+    for (place, level, upright) in [
+        ("0", false, false),
+        ("0) (mirror x", true, false),
+        ("0) (mirror y", false, true),
+        ("180", true, true),
+        ("90", false, true),
+        ("270", true, false),
+    ] {
+        let pins = read("[1,2]", "", place);
+        let flipped = |i: usize| pins[i].stack.as_deref().unwrap().flipped;
+        assert_eq!((flipped(0), flipped(2)), (level, upright), "{place}");
+    }
+}
+
+/// KT-SYMBOL-3.3: a map that sends a whole stack to other pads leaves the list on the sheet.
+#[test]
+fn a_mapped_stack_still_shows_its_list() {
+    let source = include_str!("fixtures/pin-map.kicad_sch")
+        .replace(r#" (edit "1" "[9,6-7]")"#, "")
+        .replace(
+            r#"(name "CAP+") (number "1")"#,
+            r#"(name "CAP+") (number "[1,4]")"#,
+        )
+        .replace(r#"(entry "1" "2")"#, r#"(entry "[1,4]" "2")"#);
+    let (sheet, _) = read_one(&source);
+    let pin = &sheet.symbols[0].pins[0];
+    assert_eq!(pin.pad_numbers(), ["2"]);
+    assert_eq!(pin.stack.as_deref().unwrap().items, ["1", "4"]);
 }
 
 #[test]
