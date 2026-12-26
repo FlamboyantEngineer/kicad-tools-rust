@@ -4,6 +4,7 @@
 use ecad_model::board::{ComponentId, Graphic, TextRole};
 use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Stroke, Text};
 use ecad_model::layer::Layer;
+use ecad_model::lettering::{TextBox, stroke_width};
 
 use super::{BoardReader, DEFAULT_LINE_WIDTH, SKIPPED};
 use crate::common::{self, Placement};
@@ -106,116 +107,41 @@ fn num(n: Option<&Node>, name: &str) -> Option<f64> {
     n?.number(name).filter(|v| v.is_finite())
 }
 
-/// The box around a dimension's text that its lines stay out of (KT-BOARD-8.10), in the
-/// model frame: centre, half sizes along and across the text, and the text angle.
-#[derive(Debug, Clone, Copy)]
-struct TextBox {
-    centre: (f64, f64),
-    half: (f64, f64),
-    angle: f64,
+/// Estimates the box around a dimension's text that its lines stay out of (KT-BOARD-8.10), in
+/// the model frame: as long as KiCad makes it, and 1.17 times the text height and pen across,
+/// with `grow_pen` pens more on both sides. An outline font counts as the stroke font, which is
+/// wider.
+fn text_box(t: &Text, grow_pen: f64) -> Option<TextBox> {
+    let advances = stroke_width(&t.text);
+    if advances == 0.0 {
+        return None;
+    }
+    let w = t.style.width as f64;
+    let h = t.style.height as f64;
+    let pen = if t.style.thickness > 0 {
+        t.style.thickness as f64
+    } else {
+        w.min(h) / 8.0
+    };
+    // KiCad leaves out the space after the last letter, a fifth of a glyph, and adds three pens
+    // and then half a glyph at either end.
+    let length = (advances + 0.8) * w + 3.0 * pen;
+    let across = (h + pen) * 1.17;
+    Some(TextBox {
+        centre: (t.position.x as f64, t.position.y as f64),
+        half: (length / 2.0, (across / 2.0 + grow_pen * pen).max(0.0)),
+        angle: t.rotation,
+    })
 }
 
-impl TextBox {
-    /// Estimates the box: as long as the longest line's advances with one pen and one text
-    /// width more, and 1.17 times the text height and pen across, with `grow_pen` pens more on
-    /// both sides. The model's average stroke-font advance stands for the real ones.
-    fn of(t: &Text, grow_pen: f64) -> Option<TextBox> {
-        let chars = t.text.lines().map(|l| l.chars().count()).max()?;
-        if chars == 0 {
-            return None;
-        }
-        let w = t.style.width as f64;
-        let h = t.style.height as f64;
-        let pen = if t.style.thickness > 0 {
-            t.style.thickness as f64
-        } else {
-            w.min(h) / 8.0
-        };
-        let advance = ecad_model::geometry::FontFamily::Stroke.advance_ratio();
-        let extent_x = chars as f64 * w * advance + pen;
-        let extent_y = (h + pen) * 1.17;
-        Some(TextBox {
-            centre: (t.position.x as f64, t.position.y as f64),
-            half: (
-                extent_x / 2.0 + w / 2.0,
-                (extent_y / 2.0 + grow_pen * pen).max(0.0),
-            ),
-            angle: t.rotation,
-        })
+/// Where segment `a`–`b` first meets the text's frame: the circle about the box when `round`,
+/// else the box, which must not hold `a`.
+fn entry(text: &TextBox, a: Point, b: Point, round: bool) -> Option<Point> {
+    if round {
+        return circle_hit(a, b, text.centre, text.half.0);
     }
-
-    /// A model point in the box's own frame.
-    fn local(&self, p: Point) -> (f64, f64) {
-        let (s, c) = self.angle.to_radians().sin_cos();
-        let (dx, dy) = (p.x as f64 - self.centre.0, p.y as f64 - self.centre.1);
-        (dx * c + dy * s, -dx * s + dy * c)
-    }
-
-    /// The parameter range `[t0, t1]` of segment `a`–`b` inside the box, if any.
-    fn clip(&self, a: Point, b: Point) -> Option<(f64, f64)> {
-        let (ax, ay) = self.local(a);
-        let (bx, by) = self.local(b);
-        let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-        for (p, d, h) in [(ax, bx - ax, self.half.0), (ay, by - ay, self.half.1)] {
-            if d.abs() < 1e-12 {
-                if p.abs() > h {
-                    return None;
-                }
-                continue;
-            }
-            let (mut e0, mut e1) = ((-h - p) / d, (h - p) / d);
-            if e0 > e1 {
-                std::mem::swap(&mut e0, &mut e1);
-            }
-            t0 = t0.max(e0);
-            t1 = t1.min(e1);
-            if t0 > t1 {
-                return None;
-            }
-        }
-        Some((t0, t1))
-    }
-
-    /// The pieces of segment `a`–`b` outside the box.
-    fn outside(&self, a: Point, b: Point) -> Vec<(Point, Point)> {
-        let Some((enter, leave)) = self.clip(a, b) else {
-            return vec![(a, b)];
-        };
-        [(0.0, enter), (leave, 1.0)]
-            .into_iter()
-            .filter(|(from, to)| from < to)
-            .map(|(from, to)| (lerp(a, b, from), lerp(a, b, to)))
-            .collect()
-    }
-
-    /// Where segment `a`–`b` first meets the text's frame: the circle about the box when
-    /// `round`, else the box, which must not hold `a`.
-    fn entry(&self, a: Point, b: Point, round: bool) -> Option<Point> {
-        if round {
-            return circle_hit(a, b, self.centre, self.half.0);
-        }
-        let (enter, _) = self.clip(a, b)?;
-        (enter > 0.0).then(|| lerp(a, b, enter))
-    }
-
-    /// The four corners in the model frame.
-    fn corners(&self) -> Vec<Point> {
-        let (s, c) = self.angle.to_radians().sin_cos();
-        let (hx, hy) = self.half;
-        [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
-            .into_iter()
-            .map(|(x, y)| {
-                Point::from_f64(self.centre.0 + x * c - y * s, self.centre.1 + x * s + y * c)
-            })
-            .collect()
-    }
-}
-
-fn lerp(a: Point, b: Point, t: f64) -> Point {
-    Point::from_f64(
-        a.x as f64 + (b.x - a.x) as f64 * t,
-        a.y as f64 + (b.y - a.y) as f64 * t,
-    )
+    let (enter, _) = text.clip(a, b)?;
+    (enter > 0.0).then(|| a.lerp(b, enter))
 }
 
 fn line((start, end): (Point, Point)) -> Option<Shape> {
@@ -372,7 +298,7 @@ fn leader_line([first, second]: [V; 2], s: &Style, text: Option<TextBox>) -> Vec
         let stop = (1..)
             .zip(route.windows(2))
             .find_map(|(legs, leg)| match *leg {
-                [a, b] => Some((legs, text.entry(a, b, round)?)),
+                [a, b] => Some((legs, entry(&text, a, b, round)?)),
                 _ => None,
             });
         match stop {
@@ -408,7 +334,7 @@ fn dimension_lines(n: &Node, text: Option<&Text>) -> Option<Vec<Shape>> {
     let first = pt(n, 0)?;
     let points = [first, pt(n, 1).unwrap_or(first)];
     let sketch = Sketch::new(n, kind, points, &style, text)?;
-    let text_box = text.and_then(|t| TextBox::of(t, sketch.box_pens));
+    let text_box = text.and_then(|t| text_box(t, sketch.box_pens));
 
     let barbs = sketch.arrows.iter().flat_map(|&(tip, direction)| {
         [BARB_ANGLE, -BARB_ANGLE].map(|a| (tip, tip.along(direction.turned(a), style.arrow)))
@@ -445,7 +371,7 @@ fn circle_hit(a: Point, b: Point, centre: (f64, f64), radius: f64) -> Option<Poi
     [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)]
         .into_iter()
         .find(|t| (0.0..=1.0).contains(t))
-        .map(|t| lerp(a, b, t))
+        .map(|t| a.lerp(b, t))
 }
 
 impl BoardReader<'_> {
@@ -642,25 +568,5 @@ impl BoardReader<'_> {
         }
         self.push_lines(separators, layer, separator, component);
         self.push_lines(borders, layer, border, component);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_text_box_knocks_out_the_middle_of_a_segment() {
-        let b = TextBox {
-            centre: (0.0, 0.0),
-            half: (10.0, 2.0),
-            angle: 0.0,
-        };
-        let (t0, t1) = b.clip(Point::new(-20, 0), Point::new(20, 0)).unwrap();
-        assert!(
-            (t0 - 0.25).abs() < 1e-9 && (t1 - 0.75).abs() < 1e-9,
-            "{t0} {t1}"
-        );
-        assert!(b.clip(Point::new(-20, 5), Point::new(20, 5)).is_none());
     }
 }

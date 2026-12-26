@@ -126,8 +126,8 @@ dimension; a line of no length is left out.
   point, on the curve, a line goes on in the direction of the radius for `leader_length` (default 3 L), then turns
   to the position of the text. An arrowhead at the second point opens along that line.
 - **8.10** The bar of 8.3 and 8.4 and both lines of 8.9 are left out inside the text box. The box is an estimate about
-  the position of the text, at its angle. Along the text it is as long as the longest line, at 0.6 widths a
-  character, and one pen and one text width more. Across, it is 1.17 times the text height and pen, and 2 pens
+  the position of the text, at its angle. Along the text it is as long as the advances of the longest line in the
+  stroke font, 0.8 text widths and three pens, as KiCad 9 plots it. Across, it is 1.17 times the text height and pen, and 2 pens
   less for `aligned`, 2 more for `orthogonal` and `radial`, and 4 more for `leader`. An automatic pen counts as an
   eighth of the smaller text size.
 
