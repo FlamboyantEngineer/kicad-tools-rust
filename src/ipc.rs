@@ -445,7 +445,8 @@ impl Session {
         self.dead
     }
 
-    /// Sends an encoded request and returns the encoded answer.
+    /// Sends an encoded request and returns the encoded answer. `is_unsent` tells of an error whether KiCad can have
+    /// got the request.
     pub(crate) fn exchange(&mut self, request: Vec<u8>) -> io::Result<Vec<u8>> {
         self.next = self.next.wrapping_add(1);
         self.requests
@@ -576,6 +577,12 @@ impl Session {
             text
         }))
     }
+}
+
+/// Whether KiCad cannot have carried out the request that [`Session::exchange`] failed with.
+#[cfg(feature = "live")]
+pub(crate) fn is_unsent(e: &io::Error) -> bool {
+    wire::is_unsent(e)
 }
 
 /// The API sockets of the KiCad instances of this user, running or not.
@@ -725,7 +732,13 @@ fn running() -> usize {
     #[cfg(not(target_os = "linux"))]
     {
         process_list().map_or(0, |list| {
-            list.lines()
+            let lines = if cfg!(windows) {
+                of_session(&list, std::process::id())
+            } else {
+                list.lines().collect()
+            };
+            lines
+                .iter()
                 .filter(|line| {
                     let name = line.trim_start_matches('"').split('"').next();
                     let name = name.unwrap_or_default().trim().to_lowercase();
@@ -735,6 +748,23 @@ fn running() -> usize {
                 .count()
         })
     }
+}
+
+/// The lines of `tasklist` for the session that the program `me` runs in. It lists those of every user who is signed
+/// in, and a KiCad of another one neither answers nor has this user's libraries open. All lines when `me` is not there.
+#[cfg(not(target_os = "linux"))]
+fn of_session(list: &str, me: u32) -> Vec<&str> {
+    // "kicad.exe","4711","Console","1","847,684 K"
+    fn field(line: &str, n: usize) -> Option<&str> {
+        line.trim().trim_matches('"').split("\",\"").nth(n)
+    }
+    let me = me.to_string();
+    let own = list.lines().find(|l| field(l, 1) == Some(me.as_str()));
+    let Some(session) = own.and_then(|l| field(l, 3)) else {
+        return list.lines().collect();
+    };
+    let same = |l: &&str| field(l, 3) == Some(session);
+    list.lines().filter(same).collect()
 }
 
 /// The names of running programs, one per line.
@@ -764,6 +794,33 @@ fn process_list() -> Option<String> {
 #[cfg(test)]
 mod pipe_tests {
     use super::*;
+
+    /// KT-IPC-2.3
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_kicad_of_another_session_does_not_count() {
+        let list = "\"kicad.exe\",\"10\",\"Console\",\"1\",\"847,684 K\"\r\n\
+            \"me.exe\",\"11\",\"Console\",\"1\",\"9,000 K\"\r\n\
+            \"kicad.exe\",\"12\",\"RDP-Tcp#3\",\"2\",\"800,000 K\"\r\n";
+        let programs = |me| -> Vec<_> {
+            let lines = of_session(list, me).into_iter();
+            lines.map(|l| l.split('"').nth(3).unwrap()).collect()
+        };
+        assert_eq!(programs(11), ["10", "11"]);
+        assert_eq!(programs(12), ["12"]);
+        assert_eq!(programs(99), ["10", "11", "12"]);
+        // This program is in the list that Windows gives.
+        #[cfg(windows)]
+        {
+            let me = format!("\"{}\"", std::process::id());
+            let list = process_list().unwrap();
+            assert!(
+                of_session(&list, std::process::id())
+                    .iter()
+                    .any(|l| l.contains(&me))
+            );
+        }
+    }
 
     #[test]
     fn opens_the_named_pipe_for_a_socket() {

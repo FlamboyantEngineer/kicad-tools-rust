@@ -271,13 +271,28 @@ fn parse_node<'a>(
                 Node::List(items)
             }
             b'"' => Node::Str(parse_string(input, bytes, pos)?),
-            _ => Node::Atom(atom(input, pos)),
+            _ => {
+                let word = atom(input, pos);
+                if lacks_parenthesis(stack.last(), word) {
+                    stack.push(vec![Node::Atom(word)]);
+                    continue;
+                }
+                Node::Atom(word)
+            }
         };
         match stack.last_mut() {
             Some(parent) => parent.push(node),
             None => return Ok(node),
         }
     }
+}
+
+/// Whether `word` opens a list although its `(` is not there. KiCad 9.0 wrote the teardrops of a pad or via as
+/// `(teardrops … (curved_edges no)filter_ratio 0.9) (enabled yes) …)`, and every KiCad reads that. Taken
+/// literally, each such pad ends its footprint early and the board after the first few parts is lost.
+fn lacks_parenthesis(list: Option<&Vec<Node<'_>>>, word: &str) -> bool {
+    word == "filter_ratio"
+        && list.is_some_and(|items| matches!(items.first(), Some(Node::Atom("teardrops"))))
 }
 
 fn parse_string<'a>(
@@ -487,6 +502,26 @@ mod tests {
             assert_eq!(n.arg_f64(i), None, "argument {i}");
         }
         assert_eq!(n.arg_f64(5), Some(2.5));
+    }
+
+    /// KT-SEXPR-1.7
+    #[test]
+    fn teardrops_of_kicad_9_lack_a_parenthesis() {
+        let text = "(pad \"1\" (teardrops (max_width 2)\n(curved_edges no)filter_ratio 0.9)\n(enabled yes)) (uuid \"a\"))";
+        let (pad, rest) = parse_with_rest(text).unwrap();
+        assert_eq!(rest, None);
+        assert_eq!(pad.value("uuid"), Some("a"));
+        let teardrops = pad.child("teardrops").unwrap();
+        assert_eq!(teardrops.number("filter_ratio"), Some(0.9));
+        assert!(teardrops.flag("enabled"));
+        // The ranges for editing a file still are those of the text.
+        let lists = root_lists(text).unwrap().lists;
+        assert_eq!(lists.len(), 2);
+        assert!(text[lists[0].0.clone()].ends_with("(enabled yes))"));
+        // Written in full it stays one list, and elsewhere the word is an atom.
+        let n = parse("(teardrops (filter_ratio 0.9) (enabled yes))").unwrap();
+        assert_eq!(n.items().len(), 3);
+        assert_eq!(parse("(a filter_ratio 0.9)").unwrap().items().len(), 3);
     }
 
     #[test]

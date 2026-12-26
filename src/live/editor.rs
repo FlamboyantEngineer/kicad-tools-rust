@@ -202,7 +202,7 @@ fn open_among(
         return Err(OpenError::Locked);
     }
     let program = program(editor, &options.environment)?;
-    let marker = marked(&clients).map_err(|e| failed(&e))?;
+    let marker = marked(&crate::ipc::sockets()).map_err(|e| failed(&e))?;
     let mut process = start(&program, &file).map_err(|e| failed(&e))?;
     let document = wait(editor, &file, options.wait, &mut process, running);
     drop(marker);
@@ -291,9 +291,10 @@ const FIRST: &str = "api.sock";
 
 /// On Windows, a file that tells a starting KiCad that the first name for its pipe is taken. KiCad looks for
 /// a file of that name to decide whether it needs one of its own, and a pipe leaves none (KiCad issue 23994).
-/// It is gone with the value.
-fn marked(clients: &[Client]) -> io::Result<Option<File>> {
-    if !cfg!(windows) || !clients.iter().any(|c| c.socket().ends_with(FIRST)) {
+/// It is gone with the value. The pipes that are there count, not the clients that answer: a KiCad that is busy has
+/// its pipe all the same.
+fn marked(sockets: &[PathBuf]) -> io::Result<Option<File>> {
+    if !cfg!(windows) || !sockets.iter().any(|s| s.ends_with(FIRST)) {
         return Ok(None);
     }
     marker(&std::env::temp_dir().join("kicad").join(FIRST))

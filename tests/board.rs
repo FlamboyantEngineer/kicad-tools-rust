@@ -132,6 +132,33 @@ fn wrapped_footprint_libraries_contain_exactly_one_definition() {
     assert!(read_footprint(file, &format!("(kicad_footprint_lib {body} {body})")).is_err());
 }
 
+/// KT-SEXPR-1.7: the rest of the board was lost at the first pad with such teardrops.
+#[test]
+fn a_board_with_the_teardrops_of_kicad_9_is_read_to_its_end() {
+    let footprint = |name: &str| {
+        format!(
+            "(footprint \"L:{name}\" (layer \"F.Cu\") (at 1 2)
+              (property \"Reference\" \"{name}\" (at 0 0) (layer \"F.SilkS\"))
+              (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")
+                (teardrops (best_length_ratio 0.5) (max_length 1) (best_width_ratio 1) (max_width 2)
+                  (curved_edges no)filter_ratio 0.9)
+                  (enabled yes) (allow_two_segments yes) (prefer_zone_connections yes))
+                (uuid \"b6a1c1f0-0000-4000-8000-000000000001\")))\n"
+        )
+    };
+    let text = format!(
+        "(kicad_pcb (version 20241229) (generator \"pcbnew\") (generator_version \"9.0\")\n{}{}\
+         (segment (start 0 0) (end 5 0) (width 0.2) (layer \"F.Cu\")))",
+        footprint("R1"),
+        footprint("R2")
+    );
+    let design = read_any("a.kicad_pcb", &text).unwrap();
+    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
+    let board = design.board.unwrap();
+    assert_eq!((board.components.len(), board.pads.len()), (2, 2));
+    assert_eq!(board.tracks.len(), 1);
+}
+
 #[test]
 fn via_tenting_inherits_defaults_independently_on_each_side() {
     let source = r"(kicad_pcb (setup (tenting (front no) (back yes)))

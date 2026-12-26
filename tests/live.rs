@@ -806,3 +806,54 @@ fn pictures_and_models() {
     );
     assert!(error.is_err());
 }
+
+/// KT-LIVE-2.3, KT-TOOLS-1.10: KiCad is closed and started again, which gives the same name to its socket.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn restart() {
+    use kicad_tools::live::{ApiError, Client, Options};
+
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let sample = Sample::new("restart");
+    let cli = std::env::var_os("KICAD_CLI").map(PathBuf::from);
+    let cli = cli.or_else(find_cli).expect("KICAD_CLI names a kicad-cli");
+    let socket = sample.0.join("api.sock");
+    let start = || {
+        let mut command = std::process::Command::new(&cli);
+        command.arg("api-server").arg("--socket").arg(&socket);
+        command.arg(sample.0.join("sensor-module.kicad_pcb"));
+        let null = std::process::Stdio::null;
+        let command = command.stdin(null()).stdout(null()).stderr(null());
+        let running = Running(command.spawn().unwrap());
+        let options = Options {
+            token: String::new(),
+            ..Options::default()
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_mins(1);
+        loop {
+            match Client::open(&socket, options.clone()) {
+                Ok(client) => return (running, client),
+                Err(e) => assert!(std::time::Instant::now() < end, "{e}"),
+            }
+            std::thread::yield_now();
+        }
+    };
+    let (first, client) = start();
+    let kicad = Toolbox::new(vec![client]);
+    let list = json!({"kinds": ["footprint"]});
+    tool(&kicad, "list_items", &list);
+    drop(first);
+    let closed = kicad.call("list_items", &list).unwrap_err();
+    assert!(matches!(closed, ApiError::NotRunning(_)), "{closed}");
+    let _ = std::fs::remove_file(&socket);
+    let (_second, new) = start();
+    let other = kicad.call("list_items", &list).unwrap_err();
+    assert!(matches!(other, ApiError::NotRunning(_)), "{other}");
+    tool(&Toolbox::new(vec![new]), "list_items", &list);
+}
