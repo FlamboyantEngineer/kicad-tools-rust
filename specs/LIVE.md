@@ -13,6 +13,7 @@ candidate running without a window.
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
   view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
   `find_cli` takes the newest one from the search path and KiCad's usual folders, so an older one on the path is no obstacle.
+  A temporary folder whose path is too long for a socket is an error at once: on Windows KiCad takes 127 characters.
 - **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
   crashed program left open does not block the next one, and with a number for each `Client`, so that two of one program do
   not share a step. The clones of a `Client` do.
@@ -26,6 +27,8 @@ candidate running without a window.
 - **2.2** While KiCad is busy or not ready, a command is repeated for `Options::busy_wait`.
 - **2.3** An answer may take `Options::timeout`; exports, checks, fills and imports ten minutes. A missing answer gives `NoAnswer`,
   for which `is_uncertain` is true: the change may have been made. It is never repeated. The next command connects again.
+  A command that could not be sent because this KiCad was closed gives `NotRunning`, and so does one that another KiCad at the
+  same socket refuses for the token of the first, unless `Options::token` names it. Neither was carried out.
 - **2.4** A command KiCad does not have, or whose editor is not open, gives an error for which `is_unsupported` is true. 11.0.0-rc1 has no
   handler for `set_stackup`, text variables, `library_table`, `search_libraries` and `refresh`.
 - **2.5** Names of layers, item types and other enumerations given to a command are checked before it is sent; a wrong one is `Invalid`.

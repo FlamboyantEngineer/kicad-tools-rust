@@ -198,6 +198,25 @@ fn copper_added_in_the_middle_moves_what_is_below() {
 }
 
 /// KT-BOARD-10.4
+/// KT-BOARD-10.2
+#[test]
+fn paste_stays_without_a_solder_mask() {
+    let text = FOUR.replace(
+        "\t\t\t(layer \"F.Mask\" (type \"Top Solder Mask\") (color \"#11223380\") (thickness 0.01))\n",
+        "",
+    );
+    assert_ne!(text, FOUR);
+    let mut stack = board(&text).stack();
+    let core = at(&stack, "dielectric 2");
+    stack.layers[core].entry.thickness = mm(0.7);
+    let (out, notes) = change(&text, &stack);
+    assert_eq!(notes, [""; 0]);
+    let place = |what: &str| out.find(what).unwrap_or_else(|| panic!("{what} is gone"));
+    assert!(place("(layer \"F.SilkS\" (type") < place("(layer \"F.Paste\""));
+    assert!(place("(layer \"F.Paste\"") < place("(layer \"F.Cu\" (type"));
+    assert_eq!(out.matches("\"F.Paste\"").count(), 1);
+}
+
 #[test]
 fn a_layer_in_use_stays() {
     let mut s = board(FOUR).stack();

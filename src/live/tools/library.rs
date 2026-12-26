@@ -56,7 +56,8 @@ pub(super) const TOOLS: &[Entry] = &[
         run: |kicad, args| {
             let names = args.texts("libraries")?;
             let (kind, scope) = (kind(args)?, scope(args)?);
-            on_any(kicad, |c| c.reload_libraries(kind, scope, &names))?;
+            // Each has read the files for itself.
+            on_all(kicad, |c| c.reload_libraries(kind, scope, &names))?;
             Ok(json!({ "reloaded": names }))
         },
     },
@@ -103,6 +104,24 @@ fn on_any<T>(
             Ok(done) => return Ok(done),
             Err(e) => failed = Some(e),
         }
+    }
+    Err(failed.unwrap_or_else(|| ApiError::NotRunning("nothing is open".into())))
+}
+
+/// Asks every instance. One of them has to have the command and the library.
+fn on_all(
+    kicad: &Toolbox,
+    ask: impl Fn(&super::super::Client) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
+    let (mut done, mut failed) = (false, None);
+    for client in &kicad.clients {
+        match ask(client) {
+            Ok(()) => done = true,
+            Err(e) => failed = Some(e),
+        }
+    }
+    if done {
+        return Ok(());
     }
     Err(failed.unwrap_or_else(|| ApiError::NotRunning("nothing is open".into())))
 }

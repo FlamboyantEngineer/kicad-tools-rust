@@ -12,6 +12,25 @@ use crate::paths::without_prefix;
 /// How long KiCad may take to start.
 const START: Duration = Duration::from_mins(1);
 
+/// The bytes that the name of a pipe can have. KiCad 10.99 makes none for a longer one and says nothing.
+#[cfg(any(windows, test))]
+const LONGEST_PIPE: usize = 127;
+
+/// Whether KiCad can listen at `socket`. No waiting helps when its path is too long.
+fn check_length(socket: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(socket)
+        .map_err(|e| format!("{}: {e}", socket.display()))?;
+    #[cfg(windows)]
+    if socket.to_string_lossy().len() > LONGEST_PIPE {
+        return Err(format!(
+            "{}: KiCad takes no path longer than {LONGEST_PIPE} characters here. Set TEMP to a shorter folder",
+            socket.display()
+        ));
+    }
+    Ok(())
+}
+
 /// A `kicad-cli api-server` of this program. It stops when this value goes.
 #[derive(Debug)]
 pub struct Server {
@@ -39,10 +58,7 @@ impl Server {
             COUNT.fetch_add(1, Ordering::Relaxed)
         );
         let socket = folder.join(name);
-        // The system limits a socket's path to some hundred bytes. No waiting helps then.
-        #[cfg(unix)]
-        std::os::unix::net::SocketAddr::from_pathname(&socket)
-            .map_err(|e| failed(format!("{}: {e}", socket.display())))?;
+        check_length(&socket).map_err(failed)?;
         let mut command = Command::new(cli);
         command.arg("api-server").arg("--socket").arg(&socket);
         if let Some(file) = file {
@@ -112,4 +128,20 @@ impl Drop for Server {
 /// programs too.
 pub fn find_cli() -> Option<PathBuf> {
     Environment::current().program(Program::Cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-LIVE-1.4
+    #[test]
+    fn a_path_too_long_for_kicad_is_an_error_at_once() {
+        let path = |length: usize| PathBuf::from("a".repeat(length));
+        assert_eq!(check_length(&path(90)), Ok(()));
+        let why = check_length(&path(LONGEST_PIPE + 1)).unwrap_err();
+        assert!(why.starts_with("aaa"), "{why}");
+        #[cfg(windows)]
+        assert_eq!(check_length(&path(LONGEST_PIPE)), Ok(()));
+    }
 }

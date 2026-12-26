@@ -384,11 +384,22 @@ impl Client {
             unreachable!("connected above")
         };
         session.timeout = limit;
-        let reply = session.exchange(request.encode());
-        let reply = reply.map_err(|e| ApiError::NoAnswer(e.to_string()))?;
+        let reply = session.exchange(request.encode()).map_err(|e| {
+            if ipc::is_unsent(&e) {
+                // This KiCad was closed since the last command.
+                return ApiError::NotRunning(e.to_string());
+            }
+            ApiError::NoAnswer(e.to_string())
+        })?;
         let reply = Message::decode("common.ApiResponse", &reply)
             .map_err(|e| ApiError::NoAnswer(e.to_string()))?;
         let status = reply.enumeration("status.status");
+        if status == "AS_TOKEN_MISMATCH" && self.0.options.token.is_empty() {
+            // The token was learned from the KiCad that was at this socket before.
+            return Err(ApiError::NotRunning(
+                "it was closed, and another KiCad was started".into(),
+            ));
+        }
         if status != "AS_OK" {
             return Err(ApiError::Refused {
                 status,
@@ -590,6 +601,8 @@ pub(super) mod tests {
     pub(crate) enum Answer {
         Reply(&'static str, Message),
         Hang,
+        /// Answers `AS_OK` and ends the connection, as a KiCad that is closed does. An empty message is logged then.
+        Quit,
     }
 
     fn ok() -> Answer {
@@ -619,8 +632,12 @@ pub(super) mod tests {
             let command = request.message("message").and_then(Message::unpack);
             let command = command.unwrap();
             let _ = log.send(command.clone());
-            let Answer::Reply(status, message) = answer(&command) else {
-                continue;
+            let answer = answer(&command);
+            let quits = matches!(answer, Answer::Quit);
+            let (status, message) = match answer {
+                Answer::Reply(status, message) => (status, message),
+                Answer::Quit => ("AS_OK", Message::new("google.protobuf.Empty")),
+                Answer::Hang => continue,
             };
             let reply = Message::new("common.ApiResponse")
                 .with("header.kicad_token", "token")
@@ -633,6 +650,11 @@ pub(super) mod tests {
             out.extend_from_slice(&body[..4]);
             out.extend_from_slice(&reply);
             stream.write_all(&out).unwrap();
+            if quits {
+                drop(stream);
+                let _ = log.send(Message::new("google.protobuf.Empty"));
+                return;
+            }
         }
     }
 
@@ -761,6 +783,25 @@ pub(super) mod tests {
         assert_eq!(names(&seen), ["ClearSelection"]);
     }
 
+    /// KT-LIVE-2.3, KT-TOOLS-1.10
+    #[test]
+    fn a_kicad_closed_since_the_last_command_is_not_running() {
+        let (client, seen, socket) = kicad(|command| match command.kind() {
+            "Ping" => Answer::Quit,
+            _ => version(11),
+        });
+        let client = client.unwrap();
+        let ping = Message::new("common.commands.Ping");
+        client.call(&ping).unwrap();
+        while seen.recv().unwrap().kind() != "Empty" {}
+        std::fs::remove_file(&socket.0).unwrap();
+        let lost = client.call(&ping).unwrap_err();
+        assert!(matches!(lost, ApiError::NotRunning(_)), "{lost}");
+        assert!(!lost.is_uncertain());
+        assert_eq!(names(&seen), [""; 0]);
+        assert!(!client.still_runs());
+    }
+
     fn sockets(sockets: &[&Socket]) -> Vec<PathBuf> {
         sockets.iter().map(|s| s.0.clone()).collect()
     }
@@ -848,6 +889,10 @@ pub(super) mod tests {
             }
         });
         let client = client.unwrap();
+        // A command for the first one is not carried out by the second.
+        restarted.store(true, Ordering::Relaxed);
+        let refused = client.call(&Message::new("common.commands.Ping"));
+        assert!(matches!(refused, Err(ApiError::NotRunning(_))));
         restarted.store(true, Ordering::Relaxed);
         let found = renewed(std::slice::from_ref(&client), &sockets(&[&socket])).unwrap();
         assert_eq!(found.len(), 1);

@@ -14,7 +14,7 @@ a private `live::Server`. The unsaved-edit and reload tests use a stand-in for t
   folder's `kicad` directory (`/tmp/kicad` on macOS), on Linux also in `/tmp/kicad` and in the Flatpak's. On Windows, open the named pipe
   `\\.\pipe\<socket path>`. Skip subdirectories such as `kicad\kicad-tools`, where `live::Server` runs private instances.
 - **2.2** A socket that is missing, refuses, or belongs to another user is skipped.
-- **2.3** Running programs named `kicad`, `eeschema` or `pcbnew` are counted. When more run than answer, the result is `IpcError::NoApi`.
+- **2.3** Running programs of this user named `kicad`, `eeschema` or `pcbnew` are counted, on Windows those of the same session. When more run than answer, the result is `IpcError::NoApi`.
 - **2.4** When no KiCad runs, `prepare` succeeds and `reload` does nothing.
 
 ## KT-IPC-3 What prepare checks

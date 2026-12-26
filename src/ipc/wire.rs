@@ -140,6 +140,26 @@ pub(super) fn greet(stream: &mut (impl Read + Write)) -> io::Result<()> {
     }
 }
 
+/// Why a request did not reach KiCad.
+#[derive(Debug)]
+struct Unsent(io::Error);
+
+impl std::fmt::Display for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KiCad was closed ({})", self.0)
+    }
+}
+
+impl std::error::Error for Unsent {}
+
+/// Whether KiCad cannot have carried out the request of an [`exchange`] that failed with `e`: it needs the whole
+/// request, and not all of it could be written.
+#[cfg(feature = "live")]
+pub(super) fn is_unsent(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Unsent>)
+}
+
 /// Sends one request and waits for its reply.
 pub(super) fn exchange(
     stream: &mut (impl Read + Write),
@@ -153,8 +173,8 @@ pub(super) fn exchange(
     out.extend_from_slice(&(request.len() as u64 + 4).to_be_bytes());
     out.extend_from_slice(&id);
     out.extend_from_slice(request);
-    stream.write_all(&out)?;
-    stream.flush()?;
+    let sent = stream.write_all(&out).and_then(|()| stream.flush());
+    sent.map_err(|e| io::Error::new(e.kind(), Unsent(e)))?;
     loop {
         let mut head = [0; 9];
         stream.read_exact(&mut head)?;
@@ -188,6 +208,36 @@ pub(super) fn exchange(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KT-LIVE-2.3
+    #[cfg(feature = "live")]
+    #[test]
+    fn only_a_request_that_was_not_written_is_unsent() {
+        /// Takes what is written when `open`, and never answers.
+        struct Closed {
+            open: bool,
+        }
+        impl Read for Closed {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        impl Write for Closed {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.open {
+                    return Ok(bytes.len());
+                }
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let lost = |open| exchange(&mut Closed { open }, 1, b"x").unwrap_err();
+        assert!(is_unsent(&lost(false)));
+        assert!(!is_unsent(&lost(true)));
+        assert_eq!(lost(false).kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn messages_round_trip() {

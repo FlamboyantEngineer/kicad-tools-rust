@@ -517,6 +517,11 @@ impl Writer<'_> {
         while i < new.layers.len() {
             let e = &new.layers[i].entry;
             let side = if i < first { Side::Top } else { Side::Bottom };
+            // Above the copper at the latest, when nothing but ink is on it.
+            if i == first && !copper.is_empty() && !pasted[Side::Top as usize] {
+                pasted[Side::Top as usize] = true;
+                out.extend(self.paste(Side::Top));
+            }
             // Paste is between the ink and the mask.
             let due = match side {
                 Side::Top => e.material != StackMaterial::Silkscreen,

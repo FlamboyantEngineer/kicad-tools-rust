@@ -13,6 +13,8 @@
 - **1.5** In strings `\n`, `\t`, `\r`, `\\` and `\"` are escapes. A backslash before any other character
   is kept together with that character.
 - **1.6** Atoms and strings without escapes borrow from the text.
+- **1.7** KiCad 9.0 wrote `(teardrops … (curved_edges no)filter_ratio 0.9) … )` without the `(` before `filter_ratio`, in
+  boards and footprints, and KiCad reads it. There the word opens a list. Its byte range starts at the word.
 
 ## KT-SEXPR-2 Values
 
