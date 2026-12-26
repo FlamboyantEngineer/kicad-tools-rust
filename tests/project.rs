@@ -151,7 +151,7 @@ fn board_model_is_unchanged() {
 
 #[test]
 fn schematic_model_is_unchanged() {
-    assert_model("golden.kicad_sch", GOLDEN_SCH, 0x581a_6962_cf18_992e);
+    assert_model("golden.kicad_sch", GOLDEN_SCH, 0xefb6_5962_26c5_bf06);
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn footprint_and_symbol_library_models_are_unchanged() {
         (property "Reference" "D" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
         (symbol "LED_0_1" (polyline (pts (xy -1.27 -1.27) (xy -1.27 1.27) (xy 1.27 0) (xy -1.27 -1.27)) (stroke (width 0.254) (type default)) (fill (type outline))))
         (symbol "LED_1_1" (pin passive line (at -3.81 0 0) (length 2.54) (name "K" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))))"#;
-    assert_model("leds.kicad_sym", lib, 0x16f6_407a_de83_6ab3);
+    assert_model("leds.kicad_sym", lib, 0x2dae_c764_f98d_d941);
 }
 
 /// KC1 (round 3): board texts expand the title block, the file and project names, their own

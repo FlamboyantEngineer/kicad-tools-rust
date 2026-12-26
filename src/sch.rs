@@ -20,8 +20,9 @@ use ecad_model::geometry::{
 };
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PartStates, Pin,
-    PinDecoration, PinElectrical, SchArea, SchAreaKind, SchGraphic, SchHyperlink, SchImage,
-    SchSymbol, SchTextBox, Sheet, SheetInstance, SheetSymbol, UnitBody, Wire,
+    PinDecoration, PinElectrical, PinStack, SchArea, SchAreaKind, SchGraphic, SchHyperlink,
+    SchImage, SchSymbol, SchTextBox, Sheet, SheetInstance, SheetSymbol, StackDisplay, UnitBody,
+    Wire,
 };
 use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
@@ -2029,11 +2030,12 @@ impl<'s> SheetReader<'_, 's> {
 impl SheetReader<'_, '_> {
     /// Adds a pin to `sym`. A stacked number such as `[1,2,5-6]` (format 20250901) is one
     /// drawn pin standing for several pads: it becomes one pin per number at the same place,
-    /// the first showing the name and number, the others drawing no text. KiCad expands the
+    /// the first with the name and the stack that the sheet shows, the others drawing no text. KiCad expands the
     /// notation wherever it finds it, whatever the file's version (existing files use it in
     /// older versions), so the reader does too.
     fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
         self.expanded = self.expanded.saturating_add(1);
+        let numbers = expand_stacked_pin_number(&pin.number);
         // Look up the complete logical number before expanding stacks. A mapped
         // stack is one drawn pin driving several physical pads.
         if let Some(&target) = pads.get(pin.number.as_str())
@@ -2055,14 +2057,19 @@ impl SheetReader<'_, '_> {
                 self.expanded += pads.len().saturating_sub(1);
                 pads
             };
+            if let (Some(stack), Some(numbers)) = (&mut pin.stack, &numbers) {
+                set_numbers(stack, &pin.number, numbers);
+            }
             sym.pins.push(pin);
             return;
         }
         if !pin.number.starts_with('[') {
+            pin.stack = None;
             sym.pins.push(pin);
             return;
         }
-        let Some(numbers) = expand_stacked_pin_number(&pin.number) else {
+        let Some(numbers) = numbers else {
+            pin.stack = None;
             self.note(
                 UNSUPPORTED,
                 "malformed stacked pin number (kept as written)",
@@ -2073,8 +2080,13 @@ impl SheetReader<'_, '_> {
         // The file's budget bounds the expansion over all pins and placements.
         if self.expanded.saturating_add(numbers.len()) > MAX_EXPANDED_ITEMS {
             self.note(UNSUPPORTED, EXPANSION_BUDGET);
+            pin.stack = None;
             sym.pins.push(pin);
             return;
+        }
+        let mut stack = pin.stack.take();
+        if let Some(stack) = &mut stack {
+            set_numbers(stack, &pin.number, &numbers);
         }
         self.expanded += numbers.len().saturating_sub(1);
         // The complete list can be thousands of characters. Cloning it with
@@ -2084,7 +2096,9 @@ impl SheetReader<'_, '_> {
         for (i, number) in numbers.into_iter().enumerate() {
             let mut p = pin.clone();
             p.number = number;
-            if i > 0 {
+            if i == 0 {
+                p.stack = stack.take();
+            } else {
                 p.show_name = false;
                 p.show_number = false;
             }
@@ -2259,6 +2273,25 @@ fn read_pin(
             (style.height, visible)
         })
     };
+    let stack = number.starts_with('[').then(|| {
+        // The side where KiCad puts a column of numbers: above a level pin, left of an upright one.
+        let side = |(_, dy): (f64, f64)| {
+            if dy.abs() < 0.5 {
+                (0.0, 1.0)
+            } else {
+                (-1.0, 0.0)
+            }
+        };
+        let (x, y) = side((c, s));
+        let (placed_x, placed_y) = xf.vector(x, y);
+        let (now_x, now_y) = side(xf.vector(c, s));
+        Box::new(PinStack {
+            display: stack_display(n.value("number_display").unwrap_or("all")),
+            icon_on_name: n.flag("stack_icon_on_name"),
+            flipped: placed_x * now_x + placed_y * now_y < -0.5,
+            ..PinStack::default()
+        })
+    });
     let (name_size, name_visible) = pin_text(name_node);
     let (number_size, number_visible) = pin_text(number_node);
     Some(Pin {
@@ -2286,7 +2319,62 @@ fn read_pin(
         number_size,
         color: None,
         decoration_width: None,
+        stack,
     })
+}
+
+/// How much of a stacked number a pin shows (format 20261123).
+fn stack_display(word: &str) -> StackDisplay {
+    match word {
+        "first" => StackDisplay::First,
+        "first_and_icon" => StackDisplay::FirstAndIcon,
+        "first_and_count" => StackDisplay::FirstAndCount,
+        "icon_only" => StackDisplay::IconOnly,
+        _ => StackDisplay::All,
+    }
+}
+
+/// Fills in what `stack` shows of the valid stacked number `written`, which stands for `numbers`.
+fn set_numbers(stack: &mut PinStack, written: &str, numbers: &[String]) {
+    let inner = written.strip_prefix('[').and_then(|w| w.strip_suffix(']'));
+    stack.items = stacked_items(inner.unwrap_or(written));
+    stack.count = numbers.len();
+    // Digits at the end count by their value.
+    let order = |n: &&String| {
+        let prefix = n.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = n.strip_prefix(prefix).unwrap_or_default();
+        (prefix.to_owned(), digits.parse::<u64>().unwrap_or(0))
+    };
+    stack.lowest = numbers
+        .iter()
+        .min_by_key(order)
+        .cloned()
+        .unwrap_or_default();
+}
+
+/// The items between the commas of a stacked number, without their escapes and outer blanks.
+fn stacked_items(inner: &str) -> Vec<String> {
+    let mut items = vec![String::new()];
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped = c == '\\' && chars.peek().is_some_and(|&n| is_stack_sign(n));
+        if c == ',' {
+            items.push(String::new());
+        } else if let Some(item) = items.last_mut() {
+            item.push(if escaped {
+                chars.next().unwrap_or(c)
+            } else {
+                c
+            });
+        }
+    }
+    let items = items.iter().map(|i| i.trim().to_owned());
+    items.filter(|i| !i.is_empty()).collect()
+}
+
+/// Whether a backslash can stand before `c` in a stacked number.
+fn is_stack_sign(c: char) -> bool {
+    matches!(c, '[' | ']' | ',' | '-' | '\\')
 }
 
 /// Expands a stacked pin number such as `[1,2,5-6]` or `[A1-A3,B\,2]` as KiCad
@@ -2301,7 +2389,6 @@ pub(crate) fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
     }
 
     let inner = number.strip_prefix('[')?.strip_suffix(']')?;
-    let special = |c: char| matches!(c, '[' | ']' | ',' | '-' | '\\');
     // Consume one item at a time so excessive lists stop at the expansion
     // limit without allocating a character buffer per remaining item.
     let mut out = Vec::new();
@@ -2311,7 +2398,7 @@ pub(crate) fn expand_stacked_pin_number(number: &str) -> Option<Vec<String>> {
         item.clear();
         let mut dash = None;
         while let Some(c) = chars.next() {
-            if c == '\\' && chars.peek().is_some_and(|&n| special(n)) {
+            if c == '\\' && chars.peek().is_some_and(|&n| is_stack_sign(n)) {
                 item.push(chars.next()?);
             } else if c == ',' {
                 break;
