@@ -85,3 +85,6 @@ KiCad refuses a library with a token it does not know, so each form is written f
   angle that is not finite. What it leaves out of the unchanged symbol is no error. Not reported: changed ids and instances.
 - **5.8** In a library without a version the newest rules hold (KT-SEXPR-4.3). New lines end like the first line of the file. Renaming a symbol
   that is defined more than once removes the earlier definitions, which the reader hides.
+- **5.9** Removing or renumbering pins requires replacing or clearing a nonempty `Sim.Pins` mapping on the symbol. A new simulation
+  model replaces the mapping. If any symbol derived from it, directly or through other symbols, has its own nonempty `Sim.Pins`,
+  the change gives `Unsupported`. Renaming a pin or adding a pin preserves the mapping.

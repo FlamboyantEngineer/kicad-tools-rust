@@ -215,7 +215,9 @@ pub fn put_symbol_with_report(
 ///
 /// # Errors
 /// When there is no such symbol, the new name is empty or taken, or the change is to the pins
-/// or drawings of a derived symbol or of one with an alternate body. Also when the changed file would not read as `after`; so an `Ok` holds the change.
+/// or drawings of a derived symbol or of one with an alternate body. Removing or renumbering pins
+/// fails if the symbol keeps its old `Sim.Pins` mapping or a descendant defines one of its own.
+/// The writer also rejects a changed file that would not read as `after`.
 pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
     update_symbol_item(text, name, after).map(|c| c.text)
 }
