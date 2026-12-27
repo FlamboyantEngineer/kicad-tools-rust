@@ -6,8 +6,8 @@ use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion, point};
 use super::super::ops::items::{
-    around, by_sheet, check_nets, depth, distance, flipped, is_back, is_on, known_net, lock, named,
-    net_of, parts, put_at, reference, within,
+    around, by_sheet, check_nets, depth, distance, flipped, is_back, is_on, known_net, net_of,
+    parts, put_at, reference, within,
 };
 use super::super::ops::{self, RepeatOptions, names};
 use super::super::proto::Message;
@@ -232,6 +232,33 @@ pub(super) fn to_edit(kicad: &Toolbox, args: &Args) -> Result<Board, ApiError> {
     Ok(board)
 }
 
+/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
+/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
+pub(super) fn named<'a>(
+    all: &'a [(String, Message)],
+    names: &[&str],
+) -> Result<Vec<&'a Message>, ApiError> {
+    let mut out: Vec<&Message> = Vec::new();
+    for name in names {
+        let names = all.iter().map(|(r, f)| (r.as_str(), item_id(f)));
+        let found = names::named(names, name);
+        if found.is_empty() {
+            return Err(ApiError::not_found("footprint", *name));
+        }
+        for at in found {
+            let (_, footprint) = &all[at];
+            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
+                out.push(footprint);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn lock(locked: bool) -> &'static str {
+    if locked { "LS_LOCKED" } else { "LS_UNLOCKED" }
+}
+
 fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     #[derive(Default)]
     struct Count {
@@ -364,7 +391,7 @@ fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let moves = moves.iter().any(|k| change.get(k).is_some());
         for footprint in &chosen {
             if moves && !move_locked && footprint.enumeration("locked") == "LS_LOCKED" {
-                return Err(invalid(format!("{} is locked", reference(footprint))));
+                return Err(ApiError::locked("footprint", reference(footprint)));
             }
             let id = item_id(footprint).to_owned();
             if let Some(side) = change.text("side")? {
@@ -1174,7 +1201,7 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             )
         } else if let Some(name) = area.text("group")? {
             let group = groups.iter().find(|g| g.text("name") == name);
-            let group = group.ok_or_else(|| invalid(format!("there is no group {name}")))?;
+            let group = group.ok_or_else(|| ApiError::not_found("group", name))?;
             let items = group.messages("items").map(|i| i.text("value").to_owned());
             ("PRST_GROUP", name.to_owned(), items.collect())
         } else {

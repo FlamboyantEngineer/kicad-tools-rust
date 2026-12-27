@@ -61,7 +61,13 @@ fn stand_in_for_kicad_cli() {
             out
         };
         if c.kind() == "RunBoardJobExport3D" {
-            let there = models.iter().filter(|(name, _)| !name.contains("missing"));
+            // It also fails on models inside the board, as 11.0.0-rc1 can.
+            let is_there = |name: &str| {
+                !name.contains("missing")
+                    && !name.starts_with("kicad-embed:")
+                    && (!Path::new(name).is_absolute() || Path::new(name).is_file())
+            };
+            let there = models.iter().filter(|(name, _)| is_there(name));
             std::fs::write(&file, glb(there)).unwrap();
         } else {
             std::fs::write(&file, SVG).unwrap();
@@ -227,6 +233,27 @@ fn a_model_is_found_from_the_projects_folder() {
     let file = out["models"][0]["file"].as_str().unwrap();
     assert_eq!(Path::new(file), c.at("3d/a.step"));
     assert_eq!(out["not_measured"], json!(["3d/missing.step"]));
+}
+
+/// KT-TOOLS-8.9
+#[test]
+fn a_model_inside_the_board_is_measured_from_a_file() {
+    let c = with_cli("embedded");
+    let data = "|KLUv/SAf+QAASVNPLTEwMzAzLTIxOwpFTkQtSVNPLTEwMzAzLTIxOw==|";
+    let model = |name: &str| format!("(model \"kicad-embed://{name}.step\" (offset (xyz 0 0 0)))");
+    let text = board(&format!("{} {}", model("lost"), model("part")));
+    let store =
+        format!("(embedded_files (file (name \"part.step\") (type model) (data {data})))\n)\n");
+    {
+        let mut w = c.world.lock().unwrap();
+        w.board = Some(text.trim_end().trim_end_matches(')').to_owned() + &store);
+        w.footprints = vec![footprint(&[])];
+    }
+    let args = json!({"footprint": "R0"});
+    let out = c.call("measure_3d_models", args).unwrap();
+    assert_eq!(out["models"][0]["file"], "kicad-embed://part.step", "{out}");
+    assert_eq!(out["models"].as_array().unwrap().len(), 1);
+    assert_eq!(out["not_measured"], json!(["kicad-embed://lost.step"]));
 }
 
 fn forget(picture: &Json) {

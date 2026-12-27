@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use super::super::geometry;
 use super::super::proto::Message;
-use super::super::{ApiError, Board, item_id};
+use super::super::{ApiError, Board};
 use super::invalid;
-use super::names::{self, fits};
+use super::names::fits;
 
 /// The kinds of items by their short names: board, then schematic.
 const KINDS: [(&str, &str); 38] = [
@@ -163,29 +163,6 @@ pub(in crate::live) fn reference(footprint: &Message) -> &str {
     field_text(footprint, "reference_field")
 }
 
-/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
-/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
-pub(in crate::live) fn named<'a>(
-    all: &'a [(String, Message)],
-    names: &[&str],
-) -> Result<Vec<&'a Message>, ApiError> {
-    let mut out: Vec<&Message> = Vec::new();
-    for name in names {
-        let names = all.iter().map(|(r, f)| (r.as_str(), item_id(f)));
-        let found = names::named(names, name);
-        if found.is_empty() {
-            return Err(invalid(format!("there is no footprint {name}")));
-        }
-        for at in found {
-            let (_, footprint) = &all[at];
-            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
-                out.push(footprint);
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Puts a footprint at a place with everything in it, or says which one cannot go there whole.
 pub(in crate::live) fn put_at(
     footprint: &mut Message,
@@ -194,10 +171,6 @@ pub(in crate::live) fn put_at(
 ) -> Result<(), ApiError> {
     let moved = geometry::try_place(footprint, place, angle);
     moved.map_err(|e| invalid(format!("{}: {e}", reference(footprint))))
-}
-
-pub(in crate::live) fn lock(locked: bool) -> &'static str {
-    if locked { "LS_LOCKED" } else { "LS_UNLOCKED" }
 }
 
 pub(in crate::live) fn known_net<'n>(

@@ -239,7 +239,7 @@ impl Placed {
         let Some(name) = name else { return Ok(0) };
         let found = sheet(&self.schematic, name)?;
         let at = self.sheets.iter().position(|s| s.path == found.path);
-        at.ok_or_else(|| invalid(format!("there is no sheet {name}")))
+        at.ok_or_else(|| ApiError::not_found("sheet", name))
     }
 
     /// The symbols that references, patterns and ids name: every unit. None is an error. A reference that
@@ -250,7 +250,7 @@ impl Placed {
             let all = self.symbols.iter().map(|(_, s)| (reference(s), item_id(s)));
             let found = names::named(all, name);
             if found.is_empty() {
-                return Err(invalid(format!("there is no symbol {name}")));
+                return Err(ApiError::not_found("symbol", *name));
             }
             for at in found {
                 if !out.contains(&at) {

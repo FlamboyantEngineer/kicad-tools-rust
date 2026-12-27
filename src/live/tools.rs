@@ -39,8 +39,10 @@ use serde_json::{Map, Value as Json, json};
 pub use pictures::{Picture, PictureFormat};
 pub use session::Session;
 
+use crate::library_project::digest;
+
 use super::client::renewed;
-use super::files::{self, digest};
+use super::files;
 use super::ops::invalid;
 use super::ops::names::fits;
 use super::ops::step::{

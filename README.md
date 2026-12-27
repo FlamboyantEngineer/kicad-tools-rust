@@ -124,6 +124,10 @@ copy of what the reader gives, and only what differs is written into the file.
 `library::extract_symbol` and `library::extract_footprint` take a part out of a `.kicad_sch` or `.kicad_pcb` file as a
 library item, also when the library it came from is lost.
 
+`library_project` works on whole projects without a running KiCad: it finds where a library really is and what uses it, and
+renames, moves or deletes libraries and items with all their uses, writing all files or none and keeping the old ones where
+you choose.
+
 `pcb::change_stackup` gives a board file another stack-up: materials, thicknesses, finish, and added or removed copper layers.
 It changes the text in place. Refill the zones in KiCad after a change of copper layers.
 

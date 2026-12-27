@@ -9,11 +9,11 @@ use crate::library::{
     ExtractOptions, Extracted, FootprintFolder, LibraryError, LibraryKind, Pick, extract_footprint,
     extract_symbol, put_extracted_symbol,
 };
+use crate::library_project::{ChangeSet, Disk, LibraryProjectError};
 
 use super::super::super::{ApiError, Schematic};
-use super::super::files::Changes;
 use super::super::{Args, Effect, Entry, Scope, Toolbox, invalid, is_board};
-use super::{Folders, Place, kind, only_files};
+use super::{Place, kind, options as edit_options};
 
 pub(in super::super) const TOOLS: &[Entry] = &[Entry {
     name: "extract_library_items",
@@ -88,7 +88,7 @@ fn find(
 /// Puts the item into the library at `path`. Returns what an older library cannot hold of it.
 fn add(
     kind: LibraryKind,
-    changes: &mut Changes,
+    changes: &mut ChangeSet<'_>,
     path: &Path,
     item: &Extracted,
     replace: bool,
@@ -98,7 +98,7 @@ fn add(
     match kind {
         LibraryKind::Symbol => {
             if path.is_dir() {
-                return Err(only_files(path));
+                return Err(LibraryProjectError::FolderOfSymbols(path.to_owned()).into());
             }
             let into = changes.text(path)?;
             let into = into.ok_or_else(|| invalid(format!("{} is missing", path.display())))?;
@@ -139,7 +139,7 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let texts = open_texts(&place, kind)?;
     let project = place.documents.first().map(|d| d.project_name().to_owned());
     let replace = args.flag("replace")?.unwrap_or(false);
-    let mut changes = Changes::default();
+    let mut changes = ChangeSet::new(&Disk);
     let (mut rows, mut notes) = (Vec::new(), Vec::new());
     for item in &items {
         let pick = match (item.text("reference")?, item.text("id")?) {
@@ -164,7 +164,7 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         if rows.iter().any(|row: &Json| row["id"] == id.as_str()) {
             return Err(invalid(format!("two items would become {id}")));
         }
-        let path = place.library(kind, library, &changes)?;
+        let path = place.library(kind, library)?;
         for lost in add(kind, &mut changes, &path, &taken, replace)? {
             notes.push(format!(
                 "{id}: the library is of an older format. {}",
@@ -176,11 +176,6 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         rows.push(json!({ "id": id, "reference": taken.reference }));
     }
     let out = json!({ "items": rows, "notes": notes });
-    place.finish(
-        args,
-        changes,
-        "extract library items",
-        out,
-        &Folders::default(),
-    )
+    let edit = place.work.ready(changes, edit_options(args, false)?)?;
+    place.finish(args, edit, "extract library items", out)
 }

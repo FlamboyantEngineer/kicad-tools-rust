@@ -7,7 +7,6 @@ use serde_json::{Value as Json, json};
 
 use super::super::geometry::point;
 use super::super::ops::connect::shape_of;
-use super::super::ops::items::lock;
 use super::super::ops::sheets::{MAX_OFFSET, SheetFiles, sheet_name, sheet_symbol};
 use super::super::ops::symbols::{
     Placed, check_fields, check_reference, find_pin, mirror, move_fields, pin_nets, pins_of,
@@ -20,6 +19,7 @@ use super::super::ops::{
 use super::super::proto::Message;
 use super::super::schematic::orientation;
 use super::super::{ApiError, LibraryType, Schematic, item_id, nm, vector};
+use super::board::lock;
 use super::items::{row, rows};
 use super::sheets::new_sheet;
 use super::{

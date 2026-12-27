@@ -46,3 +46,9 @@ with KiCad 9.0.8: saving a library and a board twice kept both files, and the ST
   name that lacks it. The property is written when the first of them is not where the reader would put it.
 - **3.5** A model for analysis without data, one that is a generated body, and a place other than that of the first one are
   reported as left out.
+
+## KT-EMBED-4 Models as files
+
+- **4.1** `models::unpack_models` gives a board or footprint with paths of files in place of its visible embedded models, and what each
+  file has to hold. The caller names the folder and writes the files. The names are numbered, so that none of the design is used as a
+  path; parts with the same model share its file. A model that is hidden, missing or damaged keeps its path. All other text stays.

@@ -130,7 +130,7 @@ fn change_variants(document: &Document, values: &Args) -> Result<(), ApiError> {
     let show = values.text("show")?;
     let now = document.variants()?;
     let mut names: BTreeSet<&str> = now.iter().map(|(name, _)| name.as_str()).collect();
-    let none = |name: &str| invalid(format!("there is no variant {name}"));
+    let none = |name: &str| ApiError::not_found("variant", name);
     let fresh = |new: bool, name: &str| {
         if name.trim().is_empty() {
             return Err(invalid("a variant needs a name"));
@@ -381,7 +381,7 @@ fn net_classes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             if name == "Default" {
                 return Err(invalid("the class Default cannot be deleted"));
             }
-            let at = at.ok_or_else(|| invalid(format!("there is no net class {name}")))?;
+            let at = at.ok_or_else(|| ApiError::not_found("net class", name))?;
             classes.remove(at);
             deleted.insert(name);
             continue;

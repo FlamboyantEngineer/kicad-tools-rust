@@ -35,7 +35,8 @@
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries;
 //! - `live` (feature `live`, native only): the board and schematic open in KiCad.
 //!
-//! These functions return text and never write files. Only `edit::BoardFile` and `edit::change_fields_in_file` do.
+//! These functions return text and never write files. Only `edit::BoardFile`, `edit::change_fields_in_file` and
+//! [`library_project`] do, which renames, moves and deletes libraries with all that use them.
 //!
 //! # Lower level
 //!
@@ -71,9 +72,11 @@ pub mod install;
 pub mod ipc;
 mod json;
 pub mod library;
+pub mod library_project;
 mod links;
 #[cfg(all(feature = "ipc", not(target_family = "wasm")))]
 pub mod live;
+pub mod models;
 mod notes;
 pub mod paths;
 pub mod pcb;

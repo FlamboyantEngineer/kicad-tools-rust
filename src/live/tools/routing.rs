@@ -6,10 +6,11 @@ use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion};
 use super::super::ops::fillet::ends;
-use super::super::ops::items::{field_text, named, net_of, parts, put_at};
+use super::super::ops::items::{field_text, net_of, parts, put_at};
 use super::super::ops::{self, Corner, FilletOptions};
 use super::super::proto::Message;
 use super::super::{ApiError, LibraryType, item_id, nm, to_mm};
+use super::board::named;
 use super::board::to_edit;
 use super::items::{layer_name, row, rows};
 use super::{

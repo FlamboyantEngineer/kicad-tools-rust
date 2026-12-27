@@ -107,6 +107,7 @@ impl SheetFiles {
     }
 
     /// What the file of a sheet has in common with other names of it.
+    #[cfg(feature = "live-tools")]
     pub(in crate::live) fn key_of(&self, sheet: usize) -> String {
         self.key(&self.of[sheet])
     }
@@ -262,6 +263,7 @@ pub(in crate::live) fn sheet_symbol(
 }
 
 /// The largest number to add to a reference.
+#[cfg(feature = "live-tools")]
 pub(in crate::live) const MAX_OFFSET: u32 = 1_000_000_000;
 
 /// `R5` as `R105`.

@@ -196,7 +196,7 @@ pub fn repeat_layout(
                 continue;
             }
             if other.enumeration("locked") == "LS_LOCKED" && !options.move_locked {
-                return Err(invalid(format!("{} is locked", reference(other))));
+                return Err(ApiError::locked("footprint", reference(other)));
             }
             on_document(&format!("the place of {}", reference(other)), to)?;
             // Looked at before anything is sent.

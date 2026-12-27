@@ -5,10 +5,11 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 use std::path::PathBuf;
 
+use crate::library_project::{ChangeSet, Disk};
 use crate::write::patch::line_end;
 
 use super::super::{ApiError, Schematic, to_mm};
-use super::files::{Changes, inside, restore};
+use super::files::{apply, inside, restore};
 use super::invalid;
 use super::sheets::{SheetFiles, offset, sheet_name};
 use super::step::on_document;
@@ -294,8 +295,8 @@ pub fn reuse_sheet(
         .unwrap_or(placed.sheets.len() as u32)
         .saturating_add(1);
     let own_page = page;
-    let mut changes = Changes::default();
-    let read = |changes: &Changes, path: &PathBuf| {
+    let mut changes = ChangeSet::new(&Disk);
+    let read = |changes: &ChangeSet<'_>, path: &PathBuf| {
         let text = changes.text(path)?;
         text.ok_or_else(|| invalid(format!("{} is missing: save the schematic", path.display())))
     };
@@ -365,7 +366,7 @@ pub fn reuse_sheet(
     if options.dry_run {
         return Ok(report);
     }
-    let backup = changes.apply(&folder, &format!("reuse sheet {}", source.names))?;
+    let backup = apply(changes, &folder, &format!("reuse sheet {}", source.names))?;
     let read_again = schematic.revert().and_then(|()| {
         let there = Schematic::new(schematic)
             .sheets()?
@@ -377,7 +378,7 @@ pub fn reuse_sheet(
     });
     if let Err(e) = read_again {
         let back = restore(&folder, &backup, true, false)
-            .and_then(|old| old.apply(&folder, &format!("restore {backup}")));
+            .and_then(|old| apply(old, &folder, &format!("restore {backup}")));
         // The error that led here is the one to report.
         let _ = schematic.revert();
         return Err(match back {

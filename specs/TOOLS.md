@@ -149,7 +149,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 ## KT-TOOLS-7 Changing libraries
 
 The tools change the files themselves, because 11.0.0-rc1 has no command for it. The open project is the one of the open documents;
-`projects` names others that follow.
+`projects` names others that follow. The work on the files is that of [LIBRARY-PROJECT.md](LIBRARY-PROJECT.md).
 
 - **7.1** `find_library_uses` lists where a library or an item is used: symbols on sheets and their copies in the file, footprint fields of
   symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are. The
@@ -212,6 +212,8 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   region may have its corners in any order.
 - **8.8** `Toolbox::capture` takes the same picture and returns its bytes, its format, and what the tool says of it. No file or folder stays.
   `Picture::with_background` puts a color behind a drawing.
+- **8.9** A 3D model that a footprint or its board holds is written to a file for the picture or the measurement, because 11.0.0-rc1 can fail to
+  read it from the board. The answer has the name of the design.
 
 ## Not covered
 

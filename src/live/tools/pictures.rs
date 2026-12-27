@@ -2,21 +2,23 @@
 //! own, which a KiCad without a window opens.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde_json::{Value as Json, json};
 
 use crate::library::LibraryKind;
+use crate::library_project::{ChangeSet, Disk};
+use crate::models::{UnpackedModel, unpack_models};
 use crate::sexpr::{Node, parse, root_lists};
 use crate::write::quote;
 
 use super::super::export::{Copy, Kind, Scratch, with_folder};
 use super::super::geometry::point;
-use super::super::ops::items::named;
 use super::super::ops::layout::extent;
 use super::super::ops::symbols::Placed;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, DocumentKind, Schematic, item_id, to_mm};
-use super::files::Changes;
+use super::board::named;
 use super::items::layers;
 use super::librarian::{Place, good_name, shown};
 use super::{Args, Effect, Entry, Scope, Toolbox, invalid, library_id};
@@ -146,6 +148,47 @@ fn with_models(footprint: &str, project: &Path) -> Result<String, ApiError> {
     Ok(out)
 }
 
+/// Files with the 3D models that a footprint holds, gone with this value. KiCad 11.0.0-rc1 can fail to read a
+/// STEP model from inside a board.
+struct ModelFiles {
+    _folder: Scratch,
+    models: Vec<UnpackedModel>,
+}
+
+/// `footprint` with files in place of the 3D models that it or `board` holds.
+fn with_model_files(
+    footprint: String,
+    board: &str,
+) -> Result<(String, Option<ModelFiles>), ApiError> {
+    if !footprint.contains("kicad-embed://") {
+        return Ok((footprint, None));
+    }
+    let bad = |e: crate::sexpr::ParseError| invalid(e.to_string());
+    let mut small = "(kicad_pcb\n".to_owned();
+    // A board keeps the data of its footprints' models beside them.
+    for (range, node) in root_lists(board).map_err(bad)?.lists {
+        if ["version", "embedded_files"].iter().any(|h| node.is(h)) {
+            small.extend([&board[range], "\n"]);
+        }
+    }
+    small.extend([&footprint, "\n)"]);
+    let folder = Scratch::new()?;
+    let unpacked = unpack_models(&small, &folder.0.to_string_lossy());
+    let unpacked = unpacked.map_err(|e| invalid(e.to_string()))?;
+    for model in &unpacked.models {
+        let file = Path::new(&model.path);
+        std::fs::write(file, &model.data).map_err(io(file))?;
+    }
+    let lists = root_lists(&unpacked.text).map_err(bad)?.lists;
+    // The footprint is the last list there.
+    let range = lists.last().map_or(0..0, |(range, _)| range.clone());
+    let files = ModelFiles {
+        _folder: folder,
+        models: unpacked.models,
+    };
+    Ok((unpacked.text[range].to_owned(), Some(files)))
+}
+
 /// One footprint on a board of its own, open in a KiCad without a window.
 pub(super) struct Stage {
     copy: Copy,
@@ -155,6 +198,8 @@ pub(super) struct Stage {
     reach: f64,
     /// The board's text.
     text: String,
+    /// The files of the models that the footprint holds, which every copy of the board needs.
+    models: Option<Rc<ModelFiles>>,
 }
 
 /// The longest distance from a footprint's origin that something is drawn at, so that it fits
@@ -300,10 +345,9 @@ impl Stage {
         let (text, place) = if name.contains(':') {
             let (library, item) = library_id(name)?;
             let place = Place::new(kicad, args)?;
-            let changes = Changes::default();
-            let library = place.library(LibraryKind::Footprint, library, &changes)?;
+            let library = place.library(LibraryKind::Footprint, library)?;
             let file = library.join(format!("{}.kicad_mod", good_name(item)?));
-            let text = changes.text(&file)?;
+            let text = ChangeSet::new(&Disk).text(&file)?;
             let text = text.ok_or_else(|| invalid(format!("{} is missing", file.display())))?;
             let atoms = root_lists(&text);
             let atoms = atoms.map_err(|e| invalid(format!("{}: {e}", file.display())))?;
@@ -338,13 +382,19 @@ impl Stage {
             None => text,
         };
         let reach = reach(&parse(&text).map_err(bad)?).clamp(1.0, 500.0) + 2.0;
+        let (text, models) = with_model_files(text, &header)?;
         let whole = board_with(&header, &text, place, reach)?;
-        Self::open(kicad, whole, reach)?
+        Self::open(kicad, whole, reach, models.map(Rc::new))?
             .ok_or_else(|| invalid(format!("KiCad did not read {name}")))
     }
 
     /// `None` when KiCad finds no footprint on the board.
-    fn open(kicad: &Toolbox, text: String, reach: f64) -> Result<Option<Self>, ApiError> {
+    fn open(
+        kicad: &Toolbox,
+        text: String,
+        reach: f64,
+        models: Option<Rc<ModelFiles>>,
+    ) -> Result<Option<Self>, ApiError> {
         let copy = Copy::board(kicad.clients.first(), &text)?;
         let board = Board::new(copy.document.clone());
         let footprint = board.footprints()?.pop();
@@ -354,6 +404,7 @@ impl Stage {
             footprint,
             reach,
             text,
+            models,
         }))
     }
 
@@ -386,7 +437,14 @@ impl Stage {
                 );
             }
         }
-        Self::open(kicad, text, self.reach)
+        Self::open(kicad, text, self.reach, self.models.clone())
+    }
+
+    /// The name of a 3D model as the footprint has it, from the one on this board.
+    pub(super) fn model_name<'n>(&'n self, name: &'n str) -> &'n str {
+        let mut files = self.models.iter().flat_map(|m| &m.models);
+        let same = |path: &str| Path::new(path) == Path::new(name);
+        files.find(|m| same(&m.path)).map_or(name, |m| &m.uri)
     }
 
     /// A place for files that are gone with the board.
