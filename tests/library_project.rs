@@ -8,11 +8,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kicad_tools::library::{LibraryKind, Pick};
+use kicad_tools::library::LibraryKind;
 use kicad_tools::library_project::{
     Backups, ChangeKind, Disk, EditOptions, ItemMove, KicadFolders, KicadPlaces,
     LibraryProjectError as Error, LibraryWorkspace, RestoreOptions, compare_footprints,
-    compare_placed_footprint,
 };
 use scratch::Project;
 
@@ -213,7 +212,7 @@ fn libraries_are_found_where_they_really_are() {
     };
     let common = r#"{"environment": {"vars": {"TEAM": "/set", "OWN": "/own"}}}"#;
     let environment = [("TEAM".to_owned(), "/team".to_owned())];
-    let places = KicadPlaces::of(&folders, Some(common), environment);
+    let places = folders.places(Some(common), environment);
     let mut files = files();
     let mut put = |path: &str, rows: &[(&str, &str, &str)]| {
         files.insert(path.into(), table("fp", rows).into_bytes());
@@ -312,7 +311,7 @@ fn a_disabled_row_hides_no_other_of_its_name() {
         settings: "/cfg".into(),
         ..KicadFolders::default()
     };
-    let places = KicadPlaces::of(&folders, None, []);
+    let places = folders.places(None, []);
     for (more, found) in [("", "/w/p/fp.pretty"), ("(disabled)", "/global/g.pretty")] {
         let own = row("${KIPRJMOD}/fp.pretty", more);
         files.insert("/w/p/fp-lib-table".into(), own.into_bytes());
@@ -360,17 +359,17 @@ fn a_placed_footprint_is_compared_with_the_librarys() {
             "(kicad_pcb (version 20241229) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))\n{text})\n"
         )
     };
-    let of = |board: &str| compare_placed_footprint(board, Pick::Reference("U7"), &library);
-    let same = of(&board(&turned)).unwrap();
-    assert_eq!(same.parts(), [""; 0]);
-    let moved = of(&board(&turned.replacen(
-        "(size 0.8 0.25)",
-        "(size 2 0.25)",
-        1,
-    )))
-    .unwrap();
-    assert_eq!(moved.parts(), ["pads"]);
-    let none = compare_placed_footprint(&board(&turned), Pick::Reference("U8"), &library);
-    assert!(none.is_err() && of(&library).is_err());
+    let in_library = kicad_tools::read_footprint("a", &library).unwrap();
+    let of = |text: &str| {
+        let board = kicad_tools::read_board("b", &board(text)).unwrap();
+        let board = board.board.unwrap();
+        assert_eq!(board.components[0].designator, "U7");
+        let placed = board.footprint_of(0).unwrap();
+        let changes = ecad_project::compare_footprints(&in_library.footprints[0], &placed, 1_000);
+        changes.into_iter().map(|c| c.pad).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&turned), []);
+    let moved = of(&turned.replacen("(size 0.8 0.25)", "(size 2 0.25)", 1));
+    assert_eq!(moved, [Some("1".to_owned())]);
     assert!(compare_footprints(&library, &library).unwrap().is_none());
 }

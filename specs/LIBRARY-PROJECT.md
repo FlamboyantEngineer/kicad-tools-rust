@@ -32,11 +32,13 @@ nested tables holds here too.
   the tables that these name (KT-TOOLS-7.10). A library of the project hides a global one of its name, unless its row is `disabled`: that one is
   listed only when no other row has the name. A place with an unknown variable is
   `None`; a table that cannot be read has the reason in `problem`.
-- **4.2** `KicadPlaces::of` makes the variables from the folders of a KiCad, for its version and each one before it down to 6, from the text of
-  `kicad_common.json`, and from the environment, which comes first (KT-TOOLS-7.11). Without a KiCad, `KicadPlaces::default` is enough
+- **4.2** `KicadFolders::places` makes the variables from the folders of a KiCad, for its version and each one before it down to 6, from the text of
+  `kicad_common.json`, and from the environment, which comes first (KT-TOOLS-7.11). `install::Environment::places` finds them on a computer (KT-INSTALL-2.3).
+  Without a KiCad, `KicadPlaces::default` is enough
   for libraries that are named from the project's folder or by full paths.
 
 ## KT-LIBPROJ-5 Comparing footprints
 
 - **5.1** `compare_footprints` tells which parts of two footprint files differ, by the rules of KT-TOOLS-7.9.
-  `compare_placed_footprint` compares one on a board with the library's. Place, side, nets, ids and fields do not count.
+  A part on a board is taken off it by `Board::footprint_of` of the model and compared with the library's by
+  `ecad_project::compare_footprints`: pads, holes and drawings of what the readers give, wherever it is placed.

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use ecad_model::kicad::KicadPlaces;
+
 use crate::json::Json;
 use crate::library::{LibraryError, LibraryKind, TableRow, library_uri, table_rows};
 
@@ -13,21 +15,8 @@ use super::{LibraryProjectError as Error, LibraryWorkspace};
 /// How deep tables may name other tables. KiCad's list of its own libraries is one deep.
 const MAX_TABLE_DEPTH: usize = 8;
 
-/// Where one KiCad keeps things. A program that knows no KiCad leaves all empty: only what a project names
-/// from its own folder or by full paths is then found.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub struct KicadPlaces {
-    /// The folder of the user's settings for one version, which has the global tables.
-    pub settings: Option<PathBuf>,
-    /// The folders of KiCad's own libraries and templates. Nothing in them is changed.
-    pub stock: Vec<PathBuf>,
-    /// The values of variables in the addresses of libraries, such as `KICAD9_SYMBOL_DIR`, without
-    /// `KIPRJMOD`.
-    pub variables: BTreeMap<String, String>,
-}
-
-/// The folders of a KiCad, for [`KicadPlaces::of`]. One that is empty is not known.
+/// The folders of one KiCad. One that is empty is not known. [`Self::places`] makes the places from them;
+/// `install::Environment::places` finds those of this computer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KicadFolders {
     /// The first number of the version, such as 10.
@@ -44,13 +33,13 @@ pub struct KicadFolders {
     pub packages: PathBuf,
 }
 
-impl KicadPlaces {
-    /// What the tables of this KiCad and of earlier ones can name, from its folders. `common` is the text of
+impl KicadFolders {
+    /// What the tables of this KiCad and of earlier ones can name. `common` is the text of
     /// `kicad_common.json` in its settings, where a user sets variables. Those of `environment` come first, as
     /// they do for KiCad; on a computer give it `std::env::vars()`.
     ///
     /// ```
-    /// use kicad_tools::library_project::{KicadFolders, KicadPlaces};
+    /// use kicad_tools::library_project::KicadFolders;
     ///
     /// let folders = KicadFolders {
     ///     version: 9,
@@ -58,26 +47,26 @@ impl KicadPlaces {
     ///     ..KicadFolders::default()
     /// };
     /// let common = r#"{"environment": {"vars": {"TEAM": "/work/team"}}}"#;
-    /// let places = KicadPlaces::of(&folders, Some(common), []);
+    /// let places = folders.places(Some(common), []);
     /// assert_eq!(places.variables["KICAD8_SYMBOL_DIR"], "/usr/share/kicad/symbols");
     /// assert_eq!(places.variables["TEAM"], "/work/team");
     /// ```
-    pub fn of(
-        folders: &KicadFolders,
+    pub fn places(
+        &self,
         common: Option<&str>,
         environment: impl IntoIterator<Item = (String, String)>,
-    ) -> Self {
+    ) -> KicadPlaces {
         let mut variables = BTreeMap::new();
         for (suffix, folder) in [
-            ("SYMBOL_DIR", &folders.symbols),
-            ("FOOTPRINT_DIR", &folders.footprints),
-            ("TEMPLATE_DIR", &folders.templates),
-            ("3RD_PARTY", &folders.packages),
+            ("SYMBOL_DIR", &self.symbols),
+            ("FOOTPRINT_DIR", &self.footprints),
+            ("TEMPLATE_DIR", &self.templates),
+            ("3RD_PARTY", &self.packages),
         ] {
             if folder.as_os_str().is_empty() {
                 continue;
             }
-            for version in 6..=folders.version {
+            for version in 6..=self.version {
                 let folder = folder.to_string_lossy().into_owned();
                 variables.insert(format!("KICAD{version}_{suffix}"), folder);
             }
@@ -89,11 +78,12 @@ impl KicadPlaces {
         let own = own.map(Json::members).unwrap_or_default().iter();
         variables.extend(own.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))));
         variables.extend(environment);
-        let stock = [&folders.symbols, &folders.footprints, &folders.templates];
-        Self {
-            settings: Some(folders.settings.clone()).filter(|p| is_full(p)),
+        let stock = [&self.symbols, &self.footprints, &self.templates];
+        KicadPlaces {
+            used_settings: Some(self.settings.clone()).filter(|p| is_full(p)),
             stock: stock.into_iter().filter(|p| is_full(p)).cloned().collect(),
             variables,
+            ..KicadPlaces::default()
         }
     }
 }
@@ -289,7 +279,7 @@ impl<'f> LibraryWorkspace<'f> {
 
     /// The global table, when the places have one.
     pub(super) fn global_table(&self, kind: LibraryKind) -> Option<PathBuf> {
-        let settings = self.places.settings.as_ref()?;
+        let settings = self.places.used_settings.as_ref()?;
         Some(settings.join(kind.table_name()))
     }
 

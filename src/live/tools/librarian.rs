@@ -380,7 +380,7 @@ fn places(client: &Client) -> Result<KicadPlaces, ApiError> {
     let common = std::fs::read_to_string(folders.settings.join("kicad_common.json")).ok();
     let environment = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-    Ok(KicadPlaces::of(&folders, common.as_deref(), environment))
+    Ok(folders.places(common.as_deref(), environment))
 }
 
 /// A path for an answer. A name that is not UTF-8 is shown as well as it can be.
