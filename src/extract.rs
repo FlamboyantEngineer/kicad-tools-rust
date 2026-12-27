@@ -7,10 +7,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ecad_model::Diagnostic;
+
 use crate::embedded::{EMBEDDED, PLACEMENT};
-use crate::library::{LibraryError, check_name, read_root, read_symbol, safe_name, update_symbol};
-use crate::sexpr::{Node, parse};
-use crate::write::{NEWEST, decimal, quote};
+use crate::library::{LibraryError, check_name, read_symbol, safe_name, update_symbol, wrong_file};
+use crate::sexpr::{Node, parse, root_keyword};
+use crate::write::{Kind, Losses, NEWEST, decimal, quote};
 
 /// Which item of a design to take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,10 +38,19 @@ pub struct ExtractOptions<'a> {
     pub project: Option<&'a str>,
     /// The text of the root sheet, when the symbol is on another. It holds the embedded files of all.
     pub root_sheet: Option<&'a str>,
+    /// The name of the program that the new file states as its author. `None` for this crate.
+    pub generator: Option<&'a str>,
+}
+
+impl ExtractOptions<'_> {
+    fn author(&self) -> String {
+        quote(self.generator.unwrap_or("kicad-tools"))
+    }
 }
 
 /// An item taken out of a design.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Extracted {
     /// Its name in the library.
     pub name: String,
@@ -47,8 +58,8 @@ pub struct Extracted {
     pub reference: String,
     /// A `.kicad_sym` library with the one symbol, or a `.kicad_mod` file.
     pub text: String,
-    /// What the user should know: what was left out, or is still elsewhere.
-    pub notes: Vec<String>,
+    /// What was left out or changed, or is still elsewhere. The codes are in `specs/LIMITS.md`.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Versions of the symbol library format. A library that states a later one than KiCad knows does not
@@ -275,7 +286,15 @@ fn one_kind<'n, 'a: 'n, K: PartialEq>(
     Ok(first)
 }
 
-/// Takes a symbol out of the `.kicad_sch` sheet `text`. The result is a library with the one symbol, which
+/// Parses a design whose root is `expected`.
+fn design<'t>(text: &'t str, expected: &'static str) -> Result<Node<'t>, LibraryError> {
+    if root_keyword(text) == expected {
+        return Ok(parse(text)?);
+    }
+    Err(wrong_file(text, expected))
+}
+
+/// Takes a symbol out of the `.kicad_sch` sheet `text`. [`SheetParts`] takes many and reads the sheet once. The result is a library with the one symbol, which
 /// [`put_extracted_symbol`](crate::library::put_extracted_symbol) puts into another. It is the symbol as the sheet has it,
 /// also when the library it came from has changed or is gone.
 ///
@@ -292,7 +311,7 @@ fn one_kind<'n, 'a: 'n, K: PartialEq>(
 ///
 /// let sheet = std::fs::read_to_string("docs/samples/sensor-module.kicad_sch")?;
 /// let taken = extract_symbol(&sheet, Pick::Reference("U1"), &ExtractOptions::default())?;
-/// let symbol = read_symbol(&taken.text, &taken.name)?;
+/// let symbol = read_symbol(&taken.text, &taken.name)?.item;
 /// assert!(!symbol.pins.is_empty());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -301,8 +320,91 @@ pub fn extract_symbol(
     pick: Pick<'_>,
     options: &ExtractOptions<'_>,
 ) -> Result<Extracted, LibraryError> {
-    read_root(text, "kicad_sch")?;
-    let root = parse(text)?;
+    SheetParts::new(text)?.extract(pick, options)
+}
+
+/// A `.kicad_sch` sheet to take many symbols out of.
+///
+/// ```
+/// use kicad_tools::library::{ExtractOptions, Pick, SheetParts};
+///
+/// let sheet = std::fs::read_to_string("docs/samples/sensor-module.kicad_sch")?;
+/// let parts = SheetParts::new(&sheet)?;
+/// for reference in ["U1", "R1"] {
+///     let taken = parts.extract(Pick::Reference(reference), &ExtractOptions::default())?;
+///     assert_eq!(taken.reference, reference);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct SheetParts<'t>(Node<'t>);
+
+impl<'t> SheetParts<'t> {
+    /// Reads the sheet.
+    ///
+    /// # Errors
+    /// When `text` is no sheet.
+    pub fn new(text: &'t str) -> Result<Self, LibraryError> {
+        design(text, "kicad_sch").map(Self)
+    }
+
+    /// Takes one symbol out, as [`extract_symbol`] does.
+    ///
+    /// # Errors
+    /// The same as [`extract_symbol`].
+    pub fn extract(
+        &self,
+        pick: Pick<'_>,
+        options: &ExtractOptions<'_>,
+    ) -> Result<Extracted, LibraryError> {
+        symbol_of(&self.0, pick, options)
+    }
+}
+
+/// A `.kicad_pcb` board to take many footprints out of.
+///
+/// ```
+/// use kicad_tools::library::{BoardParts, ExtractOptions, Pick};
+///
+/// let text = std::fs::read_to_string("docs/samples/sensor-module.kicad_pcb")?;
+/// let board = kicad_tools::read_board("", &text)?.board.ok_or("no board")?;
+/// let parts = BoardParts::new(&text)?;
+/// for part in &board.components {
+///     let taken = parts.extract(Pick::Reference(&part.designator), &ExtractOptions::default())?;
+///     assert!(taken.text.starts_with("(footprint"));
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct BoardParts<'t>(Node<'t>);
+
+impl<'t> BoardParts<'t> {
+    /// Reads the board.
+    ///
+    /// # Errors
+    /// When `text` is no board.
+    pub fn new(text: &'t str) -> Result<Self, LibraryError> {
+        design(text, "kicad_pcb").map(Self)
+    }
+
+    /// Takes one footprint out, as [`extract_footprint`] does.
+    ///
+    /// # Errors
+    /// The same as [`extract_footprint`].
+    pub fn extract(
+        &self,
+        pick: Pick<'_>,
+        options: &ExtractOptions<'_>,
+    ) -> Result<Extracted, LibraryError> {
+        footprint_of(&self.0, pick, options)
+    }
+}
+
+fn symbol_of(
+    root: &Node<'_>,
+    pick: Pick<'_>,
+    options: &ExtractOptions<'_>,
+) -> Result<Extracted, LibraryError> {
     let placed = root.children("symbol").filter(|s| match pick {
         Pick::Reference(reference) => is_on_a_sheet(s, reference, options.project),
         Pick::Id(uuid) => has_id(s, uuid),
@@ -354,23 +456,23 @@ pub fn extract_symbol(
             "{name:?} is no name for a symbol"
         )));
     }
-    let mut notes = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut symbol = Item::of(found);
     rename_symbol(&mut symbol, item_part(own_id), name);
     let first = options.root_sheet.map(parse).transpose()?;
-    let holders: Vec<_> = first.iter().chain([&root]).collect();
-    embed(&holders, &mut symbol, "the schematic", &mut notes);
-    let stated = version(&root);
+    let holders: Vec<_> = first.iter().chain([root]).collect();
+    embed(&holders, &mut symbol, "schematic", &mut diagnostics);
+    let stated = version(root);
     let known = LIBRARY_VERSIONS.iter().rfind(|v| **v <= stated);
     let mut out = "(kicad_symbol_lib".to_owned();
     if let Some(version) = known.filter(|_| stated != NEWEST) {
         out.extend(["\n\t(version ", &version.to_string(), ")"]);
     }
-    out.push_str("\n\t(generator \"kicad-tools\")\n\t");
+    out.extend(["\n\t(generator ", &options.author(), ")\n\t"]);
     symbol.write(1, &mut out);
     out.push_str("\n)\n");
     if let Some(part) = part.filter(|_| options.keep_fields) {
-        out = with_fields(&out, name, part, &mut notes)?;
+        out = with_fields(&out, name, part, &mut diagnostics)?;
     }
     let reference = match pick {
         Pick::Reference(reference) => reference,
@@ -380,7 +482,7 @@ pub fn extract_symbol(
         name: name.to_owned(),
         reference: reference.to_owned(),
         text: out,
-        notes,
+        diagnostics,
     })
 }
 
@@ -410,9 +512,9 @@ fn with_fields(
     text: &str,
     name: &str,
     part: &Node<'_>,
-    notes: &mut Vec<String>,
+    diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<String, LibraryError> {
-    let mut after = read_symbol(text, name)?;
+    let mut after = read_symbol(text, name)?.item;
     for property in part.children("property") {
         let (Some(key), Some(value)) = (property.arg_str(0), property.arg_str(1)) else {
             continue;
@@ -429,9 +531,9 @@ fn with_fields(
             .iter()
             .any(|s| s.eq_ignore_ascii_case(key) && *s != key)
         {
-            notes.push(format!(
-                "the field {key} was left out, because a library cannot hold it"
-            ));
+            let message =
+                format!("The field {key} was left out, because a library cannot hold it.");
+            diagnostics.push(Diagnostic::warning("kicad.lib.not-written", message).about(key));
             continue;
         }
         match key {
@@ -442,7 +544,9 @@ fn with_fields(
         }
         after.properties.insert(key.to_owned(), value.to_owned());
     }
-    update_symbol(text, name, &after)
+    let done = update_symbol(text, name, &after)?;
+    diagnostics.extend(done.diagnostics);
+    Ok(done.text)
 }
 
 /// Every text in `item` that names an embedded file.
@@ -459,12 +563,12 @@ fn embedded_names(item: &Item, found: &mut BTreeSet<String>) {
 }
 
 /// What a library of one symbol has that the reader does not give.
-pub(crate) fn not_in_the_model(library: &str) -> Result<Vec<String>, LibraryError> {
+pub(crate) fn not_in_the_model(library: &str) -> Result<Losses, LibraryError> {
     let root = parse(library)?;
-    let mut out = Vec::new();
+    let mut out = Losses::default();
     for symbol in root.children("symbol") {
         if symbol.child("embedded_files").is_some() {
-            out.push("embedded files".to_owned());
+            out.add(Kind::Other, "embedded files");
         }
         let mut styles = symbol.children("symbol").filter_map(|s| s.arg_str(0));
         if styles.any(|unit| {
@@ -472,18 +576,18 @@ pub(crate) fn not_in_the_model(library: &str) -> Result<Vec<String>, LibraryErro
                 .next()
                 .is_some_and(|n| n != "0" && n != "1")
         }) {
-            out.push("body styles after the first".to_owned());
+            out.add(Kind::Other, "body styles after the first");
         }
         let mut pins = symbol.children("symbol").flat_map(|s| s.children("pin"));
         if pins.any(|p| p.child("alternate").is_some()) {
-            out.push("alternate functions of pins".to_owned());
+            out.add(Kind::Other, "alternate functions of pins");
         }
     }
     Ok(out)
 }
 
 /// Puts the files `item` names into it. A design keeps their data once for all parts.
-fn embed(designs: &[&Node<'_>], item: &mut Item, holder: &str, notes: &mut Vec<String>) {
+fn embed(designs: &[&Node<'_>], item: &mut Item, holder: &str, diagnostics: &mut Vec<Diagnostic>) {
     let mut names = BTreeSet::new();
     embedded_names(item, &mut names);
     let mut files: BTreeMap<String, Item> = BTreeMap::new();
@@ -505,7 +609,9 @@ fn embed(designs: &[&Node<'_>], item: &mut Item, holder: &str, notes: &mut Vec<S
         }
     }
     for name in names.iter().filter(|n| !files.contains_key(*n)) {
-        notes.push(format!("{holder} does not hold the embedded file {name}"));
+        let message = format!("The {holder} does not hold the embedded file {name}.");
+        diagnostics
+            .push(Diagnostic::warning("kicad.lib.embedded-file-missing", message).about(name));
     }
     item.retain(|i| !i.is("embedded_files"));
     if files.is_empty() {
@@ -519,10 +625,11 @@ fn embed(designs: &[&Node<'_>], item: &mut Item, holder: &str, notes: &mut Vec<S
     }
 }
 
-/// Takes a footprint out of the `.kicad_pcb` board `text`, as KiCad's *Export Footprints* does: at the
+/// Takes a footprint out of the `.kicad_pcb` board `text` ([`BoardParts`] takes many and reads the board once), as KiCad's *Export Footprints* does: at the
 /// origin, not turned, on the front, and without nets, sheets and the lock. Its reference becomes `REF**` and its
 /// value its name. The other fields came with the symbol: the standard ones become empty, the rest is
-/// left out and noted, unless `keep_fields` is set. 3D models and other files that the board holds are
+/// left out and noted, unless `keep_fields` is set. A dimension along an axis of the board becomes one between
+/// its points when the part is turned by a skew angle, so that it keeps its value. 3D models and other files that the board holds are
 /// taken along.
 ///
 /// # Errors
@@ -547,8 +654,14 @@ pub fn extract_footprint(
     pick: Pick<'_>,
     options: &ExtractOptions<'_>,
 ) -> Result<Extracted, LibraryError> {
-    read_root(text, "kicad_pcb")?;
-    let root = parse(text)?;
+    BoardParts::new(text)?.extract(pick, options)
+}
+
+fn footprint_of(
+    root: &Node<'_>,
+    pick: Pick<'_>,
+    options: &ExtractOptions<'_>,
+) -> Result<Extracted, LibraryError> {
     let footprints = root.lists().filter(|n| n.is("footprint") || n.is("module"));
     let fits = |f: &&Node<'_>| match pick {
         Pick::Reference(reference) => field(f, "Reference") == Some(reference),
@@ -563,13 +676,13 @@ pub fn extract_footprint(
         None => safe_name(old),
     };
     check_name(&name)?;
-    let mut notes = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut footprint = Item::of(part);
-    let layers = Layers::of(&root);
-    let frame = Frame::of(part, version(&root), layers);
-    frame.bring_home(&mut footprint, &mut notes)?;
-    clear(&mut footprint, &name, options.keep_fields, &mut notes);
-    embed(&[&root], &mut footprint, "the board", &mut notes);
+    let layers = Layers::of(root);
+    let frame = Frame::of(part, version(root), layers);
+    frame.bring_home(&mut footprint, &options.author(), &mut diagnostics)?;
+    clear(&mut footprint, &name, options.keep_fields, &mut diagnostics);
+    embed(&[root], &mut footprint, "board", &mut diagnostics);
     let linked: BTreeSet<String> = footprint
         .items()
         .iter()
@@ -578,9 +691,10 @@ pub fn extract_footprint(
         .filter(|path| path.contains("KIPRJMOD"))
         .collect();
     for path in linked {
-        notes.push(format!(
-            "the 3D model {path} stays a file of the project, so other projects do not find it"
-        ));
+        let message = format!(
+            "The 3D model {path} stays a file of the project, so other projects do not find it."
+        );
+        diagnostics.push(Diagnostic::info("kicad.lib.project-model", message).about(path));
     }
     let mut out = String::new();
     footprint.write(0, &mut out);
@@ -590,7 +704,7 @@ pub fn extract_footprint(
         name,
         reference,
         text: out,
-        notes,
+        diagnostics,
     })
 }
 
@@ -611,7 +725,7 @@ const PLACED: [&str; 12] = [
 ];
 
 /// Takes out what belongs to the part and its place in the design.
-fn clear(footprint: &mut Item, name: &str, keep_fields: bool, notes: &mut Vec<String>) {
+fn clear(footprint: &mut Item, name: &str, keep_fields: bool, diagnostics: &mut Vec<Diagnostic>) {
     footprint.set(0, quote(name));
     footprint.retain(|i| match i {
         Item::Atom(word) => !matches!(word.as_str(), "locked" | "placed"),
@@ -635,10 +749,12 @@ fn clear(footprint: &mut Item, name: &str, keep_fields: bool, notes: &mut Vec<St
         }
     });
     if !left_out.is_empty() {
-        notes.push(format!(
-            "fields of the part that were left out: {}",
+        let message = format!(
+            "Fields of the part that were left out: {}.",
             left_out.join(", ")
-        ));
+        );
+        let note = Diagnostic::info("kicad.lib.fields-not-extracted", message);
+        diagnostics.push(left_out.into_iter().fold(note, Diagnostic::about));
     }
     for child in footprint.lists_mut() {
         let key = child.text(0).unwrap_or_default();
@@ -838,10 +954,16 @@ impl Frame {
     fn bring_home(
         &self,
         footprint: &mut Item,
-        notes: &mut Vec<String>,
+        author: &str,
+        diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<(), LibraryError> {
+        let skew = !matches!(normal(self.angle), 0.0 | 90.0 | 180.0 | -90.0);
+        let mut aligned = 0;
         for item in footprint.lists_mut() {
             let head = item.head().to_owned();
+            if skew && head == "dimension" {
+                aligned += u32::from(align_dimension(item));
+            }
             match head.as_str() {
                 "zone" if self.version < LOCAL_ZONES_FROM => self.move_points(item),
                 "barcode" | "dimension" | "image" => self.move_points(item),
@@ -855,6 +977,16 @@ impl Frame {
             }
             self.name_layers(item);
         }
+        if aligned > 0 {
+            diagnostics.push(
+                Diagnostic::info(
+                    "kicad.lib.dimension-changed",
+                    "Horizontal and vertical dimensions measure along the turned part now, since it was \
+                     placed at a skew angle. Their values stay.",
+                )
+                .times(aligned),
+            );
+        }
         if self.on_bottom {
             for item in footprint.lists_mut() {
                 refuse(item)?;
@@ -863,7 +995,10 @@ impl Frame {
             // Its pixels would have to be mirrored.
             footprint.retain(|i| !i.is("image"));
             if footprint.items().len() < pictures {
-                notes.push("a reference image was left out".to_owned());
+                diagnostics.push(Diagnostic::warning(
+                    "kicad.lib.image-not-extracted",
+                    "A reference image was left out, because it cannot be mirrored.",
+                ));
             }
             for item in footprint.lists_mut() {
                 self.turn_over(item);
@@ -876,7 +1011,7 @@ impl Frame {
         let modern = self.version > UNVERSIONED && self.version != NEWEST;
         if let (Item::List(items), true) = (footprint, modern) {
             let version = Item::list("version", [self.version.to_string()]);
-            let generator = Item::list("generator", [quote("kicad-tools")]);
+            let generator = Item::list("generator", [author.to_owned()]);
             items.splice(2.min(items.len())..2.min(items.len()), [version, generator]);
         }
         Ok(())
@@ -1005,6 +1140,39 @@ impl Frame {
             self.turn_over(child);
         }
     }
+}
+
+/// Makes a dimension that measures along an axis of the board one between two points, which have its
+/// value at every angle. Returns whether it was such a one.
+fn align_dimension(item: &mut Item) -> bool {
+    if item.child("type").and_then(|t| t.text(0)).as_deref() != Some("orthogonal") {
+        return false;
+    }
+    let upright = item.child("orientation").and_then(|o| o.number(0)) == Some(1.0);
+    let height = item.child("height").and_then(|h| h.number(0));
+    let mut points = item.child_mut("pts").into_iter().flat_map(Item::lists_mut);
+    let (Some(first), Some(second)) = (points.next(), points.next()) else {
+        return false;
+    };
+    let across = usize::from(!upright);
+    let (Some(from), Some(to)) = (first.number(1 - across), second.number(1 - across)) else {
+        return false;
+    };
+    let Some(level) = first.raw(across).map(str::to_owned) else {
+        return false;
+    };
+    second.set(across, level);
+    drop(points);
+    // The bar is on the side to the left of the way between the points, Y down.
+    let ahead = if upright { from > to } else { to > from };
+    if let (Some(height), Some(h)) = (height, item.child_mut("height")) {
+        h.set(0, length(if ahead { height } else { -height }));
+    }
+    if let Some(kind) = item.child_mut("type") {
+        kind.set(0, "aligned".to_owned());
+    }
+    item.retain(|i| !i.is("orientation"));
+    true
 }
 
 /// Fails for what [`Frame::turn_over`] would get wrong.

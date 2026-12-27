@@ -3,13 +3,17 @@
 
 use ecad_model::geometry::{Color, Fill, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
-use kicad_tools::library::{put_symbol, put_symbol_with_report};
+use kicad_tools::library::put_symbol;
 use kicad_tools::read_symbol_library;
-use kicad_tools::write::symbol_with_report;
+use kicad_tools::write;
 
 fn read(text: &str) -> Vec<SchSymbol> {
     let d = read_symbol_library("t.kicad_sym", text).unwrap_or_else(|e| panic!("{e}: {text}"));
-    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    // Only these have parts that the model does not hold, which the reader says.
+    let more = text.contains("(body_styles") || text.contains("(alternate");
+    let mut said = d.diagnostics.iter();
+    let expected = said.all(|d| more && d.code == "kicad.sch.unsupported");
+    assert!(expected, "{:?}", d.diagnostics);
     d.symbols
 }
 
@@ -132,11 +136,11 @@ fn symbols_stay_the_same_in_every_version() {
         assert_eq!(before[0].pins[1].name, "");
         for old in [None, Some(text.as_str())] {
             let (after, left_out) = if let Some(old) = old {
-                let w = put_symbol_with_report(Some(old), &before[0], true).unwrap();
-                (w.text, w.left_out)
+                let w = put_symbol(Some(old), &before[0], true).unwrap();
+                (w.text, w.diagnostics)
             } else {
-                let w = symbol_with_report(&before[0], version);
-                (library(version, &w.text), w.left_out)
+                let w = write::symbol(&before[0], version);
+                (library(version, &w.text), w.diagnostics)
             };
             assert!(left_out.is_empty(), "{version} {left_out:?}");
             assert_eq!(before, read(&after), "{version}\n{after}");
@@ -149,7 +153,7 @@ fn symbols_stay_the_same_in_every_version() {
 fn flags_have_the_spelling_of_the_library() {
     for version in VERSIONS {
         let symbol = &read(&library(version, &part(version)))[0];
-        let text = flat(&symbol_with_report(symbol, version).text);
+        let text = flat(&write::symbol(symbol, version).text);
         let has = |new: bool, a: &str, b: &str| {
             let (is, not) = if new { (a, b) } else { (b, a) };
             assert!(text.contains(is), "{version} {is}\n{text}");
@@ -191,16 +195,19 @@ fn flags_have_the_spelling_of_the_library() {
 #[test]
 fn a_symbol_for_an_older_version_says_what_is_left_out() {
     let new = &read(&library(20_260_710, &part(20_260_710)))[0];
-    let w = symbol_with_report(new, 20_211_014);
+    let w = write::symbol(new, 20_211_014);
     for what in ["color", "text box", "shows its name", "line endings"] {
         assert_eq!(
-            w.left_out.iter().filter(|l| l.contains(what)).count(),
+            w.diagnostics
+                .iter()
+                .filter(|d| d.message.contains(what))
+                .count(),
             1,
             "{what} {:?}",
-            w.left_out
+            w.diagnostics
         );
     }
-    assert_eq!(w.left_out.len(), 4, "{:?}", w.left_out);
+    assert_eq!(w.diagnostics.len(), 4, "{:?}", w.diagnostics);
     let back = read(&library(20_211_014, &w.text)).remove(0);
     assert_eq!(back.properties["ki_description"], "A meter");
     assert_eq!(back.pins, new.pins);
@@ -268,8 +275,8 @@ fn replacing_a_symbol_keeps_what_the_model_does_not_hold() {
         assert_eq!(symbol.lib_id, *name);
         symbol.value = "new".into();
         symbol.pins[0].name = "renamed".into();
-        let w = put_symbol_with_report(Some(&text), &symbol, true).unwrap();
-        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        let w = put_symbol(Some(&text), &symbol, true).unwrap();
+        assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
         let after = read(&w.text);
         assert_eq!(after[i].value, "new");
         assert_eq!(after[i].pins, symbol.pins);
@@ -293,7 +300,7 @@ fn replacing_a_symbol_keeps_what_the_model_does_not_hold() {
         assert!(entry.contains(["(embedded_fonts no)", "(embedded_fonts yes)"][i]));
         assert!(!entry.contains("(extends \"Gate\")") || i == 0);
         // Nothing piles up.
-        let again = put_symbol(Some(&w.text), &after[i], true).unwrap();
+        let again = put_symbol(Some(&w.text), &after[i], true).unwrap().text;
         assert_eq!(again, w.text);
     }
 }
@@ -310,13 +317,16 @@ fn a_replacement_says_what_it_drops() {
         }],
         ..SchSymbol::default()
     };
-    let w = put_symbol_with_report(Some(&text), &new, true).unwrap();
+    let w = put_symbol(Some(&text), &new, true).unwrap();
     for what in ["pin 1", "unit 2", "body style 2", "\"Rating\"", "\"Note\""] {
         assert_eq!(
-            w.left_out.iter().filter(|l| l.contains(what)).count(),
+            w.diagnostics
+                .iter()
+                .filter(|d| d.message.contains(what))
+                .count(),
             1,
             "{what} {:?}",
-            w.left_out
+            w.diagnostics
         );
     }
     assert!(!w.text.contains("demorgan") && !w.text.contains("_1_2"));
@@ -344,10 +354,7 @@ fn a_symbol_built_in_code_shows_its_reference_and_value() {
         ..SchSymbol::default()
     };
     for (version, arcs) in [(20_220_914, 2), (20_241_209, 1)] {
-        let read = &read(&library(
-            version,
-            &symbol_with_report(&symbol, version).text,
-        ))[0];
+        let read = &read(&library(version, &write::symbol(&symbol, version).text))[0];
         for f in &read.fields {
             let shown = f.name == "Reference" || f.name == "Value";
             assert_eq!(f.text.visible, shown, "{}", f.name);

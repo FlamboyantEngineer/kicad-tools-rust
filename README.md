@@ -3,7 +3,7 @@
 [![CI](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml/badge.svg)](https://github.com/FlamboyantEngineer/kicad-tools-rust/actions/workflows/ci.yml)
 
 A Rust library that reads KiCad projects, boards, schematics, footprints and symbols, writes
-footprints and symbols, and changes the stack-up of boards. Everything it reads becomes one `Design` of
+footprints and symbols, and changes boards and schematics in place. Everything it reads becomes one `Design` of
 [`ecad-model`](https://github.com/FlamboyantEngineer/pcb-viewer-rust), a plain data model without
 KiCad specifics: lengths in nanometres, Y up, items placed in board or sheet coordinates. KiCad does
 not have to be installed.
@@ -23,13 +23,13 @@ The pictures are drawn from [docs/samples](docs/samples) with the renderers of p
 | | Read | Written |
 | --- | --- | --- |
 | Project `.kicad_pro` with its schematic and board | Yes: hierarchy, variants, net classes, text variables | No |
-| Board `.kicad_pcb` | Yes | No |
-| Schematic `.kicad_sch` | Yes | No |
+| Board `.kicad_pcb` | Yes | Changed in place: stack-up; with `edit` tracks, vias and places of parts |
+| Schematic `.kicad_sch` | Yes | With `edit`, fields of the parts changed in place |
 | Footprint `.kicad_mod` | Yes | Yes, as KiCad 9; or changed in place |
 | Symbol library `.kicad_sym` | Yes | Yes: add, replace, change or remove a symbol, in the version of the library |
 | Library tables | Names and locations | Add a row |
 | 3D models | Paths, and data embedded in the file | Paths, or embedded in the footprint |
-| Design rules `.kicad_dru` | Length and skew rules | No |
+| Design rules `.kicad_dru` | Length and skew rules; clearances and sizes for all nets or one class | No |
 | Worksheets `.kicad_wks`, legacy `.sch` and `.lib` | No | No |
 
 Files of KiCad 6 and newer are read, including those of KiCad 10.99 development versions. KiCad 5
@@ -61,8 +61,10 @@ It builds for WebAssembly.
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
-| `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed | No dependency; not on WebAssembly |
-| `live` | Off | `live`: reads and edits the board and schematic open in KiCad 11, runs its checks and exports; `live::tools` offers this to agents as JSON tools | `serde_json`, `i_overlay`; not on WebAssembly |
+| `edit` | Off | `edit`: changes boards and fields of schematics that are not open in KiCad, any version from 6 | `ecad-edit` of pcb-viewer-rust |
+| `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed; `live::Client`, the connection alone | No dependency; not on WebAssembly |
+| `live` | Off | `live`: reads and edits the board and schematic open in KiCad 11, runs its checks and exports; `live::ops` rounds corners, repeats layouts, connects pins, moves parts to sheets and more | `serde_json`; not on WebAssembly |
+| `live-tools` | Off | `live::tools`: offers what `live` does to agents as tools with JSON in and out | `i_overlay`, with what `live` needs |
 
 `ecad-model` has a feature `serde` to save a `Design` as JSON.
 
@@ -96,18 +98,20 @@ assert!(design.board.is_some_and(|board| !board.tracks.is_empty()));
 Write a footprint, and add a symbol to a library:
 
 ```rust
-use kicad_tools::library::put_symbol_with_report;
-use kicad_tools::write::{FootprintOptions, footprint_with_report};
+use kicad_tools::library::put_symbol;
+use kicad_tools::write::{FootprintOptions, footprint};
 
 let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
 let part = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
-let file = footprint_with_report(&part.footprints[0], &FootprintOptions::default())?;
-println!("{} bytes; left out: {:?}", file.text.len(), file.left_out);
+let file = footprint(&part.footprints[0], &FootprintOptions::default())?;
+for note in &file.diagnostics {
+    println!("{}: {}", note.code, note.message);
+}
 
 let path = "docs/samples/parts.kicad_sym";
 let parts = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
 // `None` starts a new library. Pass the text of an existing one to add to it.
-let library = put_symbol_with_report(None, &parts.symbols[0], false)?;
+let library = put_symbol(None, &parts.symbols[0], false)?;
 assert!(library.text.starts_with("(kicad_symbol_lib"));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -120,10 +124,42 @@ copy of what the reader gives, and only what differs is written into the file.
 `library::extract_symbol` and `library::extract_footprint` take a part out of a `.kicad_sch` or `.kicad_pcb` file as a
 library item, also when the library it came from is lost.
 
+`library_project` works on whole projects without a running KiCad: it finds where a library really is and what uses it, and
+renames, moves or deletes libraries and items with all their uses, writing all files or none and keeping the old ones where
+you choose.
+
 `pcb::change_stackup` gives a board file another stack-up: materials, thicknesses, finish, and added or removed copper layers.
 It changes the text in place. Refill the zones in KiCad after a change of copper layers.
 
+`design_rules` gives the clearances, track widths and via sizes of a project from its files.
+
+With the feature `edit`, change a board or a schematic that is not open in KiCad. KiCad does not have to be installed:
+
+```rust,ignore
+use ecad_edit::{Options, Target, run};
+use kicad_tools::edit::{BoardFile, FieldChange, Keep, change_fields_in_file};
+
+let mut file = BoardFile::new("main.kicad_pcb");
+let read = file.read()?;
+// `changes` are tracks, vias and moves of parts, such as an autorouter plans on `read.board`.
+let report = run(&mut file, &read, changes, &Options::default(), |_, _| Vec::new())?;
+println!("{} changes, {:?}", report.applied.len(), report.diagnostics);
+
+let value = FieldChange {
+    part: "R1".into(),
+    field: "Value".into(),
+    text: "4k7".into(),
+    ..FieldChange::default()
+};
+change_fields_in_file("main.kicad_sch".as_ref(), &[value], Keep::Beside)?;
+```
+
+Every byte that no change is about stays. A file that is open in KiCad or changed meanwhile is not written, and the version from before
+stays beside it as `.bak` unless you say otherwise. Zones keep their old fill: fill them again in KiCad. `edit::change_board` and
+`edit::change_fields` do the same to text in memory, also on the web.
+
 `project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
+The routed lengths of a board are measured when you call `Board::update_lengths`, not when it is read.
 `install` finds the installed KiCad, its programs, and where its 3D models and settings are.
 
 With the feature `live`, work on the board that is open in KiCad 11:
@@ -160,7 +196,7 @@ the repositories, use the following commands (`python3` on Linux and WSL).
 
 ```sh
 python ../pcb-dev.py preview
-python ../pcb-dev.py kicad check ::: test --features live
+python ../pcb-dev.py kicad check ::: test --features live-tools
 ```
 
 The launcher checks disk space and locks the shared `../.pcb-cache` through the
@@ -196,7 +232,7 @@ On Windows write `python` for `python3`.
 
 ```sh
 cargo fmt --all --check
-python3 scripts/clean-build.py clippy --locked --all-targets --features live -- -D warnings ::: test --locked --features live
+python3 scripts/clean-build.py clippy --locked --all-targets --features live-tools -- -D warnings ::: test --locked --features live-tools
 python3 scripts/clean-build.py run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```
 

@@ -9,11 +9,12 @@
 //! `Design::symbols`. [`image_info`] tells the size of an image embedded in a sheet.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+use ecad_model::files::SourceFiles as _;
 use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
     VAlign, mm, normalize_degrees,
@@ -28,6 +29,8 @@ use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Var
 
 use crate::Error;
 use crate::common;
+use crate::faults::{self, Fault};
+use crate::notes::{self, Notes};
 use crate::sexpr::{self, Node};
 
 /// One sheet and the child sheets it refers to.
@@ -56,7 +59,7 @@ struct Links {
     /// KiCad 6 root `symbol_instances`: `/<sheet uuid>…/<symbol uuid>` paths without the root.
     legacy: Vec<LegacyInstance>,
     /// Items the model cannot carry, counted by diagnostic code and kind.
-    notes: BTreeMap<(&'static str, String), usize>,
+    notes: Notes,
     /// For each sheet symbol (index into `Sheet::sheet_symbols`): its `(KiCad parent path,
     /// page)`s.
     pages: Vec<(usize, Vec<(String, String)>)>,
@@ -155,7 +158,7 @@ pub fn read_schematic_sheet(
         &[instance],
         std::slice::from_ref(&read.links),
     );
-    flush_notes(std::mem::take(&mut read.links.notes), diagnostics);
+    std::mem::take(&mut read.links.notes).report(SKIPPED, file_name, diagnostics);
     Ok(read)
 }
 
@@ -169,6 +172,7 @@ fn read_sheet_raw(
     legacy_units: &HashMap<String, BTreeSet<u32>>,
     placed: &mut usize,
 ) -> Result<SheetRead, Error> {
+    let first = diagnostics.len();
     let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
         return Err(Error::NotKicad {
@@ -198,6 +202,7 @@ fn read_sheet_raw(
         expanded: 0,
         placed,
         unit_one_overrides: unit_one_overrides(&root),
+        symbol: String::new(),
     };
     reader.sheet.file_name = file_name.to_owned();
     reader.sheet.name = file_name
@@ -213,6 +218,11 @@ fn read_sheet_raw(
             .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.value("page")?.to_owned())))
             .collect();
     }
+    reader.links.notes.locate(text);
+    notes::in_file(
+        file_name,
+        reader.diagnostics.get_mut(first..).unwrap_or_default(),
+    );
     Ok(SheetRead {
         sheet: reader.sheet,
         children: reader.children,
@@ -280,28 +290,39 @@ pub fn read_schematic_with(
     read_schematic_dyn(root_name, root_text, &mut load)
 }
 
-pub(crate) fn read_schematic_dyn(
+fn read_schematic_dyn(
     root_name: &str,
     root_text: &str,
     load: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<Design, Error> {
     let root = normalize_path(root_name);
-    let mut serve = |name: &str| {
+    read_loaded(root_name, &mut |name| {
         Ok(if name == root {
             Some(root_text.to_owned())
         } else {
             load(name)
         })
-    };
-    let mut files = crate::SheetLoader::new(&mut serve);
+    })
+}
+
+/// Reads the schematic whose root is the file `root_name`.
+fn read_loaded(
+    root_name: &str,
+    load: &mut dyn FnMut(&str) -> std::io::Result<Option<String>>,
+) -> Result<Design, Error> {
+    let mut files = crate::SheetLoader::new(load);
     let roots = [RootSheet {
         file: root_name.to_owned(),
         ..RootSheet::default()
     }];
     let project = ProjectText::default();
-    let mut design = read_hierarchy(root_name, &roots, &project, true, &mut |name| {
+    let read = read_hierarchy(root_name, &roots, &project, true, &mut |name| {
         files.load(name)
-    })?;
+    });
+    if let Some((file, e)) = files.root_error.take() {
+        return Err(Error::Io(file, e));
+    }
+    let mut design = read?;
     files.correct(&mut design.diagnostics);
     Ok(design)
 }
@@ -334,10 +355,13 @@ pub(crate) fn read_hierarchy(
             SheetFile::New(text) => text,
             SheetFile::Known => continue,
             SheetFile::Missing => {
-                design.diagnostics.push(Diagnostic::warning(
-                    "kicad.project.missing-sheet",
-                    format!("top-level sheet {file} not found"),
-                ));
+                design.diagnostics.push(
+                    Diagnostic::warning(
+                        crate::MISSING_ROOT,
+                        format!("top-level sheet {file} not found"),
+                    )
+                    .in_file(file),
+                );
                 continue;
             }
         };
@@ -351,10 +375,7 @@ pub(crate) fn read_hierarchy(
             Ok(read) => read,
             Err(e) if reads.is_empty() => return Err(e),
             Err(e) => {
-                design.diagnostics.push(Diagnostic::error(
-                    "kicad.sch.unreadable-sheet",
-                    format!("{file}: {e}"),
-                ));
+                design.diagnostics.push(unreadable_sheet(&file, &text, &e));
                 continue;
             }
         };
@@ -406,10 +427,9 @@ pub(crate) fn read_hierarchy(
                             &mut placed,
                         ) {
                             Ok(read) => queue.push(read),
-                            Err(e) => design.diagnostics.push(Diagnostic::error(
-                                "kicad.sch.unreadable-sheet",
-                                format!("{child}: {e}"),
-                            )),
+                            Err(e) => {
+                                design.diagnostics.push(unreadable_sheet(&child, &text, &e));
+                            }
                         }
                     }
                     SheetFile::Missing => design.diagnostics.push(missing_sheet(&child)),
@@ -426,11 +446,7 @@ pub(crate) fn read_hierarchy(
     }
     let mut links = Vec::with_capacity(reads.len());
     let mut sheets = Vec::with_capacity(reads.len());
-    let mut notes = BTreeMap::new();
-    for mut read in reads {
-        for (key, count) in std::mem::take(&mut read.links.notes) {
-            *notes.entry(key).or_default() += count;
-        }
+    for read in reads {
         sheets.push(read.sheet);
         links.push(read.links);
     }
@@ -443,10 +459,11 @@ pub(crate) fn read_hierarchy(
     // back to a basename can substitute a different sheet for a missing one.
     let complete = match schematic.try_build_instances_by_path() {
         Ok(()) => follow,
-        Err(message) => {
-            design
-                .diagnostics
-                .push(Diagnostic::error("kicad.sch.instance-limit", message));
+        Err(error) => {
+            design.diagnostics.push(Diagnostic::error(
+                "kicad.sch.instance-limit",
+                error.to_string(),
+            ));
             false
         }
     };
@@ -497,10 +514,13 @@ pub(crate) fn read_hierarchy(
         &mut schematic,
         &project_name,
         &project.variables,
-        &mut notes,
+        &mut links,
     );
+    for (sheet, link) in schematic.sheets.iter().zip(links) {
+        link.notes
+            .report(SKIPPED, &sheet.file_name, &mut design.diagnostics);
+    }
     design.schematic = Some(schematic);
-    flush_notes(notes, &mut design.diagnostics);
     Ok(design)
 }
 
@@ -519,16 +539,20 @@ struct SheetFiles {
 }
 
 /// What [`SheetFiles::open`] found.
-enum SheetFile {
-    /// The text of a file not read before.
-    New(String),
+enum SheetFile<T> {
+    /// The content of a file not read before.
+    New(T),
     /// A file asked for before, perhaps in another spelling.
     Known,
     Missing,
 }
 
 impl SheetFiles {
-    fn open(&mut self, name: &str, load: &mut dyn FnMut(&str) -> Option<String>) -> SheetFile {
+    fn open<T: std::hash::Hash>(
+        &mut self,
+        name: &str,
+        load: &mut dyn FnMut(&str) -> Option<T>,
+    ) -> SheetFile<T> {
         use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
         if !self.seen.insert(name.to_owned()) {
             return SheetFile::Known;
@@ -610,22 +634,34 @@ fn report_cycles(schematic: &Schematic, diagnostics: &mut Vec<Diagnostic>) {
             }
             let sheet = &schematic.sheets[inst.sheet];
             let symbol = &sheet.sheet_symbols[symbol];
-            diagnostics.push(Diagnostic::warning(
-                "kicad.sch.sheet-cycle",
-                format!(
-                    "sheet {} in {} places {}, which contains it; left out there",
-                    symbol.name, sheet.file_name, symbol.file_name
-                ),
-            ));
+            diagnostics.push(
+                Diagnostic::warning(
+                    "kicad.sch.sheet-cycle",
+                    format!(
+                        "sheet {} in {} places {}, which contains it; left out there",
+                        symbol.name, sheet.file_name, symbol.file_name
+                    ),
+                )
+                .in_file(sheet.file_name.as_str())
+                .about(symbol.name.as_str()),
+            );
         }
     }
 }
 
+/// Diagnostic code for a child sheet that is not there.
+pub(crate) const MISSING_SHEET: &str = "kicad.sch.missing-sheet";
+
 fn missing_sheet(name: &str) -> Diagnostic {
-    Diagnostic::warning(
-        "kicad.sch.missing-sheet",
-        format!("child sheet {name} not found"),
-    )
+    Diagnostic::warning(MISSING_SHEET, format!("child sheet {name} not found")).in_file(name)
+}
+
+fn unreadable_sheet(file: &str, text: &str, error: &Error) -> Diagnostic {
+    let note = Diagnostic::error(crate::UNREADABLE_SHEET, format!("{file}: {error}")).in_file(file);
+    match error {
+        Error::Syntax(e) => note.on_line(sexpr::line_at(text, e.offset)),
+        Error::NotKicad { .. } | Error::Io(..) => note,
+    }
 }
 
 /// Root UUID → model path prefix (`/` for the first root, for further top-level sheets the path
@@ -681,24 +717,31 @@ pub(crate) fn folder_of(name: &str) -> String {
 }
 
 /// Adds the files of `roots` and of all sheets below them to `out`, each once, by the rules of
-/// [`read_hierarchy`], without reading what is on them.
+/// [`read_hierarchy`]. `children` gives the files that a sheet names. Two names that differ only in case are one
+/// file when both name the same sheets.
 pub(crate) fn sheet_paths(
     folder: &str,
     roots: &[RootSheet],
-    load: &mut dyn FnMut(&str) -> Option<String>,
+    children: &mut dyn FnMut(&str) -> Option<Vec<String>>,
     out: &mut crate::ProjectFiles,
 ) {
     let mut files = SheetFiles::default();
     let roots = roots.iter().rev().map(|r| normalize_path(&r.file));
     let mut queue: Vec<String> = roots.collect();
     while let Some(file) = queue.pop() {
-        match files.open(&file, load) {
+        // As in `SheetLoader`: a source that answers by the file's name alone has no end.
+        if out.sheets.len() >= crate::MAX_SHEET_FILES
+            || file.split('/').count() > crate::MAX_SHEET_FOLDERS
+        {
+            continue;
+        }
+        match files.open(&file, children) {
             SheetFile::Known => {}
             SheetFile::Missing => out.missing.push(file),
-            SheetFile::New(text) => {
+            SheetFile::New(names) => {
                 let dir = parent_dir(&file);
-                let children = sheet_files(&text).into_iter().rev();
-                queue.extend(children.map(|name| resolve_path(folder, dir, &name)));
+                let names = names.iter().rev().filter(|n| !n.is_empty());
+                queue.extend(names.map(|name| resolve_path(folder, dir, name)));
                 out.sheets.push(file);
             }
         }
@@ -765,38 +808,14 @@ pub(crate) fn sheet_names(text: &str) -> Option<Vec<(std::ops::Range<usize>, Str
 /// # Ok::<(), kicad_tools::Error>(())
 /// ```
 pub fn read_schematic(path: &Path) -> Result<Design, Error> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| Error::Io(path.display().to_string(), e))?;
-    let dir: PathBuf = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // The loader can only say that there is no text; remember the files that are there.
-    let mut unreadable: Vec<(String, std::io::Error)> = Vec::new();
-    let mut design = read_schematic_with(&name, &text, |rel| {
-        match std::fs::read_to_string(dir.join(rel)) {
-            Ok(text) => Some(text),
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    unreadable.push((rel.to_owned(), e));
-                }
-                None
-            }
-        }
-    })?;
-    for (file, e) in unreadable {
-        let missing = missing_sheet(&file);
-        let found = Diagnostic::error("kicad.sch.unreadable-sheet", format!("{file}: {e}"));
-        let reported = design.diagnostics.iter_mut().find(|d| {
-            (d.code.as_str(), d.message.as_str())
-                == (missing.code.as_str(), missing.message.as_str())
-        });
-        match reported {
-            Some(d) => *d = found,
-            None => design.diagnostics.push(found),
-        }
-    }
+    let (mut folder, name) = crate::folder_and_name(path);
+    let mut decoder = crate::project::Decoder::default();
+    let read = read_loaded(&name, &mut |file| {
+        let bytes = folder.read(file)?;
+        Ok(bytes.map(|bytes| decoder.owned(file, bytes)))
+    });
+    let mut design = read.map_err(|e| crate::with_full_path(path, e))?;
+    decoder.report(&mut design.diagnostics);
     Ok(design)
 }
 
@@ -843,16 +862,23 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
         expanded: 0,
         placed: &mut placed,
         unit_one_overrides: HashMap::new(),
+        symbol: String::new(),
     };
     let mut symbols = Vec::new();
     for name in names {
         // A derived symbol is a full copy of its parent, so a small file can describe a huge
         // library. Past the budget a symbol keeps its own fields only.
         let full = reader.expanded < MAX_EXPANDED_ITEMS;
+        let Some(node) = reader.lib.node(name) else {
+            continue;
+        };
+        name.clone_into(&mut reader.symbol);
+        reader.check(node);
+        reader.note_settings(node);
         let def = if full {
             reader.lib.resolve(name, reader.diagnostics)
         } else {
-            reader.note(UNSUPPORTED, LIBRARY_BUDGET);
+            reader.note(UNSUPPORTED, LIBRARY_BUDGET, node);
             reader.lib.own(name).map(std::rc::Rc::new)
         };
         let Some(def) = def else {
@@ -875,7 +901,9 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
             reader.expanded += sym.text_boxes.len();
             let units = def.units.iter().map(|&(_, (unit, _))| unit);
             let units: BTreeSet<u32> = units.filter(|&u| u > 1).collect();
-            reader.add_other_units(&def, &mut sym, xf, &units, 1, &selection);
+            if !reader.add_other_units(&def, &mut sym, xf, &units, 1, &selection) {
+                reader.note(UNSUPPORTED, EXPANSION_BUDGET, node);
+            }
         }
         // Properties of the symbol, then those it inherits from its parents.
         for &p in def.properties.iter() {
@@ -902,9 +930,11 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
     let unmerged = reader.lib.unmerged;
     let mut notes = std::mem::take(&mut reader.links.notes);
     if unmerged > 0 {
-        notes.insert((UNSUPPORTED, INHERITANCE_BUDGET.to_owned()), unmerged);
+        notes.add(UNSUPPORTED, INHERITANCE_BUDGET, unmerged, None, || None);
     }
-    flush_notes(notes, &mut design.diagnostics);
+    notes.locate(text);
+    notes.report(SKIPPED, file_name, &mut design.diagnostics);
+    notes::in_file(file_name, &mut design.diagnostics);
     design.symbols = symbols;
     Ok(design)
 }
@@ -1002,8 +1032,10 @@ impl SymbolXform {
 }
 
 mod library;
+mod simulation;
 pub(crate) use library::property_parts;
 use library::{SymbolDefinition, SymbolLibrary};
+pub use simulation::simulation;
 
 /// Reads one sheet. Library symbols are looked up in the parsed file, not copied.
 struct SheetReader<'d, 's> {
@@ -1024,6 +1056,8 @@ struct SheetReader<'d, 's> {
     /// The `pin_map_override` of each unit-1 placement on this sheet, by reference, for the
     /// other units that delegate to it.
     unit_one_overrides: HashMap<&'s str, &'s Node<'s>>,
+    /// The name of the symbol being read, for the notes: its reference on a sheet.
+    symbol: String,
 }
 
 /// Head keywords of a sheet that carry nothing to draw or connect.
@@ -1046,8 +1080,42 @@ const SHEET_METADATA: &[&str] = &[
 
 impl<'s> SheetReader<'_, 's> {
     /// Counts one item the model cannot carry; reported once per kind at the end.
-    fn note(&mut self, code: &'static str, what: &str) {
-        *self.links.notes.entry((code, what.to_owned())).or_default() += 1;
+    fn note(&mut self, code: &'static str, what: &str, node: &Node) {
+        let symbol = self.symbol.as_str();
+        self.links.notes.add(code, what, 1, Some(node), || {
+            (!symbol.is_empty()).then(|| symbol.to_owned())
+        });
+    }
+
+    /// Notes what a library symbol has that [`SchSymbol`] has no place for.
+    fn note_settings(&mut self, symbol: &Node) {
+        let item = symbol.arg_str(0).unwrap_or("");
+        for unit in symbol.children("symbol") {
+            let (_, style) = sub_symbol_unit(unit.arg_str(0).unwrap_or(""), item);
+            if style > 1 {
+                self.note(UNSUPPORTED, "body style after the first (not kept)", unit);
+            }
+            for pin in unit.children("pin") {
+                if let Some(other) = pin.child("alternate") {
+                    let what = "pin with alternate functions (not kept)";
+                    self.note(UNSUPPORTED, what, other);
+                }
+            }
+        }
+        if let Some(maps) = symbol.child("pin_maps") {
+            self.note(UNSUPPORTED, "pin maps of a symbol (not kept)", maps);
+        }
+    }
+
+    /// Notes the values in `node` that are no KiCad values.
+    fn check(&mut self, node: &Node) {
+        faults::find(node, &mut |fault, what, node| {
+            let code = match fault {
+                Fault::Number => INVALID_NUMBER,
+                Fault::Value => UNKNOWN_VALUE,
+            };
+            self.note(code, what, node);
+        });
     }
 
     fn read(&mut self, root: &Node) {
@@ -1057,6 +1125,7 @@ impl<'s> SheetReader<'_, 's> {
                 self.note(
                     UNSUPPORTED,
                     "page size that is missing or not positive (ignored)",
+                    p,
                 );
             }
             if let Some(size) = self.sheet.paper {
@@ -1068,7 +1137,20 @@ impl<'s> SheetReader<'_, 's> {
         }
         // Rule areas with fitting flags, applied once every symbol and sheet is read.
         let mut rule_areas: Vec<(Vec<Point>, [bool; 3])> = Vec::new();
+        for symbol in root.child("lib_symbols").into_iter().flat_map(Node::lists) {
+            self.symbol.push_str(symbol.arg_str(0).unwrap_or(""));
+            self.check(symbol);
+            self.symbol.clear();
+        }
         for n in root.lists() {
+            if n.is("symbol") {
+                let mut fields = n.children("property").filter_map(property_parts);
+                let reference = fields.find(|(_, key, _)| *key == "Reference");
+                self.symbol.push_str(reference.map_or("", |(_, _, v)| v));
+            }
+            if !n.is("lib_symbols") {
+                self.check(n);
+            }
             match n.head().unwrap_or("") {
                 "symbol" => self.read_symbol(n),
                 "wire" => self.sheet.wires.push(wire(n)),
@@ -1152,9 +1234,13 @@ impl<'s> SheetReader<'_, 's> {
                         }
                     }
                 }
-                "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
-                | "ellipse_arc" => {
-                    if let Some(shape) = sch_shape(n, false, self.version) {
+                head @ ("polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
+                | "ellipse_arc") => {
+                    let shape = sch_shape(n, false, self.version);
+                    if shape.is_none() {
+                        self.note(SKIPPED, &format!("{head} without its points"), n);
+                    }
+                    if let Some(shape) = shape {
                         let mut stroke = common::stroke(n);
                         if common::is_open(&shape) {
                             common::line_endings(n, &mut stroke, false);
@@ -1196,8 +1282,9 @@ impl<'s> SheetReader<'_, 's> {
                     }
                 }
                 head if SHEET_METADATA.contains(&head) => {}
-                other => self.note(SKIPPED, other),
+                other => self.note(SKIPPED, other, n),
             }
+            self.symbol.clear();
         }
         for (outline, flags) in &rule_areas {
             self.apply_rule_area(outline, *flags);
@@ -1264,7 +1351,7 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(t) = n.child("fill").and_then(|f| f.value("type"))
             && t.ends_with("hatch")
         {
-            self.note(UNSUPPORTED, &format!("{t} fill (drawn unfilled)"));
+            self.note(UNSUPPORTED, &format!("{t} fill (drawn unfilled)"), n);
         }
         common::sch_fill(n)
     }
@@ -1519,7 +1606,11 @@ impl<'s> SheetReader<'_, 's> {
         let scale = if scale > 0.0 {
             scale
         } else {
-            self.note(UNSUPPORTED, "image with a negative scale (drawn unscaled)");
+            self.note(
+                UNSUPPORTED,
+                "image with a negative scale (drawn unscaled)",
+                n,
+            );
             1.0
         };
         // KiCad 11 `(rotate a)` turns the image clockwise on its Y-down sheet; the model
@@ -1543,10 +1634,13 @@ impl<'s> SheetReader<'_, 's> {
             .flat_map(str::split_ascii_whitespace)
             .collect();
         let Ok(data) = BASE64.decode(b64.as_bytes()) else {
-            self.diagnostics.push(Diagnostic::warning(
-                "kicad.sch.invalid-image",
-                "embedded image is not valid base64",
-            ));
+            self.diagnostics.push(
+                Diagnostic::warning(
+                    "kicad.sch.invalid-image",
+                    "embedded image is not valid base64",
+                )
+                .at(center),
+            );
             return;
         };
         let info = image_info(&data);
@@ -1555,7 +1649,7 @@ impl<'s> SheetReader<'_, 's> {
             let size = |px: u32| common::board_mm(f64::from(px) / ppi * 25.4 * scale);
             (size(w), size(h))
         } else {
-            self.note(UNSUPPORTED, "image of unknown size (drawn 10 mm square)");
+            self.note(UNSUPPORTED, "image of unknown size (drawn 10 mm square)", n);
             (mm(10.0), mm(10.0))
         };
         self.sheet.images.push(SchImage {
@@ -1603,10 +1697,14 @@ impl<'s> SheetReader<'_, 's> {
             .lib
             .resolve(&lib_name, self.diagnostics)
             .unwrap_or_else(|| {
-                self.diagnostics.push(Diagnostic::warning(
-                    "kicad.sch.missing-lib-symbol",
-                    format!("symbol {lib_name} is not embedded in the schematic"),
-                ));
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        "kicad.sch.missing-lib-symbol",
+                        format!("symbol {lib_name} is not embedded in the schematic"),
+                    )
+                    .about(lib_name.as_str())
+                    .at(origin),
+                );
                 std::rc::Rc::default()
             });
         let power = def.power;
@@ -1644,7 +1742,7 @@ impl<'s> SheetReader<'_, 's> {
                 + texts.map(|t| 1 + text_items(&t.text)).sum::<usize>();
         } else {
             sym.unit_count = def.unit_count;
-            self.note(UNSUPPORTED, PLACED_BUDGET);
+            self.note(UNSUPPORTED, PLACED_BUDGET, n);
         }
         // Before KiCad 7 a power symbol's net came from its hidden power-input pin, and KiCad
         // still renames the value of such an old symbol to that pin's name when loading it.
@@ -1682,6 +1780,7 @@ impl<'s> SheetReader<'_, 's> {
                 self.note(
                     UNSUPPORTED,
                     "legacy power symbol value replaced by its pin name",
+                    n,
                 );
             }
             set_field(&mut sym, "Value", &name);
@@ -1713,8 +1812,8 @@ impl<'s> SheetReader<'_, 's> {
         if let Some(units) = sym.uid.as_ref().and_then(|u| self.legacy_units.get(u)) {
             other_units.extend(units);
         }
-        if full {
-            self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection);
+        if full && !self.add_other_units(&def, &mut sym, xf, &other_units, style, &selection) {
+            self.note(UNSUPPORTED, EXPANSION_BUDGET, n);
         }
         if !paths.is_empty() {
             self.links.instances.push((self.sheet.symbols.len(), paths));
@@ -1831,6 +1930,7 @@ impl<'s> SheetReader<'_, 's> {
                 self.note(
                     UNSUPPORTED,
                     "unknown pin_map_override mode (using pin numbers)",
+                    n,
                 );
                 return selection;
             }
@@ -1840,7 +1940,11 @@ impl<'s> SheetReader<'_, 's> {
         if mode == "named_map" {
             active = requested.and_then(|r| r.value("map")).and_then(lookup);
             if active.is_none() {
-                self.note(UNSUPPORTED, "missing named pin map (using library default)");
+                self.note(
+                    UNSUPPORTED,
+                    "missing named pin map (using library default)",
+                    n,
+                );
             }
         }
         if active.is_none()
@@ -1879,7 +1983,8 @@ impl<'s> SheetReader<'_, 's> {
         self.expanded += body_items(graphics, pins);
     }
 
-    /// Adds the bodies of `units` to `sym`, placed like the symbol itself.
+    /// Adds the bodies of `units` to `sym`, placed like the symbol itself. `false`: the budget did not
+    /// suffice for all.
     fn add_other_units(
         &mut self,
         def: &SymbolDefinition<'s>,
@@ -1888,14 +1993,13 @@ impl<'s> SheetReader<'_, 's> {
         units: &BTreeSet<u32>,
         style: u32,
         selection: &PinSelection,
-    ) {
+    ) -> bool {
         for &other in units {
             if other == sym.unit || other > sym.unit_count {
                 continue;
             }
             if self.expanded >= MAX_EXPANDED_ITEMS || *self.placed >= MAX_PLACED_ITEMS {
-                self.note(UNSUPPORTED, EXPANSION_BUDGET);
-                break;
+                return false;
             }
             let mut body = SchSymbol::default();
             self.instantiate(def, &mut body, xf, other, style, selection);
@@ -1907,6 +2011,7 @@ impl<'s> SheetReader<'_, 's> {
                 pins: body.pins,
             });
         }
+        true
     }
 
     /// Adds the body graphics and pins of a resolved library symbol to `sym`.
@@ -1947,8 +2052,9 @@ impl<'s> SheetReader<'_, 's> {
                             },
                             &selection.alternates,
                         );
-                        if let Some(pin) = pin {
-                            self.push_pin(sym, pin, &selection.pads);
+                        match pin {
+                            Some(pin) => self.push_pin(sym, item, pin, &selection.pads),
+                            None => self.note(SKIPPED, "symbol pin without a position", item),
                         }
                     }
                     // Private items are shown in the symbol editor only.
@@ -1990,9 +2096,13 @@ impl<'s> SheetReader<'_, 's> {
                     | "unit_name"
                     | "keywords"
                     | "fp_filters" => {}
-                    "polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
-                    | "ellipse_arc" => {
-                        if let Some(shape) = sch_shape(item, true, self.version) {
+                    head @ ("polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
+                    | "ellipse_arc") => {
+                        let shape = sch_shape(item, true, self.version);
+                        if shape.is_none() {
+                            self.note(SKIPPED, &format!("symbol {head} without its points"), item);
+                        }
+                        if let Some(shape) = shape {
                             let fill = self.fill(item);
                             let mut stroke = common::stroke(item);
                             if common::is_open(&shape) {
@@ -2010,7 +2120,7 @@ impl<'s> SheetReader<'_, 's> {
                             sym.text_boxes.push(b);
                         }
                     }
-                    other => self.note(SKIPPED, &format!("symbol {other}")),
+                    other => self.note(SKIPPED, &format!("symbol {other}"), item),
                 }
             }
         }
@@ -2023,7 +2133,13 @@ impl SheetReader<'_, '_> {
     /// the first with the name and the stack that the sheet shows, the others drawing no text. KiCad expands the
     /// notation wherever it finds it, whatever the file's version (existing files use it in
     /// older versions), so the reader does too.
-    fn push_pin(&mut self, sym: &mut SchSymbol, mut pin: Pin, pads: &HashMap<&str, &str>) {
+    fn push_pin(
+        &mut self,
+        sym: &mut SchSymbol,
+        node: &Node,
+        mut pin: Pin,
+        pads: &HashMap<&str, &str>,
+    ) {
         self.expanded = self.expanded.saturating_add(1);
         let numbers = expand_stacked_pin_number(&pin.number);
         // Look up the complete logical number before expanding stacks. A mapped
@@ -2036,12 +2152,13 @@ impl SheetReader<'_, '_> {
                     self.note(
                         UNSUPPORTED,
                         "malformed stacked pad mapping (kept as written)",
+                        node,
                     );
                 }
                 vec![target.to_owned()]
             });
             pin.pad_numbers = if self.expanded.saturating_add(pads.len()) > MAX_EXPANDED_ITEMS {
-                self.note(UNSUPPORTED, EXPANSION_BUDGET);
+                self.note(UNSUPPORTED, EXPANSION_BUDGET, node);
                 vec![target.to_owned()]
             } else {
                 self.expanded += pads.len().saturating_sub(1);
@@ -2063,13 +2180,14 @@ impl SheetReader<'_, '_> {
             self.note(
                 UNSUPPORTED,
                 "malformed stacked pin number (kept as written)",
+                node,
             );
             sym.pins.push(pin);
             return;
         };
         // The file's budget bounds the expansion over all pins and placements.
         if self.expanded.saturating_add(numbers.len()) > MAX_EXPANDED_ITEMS {
-            self.note(UNSUPPORTED, EXPANSION_BUDGET);
+            self.note(UNSUPPORTED, EXPANSION_BUDGET, node);
             pin.stack = None;
             sym.pins.push(pin);
             return;
@@ -2177,8 +2295,9 @@ struct PinOptions {
     version: u32,
 }
 
-fn pin_electrical(token: &str) -> PinElectrical {
-    match token {
+/// `None` for a word that is no type of pin.
+pub(crate) fn pin_electrical(token: &str) -> Option<PinElectrical> {
+    Some(match token {
         "input" => PinElectrical::Input,
         "output" => PinElectrical::Output,
         "bidirectional" => PinElectrical::Bidirectional,
@@ -2191,12 +2310,14 @@ fn pin_electrical(token: &str) -> PinElectrical {
         // `unconnected` is the name before format 20210123.
         "no_connect" | "unconnected" => PinElectrical::NoConnect,
         "free" => PinElectrical::Free,
-        _ => PinElectrical::Passive,
-    }
+        "passive" => PinElectrical::Passive,
+        _ => return None,
+    })
 }
 
-fn pin_decoration(token: &str) -> PinDecoration {
-    match token {
+/// `None` for a word that is no shape of pin.
+pub(crate) fn pin_decoration(token: &str) -> Option<PinDecoration> {
+    Some(match token {
         "inverted" => PinDecoration::Inverted,
         "clock" => PinDecoration::Clock,
         "inverted_clock" => PinDecoration::InvertedClock,
@@ -2207,8 +2328,9 @@ fn pin_decoration(token: &str) -> PinDecoration {
         "clock_low" => PinDecoration::ClockLow,
         "edge_clock_high" => PinDecoration::FallingEdgeClock,
         "non_logic" => PinDecoration::NonLogic,
-        _ => PinDecoration::Line,
-    }
+        "line" => PinDecoration::Line,
+        _ => return None,
+    })
 }
 
 fn read_pin(
@@ -2242,8 +2364,14 @@ fn read_pin(
     let number_node = n.child("number");
     let number = text(number_node);
     let mut name = text(name_node);
-    let mut electrical = pin_electrical(n.arg_str(0).unwrap_or(""));
-    let mut decoration = pin_decoration(n.arg_str(1).unwrap_or("line"));
+    let electrical_of = |word: Option<&str>| {
+        word.and_then(pin_electrical)
+            .unwrap_or(PinElectrical::Passive)
+    };
+    let decoration_of =
+        |word: Option<&str>| word.and_then(pin_decoration).unwrap_or(PinDecoration::Line);
+    let mut electrical = electrical_of(n.arg_str(0));
+    let mut decoration = decoration_of(n.arg_str(1));
     // An alternate function chosen on the placed symbol replaces name, type and shape.
     if let Some(&chosen) = alternates.get(number.as_str())
         && let Some(alt) = n
@@ -2251,8 +2379,8 @@ fn read_pin(
             .find(|a| a.arg_str(0) == Some(chosen))
     {
         name = chosen.to_owned();
-        electrical = pin_electrical(alt.arg_str(1).unwrap_or(""));
-        decoration = pin_decoration(alt.arg_str(2).unwrap_or("line"));
+        electrical = electrical_of(alt.arg_str(1));
+        decoration = decoration_of(alt.arg_str(2));
     }
     if let std::borrow::Cow::Owned(new) = new_overbars(&name, options.version) {
         name = new;
@@ -2288,6 +2416,7 @@ fn read_pin(
         number,
         pad_numbers: Vec::new(),
         name,
+        description: String::new(),
         position,
         // A zero-length pin has no body end to point at: its direction is the written angle
         // through the symbol's transform.
@@ -2846,7 +2975,7 @@ fn expand_text_variables(
     schematic: &mut Schematic,
     project_name: &str,
     variables: &BTreeMap<String, String>,
-    notes: &mut BTreeMap<(&'static str, String), usize>,
+    links: &mut [Links],
 ) {
     let mut texts = Expansion {
         left: MAX_EXPANDED_TEXTS,
@@ -2858,7 +2987,7 @@ fn expand_text_variables(
         }
         variables.get(name).map(String::as_str)
     };
-    for sheet in &mut schematic.sheets {
+    for (sheet, link) in schematic.sheets.iter_mut().zip(links) {
         let file = sheet
             .file_name
             .rsplit('/')
@@ -2906,11 +3035,11 @@ fn expand_text_variables(
                 texts.expand(&mut t.text, &lookup);
             }
         }
-    }
-    if texts.work.too_large > 0 {
-        *notes
-            .entry((UNSUPPORTED, "text variable expansion too large".to_owned()))
-            .or_default() += texts.work.too_large;
+        let too_large = std::mem::take(&mut texts.work.too_large);
+        if too_large > 0 {
+            let what = "text variable expansion too large";
+            link.notes.add(UNSUPPORTED, what, too_large, None, || None);
+        }
     }
 }
 
@@ -3101,6 +3230,10 @@ fn anchored_text_box(
 
 /// Diagnostic code for item kinds the reader skips.
 const SKIPPED: &str = "kicad.sch.skipped";
+/// Diagnostic code for numbers that are replaced because they do not parse or are too large.
+const INVALID_NUMBER: &str = "kicad.sch.invalid-number";
+/// Diagnostic code for words that are replaced because KiCad has none such.
+const UNKNOWN_VALUE: &str = "kicad.sch.unknown-value";
 /// Diagnostic code for details of read items the model cannot carry.
 const UNSUPPORTED: &str = "kicad.sch.unsupported";
 /// Diagnostic code for text after the end of the document.
@@ -3122,7 +3255,7 @@ const MAX_STACKED_PINS: usize = 4096;
 /// Past it a stacked pin stays one pin with its number as written, and further unit bodies
 /// are left out. In a symbol library every body and field counts, and past it a symbol is read
 /// without its body.
-const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+pub(crate) const MAX_EXPANDED_ITEMS: usize = 1 << 19;
 /// Most body items (points of drawings, pins and pads, texts) that the placed symbols of a
 /// schematic may have together, all its sheets counted. Several times what large real designs draw, and
 /// a few hundred megabytes.
@@ -3162,7 +3295,7 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// The `(version N)` of a file; [`LATEST`] when absent.
-fn file_version(root: &Node) -> u32 {
+pub(crate) fn file_version(root: &Node) -> u32 {
     root.number("version")
         .filter(|v| *v >= 0.0 && *v < f64::from(u32::MAX))
         .map_or(LATEST, |v| v as u32)
@@ -3187,11 +3320,6 @@ fn body_items(graphics: &[SchGraphic], pins: &[Pin]) -> usize {
 /// The pins and the pads each is mapped to.
 fn pin_items(pins: &[Pin]) -> usize {
     pins.iter().map(|p| 1 + p.pad_numbers.len()).sum()
-}
-
-/// Turns the counted notes into one diagnostic per kind.
-fn flush_notes(notes: BTreeMap<(&'static str, String), usize>, out: &mut Vec<Diagnostic>) {
-    common::push_notes(notes, SKIPPED, out);
 }
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
@@ -3232,7 +3360,7 @@ fn sch_text(n: &Node, content: &str, version: u32) -> Text {
 const FIRST_NEW_OVERBARS: u32 = 20_210_606;
 
 /// `text` with the overbars of a file older than [`FIRST_NEW_OVERBARS`] in the later notation.
-fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
+pub(crate) fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
     if version < FIRST_NEW_OVERBARS && text.contains('~') {
         common::convert_overbars(text).into()
     } else {
@@ -3366,7 +3494,7 @@ fn directive_flag(anchor: Point, angle: f64, shape: &str, length: Coord) -> Vec<
 }
 
 /// The outline of a label, global label or sheet pin.
-fn label_shape(token: Option<&str>) -> Option<LabelShape> {
+pub(crate) fn label_shape(token: Option<&str>) -> Option<LabelShape> {
     Some(match token? {
         "input" => LabelShape::Input,
         "output" => LabelShape::Output,

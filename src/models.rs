@@ -1,0 +1,161 @@
+//! Embedded 3D models as files of their own, for programs that cannot read them inside a design.
+//!
+//! KiCad 11.0.0-rc1 can fail to read a STEP model from inside a board (`Cannot identify actual file type`), and
+//! many other programs read only files.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use ecad_model::board::ModelSource;
+
+use crate::Error;
+use crate::embedded::EMBEDDED;
+use crate::sexpr::{root_keyword, root_lists};
+use crate::write::quote;
+
+/// An embedded model that [`unpack_models`] took out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpackedModel {
+    /// The path that the design had, `kicad-embed://` and the name.
+    pub uri: String,
+    /// The path that the new text has.
+    pub path: String,
+    /// What the file at that path has to hold.
+    pub data: Arc<[u8]>,
+}
+
+/// What [`unpack_models`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unpacked {
+    /// The board or footprint, with paths of files in place of embedded models.
+    pub text: String,
+    /// The files to write, each once.
+    pub models: Vec<UnpackedModel>,
+}
+
+/// Points the visible 3D models that a `.kicad_pcb` or `.kicad_mod` file holds to files in `folder`, a path with
+/// `/` or `\` that the caller chooses, and gives the files to write there. Names in the folder are
+/// `model-0.step`, `model-1.wrl` and so on, so that no name of the design counts as a path. All else in the text
+/// stays. A model that is hidden, missing or damaged keeps its path.
+///
+/// # Errors
+/// When the text is not a board or a footprint file, or not well-formed.
+pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
+    let head = root_keyword(text);
+    let design = if head == "kicad_pcb" {
+        crate::read_board("", text)?
+    } else {
+        crate::read_footprints("", text)?
+    };
+    let boards = design.board.iter().chain(&design.footprints);
+    let components = boards.flat_map(|b| &b.components);
+    let footprints: Vec<Range<usize>> = if matches!(head, "footprint" | "module") {
+        std::iter::once(0..text.len()).collect()
+    } else {
+        let own = root_lists(text)?.lists.into_iter();
+        let own = own.filter(|(_, n)| n.is("footprint") || n.is("module"));
+        own.map(|(range, _)| range).collect()
+    };
+    let folder = folder.replace('\\', "/");
+    let folder = folder.trim_end_matches('/');
+    let mut models: Vec<UnpackedModel> = Vec::new();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for (footprint, component) in footprints.into_iter().zip(components) {
+        let Some(own) = text.get(footprint.clone()) else {
+            continue;
+        };
+        for (range, node) in root_lists(own)?.lists {
+            let uri = node.arg_str(0).filter(|_| node.is("model"));
+            let Some((uri, name)) = uri.and_then(|u| Some((u, u.strip_prefix(EMBEDDED)?))) else {
+                continue;
+            };
+            let data = component.models.iter().find_map(|m| match &m.source {
+                ModelSource::Embedded { name: own, data } if own == name => Some(data),
+                _ => None,
+            });
+            let Some(data) = data else { continue };
+            let known = models.iter().find(|m| m.uri == uri && m.data == *data);
+            let path = if let Some(known) = known {
+                known.path.clone()
+            } else {
+                let ending = name.rsplit_once('.').map_or("", |(_, e)| e);
+                let ending = ending.chars().filter(char::is_ascii_alphanumeric);
+                let ending: String = ending.collect();
+                let path = format!("{folder}/model-{}.{ending}", models.len());
+                models.push(UnpackedModel {
+                    uri: uri.to_owned(),
+                    path: path.clone(),
+                    data: data.clone(),
+                });
+                path
+            };
+            let model = own.get(range.clone()).unwrap_or_default();
+            if let Some((place, _)) = root_lists(model)?.atoms.get(1) {
+                let start = footprint.start + range.start;
+                edits.push((start + place.start..start + place.end, quote(&path)));
+            }
+        }
+    }
+    let mut out = text.to_owned();
+    for (place, path) in edits.into_iter().rev() {
+        out.replace_range(place, &path);
+    }
+    Ok(Unpacked { text: out, models })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One uncompressed block with the first and the last line of a STEP file.
+    const STEP: &str = "|KLUv/SAf+QAASVNPLTEwMzAzLTIxOwpFTkQtSVNPLTEwMzAzLTIxOw==|";
+
+    fn footprint(model: &str) -> String {
+        format!(
+            "(footprint \"P:T\" (layer \"F.Cu\") (at 42 12 90)\n (model \"{model}\" (offset (xyz 1 2 3)) (scale (xyz 1 1 1)))\n)"
+        )
+    }
+
+    fn store(name: &str) -> String {
+        format!("(embedded_files (file (name \"{name}\") (type model) (data {STEP})))")
+    }
+
+    /// KT-EMBED-4.1
+    #[test]
+    fn embedded_models_become_files_and_all_else_stays() {
+        let print = footprint("kicad-embed://my part.step");
+        let text = format!(
+            "(kicad_pcb (version 20241229)\n{print}\n{print}\n{}\n)\n",
+            store("my part.step")
+        );
+        let out = unpack_models(&text, "C:\\tmp\\").unwrap();
+        // Two parts with one model share its file.
+        let [model] = &out.models[..] else {
+            panic!("{:?}", out.models)
+        };
+        assert_eq!(model.uri, "kicad-embed://my part.step");
+        assert_eq!(model.path, "C:/tmp/model-0.step");
+        assert_eq!(&*model.data, b"ISO-10303-21;\nEND-ISO-10303-21;");
+        assert_eq!(out.text, text.replace(&model.uri, &model.path));
+
+        let own = print.replacen("(layer", &format!("{} (layer", store("my part.step")), 1);
+        let own = unpack_models(&own, "/t").unwrap();
+        assert!(own.text.contains("(model \"/t/model-0.step\""));
+    }
+
+    /// KT-EMBED-4.1
+    #[test]
+    fn a_model_that_cannot_be_taken_out_keeps_its_path() {
+        let board = |print: &str, store: &str| format!("(kicad_pcb {print} {store})");
+        let embedded = footprint("kicad-embed://a.step");
+        for text in [
+            board(&embedded, ""),
+            board(&embedded, &store("a.step").replace("KLUv", "AAAA")),
+            board(&footprint("../a.step"), &store("a.step")),
+        ] {
+            let out = unpack_models(&text, "/t").unwrap();
+            assert_eq!((out.text, out.models), (text, vec![]));
+        }
+        assert!(unpack_models("(kicad_sch)", "/t").is_err());
+    }
+}

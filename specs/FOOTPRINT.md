@@ -17,14 +17,16 @@
 - **2.2** Position and rotation come from `at`, else from the KiCad 10.99 `transform` with its scale. A scale factor
   that is not positive counts as 1, and others are clamped to 0.001 to 1000. The side is the bottom only for
   the bottom copper layer.
-- **2.3** `uid` is the last segment of `path` (the schematic symbol's UUID), else `uuid`, else `tstamp`.
+- **2.3** `uid` is the last segment of `path` (the schematic symbol's UUID), else `uuid`, else `tstamp`. A sheet that is used twice gives two
+  parts of one `uid`. `Component::id` and `Pad::id` are the item's own `uuid` or `tstamp`, also of a locked one.
 - **2.4** `Reference` and `Value` set designator and value, from properties or from `fp_text`. Every property is kept
   under its own name.
 - **2.5** `Description` and `Datasheet`, when filled in and not `~`, are also stored as `description` and `datasheet`.
   Without a filled `Description`, `descr` is the description. `tags` is stored under `tags`.
-- **2.6** `board_only`, `exclude_from_bom` (also KiCad 5 `virtual`) and `dnp` are kept.
+- **2.6** `board_only`, `exclude_from_bom`, `exclude_from_pos_files` (KiCad 5 `virtual` is both) and `dnp` are kept. `Pad::function` is the
+  `pinfunction` of a pad.
 - **2.7** The height is the KiCad 11 `height`, else the overall height of an extruded body.
-- **2.8** Not kept, and not reported: `exclude_from_pos_files`, the pad functions, clearances, net ties, and the other settings listed in
+- **2.8** Not kept, and not reported: clearances, net ties, and the other settings listed in
   `FOOTPRINT_SETTINGS` (`src/pcb.rs`). Any other unknown item gives `kicad.pcb.skipped`.
 
 ## KT-FOOTPRINT-3 Texts and drawings

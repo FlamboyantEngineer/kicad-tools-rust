@@ -3,14 +3,15 @@
 use serde_json::{Value as Json, json};
 
 use super::super::ApiError;
-use super::board::{parts, reference};
+use super::super::ops::items::{parts, reference};
 use super::pictures::{Stage, io, picture};
-use super::{Args, Effect, Entry, Toolbox, invalid};
+use super::{Args, Effect, Entry, Scope, Toolbox, invalid};
 
 pub(super) const TOOLS: &[Entry] = &[Entry {
     name: "measure_3d_models",
     description: "The size of a footprint's 3D models and how they sit: heights are in mm from where KiCad seats parts on the footprint's side, away from the board; below 0 is into the board. x and y are the footprint's own, before it is turned, Y down. Regions, such as pads, give the lowest and highest point over them.",
     effect: Effect::Reads,
+    scope: Scope::Board,
     properties: r#"
             "footprint": {"type": "string", "description": "A reference on the board, or a library's such as Resistor_SMD:R_0603_1608Metric."},
             "regions": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Each [left, top, right, bottom] in mm in the footprint."}"#,
@@ -396,7 +397,7 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let regions: Vec<_> = regions.collect();
         let size = [0, 1, 2].map(|k| round(high[k] - low[k]));
         let mut row = json!({
-            "file": listed[model].text("filename"),
+            "file": stage.model_name(listed[model].text("filename")),
             "size": size,
             "area": [low[0], low[1], high[0], high[1]],
             "lowest": low[2],
@@ -407,7 +408,10 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         rows.push(row);
     }
-    let missing: Vec<_> = left.iter().map(|i| listed[*i].text("filename")).collect();
+    let missing: Vec<_> = left
+        .iter()
+        .map(|i| stage.model_name(listed[*i].text("filename")))
+        .collect();
     let mut out =
         json!({ "footprint": name, "side": if back { "back" } else { "front" }, "models": rows });
     if !missing.is_empty() {

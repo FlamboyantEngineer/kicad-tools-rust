@@ -90,6 +90,13 @@ impl FileKind {
     }
 }
 
+/// The file that KiCad keeps beside the design at `path` while an editor has it open: `~<name>.lck`. A KiCad that
+/// crashed leaves it behind.
+pub fn lock_file(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("~{name}.lck"))
+}
+
 /// Whether KiCad made the file at `path` for itself beside a design: an autosave (`_autosave-…`), a lock or
 /// temporary copy (`~…`), or a copy in a `<project>-backups` folder.
 pub fn is_backup(path: &str) -> bool {

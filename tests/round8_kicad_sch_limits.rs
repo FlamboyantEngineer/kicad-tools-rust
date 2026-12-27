@@ -64,7 +64,14 @@ fn placed_bodies_have_a_budget_per_schematic() {
     let design = design.unwrap();
     assert_eq!(design.schematic.as_ref().unwrap().sheets.len(), 6);
     assert!(drawn(&design).0 <= limit + 2_000, "{:?}", drawn(&design));
-    assert_eq!(unsupported(&design.diagnostics).len(), 1);
+    // Each sheet with symbols left out says so.
+    let places = design
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "kicad.sch.unsupported");
+    let files: Vec<_> = places.map(|d| d.file.as_deref()).collect();
+    assert_eq!(files.len(), 2);
+    assert_ne!(files[0], files[1]);
 }
 
 /// KS8-15: a long chain of derived symbols, the last one first, is not merged without end.

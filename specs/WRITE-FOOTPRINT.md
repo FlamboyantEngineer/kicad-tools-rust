@@ -1,27 +1,31 @@
 # Writing footprints
 
-`write::footprint_with_report` writes the first component of a board as a `.kicad_mod` and lists in `Written::left_out`
-what the file does not hold. `write::footprint` returns the text alone.
+`write::footprint` writes the component of a board as a `.kicad_mod` and tells in `Written::diagnostics` what the file does not
+hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 
 ## KT-WFOOT-1 File
 
-- **1.1** The version is always 20241229 (`FOOTPRINT_VERSION`, KiCad 9). There is no output for older versions.
+- **1.1** The version is `FootprintOptions::version`: 20241229 (`FOOTPRINT_VERSION`, KiCad 9) unless the caller says another. A later
+  one is stated with the same spelling. Before 20241229 a file holds no other files, so embedded models are left out and reported. A version
+  before 20240108 (`OLDEST_FOOTPRINT_VERSION`, KiCad 8) gives `WriteError::Version`. `generator` and `generator_version` name the
+  program that writes.
 - **1.2** The component is taken to be at the origin. Its position, rotation and side are not applied to its items: a component that is not at
   the origin, turned or on the bottom is written with its items where they are, and reported.
 - **1.3** Lengths have at most six decimals, which is one nanometre, and no trailing zeros.
-- **1.4** All pads and all plain texts of the board are written, whatever component they belong to, and the graphics of the first
-  component or of none. So the board should hold one component, as `read_footprint` gives it. A second text of the designator or the
+- **1.4** The board holds one component, as `read_footprint` gives it. All its pads and texts are written. A second text of the designator or the
   value is written as the text `${REFERENCE}` or `${VALUE}`.
 - **1.5** A colon in the footprint's name ends a library's name in KiCad. A prefix that is the component's `library` is dropped; any other
   colon becomes `_` and is reported.
 
 ## KT-WFOOT-2 Fields
 
-- **2.1** Reference and Value are written at their texts, or at the origin when there is none. Other properties are written at a
+- **2.1** Reference and Value are written at their texts. Without a text they go 1 mm above and below the pads, vias, holes and
+  courtyard, or the drawings when there is none of these. A designator that is empty and has no text becomes `REF**`, and such a value the
+  name of the footprint. Other properties are written at a
   matching text, else hidden on the fabrication layer. `ki_*` properties have no place.
 - **2.2** `FootprintOptions::tags` replaces the component's `tags`.
 - **2.3** The attribute is `through_hole` when a plated pad has a number no surface pad has, else `smd` when there is a surface
-  pad with copper. `board_only`, `exclude_from_bom` and `dnp` follow.
+  pad with copper. `board_only`, `exclude_from_pos_files`, `exclude_from_bom` and `dnp` follow.
 - **2.4** A free text equal to the designator is written as `${REFERENCE}`. So a caller that gives the component another designator has to
   change such a text too.
 
@@ -32,6 +36,7 @@ what the file does not hold. `write::footprint` returns the text alone.
   unfilled circle, and one of more than 359 degrees as two arcs.
 - **3.2** Left out and reported: holes of polygons, line endings, text colors and frames, erasing shapes, and keep-out shapes on
   copper. On other layers a keep-out shape is written and only its restrictions are reported.
+- **3.3** Tracks are written as lines, arcs and curves on their layer, with their width. They read back as drawings.
 
 ## KT-WFOOT-4 Pads
 
@@ -51,21 +56,26 @@ what the file does not hold. `write::footprint` returns the text alone.
   reported. An opening that its margin closes is left out.
 - **4.7** Holes and slots without a pad (`Board::holes`) are written as unplated pads of the size of the hole, open to the mask. Those that
   are plated or do not go through the board are left out and reported.
+- **4.8** A via through the board is written as a plated round pad. It has the number of the first pad whose copper on an outer layer it is in, else
+  none, so that thermal vias are on the net of their pad. Diameters on single layers and the openings in the mask are kept. What fills or
+  covers it is reported. A via that ends inside the board is left out and reported.
 
 ## KT-WFOOT-5 Models
 
-- **5.1** Models with a path are written with it. Embedded models are stored in the file with `embed_models`
+- **5.1** Models with a path are written with it. Embedded models are stored in the file unless `embed_models` is off
   ([EMBEDDED.md](EMBEDDED.md)). Models for analysis always are (KT-EMBED-3).
-- **5.2** Models without a path take the next one of `FootprintOptions::model_paths`; without one they are left out and reported.
+- **5.2** Models without a path, and embedded ones that are not stored, take the next one of `FootprintOptions::model_paths`; without
+  one they are left out and reported.
 - **5.3** An embedded model whose name does not have the extension of its format gets it (`SOT23.step`). One without data is left out and
   reported.
 
 ## KT-WFOOT-6 Reports and errors
 
-- **6.1** Also reported: the component height, tracks, vias, zones and keep-out areas, and the holes of 4.7.
+- **6.1** Also reported: the component height, zones and keep-out areas, the vias of 4.8 and the holes of 4.7. Things of one kind are
+  counted in one diagnostic.
 - **6.2** Not reported, because the reader does not keep them: variables other than `${REFERENCE}`, embedded files that are not models,
   pad functions, and text boxes and dimensions as such (their lines and texts are written).
-- **6.3** A board without a component gives `WriteError::NoComponent`.
+- **6.3** A board without a component gives `WriteError::NoComponent`, one with several `WriteError::SeveralComponents`.
 - **6.4** An angle, scale, opacity or ratio that is not finite gives `WriteError::NotFinite`.
 
 ## KT-WFOOT-7 Changing in place
@@ -76,7 +86,7 @@ what the file does not hold. `write::footprint` returns the text alone.
   the same text. A library header around the one footprint, and comments before it, stay. New lines end like the first line of the file.
 - **7.2** Pads are matched by number, then by place; drawings and other items by order. A changed item keeps its UUID, thermal
   settings and entries this library does not know. A new corner of a polygon keeps its place in the outline.
-- **7.3** Kept beside a change: words of `attr` the reader does not take (such as `exclude_from_pos_files`), drawing layers of a pad,
+- **7.3** Kept beside a change: words of `attr` the reader does not take (such as `allow_missing_courtyard`), drawing layers of a pad,
   `locked` and `unlocked`, and embedded files that are not 3D models. A new embedded file goes into the table the file has.
 - **7.4** A changed or removed property takes its text along. A changed `description` or `datasheet` also changes the field it was read
   from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there. A text that shows the designator or the value through a variable keeps the variable and follows
@@ -88,5 +98,7 @@ what the file does not hold. `write::footprint` returns the text alone.
   (the lines of text boxes and tables, for example), when a pad has no form in KiCad, and when the new text, read again, is not the
   footprint that was asked for. Values are compared to within 0.00001 mm.
   A pad the caller left alone has to read as before, so one of two pads at one place is not taken for the other.
-- **7.7** A change that `write::footprint_with_report` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
-  is no error. Not reported: a changed `library` or `uid`. Tracks, zones and keep-out areas of the file stay as they are.
+  Pads that differ in their ids alone count as the same.
+- **7.7** A change that `write::footprint` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
+  is no error. Not reported: a changed `library` or `uid`. Zones and keep-out areas of the file stay as they are.
+- **7.8** Added tracks and vias are written as in 3.3 and 4.8. No fields are added or moved as 2.1 does it.

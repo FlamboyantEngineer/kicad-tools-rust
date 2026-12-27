@@ -1,17 +1,21 @@
 # Writing symbols
 
-`write::symbol` writes one `(symbol …)` entry. `library::put_symbol` adds it to a library or replaces one there. The variants
-ending in `_with_report` also list what the text does not hold.
+`write::symbol` writes one `(symbol …)` entry. `library::put_symbol` adds it to a library or replaces one there. Both tell in
+`diagnostics` what the text does not hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 
 ## KT-WSYM-1 Library
 
-- **1.1** Without a text, `put_symbol` makes a new library of version 20241209 (`SYMBOL_VERSION`, KiCad 9).
+- **1.1** Without a text, `put_symbol` makes a new library of version 20241209 (`SYMBOL_VERSION`, KiCad 9). An empty
+  library as the text gives another version and author.
 - **1.2** With a text, the symbol is written in the version of that library, and every other byte of the file stays, apart from blanks
   before the closing parenthesis. A library without a version, or with one that is no number, has the
   newest rules, as for the reader (KT-SEXPR-4.3). New lines end like the first line of the file.
-- **1.3** The name is `lib_id` without its `library:` part. An empty name gives `LibraryError::NoName`.
+- **1.3** The name is what follows the first colon of `lib_id`. What is before it is the name of a library, dropped and reported. A colon
+  that belongs to the name is `{colon}`, as in KiCad. An empty name gives `LibraryError::NoName`.
 - **1.4** A name that is taken gives `LibraryError::Exists` unless `replace` is set. Of several entries of one name the last is replaced.
 - **1.5** Text that is not a symbol library gives `WrongFile`, broken text `Syntax`, and an angle that is not finite `Unsupported`.
+- **1.6** `put_symbols` adds many symbols and reads and writes the library once. The result is that of `put_symbol` for each in turn. Two of one
+  name give `Exists`, and an error adds none.
 
 ## KT-WSYM-2 Spelling by version
 
@@ -41,13 +45,21 @@ KiCad refuses a library with a token it does not know, so each form is written f
 - **3.1** Reference, Value, Footprint, Datasheet and Description come first, then the symbol's other fields, then properties without
   a field, hidden. Reference and Value are shown when the symbol has no such field.
 - **3.2** Pins are written one by one, also those that were stacked: `Pin::stack` is not written. Their direction is rounded to a quarter turn. A
-  name or number of text size 0 has no size of its own and gets 1.27 mm, unless the pin that is replaced or changed has 0 in the file.
+  name or number of text size 0 has no size of its own and gets 1.27 mm, unless the pin that is replaced or changed has 0 in the file or the pin
+  shows neither text.
 - **3.3** A simulation model becomes `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, replacing older `Sim.*` fields.
   The caller saves the model's text as the file that `Sim.Library` names.
 - **3.4** Left out and reported: images, hidden body texts, holes of polygons, the slant of a pin, the net a hidden pin joins, and a field
-  whose name KiCad takes for a standard one, also `description` and `datasheet` when they differ from the field written. Further the pads of a
-  pin, the colors of pins and the line width of their marks.
+  whose name KiCad takes for a standard one, also `description` and `datasheet` when they differ from the field written. Further the
+  descriptions and colors of pins and the line width of their marks.
 - **3.5** An angle that is not finite is written as 0 and reported.
+- **3.6** A pin with `Pin::pad_numbers` other than its own number is written as one pin for each pad, at the same place, since KiCad
+  connects a pin to the pad of its number. The first keeps the look, and the number of the pin when a pad has it. The others show no texts, and are
+  passive where the pin is an output or a power output, so that KiCad's check does not find outputs connected. A number that is none of the
+  pads goes into the hidden field `Pin numbers` (`G=3 D=5,6`) and is reported; the pins of a simulation model follow. Pin maps of a replaced
+  symbol go then, reported. Beyond `MAX_EXPANDED_ITEMS` the pins stay as they are, and the pads are reported.
+- **3.7** Question marks at the end of a reference are left out. `*` as a reference or value stands for none: `U` or the name of the symbol is
+  written, and it is reported.
 
 ## KT-WSYM-4 Replacing
 
@@ -56,7 +68,7 @@ KiCad refuses a library with a token it does not know, so each form is written f
   library does not know.
 - **4.2** Further body styles stay only when the new symbol has the same pin numbers.
 - **4.3** What a derived symbol had from its parents is kept too. The symbol written is no longer derived.
-- **4.4** `put_symbol_with_report` lists what is lost: fields only the old symbol had, functions of pins that are gone, and the parts above
+- **4.4** The diagnostics tell what is lost: fields only the old symbol had, functions of pins that are gone, and the parts above
   that no longer fit.
 
 ## KT-WSYM-5 Changing in place
@@ -81,10 +93,11 @@ KiCad refuses a library with a token it does not know, so each form is written f
   change in each of them, else the result is `Unsupported`.
 - **5.6** The new text is read again before it is returned. If the symbol is not the one that was asked for, the result is `Unsupported`
   instead of a text. Values are compared to within 0.00001 mm.
-- **5.7** A change that `write::symbol_with_report` would leave out gives `Unsupported`, and so do a place on a sheet, `do_not_populate` and an
+- **5.7** A change that `write::symbol` would leave out gives `Unsupported`, and so do a place on a sheet, `do_not_populate` and an
   angle that is not finite. What it leaves out of the unchanged symbol is no error. Not reported: changed ids and instances.
 - **5.8** In a library without a version the newest rules hold (KT-SEXPR-4.3). New lines end like the first line of the file. Renaming a symbol
   that is defined more than once removes the earlier definitions, which the reader hides.
 - **5.9** Removing or renumbering pins requires replacing or clearing a nonempty `Sim.Pins` mapping on the symbol. A new simulation
   model replaces the mapping. If any symbol derived from it, directly or through other symbols, has its own nonempty `Sim.Pins`,
   the change gives `Unsupported`. Renaming a pin or adding a pin preserves the mapping.
+- **5.10** Pads given to a pin are written as in 3.6.

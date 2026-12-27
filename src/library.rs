@@ -5,7 +5,7 @@
 //!
 //! | To | Use |
 //! | --- | --- |
-//! | Add a symbol, or write one anew | [`put_symbol`], [`put_symbol_with_report`] |
+//! | Add symbols, or write them anew | [`put_symbol`], [`put_symbols`] |
 //! | Change, rename or remove a symbol | [`update_symbol`], [`remove_symbol`] |
 //! | Copy or rename a symbol | [`copy_symbol`], [`replace_symbol`], [`rename_symbol`] |
 //! | Change or rename a footprint | [`update_footprint`], [`rename_footprint`] |
@@ -13,6 +13,7 @@
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
 //! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`symbol_text`] |
+//! | Read the SPICE model of a symbol from its fields | [`simulation`] |
 //! | List a library in a project, or find its nickname | [`list_library`] |
 //! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
 //! | Read or change a `.pretty` folder, with a file for each footprint | [`read_footprint_folder`], [`FootprintFolder`] |
@@ -28,15 +29,13 @@
 //! let path = "docs/samples/parts.kicad_sym";
 //! let parts = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
 //! // A new library with one symbol, then a second symbol in the same library.
-//! let library = put_symbol(None, &parts.symbols[0], false)?;
+//! let library = put_symbol(None, &parts.symbols[0], false)?.text;
 //! let library = put_symbol(Some(&library), &parts.symbols[1], false)?;
-//! assert_eq!(symbol_names(&library)?.len(), 2);
+//! assert_eq!(library.item.lib_id, parts.symbols[1].lib_id);
+//! assert_eq!(symbol_names(&library.text)?.len(), 2);
 //!
 //! // List it in the project's `sym-lib-table`.
-//! let row = TableRow {
-//!     name: "parts".into(),
-//!     uri: "${KIPRJMOD}/parts.kicad_sym".into(),
-//! };
+//! let row = TableRow::new("parts", "${KIPRJMOD}/parts.kicad_sym");
 //! let table = put_table_row(None, LibraryKind::Symbol, &row)?.expect("a new row");
 //! assert!(put_table_row(Some(&table), LibraryKind::Symbol, &row)?.is_none());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -51,38 +50,44 @@
 //! let mut symbol = kicad_tools::read_symbol_library("", &text)?.symbols.remove(0);
 //! symbol.pins[0].name = "IN".into();
 //! let changed = update_symbol(&text, &symbol.lib_id.clone(), &symbol)?;
-//! assert_eq!(kicad_tools::read_symbol_library("", &changed)?.symbols[0].pins, symbol.pins);
+//! assert_eq!(changed.item.pins, symbol.pins);
 //!
 //! let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
 //! let text = std::fs::read_to_string(path)?;
 //! let mut board = kicad_tools::read_footprint(path, &text)?.footprints.remove(0);
 //! board.pads[0].size.width += 50_000;
 //! let changed = update_footprint(&text, &board)?;
-//! assert_eq!(changed.lines().count(), text.lines().count());
+//! assert_eq!(changed.text.lines().count(), text.lines().count());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 
+use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component};
 use ecad_model::schematic::SchSymbol;
 
 mod folder;
 mod listing;
 
-pub use crate::extract::{ExtractOptions, Extracted, Pick, extract_footprint, extract_symbol};
+pub use crate::extract::{
+    BoardParts, ExtractOptions, Extracted, Pick, SheetParts, extract_footprint, extract_symbol,
+};
 pub use crate::links::{Link, links, relink};
+pub use crate::sch::simulation;
 pub use folder::{
     FolderChange, FootprintFolder, FootprintSummary, footprint_summary, read_footprint_folder,
 };
 pub use listing::{LibraryPlace, Listed, library_uri, list_library, relative_path};
 
-use crate::sexpr::{ParseError, RootLists, root_keyword, root_lists};
+use crate::sexpr::{Node, ParseError, RootLists, line_at, root_keyword, root_lists};
 use crate::write::patch::Unmatched;
-use crate::write::{self, SYMBOL_VERSION, Unmodelled, Written, quote};
+use crate::write::{self, NewSymbol, SYMBOL_VERSION, Unmodelled, quote};
 
-/// Why a library or table could not be changed.
+/// Why a library or table could not be changed. The variants that `altium_tools` has too mean the same
+/// there.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LibraryError {
     /// The text is not well-formed.
     Syntax(ParseError),
@@ -95,11 +100,20 @@ pub enum LibraryError {
     },
     /// The symbol, footprint or library has no name.
     NoName,
+    /// The name has a character that a file name cannot have. Another name helps: [`safe_name`].
+    BadName(String),
     /// The library or table already has something of this name.
     Exists(String),
     /// The library or table has nothing of this name.
     Missing(String),
-    /// The change cannot be made in this file without redrawing the item; holds the reason.
+    /// The symbol is derived from another one, which has to be in the library first.
+    MissingParent {
+        /// The derived symbol.
+        symbol: String,
+        /// The one it is derived from.
+        parent: String,
+    },
+    /// The change cannot be made in this file; holds the reason.
     Unsupported(String),
 }
 
@@ -111,6 +125,11 @@ impl std::fmt::Display for LibraryError {
                 write!(f, "expected a `{expected}` document, found `{found}`")
             }
             Self::NoName => f.write_str("the name is empty"),
+            Self::BadName(name) => write!(f, "{name:?} is no name for a library or an item"),
+            Self::MissingParent { symbol, parent } => write!(
+                f,
+                "{symbol} is derived from {parent}, which has to be in the library first"
+            ),
             Self::Exists(name) => write!(f, "there is already something named {name}"),
             Self::Missing(name) => write!(f, "there is nothing named {name}"),
             Self::Unsupported(why) => f.write_str(why),
@@ -118,7 +137,20 @@ impl std::fmt::Display for LibraryError {
     }
 }
 
-impl std::error::Error for LibraryError {}
+impl std::error::Error for LibraryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Syntax(e) => Some(e),
+            Self::WrongFile { .. }
+            | Self::NoName
+            | Self::BadName(_)
+            | Self::Exists(_)
+            | Self::Missing(_)
+            | Self::MissingParent { .. }
+            | Self::Unsupported(_) => None,
+        }
+    }
+}
 
 impl From<ParseError> for LibraryError {
     fn from(e: ParseError) -> Self {
@@ -132,14 +164,27 @@ impl From<Unmatched> for LibraryError {
     }
 }
 
+/// A changed library or footprint file.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Changed<T> {
+    /// The new text of the whole file.
+    pub text: String,
+    /// The changed item as the reader gives it from that text.
+    pub item: T,
+    /// What was given and the file does not hold, or holds in another way. The codes are in
+    /// `specs/LIMITS.md`.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 /// Adds `symbol` to the `.kicad_sym` library `text`, or to a new library when there is none.
+/// [`write::symbol`] tells how it is written, and [`put_symbols`] adds many at once.
 ///
 /// A symbol of the same name is replaced when `replace` is set. What it holds and [`SchSymbol`]
 /// has no place for stays: alternate functions and settings of the pins that are still there,
 /// further body styles (if the pins are the same), texts of units after the first, private
 /// items, pin maps, embedded files and settings this crate does not know. All else is the new
-/// symbol's, so a field that only the old symbol has is gone. Use [`put_symbol_with_report`] to
-/// learn of it.
+/// symbol's, so a field that only the old symbol has is gone, which a diagnostic tells.
 ///
 /// # Errors
 /// When `text` is not a symbol library, the symbol has no name or an angle that is not finite, or
@@ -148,60 +193,110 @@ pub fn put_symbol(
     text: Option<&str>,
     symbol: &SchSymbol,
     replace: bool,
-) -> Result<String, LibraryError> {
-    put_symbol_with_report(text, symbol, replace).map(|w| w.text)
+) -> Result<Changed<SchSymbol>, LibraryError> {
+    let done = put_symbols(text, std::slice::from_ref(symbol), replace)?;
+    let mut items = done.item;
+    Ok(Changed {
+        text: done.text,
+        item: items.pop().ok_or(LibraryError::NoName)?,
+        diagnostics: done.diagnostics,
+    })
 }
 
-/// [`put_symbol`], with a list of what the library does not hold: of `symbol` (see
-/// [`write::symbol_with_report`]), and of the fields and unmodelled parts of the symbol it
-/// replaces.
+/// [`put_symbol`] for many symbols, which reads and writes the library once.
+///
+/// A new library is of version [`SYMBOL_VERSION`] and names this crate as its author. For others start from an
+/// empty one, `(kicad_symbol_lib (version 20231120) (generator "my-tool"))`: the symbols are then written for
+/// that version.
 ///
 /// # Errors
-/// The same as [`put_symbol`].
-pub fn put_symbol_with_report(
+/// As [`put_symbol`], and when two of `symbols` have the same name. Then none is added.
+pub fn put_symbols(
     text: Option<&str>,
-    symbol: &SchSymbol,
+    symbols: &[SchSymbol],
     replace: bool,
-) -> Result<Written, LibraryError> {
-    let name = write::base_name(symbol);
-    if name.is_empty() {
-        return Err(LibraryError::NoName);
-    }
-    if let Some(what) = write::symbol_not_finite(symbol).first() {
-        return Err(LibraryError::Unsupported(format!(
-            "a library cannot hold {what}"
-        )));
-    }
-    let Some(text) = text else {
-        let mut w = write::symbol_with_report(symbol, SYMBOL_VERSION);
-        w.text = format!(
-            "(kicad_symbol_lib\n\t(version {SYMBOL_VERSION})\n\t(generator \"kicad-tools\")\n\
-             \t(generator_version \"9.0\")\n{})\n",
-            w.text
-        );
-        return Ok(w);
-    };
+) -> Result<Changed<Vec<SchSymbol>>, LibraryError> {
+    let new = format!(
+        "(kicad_symbol_lib\n\t(version {SYMBOL_VERSION})\n\t(generator \"kicad-tools\")\n\
+         \t(generator_version \"9.0\")\n)\n"
+    );
+    let text = text.unwrap_or(&new);
     let root = read_root(text, "kicad_symbol_lib")?;
     let version = version(&root);
-    let Some((range, _)) = write::find_symbol(&root, name) else {
-        let mut w = write::symbol_with_report(symbol, version);
-        w.text = insert(text, root.end, &w.text);
-        return Ok(w);
-    };
-    if !replace {
-        return Err(LibraryError::Exists(name.to_owned()));
+    let line_end = write::patch::line_end(text);
+    // The last definition of a name is the one that counts.
+    let there = root.lists.iter().filter(|(_, n)| n.is("symbol"));
+    let there: HashMap<&str, _> = there
+        .filter_map(|(range, n)| Some((n.arg_str(0)?, range)))
+        .collect();
+    let mut names = HashSet::new();
+    let mut edits = write::patch::Edits::default();
+    let mut added = String::new();
+    let mut items = Vec::with_capacity(symbols.len());
+    let mut diagnostics = Vec::new();
+    for symbol in symbols {
+        let id = symbol.lib_id.as_str();
+        let name = if there.contains_key(id) {
+            id
+        } else {
+            write::base_name(symbol)
+        };
+        if name.is_empty() {
+            return Err(LibraryError::NoName);
+        }
+        if let Some(what) = write::symbol_not_finite(symbol).new_since(&write::Losses::default()) {
+            return Err(LibraryError::Unsupported(format!(
+                "a library cannot hold {what}"
+            )));
+        }
+        let old = there.get(name).copied();
+        if !names.insert(name) || (old.is_some() && !replace) {
+            return Err(LibraryError::Exists(name.to_owned()));
+        }
+        let new = NewSymbol::of(symbol, name);
+        let kept = old.map(|_| Unmodelled::of(text, &root, &new.symbol, name));
+        let (entry, lost) = new.write(version, kept.transpose()?);
+        items.push(read_entry(&entry, version)?);
+        let about = |mut d: Diagnostic| {
+            if symbols.len() > 1 {
+                d.items.insert(0, name.to_owned());
+            }
+            d
+        };
+        diagnostics.extend(lost.into_diagnostics().into_iter().map(about));
+        match old {
+            Some(range) => {
+                let entry = write::patch::with_line_ends(entry, line_end);
+                edits.put(range, entry.trim().to_owned())?;
+            }
+            None => added.push_str(&entry),
+        }
     }
-    let mut lost = Vec::new();
-    let kept = Unmodelled::of(text, &root, symbol, &mut lost)?;
-    let mut w = write::symbol_keeping(symbol, version, &kept, lost);
-    w.text = write::patch::with_line_ends(w.text, write::patch::line_end(text));
-    w.text = format!(
-        "{}{}{}",
-        &text[..range.start],
-        w.text.trim(),
-        &text[range.end..]
-    );
-    Ok(w)
+    let text = if added.is_empty() {
+        edits.apply(text)
+    } else {
+        edits.apply(&insert(text, root.end, &added))
+    };
+    Ok(Changed {
+        text,
+        item: items,
+        diagnostics,
+    })
+}
+
+/// Reads one symbol that is not derived from another.
+fn read_entry(entry: &str, version: u32) -> Result<SchSymbol, LibraryError> {
+    // Without a version the newest rules hold.
+    let version = match version {
+        write::NEWEST => String::new(),
+        version => format!("(version {version})"),
+    };
+    let library = format!("(kicad_symbol_lib {version}\n{entry})");
+    let read = crate::read_symbol_library("", &library).ok();
+    let symbol = read.and_then(|mut design| design.symbols.pop());
+    symbol.ok_or_else(|| {
+        LibraryError::Unsupported("the symbol does not read as it would be written".to_owned())
+    })
 }
 
 /// Changes the symbol `name` of the `.kicad_sym` library `text` into `after`, a changed copy of
@@ -210,43 +305,35 @@ pub fn put_symbol_with_report(
 /// read. A new `lib_id` renames the symbol, also for the symbols derived from it.
 ///
 /// The value, designator and footprint are taken from their own members, not from `properties`.
-/// An item that all units share has to change in each of them. What
-/// [`write::symbol_with_report`] leaves out is not written here either.
+/// An item that all units share has to change in each of them. A pin with several pads becomes a pin
+/// for each, as [`write::symbol`] does it, and a diagnostic tells of a changed number. What
+/// that function leaves out cannot be added here.
 ///
 /// # Errors
 /// When there is no such symbol, the new name is empty or taken, or the change is to the pins
 /// or drawings of a derived symbol or of one with an alternate body. Removing or renumbering pins
 /// fails if the symbol keeps its old `Sim.Pins` mapping or a descendant defines one of its own.
 /// The writer also rejects a changed file that would not read as `after`.
-pub fn update_symbol(text: &str, name: &str, after: &SchSymbol) -> Result<String, LibraryError> {
-    update_symbol_item(text, name, after).map(|c| c.text)
-}
-
-/// A changed library or footprint file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Changed<T> {
-    /// The new text of the whole file.
-    pub text: String,
-    /// The changed item as the reader gives it from that text.
-    pub item: T,
-}
-
-/// [`update_symbol`], with the symbol as the changed library reads. That was read to check the change, so
-/// the library need not be read again.
-///
-/// # Errors
-/// The same as [`update_symbol`].
-pub fn update_symbol_item(
+pub fn update_symbol(
     text: &str,
     name: &str,
     after: &SchSymbol,
 ) -> Result<Changed<SchSymbol>, LibraryError> {
-    let (text, item) = write::patch::symbol(text, name, after)?;
-    Ok(Changed { text, item })
+    write::patch::symbol(text, name, after)
+}
+
+/// One item of a library, and what its reader said about it.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct Read<T> {
+    /// The item.
+    pub item: T,
+    /// What the item lost or has damaged, and nothing about the others. The lines are those of the library.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Reads the symbol `name` of the `.kicad_sym` library `text` as [`crate::read_symbol_library`] does, without
-/// the others. Only those it is derived from are read too.
+/// the others. Only those it is derived from are read too, and the diagnostics are about these.
 ///
 /// # Errors
 /// When `text` is not a symbol library or has no such symbol.
@@ -254,13 +341,14 @@ pub fn update_symbol_item(
 /// # Examples
 ///
 /// ```
-/// let text = std::fs::read_to_string("docs/samples/parts.kicad_sym")?;
-/// let symbol = kicad_tools::library::read_symbol(&text, "SENSOR-QFN16")?;
-/// assert_eq!(symbol.lib_id, "SENSOR-QFN16");
-/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// let text = r#"(kicad_symbol_lib (symbol "A" (blob)) (symbol "B" (symbol "B_1_1" (blob))))"#;
+/// let read = kicad_tools::library::read_symbol(text, "B")?;
+/// assert_eq!(read.item.lib_id, "B");
+/// assert_eq!(read.diagnostics[0].code, "kicad.sch.skipped");
+/// # Ok::<(), kicad_tools::library::LibraryError>(())
 /// ```
-pub fn read_symbol(text: &str, name: &str) -> Result<SchSymbol, LibraryError> {
-    read_symbol_of(text, &read_root(text, "kicad_symbol_lib")?, name)
+pub fn read_symbol(text: &str, name: &str) -> Result<Read<SchSymbol>, LibraryError> {
+    read_symbol_report(text, &read_root(text, "kicad_symbol_lib")?, name)
 }
 
 /// [`read_symbol`] from a library whose lists are known.
@@ -269,29 +357,46 @@ pub(crate) fn read_symbol_of(
     root: &RootLists<'_>,
     name: &str,
 ) -> Result<SchSymbol, LibraryError> {
+    read_symbol_report(text, root, name).map(|read| read.item)
+}
+
+fn read_symbol_report(
+    text: &str,
+    root: &RootLists<'_>,
+    name: &str,
+) -> Result<Read<SchSymbol>, LibraryError> {
     let missing = || LibraryError::Missing(name.to_owned());
     let mut small = "(kicad_symbol_lib ".to_owned();
     if let Some((range, _)) = root.lists.iter().find(|(_, n)| n.is("version")) {
         small.push_str(&text[range.clone()]);
     }
+    // Where each part begins in the small library and in `text`.
+    let mut starts = Vec::new();
     for part in symbol_ranges(root, name) {
         small.push('\n');
+        starts.push((small.len(), part.start));
         small.push_str(&text[part]);
     }
     small.push(')');
-    let read = crate::read_symbol_library("", &small);
-    let symbols = read.map_err(|_| missing())?.symbols;
-    symbols
-        .into_iter()
-        .find(|s| s.lib_id == name)
-        .ok_or_else(missing)
+    let read = crate::read_symbol_library("", &small).map_err(|_| missing())?;
+    let mut diagnostics = read.diagnostics;
+    for line in diagnostics.iter_mut().filter_map(|d| d.line.as_mut()) {
+        let places = starts.iter().rev();
+        let mut places = places.map(|&(at, from)| (line_at(&small, at), from));
+        if let Some((first, from)) = places.find(|(first, _)| first <= line) {
+            *line = line_at(text, from) + (*line - first);
+        }
+    }
+    let item = read.symbols.into_iter().find(|s| s.lib_id == name);
+    let item = item.ok_or_else(missing)?;
+    Ok(Read { item, diagnostics })
 }
 
 /// Where the symbol `name` is in the text of a library, and then those it is derived from. Empty when
 /// there is no such symbol.
 fn symbol_ranges(root: &RootLists<'_>, name: &str) -> Vec<std::ops::Range<usize>> {
     // The last definition of a name is the one that counts.
-    let mut last = std::collections::HashMap::new();
+    let mut last = HashMap::new();
     let symbols = root.lists.iter().filter(|(_, n)| n.is("symbol"));
     last.extend(symbols.filter_map(|(range, n)| Some((n.arg_str(0)?, (range, n)))));
     let mut next = Some(name);
@@ -337,11 +442,11 @@ pub fn symbol_text(text: &str, name: &str) -> Result<String, LibraryError> {
 pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
     let root = read_root(text, "kicad_symbol_lib")?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
-    let named = |n: &crate::sexpr::Node<'_>| n.arg_str(0) == Some(name);
+    let named = |n: &Node<'_>| n.arg_str(0) == Some(name);
     if !symbols().any(|(_, n)| named(n)) {
         return Err(LibraryError::Missing(name.to_owned()));
     }
-    let derived = |n: &crate::sexpr::Node<'_>| n.value("extends") == Some(name);
+    let derived = |n: &Node<'_>| n.value("extends") == Some(name);
     if let Some((_, n)) = symbols().find(|(_, n)| derived(n) && !named(n)) {
         return Err(LibraryError::Unsupported(format!(
             "{} is derived from {name}",
@@ -360,24 +465,20 @@ pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
 /// copy of what [`crate::read_footprint`] reads. Only what differs is written, as in
 /// [`update_symbol`]. New embedded 3D models are stored in the file, whose version stays.
 ///
-/// The text of a field follows its entry in `properties`. What [`write::footprint_with_report`]
-/// leaves out is not written here either.
+/// The text of a field follows its entry in `properties`. Added tracks and vias are written as
+/// [`write::footprint`] does it. What that function leaves out cannot be added here.
 ///
 /// # Errors
 /// When `text` is not one footprint, `after` has no component or a pad KiCad cannot express, or
 /// something changed that the reader and the file do not hold alike, such as the lines of a text
 /// box. Also when the changed file would not read as `after`.
-pub fn update_footprint(text: &str, after: &Board) -> Result<String, LibraryError> {
-    update_footprint_item(text, after).map(|c| c.text)
-}
-
-/// [`update_footprint`], with the footprint as the changed file reads.
-///
-/// # Errors
-/// The same as [`update_footprint`].
-pub fn update_footprint_item(text: &str, after: &Board) -> Result<Changed<Board>, LibraryError> {
+pub fn update_footprint(text: &str, after: &Board) -> Result<Changed<Board>, LibraryError> {
     let (text, item) = write::patch::footprint(text, after)?;
-    Ok(Changed { text, item })
+    Ok(Changed {
+        text,
+        item,
+        diagnostics: Vec::new(),
+    })
 }
 
 /// The name of a footprint without its library.
@@ -396,7 +497,7 @@ fn fits_a_name(c: char) -> bool {
 /// Checks a name for a footprint, which is also the name of its file, or for a library.
 ///
 /// # Errors
-/// [`LibraryError::NoName`] for a blank one, [`LibraryError::Unsupported`] for one with a character that a
+/// [`LibraryError::NoName`] for a blank one, [`LibraryError::BadName`] for one with a character that a
 /// file name cannot have, such as `/`, `:` or `?`.
 ///
 /// # Examples
@@ -412,9 +513,7 @@ pub fn check_name(name: &str) -> Result<(), LibraryError> {
         return Err(LibraryError::NoName);
     }
     if !name.chars().all(fits_a_name) {
-        return Err(LibraryError::Unsupported(format!(
-            "{name:?} is no name for a library or an item"
-        )));
+        return Err(LibraryError::BadName(name.to_owned()));
     }
     Ok(())
 }
@@ -473,7 +572,7 @@ pub fn replace_symbol(copy: &SymbolCopy<'_>) -> Result<String, LibraryError> {
 /// of the same name is replaced when `replace` is set.
 ///
 /// A library of an older format than the sheet keeps its format: the symbol is then written as
-/// [`put_symbol_with_report`] writes one, and what does not fit is in [`Written::left_out`].
+/// [`put_symbol`] writes one, and what does not fit is in [`Changed::diagnostics`].
 ///
 /// # Errors
 /// When `text` is not a symbol library, or the name is taken and `replace` is not set.
@@ -481,17 +580,18 @@ pub fn put_extracted_symbol(
     text: Option<&str>,
     symbol: &Extracted,
     replace: bool,
-) -> Result<Written, LibraryError> {
+) -> Result<Changed<SchSymbol>, LibraryError> {
     let into = text.map(|t| read_root(t, "kicad_symbol_lib")).transpose()?;
     let into = into.as_ref().map(version);
     let source = read_root(&symbol.text, "kicad_symbol_lib")?;
-    let (mut from, mut left_out) = (symbol.text.clone(), Vec::new());
+    let (mut from, mut diagnostics) = (symbol.text.clone(), Vec::new());
     if let Some(into) = into.filter(|into| version(&source) > *into) {
         let empty = format!("(kicad_symbol_lib\n\t(version {into})\n)\n");
-        let read = read_symbol(&symbol.text, &symbol.name)?;
-        let written = put_symbol_with_report(Some(&empty), &read, false)?;
-        (from, left_out) = (written.text, written.left_out);
-        left_out.extend(crate::extract::not_in_the_model(&symbol.text)?);
+        let read = read_symbol(&symbol.text, &symbol.name)?.item;
+        let written = put_symbol(Some(&empty), &read, false)?;
+        (from, diagnostics) = (written.text, written.diagnostics);
+        let more = crate::extract::not_in_the_model(&symbol.text)?;
+        diagnostics.extend(more.into_diagnostics());
     }
     let copy = SymbolCopy {
         from: &from,
@@ -500,7 +600,11 @@ pub fn put_extracted_symbol(
         new_name: &symbol.name,
     };
     let text = crate::links::copy_symbol(&copy, replace)?;
-    Ok(Written { text, left_out })
+    Ok(Changed {
+        item: read_symbol(&text, &symbol.name)?.item,
+        text,
+        diagnostics,
+    })
 }
 
 /// Renames the symbol `name`, with its units and the symbols derived from it. A Value field that is
@@ -578,11 +682,65 @@ impl LibraryKind {
 
 /// One library of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableRow {
     /// The nickname symbols and footprints refer to.
     pub name: String,
     /// Where the library is, with variables such as `${KIPRJMOD}` unexpanded.
     pub uri: String,
+    /// The kind of files: `KiCad`, `Table` for another table, or a format that KiCad converts, such as `Legacy`.
+    pub kind: String,
+    /// Options for that format, usually empty.
+    pub options: String,
+    /// One line on the library.
+    pub description: String,
+    /// KiCad does not load the library, so nothing in it can be placed.
+    pub disabled: bool,
+    /// KiCad loads the library and does not show it in its lists.
+    pub hidden: bool,
+}
+
+impl TableRow {
+    /// An enabled row for a library of KiCad's own format.
+    pub fn new(name: impl Into<String>, uri: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            uri: uri.into(),
+            kind: "KiCad".to_owned(),
+            options: String::new(),
+            description: String::new(),
+            disabled: false,
+            hidden: false,
+        }
+    }
+
+    fn read(row: &Node<'_>) -> Self {
+        let text = |key: &str| row.value(key).unwrap_or_default().to_owned();
+        Self {
+            name: text("name"),
+            uri: text("uri"),
+            kind: text("type"),
+            options: text("options"),
+            description: text("descr"),
+            disabled: row.flag("disabled"),
+            hidden: row.flag("hidden"),
+        }
+    }
+
+    /// The texts of a row with their keywords, in KiCad's order.
+    fn texts(&self) -> [(&'static str, &str); 5] {
+        [
+            ("name", &self.name),
+            ("type", &self.kind),
+            ("uri", &self.uri),
+            ("options", &self.options),
+            ("descr", &self.description),
+        ]
+    }
+
+    fn flags(&self) -> [(&'static str, bool); 2] {
+        [("disabled", self.disabled), ("hidden", self.hidden)]
+    }
 }
 
 /// The libraries listed in the table `text`.
@@ -595,13 +753,10 @@ pub fn table_rows(text: &str, kind: LibraryKind) -> Result<Vec<TableRow>, Librar
 
 fn rows(table: &RootLists) -> impl Iterator<Item = TableRow> {
     let rows = table.lists.iter().filter(|(_, n)| n.is("lib"));
-    rows.map(|(_, n)| TableRow {
-        name: n.value("name").unwrap_or_default().to_owned(),
-        uri: n.value("uri").unwrap_or_default().to_owned(),
-    })
+    rows.map(|(_, n)| TableRow::read(n))
 }
 
-/// Adds a KiCad library to the table `text`, or to a new table when there is none. Returns
+/// Adds a library to the table `text`, or to a new table when there is none. Returns
 /// `None` when the table already lists the nickname.
 ///
 /// # Errors
@@ -611,13 +766,12 @@ pub fn put_table_row(
     kind: LibraryKind,
     row: &TableRow,
 ) -> Result<Option<String>, LibraryError> {
-    let mut entry = String::new();
-    let _ = writeln!(
-        entry,
-        "  (lib (name {})(type \"KiCad\")(uri {})(options \"\")(descr \"\"))",
-        quote(&row.name),
-        quote(&row.uri)
-    );
+    let texts = row
+        .texts()
+        .map(|(key, value)| format!("({key} {})", quote(value)));
+    let flags = row.flags().into_iter().filter(|(_, set)| *set);
+    let flags: Vec<String> = flags.map(|(key, _)| format!(" ({key})")).collect();
+    let entry = format!("  (lib {}{})\n", texts.concat(), flags.concat());
     let Some(text) = text else {
         return Ok(Some(format!("({}\n  (version 7)\n{entry})\n", kind.root())));
     };
@@ -628,8 +782,9 @@ pub fn put_table_row(
     Ok(Some(insert(text, table.end, &entry)))
 }
 
-/// Gives the row `name` of the table `text` the name and place of `after`, or removes it. The type,
-/// options and description stay.
+/// Changes the row `name` of the table `text` into `after`, a changed copy of what [`table_rows`] gives, or
+/// removes it. What stays the same keeps its spelling. To have KiCad load a library again, clear
+/// [`TableRow::disabled`].
 ///
 /// # Errors
 /// When `text` is not a table of this kind, has no such row, or has another row of the new name.
@@ -644,7 +799,7 @@ pub fn change_table_row(
         let mut rows = table.lists.iter().filter(|(_, n)| n.is("lib"));
         rows.find(|(_, n)| n.value("name") == Some(name))
     };
-    let (range, _) = find(name).ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+    let (range, before) = find(name).ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
     let Some(after) = after else {
         return Ok(write::patch::without(text, range));
     };
@@ -654,12 +809,27 @@ pub fn change_table_row(
     if after.name != name && find(&after.name).is_some() {
         return Err(LibraryError::Exists(after.name.clone()));
     }
+    let before = TableRow::read(before);
     let mut row = text[range.clone()].to_owned();
-    for (key, value) in [("uri", &after.uri), ("name", &after.name)] {
-        let lists = root_lists(&row)?.lists;
-        let place = lists.into_iter().find(|(_, n)| n.is(key)).map(|(r, _)| r);
-        if let Some(place) = place {
-            row.replace_range(place, &format!("({key} {})", quote(value)));
+    let changed = |((key, new), (_, old)): ((&'static str, &str), (&str, &str))| {
+        (new != old).then(|| (key, Some(format!("({key} {})", quote(new)))))
+    };
+    let texts = after.texts().into_iter().zip(before.texts());
+    let texts = texts.filter_map(changed);
+    let flags = after.flags().into_iter().zip(before.flags());
+    let flags = flags.filter(|((_, new), (_, old))| new != old);
+    let flags = flags.map(|((key, set), _)| (key, set.then(|| format!("({key})"))));
+    for (key, entry) in texts.chain(flags) {
+        let lists = root_lists(&row)?;
+        let place = lists.lists.iter().find(|(_, n)| n.is(key));
+        match (place, entry) {
+            (Some((place, _)), Some(entry)) => row.replace_range(place.clone(), &entry),
+            (Some((place, _)), None) => {
+                let start = row[..place.start].trim_end().len();
+                row.replace_range(start..place.end, "");
+            }
+            (None, Some(entry)) => row.insert_str(lists.end, &entry),
+            (None, None) => {}
         }
     }
     Ok(format!(
@@ -723,19 +893,23 @@ mod tests {
 
     #[test]
     fn adds_and_replaces_symbols_and_keeps_the_rest() {
-        let one = put_symbol(None, &named("A", "1"), false).unwrap();
+        let one = put_symbol(None, &named("A", "1"), false).unwrap().text;
         // An entry with spelling and tokens this crate would not write.
         let odd = "(symbol \"ODD ) (\"   (future_token \"\\\"\" 1)\n\n  )";
         let end = one.rfind(')').unwrap();
         let two = format!("{}{odd}\n)\n", &one[..end]);
-        let three = put_symbol(Some(&two), &named("B", "2"), false).unwrap();
+        let three = put_symbol(Some(&two), &named("B", "2"), false)
+            .unwrap()
+            .text;
         assert!(three.contains(odd));
         assert_eq!(symbol_names(&three).unwrap(), ["A", "ODD ) (", "B"]);
         assert_eq!(
             put_symbol(Some(&three), &named("A", "3"), false),
             Err(LibraryError::Exists("A".into()))
         );
-        let four = put_symbol(Some(&three), &named("Lib:A", "3"), true).unwrap();
+        let four = put_symbol(Some(&three), &named("Lib:A", "3"), true)
+            .unwrap()
+            .text;
         assert!(four.contains(odd));
         assert_eq!(symbol_names(&four).unwrap(), ["A", "ODD ) (", "B"]);
         let read = crate::read_symbol_library("l.kicad_sym", &four).unwrap();
@@ -789,7 +963,7 @@ mod tests {
             text: ".subckt AMP in temp out G=1 F=1\n.ends\n".into(),
             ..SimModel::default()
         });
-        let text = put_symbol(None, &s, false).unwrap();
+        let text = put_symbol(None, &s, false).unwrap().text;
         let read = crate::read_symbol_library("l.kicad_sym", &text).unwrap();
         let sim: Vec<(&str, &str)> = read.symbols[0]
             .properties
@@ -830,20 +1004,22 @@ mod tests {
 
     #[test]
     fn lists_a_library_once() {
-        let row = TableRow {
-            name: "Parts".into(),
-            uri: "${KIPRJMOD}/lib/Parts.pretty".into(),
-        };
+        let row = TableRow::new("Parts", "${KIPRJMOD}/lib/Parts.pretty");
         let kind = LibraryKind::Footprint;
         let new = put_table_row(None, kind, &row).unwrap().unwrap();
         assert_eq!(table_rows(&new, kind).unwrap(), std::slice::from_ref(&row));
         assert_eq!(put_table_row(Some(&new), kind, &row), Ok(None));
         let other = TableRow {
             name: "More".into(),
+            kind: "Legacy".into(),
+            options: "o \"1\"".into(),
+            description: "old".into(),
+            disabled: true,
+            hidden: true,
             ..row
         };
         let both = put_table_row(Some(&new), kind, &other).unwrap().unwrap();
-        assert_eq!(table_rows(&both, kind).unwrap().len(), 2);
+        assert_eq!(table_rows(&both, kind).unwrap()[1], other);
         assert_eq!(
             table_rows(&both, LibraryKind::Symbol),
             Err(LibraryError::WrongFile {
@@ -857,20 +1033,37 @@ mod tests {
     fn changes_and_removes_table_rows() {
         let table = "(fp_lib_table\n  (version 7)\n  (lib (name \"a\")(type \"KiCad\")(uri \"x\")(options \"o\")(descr \"d\"))\n  (lib (name b)(type KiCad)(uri y))\n)\n";
         let kind = LibraryKind::Footprint;
-        let row = |name: &str, uri: &str| TableRow {
-            name: name.into(),
-            uri: uri.into(),
+        let row = |name: &str, uri: &str| TableRow::new(name, uri);
+        let after = TableRow {
+            options: "o".into(),
+            description: "d".into(),
+            ..row("c", "z")
         };
-        let changed = change_table_row(table, kind, "a", Some(&row("c", "z"))).unwrap();
+        let changed = change_table_row(table, kind, "a", Some(&after)).unwrap();
         assert!(
             changed.contains(
                 "(lib (name \"c\")(type \"KiCad\")(uri \"z\")(options \"o\")(descr \"d\"))"
             )
         );
-        assert_eq!(
-            table_rows(&changed, kind).unwrap(),
-            [row("c", "z"), row("b", "y")]
+        assert_eq!(table_rows(&changed, kind).unwrap(), [after, row("b", "y")]);
+        // KT-TABLE-1.7: switched off and on again, and given a description, with the rest as it is.
+        let off = TableRow {
+            disabled: true,
+            description: "new".into(),
+            ..row("b", "y")
+        };
+        let changed = change_table_row(table, kind, "b", Some(&off)).unwrap();
+        assert!(
+            changed.contains("(lib (name b)(type KiCad)(uri y)(descr \"new\")(disabled))"),
+            "{changed}"
         );
+        assert_eq!(table_rows(&changed, kind).unwrap()[1], off);
+        let on = TableRow {
+            disabled: false,
+            ..off
+        };
+        let changed = change_table_row(&changed, kind, "b", Some(&on)).unwrap();
+        assert!(changed.contains("(uri y)(descr \"new\"))"), "{changed}");
         let removed = change_table_row(table, kind, "a", None).unwrap();
         assert_eq!(
             removed,

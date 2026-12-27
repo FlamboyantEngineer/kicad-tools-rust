@@ -11,13 +11,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::{Motion, point, try_transform};
+use super::super::ops::items::{depth, is_on, net_filter, net_of, parts, reference};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, item_id, to_mm};
-use super::board::{net_filter, parts, reference, wanted_nets};
-use super::items::{copper_layer, depth, is_on, layer, layer_name, layers, net_of};
+use super::board::{to_edit, wanted_nets};
+use super::items::{copper_layer, layer, layer_name, layers};
 use super::{
-    Args, Effect, Entry, Toolbox, delete, edit_step, expect_revision, fits, invalid, is_dry,
-    nanometres_of, on_document, page, update, vector_nm,
+    Args, Effect, Entry, Scope, Toolbox, delete, edit_step, fits, invalid, is_dry, nanometres_of,
+    on_document, page, update, vector_nm,
 };
 use area::{Area, Corner, corners};
 use hidden::{AllHidden, Hidden};
@@ -86,6 +87,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_zones",
         description: "The zones of the open board with every setting, under the names that add_zones and edit_zones take: copper pours, areas on other layers and rule areas (keep-outs). In the order KiCad fills them, first the one that wins where two overlap. With the area of each fill and which zones it overlaps.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "zones": {"type": "array", "items": {"type": "string"}, "description": "Names, patterns with * and ?, or ids."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
@@ -102,6 +104,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_zones",
         description: "Add copper zones, areas on other layers, or rule areas that keep copper, tracks, vias, pads or footprints out or place footprints, and fill them. Each needs layers and an outline: its corners, a drawn shape, the whole board, or that of a zone it is like. Without a priority a zone gets the first that no zone has.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: concat!(
             r#"
             "zones": {"type": "array", "items": {"type": "object", "properties": {
@@ -119,6 +122,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_zones",
         description: "Change and delete zones in one undo step, and fill all zones again. Each change names its zones and gives only what is to be different. Use list_zones first.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: concat!(
             r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
@@ -138,6 +142,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "reorder_zones",
         description: "Change which zones win where they overlap, and fill again. Give one of: order, a list of zones from first to last, which then take the places these zones have now; move, with to, above or below; or automatic, which puts the zone with more pads and vias of its net in the overlap first, else the smaller one. As few priorities as possible change. The reply gives the new order.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: concat!(
             r#"
             "order": {"type": "array", "items": {"type": "string"}, "description": "Names or ids. The first is filled first and wins."},
@@ -156,6 +161,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "merge_zones",
         description: "Join zones that overlap or touch into one, and fill again. They need the same net, layers and type. The first one stays, with its settings and the highest priority of all; the others go.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: concat!(
             r#"
             "zones": {"type": "array", "items": {"type": "string"}, "description": "Names, patterns or ids; two or more zones."}"#,
@@ -169,6 +175,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "refill_zones",
         description: "Fill the copper zones of the open board again and wait for it, or with unfill take their copper away. The reply gives the area of each fill.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: concat!(
             r#"
             "description": null,
@@ -654,7 +661,7 @@ fn check_names<'a>(zones: impl Iterator<Item = (bool, &'a Message)>) -> Result<(
 }
 
 fn add(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let given = args.objects("zones")?;
     if given.is_empty() {
         return Err(invalid("there are no zones to add"));
@@ -790,7 +797,7 @@ fn check_layers(zone: &Message) -> Result<(), ApiError> {
 }
 
 fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let changes = args.objects("changes")?;
     let gone = args.filter("delete")?;
     if changes.is_empty() && gone.is_empty() {
@@ -1012,7 +1019,6 @@ fn write(
             Ok(out)
         })?;
     } else {
-        expect_revision(board, args)?;
         after.copper = false;
     }
     if !unchanged.is_empty() {
@@ -1322,7 +1328,7 @@ fn reorder(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if targets.count() != usize::from(args.get("move").is_some()) {
         return Err(invalid("move goes with one of to, above and below"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let zones = Zones::read(&board)?;
     let include_locked = args.flag("include_locked")?.unwrap_or(false);
     let filled = zones.all.iter().rev().filter(|z| is_filled_kind(z));
@@ -1390,7 +1396,7 @@ fn reorder(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn merge(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let zones = Zones::read(&board)?;
     let places = zones.named(&args.filter("zones")?)?;
     zones.check_free(&places, args.flag("include_locked")?.unwrap_or(false))?;
@@ -1441,12 +1447,11 @@ fn refill(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if is_dry(args)? {
         return Err(invalid("filling zones has no dry run"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let names = args.filter("zones")?;
     if args.flag("unfill")? == Some(true) {
         return unfill(&board, args, &names);
     }
-    expect_revision(&board, args)?;
     let mut ids = Vec::new();
     if !names.is_empty() {
         let zones = Zones::read(&board)?;
