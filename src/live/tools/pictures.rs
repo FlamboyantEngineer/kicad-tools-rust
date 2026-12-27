@@ -493,7 +493,7 @@ impl Stage {
         } else {
             let board = open
                 .as_ref()
-                .ok_or_else(|| ApiError::NoDocument(DocumentKind::Board))?;
+                .ok_or(ApiError::NoDocument(DocumentKind::Board))?;
             let all = board.footprints()?;
             let found = named(&all, &[name])?;
             let [footprint] = found[..] else {

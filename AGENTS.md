@@ -3,7 +3,7 @@
 - Use Python 3.11+ and Rust 1.95+ with `../pcb-viewer-rust` beside this checkout.
   See [README.md](README.md). Use `python3` on Linux and WSL.
 - Check `python ../pcb-dev.py --help` for v2 and the `kicad` alias. For ordinary
-  development use `python ../pcb-dev.py kicad check ::: test --features live`.
+  development use `python ../pcb-dev.py kicad check ::: test --features live-tools`.
   Keep related stages together. Only PCB Copilot maintains the launcher and
   `../.pcb-cache`. Never run `cargo clean` against shared outputs.
 - For CI, a release gate or explicit fallback when the launcher is absent, use
@@ -11,7 +11,7 @@
   runner with `runpy` and cleans this checkout's private `target` once per call.
   Use `--preview` before the first stage to inspect the plan. Never fall back
   after a failed safety check. Direct Cargo is for formatting and inspection only.
-- Run `python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: clippy --locked --all-targets --features live -- -D warnings ::: test --locked --features live`
+- Run `python scripts/clean-build.py clippy --locked --all-targets -- -D warnings ::: clippy --locked --all-targets --features live-tools -- -D warnings ::: test --locked --features live-tools`
   for cold parser verification under one lock.
 - Wait for conflicting builds to finish. Investigate unknown files, locked
   outputs and redirects before retrying. Never bypass a failed cleanup or

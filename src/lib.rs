@@ -31,7 +31,8 @@
 //! - [`write`](mod@write): a footprint file, or one symbol, as text;
 //! - [`pcb::change_stackup`]: the stack-up of a board file, changed in place;
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
-//! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
+//! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries;
+//! - `live` (feature `live`, native only): the board and schematic open in KiCad.
 //!
 //! These functions return text and never write files.
 //!
@@ -67,7 +68,7 @@ pub mod ipc;
 mod json;
 pub mod library;
 mod links;
-#[cfg(all(feature = "live", not(target_family = "wasm")))]
+#[cfg(all(feature = "ipc", not(target_family = "wasm")))]
 pub mod live;
 pub mod paths;
 pub mod pcb;

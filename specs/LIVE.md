@@ -1,6 +1,7 @@
 # The board and schematic open in KiCad
 
-The module `live` needs the feature `live` and a native target. It adds `serde_json`. It has been tested with KiCad 11.0.0-rc1 on
+The module `live` needs the feature `live` and a native target. It adds `serde_json`. The feature `ipc` alone has `Client`, the messages without
+their JSON and the commands for libraries. The tools for agents ([TOOLS.md](TOOLS.md)) need `live-tools`. It has been tested with KiCad 11.0.0-rc1 on
 Linux, with the board editor open and with boards and schematics in `kicad-cli api-server`.
 On Windows 11, all seven tests in `tests/live.rs` passed over named pipes with the same release
 candidate running without a window.
@@ -106,7 +107,7 @@ candidate running without a window.
 ## KT-LIVE-9 Tests
 
 - **9.1** `tests/live.rs` drives a real KiCad and runs only when asked for:
-  `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live --test live -- --ignored`.
+  `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live-tools --test live -- --ignored`.
 
 ## KT-LIVE-10 Bursts
 

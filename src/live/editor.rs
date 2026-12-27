@@ -343,7 +343,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::super::client::tests::{Answer, Socket, kicad, version};
+    use super::super::fake::{Answer, Socket, kicad, version};
     use super::super::proto::Message;
     use super::*;
     use crate::install::System;

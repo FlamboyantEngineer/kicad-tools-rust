@@ -61,8 +61,9 @@ It builds for WebAssembly.
 
 | Feature | Default | Adds | Cost |
 | --- | --- | --- | --- |
-| `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed | No dependency; not on WebAssembly |
-| `live` | Off | `live`: reads and edits the board and schematic open in KiCad 11, runs its checks and exports; `live::tools` offers this to agents as JSON tools | `serde_json`; not on WebAssembly |
+| `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed; `live::Client`, the connection alone | No dependency; not on WebAssembly |
+| `live` | Off | `live`: reads and edits the board and schematic open in KiCad 11, runs its checks and exports | `serde_json`; not on WebAssembly |
+| `live-tools` | Off | `live::tools`: offers what `live` does to agents as tools with JSON in and out | With `live`, no other dependency |
 
 `ecad-model` has a feature `serde` to save a `Design` as JSON.
 
@@ -160,7 +161,7 @@ the repositories, use the following commands (`python3` on Linux and WSL).
 
 ```sh
 python ../pcb-dev.py preview
-python ../pcb-dev.py kicad check ::: test --features live
+python ../pcb-dev.py kicad check ::: test --features live-tools
 ```
 
 The launcher checks disk space and locks the shared `../.pcb-cache` through the
@@ -196,7 +197,7 @@ On Windows write `python` for `python3`.
 
 ```sh
 cargo fmt --all --check
-python3 scripts/clean-build.py clippy --locked --all-targets --features live -- -D warnings ::: test --locked --features live
+python3 scripts/clean-build.py clippy --locked --all-targets --features live-tools -- -D warnings ::: test --locked --features live-tools
 python3 scripts/clean-build.py run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```
 

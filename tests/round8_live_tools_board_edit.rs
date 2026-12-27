@@ -1,6 +1,6 @@
 //! The board tools against a stand-in for KiCad that keeps items and undo steps (KT-TOOLS-1 to 3).
 //! No KiCad is needed.
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};

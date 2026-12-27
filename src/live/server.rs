@@ -297,8 +297,8 @@ mod tests {
 
     #[test]
     fn only_the_last_lines_are_kept() {
-        let text: String = (0..30).map(|n| format!("line {n}\n\n")).collect();
-        let lines = LastLines::of(io::Cursor::new(text)).unwrap();
+        let text: Vec<_> = (0..30).map(|n| format!("line {n}\n\n")).collect();
+        let lines = LastLines::of(io::Cursor::new(text.concat())).unwrap();
         let said = lines.after("ended".into());
         assert!(said.starts_with("ended: line 20\nline 21\n"), "{said}");
         assert!(said.ends_with("line 29"), "{said}");

@@ -1,5 +1,5 @@
 //! Pictures and measuring against stand-ins for KiCad and for `kicad-cli` (KT-TOOLS-8).
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 

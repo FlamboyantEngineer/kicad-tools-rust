@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "live")]
+use super::Document;
 use super::client::{deadline, is_over};
 use super::proto::Message;
-use super::{ApiError, Client, Document};
+use super::{ApiError, Client};
 
 /// A type of library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,6 +203,21 @@ impl Client {
         Ok(names(&self.call_for(&command, NAMES)?))
     }
 
+    /// Opens a footprint in the footprint editor, which has to be open.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_library_footprint(&self, library: &str, name: &str) -> Result<(), ApiError> {
+        let command = command("OpenLibraryItem")
+            .with("type", "DOCTYPE_FOOTPRINT")
+            .with("identifier.library_nickname", library)
+            .with("identifier.entry_name", name);
+        self.call(&command).map(drop)
+    }
+}
+
+#[cfg(feature = "live")]
+impl Client {
     /// Definitions from libraries, as `schematic.types.SchematicSymbol` or `board.types.Footprint`.
     /// `document` lets the libraries of its project be used.
     ///
@@ -245,17 +262,5 @@ impl Client {
             )));
         }
         Err(ApiError::not_found("library item", missing.join(", ")))
-    }
-
-    /// Opens a footprint in the footprint editor, which has to be open.
-    ///
-    /// # Errors
-    /// As [`Client::call`].
-    pub fn open_library_footprint(&self, library: &str, name: &str) -> Result<(), ApiError> {
-        let command = command("OpenLibraryItem")
-            .with("type", "DOCTYPE_FOOTPRINT")
-            .with("identifier.library_nickname", library)
-            .with("identifier.entry_name", name);
-        self.call(&command).map(drop)
     }
 }

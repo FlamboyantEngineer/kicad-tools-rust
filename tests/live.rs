@@ -1,6 +1,6 @@
 //! `live` against a real KiCad 11 without a window (KT-LIVE-9, KT-TOOLS-6). They run when asked for:
 //! `KICAD_CLI=<kicad-cli> python3 scripts/clean-build.py test --features live --test live -- --ignored`.
-#![cfg(feature = "live")]
+#![cfg(feature = "live-tools")]
 
 mod scratch;
 

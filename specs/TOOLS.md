@@ -1,6 +1,6 @@
 # Tools for agents on the open board and schematic
 
-`live::tools` offers what [LIVE.md](LIVE.md) can do as tools: a name, a description and a JSON schema for each, and one call that takes
+`live::tools`, with the feature `live-tools`, offers what [LIVE.md](LIVE.md) can do as tools: a name, a description and a JSON schema for each, and one call that takes
 and returns JSON. A server for the Model Context Protocol passes them on as they are. Tested with KiCad 11.0.0-rc1
 on Linux with and without a window, and on Windows 11 through `kicad-cli api-server` without a window.
 

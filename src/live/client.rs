@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::proto::Message;
-use super::{Board, Document, Schematic};
 use crate::ipc::{self, Parent, Session};
 
 /// The first major version with every command that this library sends.
@@ -119,8 +118,8 @@ impl ApiError {
         }
     }
 
-    /// `name` is not there.
-    pub(super) fn not_found(what: &'static str, name: impl Into<String>) -> Self {
+    /// `name` is not there. `what` says what it is, such as `footprint`.
+    pub fn not_found(what: &'static str, name: impl Into<String>) -> Self {
         Self::NotFound {
             what,
             name: name.into(),
@@ -128,8 +127,8 @@ impl ApiError {
         }
     }
 
-    /// `name` is locked.
-    pub(super) fn locked(what: &'static str, name: impl Into<String>) -> Self {
+    /// `name` is locked. `what` says what it is, such as `footprint`.
+    pub fn locked(what: &'static str, name: impl Into<String>) -> Self {
         Self::Locked {
             what,
             name: name.into(),
@@ -352,6 +351,17 @@ fn has_fields(command: &Message, reply: Message, fields: &[&str]) -> Result<Mess
     )))
 }
 
+/// Why there is no connection. Nothing was sent, so asking again repeats nothing.
+fn not_running(e: &std::io::Error) -> ApiError {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock => ApiError::Refused {
+            status: "AS_BUSY".into(),
+            message: e.to_string(),
+        },
+        _ => ApiError::NotRunning(e.to_string()),
+    }
+}
+
 struct State {
     session: Option<Session>,
     token: String,
@@ -397,6 +407,7 @@ fn none(why: Vec<ApiError>) -> ApiError {
 const LOOK: Duration = Duration::from_secs(2);
 
 /// `clients` without those that ended, and with those of `sockets` that are new.
+#[cfg(feature = "live-tools")]
 pub(super) fn renewed(clients: &[Client], sockets: &[PathBuf]) -> Result<Vec<Client>, ApiError> {
     let options = clients.first().map(|c| c.0.options.clone());
     let options = options.unwrap_or_default();
@@ -451,7 +462,7 @@ impl Client {
 
     /// Asks once, without waiting for a KiCad that is busy, whether this one still runs. One that is busy or
     /// slow does; another program at the same socket is not the same KiCad.
-    fn still_runs(&self) -> bool {
+    pub fn still_runs(&self) -> bool {
         let command = Message::new("common.commands.GetVersion");
         let limit = self.0.options.timeout.min(LOOK);
         match self.call_once(&command, limit) {
@@ -471,6 +482,34 @@ impl Client {
 
     /// [`Client::open`] for a program that `parent` started.
     fn open_as(socket: &Path, options: Options, parent: &Parent) -> Result<Self, ApiError> {
+        let (client, of_parent) = Self::unconnected(socket, options, parent);
+        client.greeted(of_parent)
+    }
+
+    /// [`Client::open`] that tells apart whether a KiCad is there at all. `None` when nobody listens at the socket
+    /// or when it is another user's.
+    pub(crate) fn open_if_there(
+        socket: &Path,
+        options: Options,
+        parent: &Parent,
+    ) -> Result<Option<Self>, ApiError> {
+        use std::io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+        let (client, of_parent) = Self::unconnected(socket, options, parent);
+        match ipc::open(client.socket()) {
+            Ok(stream) => {
+                let session = Session::start(stream, client.0.options.timeout);
+                client.state().session = Some(session.map_err(|e| not_running(&e))?);
+            }
+            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused | PermissionDenied) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(not_running(&e)),
+        }
+        client.greeted(of_parent).map(Some)
+    }
+
+    /// A client that has not looked for its KiCad yet, and whether its token is the one of `parent`.
+    fn unconnected(socket: &Path, options: Options, parent: &Parent) -> (Self, bool) {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let socket = match socket.to_str().and_then(|s| s.strip_prefix("ipc://")) {
             Some(path) => PathBuf::from(path),
@@ -496,6 +535,12 @@ impl Client {
                 major: 0,
             }),
         }));
+        (client, of_parent)
+    }
+
+    /// This client once its KiCad has said who it is.
+    fn greeted(self, of_parent: bool) -> Result<Self, ApiError> {
+        let client = self;
         let mut version = client.version();
         if matches!(version, Err(ApiError::NotRunning(_))) && of_parent {
             // The KiCad that started this program was closed, and another one may be at its socket by now.
@@ -552,7 +597,7 @@ impl Client {
     }
 
     /// [`Client::call`] for an answer of which `fields` are read.
-    pub(super) fn call_for(&self, command: &Message, fields: &[&str]) -> Result<Message, ApiError> {
+    pub(crate) fn call_for(&self, command: &Message, fields: &[&str]) -> Result<Message, ApiError> {
         has_fields(command, self.call(command)?, fields)
     }
 
@@ -569,17 +614,9 @@ impl Client {
     fn call_once(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
         let mut state = self.state();
         if state.session.as_ref().is_none_or(Session::is_dead) {
-            // Nothing was sent, so asking again repeats nothing.
-            let not_running = |e: std::io::Error| match e.kind() {
-                std::io::ErrorKind::WouldBlock => ApiError::Refused {
-                    status: "AS_BUSY".into(),
-                    message: e.to_string(),
-                },
-                _ => ApiError::NotRunning(e.to_string()),
-            };
-            let stream = ipc::open(&self.0.socket).map_err(not_running)?;
+            let stream = ipc::open(&self.0.socket).map_err(|e| not_running(&e))?;
             let session = Session::start(stream, self.0.options.timeout.min(limit));
-            state.session = Some(session.map_err(not_running)?);
+            state.session = Some(session.map_err(|e| not_running(&e))?);
         }
         let request = Message::new("common.ApiRequest")
             .with("header.kicad_token", state.token.as_str())
@@ -646,75 +683,6 @@ impl Client {
             patch: part("version.patch"),
             full: v.text("version.full_version").into(),
         })
-    }
-
-    /// The open documents of a type such as `DOCTYPE_PCB`; none when this KiCad has no editor for it.
-    ///
-    /// # Errors
-    /// As [`Client::call`].
-    pub fn documents(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
-        let command = Message::new("common.commands.GetOpenDocuments").try_with("type", kind)?;
-        match self.call_for(&command, &["documents.type"]) {
-            Ok(reply) => Ok(reply
-                .messages("documents")
-                .map(|d| Document::new(self.clone(), d.clone()))
-                .collect()),
-            Err(e) if e.is_unsupported() => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// The open board.
-    ///
-    /// # Errors
-    /// When none is open, or as [`Client::call`].
-    pub fn board(&self) -> Result<Board, ApiError> {
-        let mut found = self.documents("DOCTYPE_PCB")?;
-        if found.is_empty() {
-            return Err(ApiError::NoDocument(DocumentKind::Board));
-        }
-        Ok(Board::new(found.swap_remove(0)))
-    }
-
-    /// The open schematic, all its sheets.
-    ///
-    /// # Errors
-    /// When none is open, or as [`Client::call`].
-    pub fn schematic(&self) -> Result<Schematic, ApiError> {
-        let mut found = self.documents("DOCTYPE_SCHEMATIC")?;
-        if found.is_empty() {
-            return Err(ApiError::NoDocument(DocumentKind::Schematic));
-        }
-        Ok(Schematic::new(&found.swap_remove(0)))
-    }
-
-    /// Opens a file of type `kind`, such as `DOCTYPE_SCHEMATIC`. Only a KiCad without a window
-    /// ([`Server`](super::Server)) can.
-    ///
-    /// # Errors
-    /// As [`Client::call`].
-    pub fn open_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
-        self.document_command("OpenDocument", path, kind)
-    }
-
-    /// Makes a document, with its project if there is none, in memory until it is saved. Only a
-    /// KiCad without a window can.
-    ///
-    /// # Errors
-    /// As [`Client::call`].
-    pub fn create_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
-        self.document_command("CreateDocument", path, kind)
-    }
-
-    fn document_command(&self, name: &str, path: &Path, kind: &str) -> Result<Document, ApiError> {
-        let command = Message::new(&format!("common.commands.{name}"))
-            .try_with("type", kind)?
-            .with("path", super::document::full(path)?);
-        let reply = self.call_long_for(&command, &["document.type"])?;
-        let spec = reply.message("document").cloned();
-        let spec =
-            spec.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad opened no document".into()))?;
-        Ok(Document::new(self.clone(), spec))
     }
 
     /// Runs an action of an editor by its internal name, such as `pcbnew.InteractiveSelection.ClearSelection`.
@@ -803,123 +771,13 @@ impl Client {
     }
 }
 
-#[cfg(all(test, unix))]
-pub(super) mod tests {
-    use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(all(test, unix, feature = "live-tools"))]
+mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
+    use super::super::fake::{Answer, Socket, kicad, kicad_with, ok, version};
     use super::*;
-
-    /// What the stand-in for KiCad does with a command.
-    pub(crate) enum Answer {
-        Reply(&'static str, Message),
-        Hang,
-        /// Answers `AS_OK` and ends the connection, as a KiCad that is closed does. An empty message is logged then.
-        Quit,
-    }
-
-    fn ok() -> Answer {
-        Answer::Reply("AS_OK", Message::new("google.protobuf.Empty"))
-    }
-
-    pub(crate) fn version(major: i64) -> Answer {
-        let version = Message::new("common.commands.GetVersionResponse");
-        Answer::Reply("AS_OK", version.with("version.major", major))
-    }
-
-    /// Answers one connection as KiCad does.
-    fn serve(
-        mut stream: UnixStream,
-        token: &str,
-        answer: &impl Fn(&Message) -> Answer,
-        log: &mpsc::Sender<Message>,
-    ) {
-        let mut hello = [0; 8];
-        stream.read_exact(&mut hello).unwrap();
-        stream.write_all(b"\0SP\0\0\x31\0\0").unwrap();
-        let mut head = [0; 9];
-        while stream.read_exact(&mut head).is_ok() {
-            let len = u64::from_be_bytes(head[1..].try_into().unwrap());
-            let mut body = vec![0; len as usize];
-            stream.read_exact(&mut body).unwrap();
-            let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
-            let command = request.message("message").and_then(Message::unpack);
-            let command = command.unwrap();
-            let _ = log.send(command.clone());
-            let given = request.text("header.kicad_token");
-            let answer = if given.is_empty() || given == token {
-                answer(&command)
-            } else {
-                Answer::Reply("AS_TOKEN_MISMATCH", Message::new("google.protobuf.Empty"))
-            };
-            let quits = matches!(answer, Answer::Quit);
-            let (status, message) = match answer {
-                Answer::Reply(status, message) => (status, message),
-                Answer::Quit => ("AS_OK", Message::new("google.protobuf.Empty")),
-                Answer::Hang => continue,
-            };
-            let reply = Message::new("common.ApiResponse")
-                .with("header.kicad_token", token)
-                .with("status.status", status)
-                .with("status.error_message", "why")
-                .with("message", message.pack())
-                .encode();
-            let mut out = vec![1];
-            out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
-            out.extend_from_slice(&body[..4]);
-            out.extend_from_slice(&reply);
-            stream.write_all(&out).unwrap();
-            if quits {
-                drop(stream);
-                let _ = log.send(Message::new("google.protobuf.Empty"));
-                return;
-            }
-        }
-    }
-
-    /// Removes the socket's file.
-    pub(crate) struct Socket(PathBuf);
-
-    impl Drop for Socket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    /// Connects to a stand-in for KiCad. The commands it gets arrive at the receiver.
-    pub(crate) fn kicad(
-        answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
-    ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
-        kicad_with("token", answer)
-    }
-
-    /// [`kicad`] whose token is `token`.
-    fn kicad_with(
-        token: &'static str,
-        answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
-    ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("kicad-tools-test-{}-{count}.sock", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        let listener = UnixListener::bind(&path).unwrap();
-        let (log, seen) = mpsc::channel();
-        std::thread::spawn(move || {
-            std::thread::scope(|scope| {
-                for stream in listener.incoming() {
-                    scope.spawn(|| serve(stream.unwrap(), token, &answer, &log));
-                }
-            });
-        });
-        let options = Options {
-            timeout: Duration::from_millis(300),
-            busy_wait: Duration::from_secs(5),
-            ..Options::default()
-        };
-        (Client::open(&path, options), seen, Socket(path))
-    }
 
     fn names(seen: &mpsc::Receiver<Message>) -> Vec<String> {
         seen.try_iter().map(|m| m.kind().to_owned()).collect()

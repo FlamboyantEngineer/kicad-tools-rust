@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::Duration;
 
 use crate::library::LibraryKind;
-use wire::{Fields, Message};
+use crate::live::proto::Message;
+use crate::live::{ApiError, Client, LibraryScope, LibraryType, Options};
 
 /// How long KiCad may take to answer one request.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,10 +41,11 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// holds a thread and a handle until KiCad answers or ends.
 const MAX_ABANDONED: usize = 8;
 /// The first version with library commands.
-const LIBRARY_COMMANDS: u64 = 11;
+const LIBRARY_COMMANDS: u32 = 11;
 
 /// Why a library cannot be changed while KiCad runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IpcError {
     /// A KiCad runs whose API does not answer.
     NoApi,
@@ -55,7 +57,7 @@ pub enum IpcError {
     /// unsaved edits; holds its name.
     Unknown(String),
     /// KiCad refused a request or the connection failed.
-    Failed(String),
+    Failed(ApiError),
 }
 
 impl std::fmt::Display for IpcError {
@@ -80,30 +82,45 @@ impl std::fmt::Display for IpcError {
                 "KiCad has {name} of this library open and does not say whether it has unsaved \
                  changes. Close its editor and try again"
             ),
-            Self::Failed(why) => write!(f, "KiCad did not update the library: {why}"),
+            Self::Failed(why) => {
+                f.write_str("KiCad did not update the library: ")?;
+                match why {
+                    ApiError::Refused { message, .. } if !message.is_empty() => {
+                        f.write_str(message)
+                    }
+                    why => why.fmt(f),
+                }
+            }
         }
     }
 }
 
-impl std::error::Error for IpcError {}
+impl std::error::Error for IpcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Failed(why) => Some(why),
+            _ => None,
+        }
+    }
+}
 
-impl From<io::Error> for IpcError {
-    fn from(e: io::Error) -> Self {
-        Self::Failed(e.to_string())
+impl From<ApiError> for IpcError {
+    fn from(e: ApiError) -> Self {
+        Self::Failed(e)
     }
 }
 
 /// What [`prepare`] found: the KiCad instances to tell about the change, if any.
 #[derive(Debug, Default)]
 pub struct Prepared {
-    sessions: Vec<Listed>,
+    instances: Vec<Listed>,
 }
 
 /// One KiCad instance and the rows of its tables that name the library.
 #[derive(Debug)]
 struct Listed {
-    session: Session,
-    kind: LibraryKind,
+    client: Client,
+    kind: LibraryType,
     rows: Vec<Row>,
 }
 
@@ -111,8 +128,8 @@ struct Listed {
 #[derive(Debug)]
 struct Row {
     nickname: String,
-    /// The table's scope.
-    scope: u64,
+    /// The table.
+    scope: LibraryScope,
     /// Whether the row names the library for certain.
     sure: bool,
 }
@@ -120,14 +137,14 @@ struct Row {
 impl Prepared {
     /// Whether a KiCad instance is running.
     pub fn kicad_is_open(&self) -> bool {
-        !self.sessions.is_empty()
+        !self.instances.is_empty()
     }
 
     /// Whether KiCad runs and every running instance lists the library, so that
     /// [`Prepared::reload`] shows the change. When not, KiCad has to open the project again to
     /// show it.
     pub fn kicad_lists_it(&self) -> bool {
-        self.kicad_is_open() && self.sessions.iter().all(|l| l.rows.iter().any(|r| r.sure))
+        self.kicad_is_open() && self.instances.iter().all(|l| l.rows.iter().any(|r| r.sure))
     }
 
     /// Tells KiCad to load the library again, where it lists it. KiCad answers at once and
@@ -136,13 +153,9 @@ impl Prepared {
     /// # Errors
     /// When KiCad refuses. The files are already written then.
     pub fn reload(&mut self) -> Result<(), IpcError> {
-        for l in &mut self.sessions {
+        for l in &self.instances {
             for row in &l.rows {
-                let m = Message::default()
-                    .number(1, type_number(l.kind))
-                    .number(2, row.scope)
-                    .bytes(3, &row.nickname);
-                l.session.library_command("ReloadLibrary", &m)?;
+                (l.client).reload_libraries(l.kind, row.scope, &[&row.nickname])?;
             }
         }
         Ok(())
@@ -156,53 +169,58 @@ impl Prepared {
 /// When a KiCad runs and could not follow the change, has unsaved edits in the library, or
 /// does not answer a question about them.
 pub fn prepare(path: &Path, kind: LibraryKind) -> Result<Prepared, IpcError> {
-    prepare_with(connect(&sockets(), running())?, path, kind)
+    prepare_with(&connect(&sockets(), running())?, path, kind)
 }
 
 /// Connects to every KiCad behind `sockets`, of which `running` instances run.
-fn connect(sockets: &[PathBuf], running: usize) -> Result<Vec<Session>, IpcError> {
-    let mut sessions = Vec::new();
+fn connect(sockets: &[PathBuf], running: usize) -> Result<Vec<Client>, IpcError> {
+    let options = Options {
+        timeout: TIMEOUT,
+        long_timeout: TIMEOUT,
+        // An older one is told apart below.
+        oldest: 0,
+        ..Options::default()
+    };
+    let parent = Parent::current();
+    let mut clients = Vec::new();
     for socket in sockets {
-        let stream = match open(socket) {
-            Ok(stream) => stream,
-            // Left behind by a KiCad that is gone, or another user's.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return Err(IpcError::NoApi),
-        };
-        sessions.push(Session::start(stream, TIMEOUT).map_err(|_| IpcError::NoApi)?);
+        let found = Client::open_if_there(socket, options.clone(), &parent);
+        // A socket without a KiCad was left behind by one that is gone, or is another user's.
+        clients.extend(found.map_err(|_| IpcError::NoApi)?);
     }
     // One that runs without the API could hold unsaved edits and write them later.
-    if running > sessions.len() {
+    if running > clients.len() {
         return Err(IpcError::NoApi);
     }
-    Ok(sessions)
+    Ok(clients)
 }
 
-fn prepare_with(
-    sessions: Vec<Session>,
+/// [`prepare`] for the instances of KiCad that the caller is connected to. Whether others run, which could hold
+/// unsaved edits of the library, is for the caller to know.
+///
+/// # Errors
+/// As [`prepare`].
+pub fn prepare_with(
+    clients: &[Client],
     path: &Path,
     kind: LibraryKind,
 ) -> Result<Prepared, IpcError> {
     // KiCad's tables hold full paths.
-    let path = &std::path::absolute(path)?;
+    let path = &std::path::absolute(path).map_err(|e| ApiError::io(path, &e))?;
+    let (kind, document) = match kind {
+        LibraryKind::Symbol => (LibraryType::Symbol, "DOCTYPE_SYMBOL"),
+        LibraryKind::Footprint => (LibraryType::Footprint, "DOCTYPE_FOOTPRINT"),
+    };
     let mut out = Prepared::default();
-    for mut session in sessions {
-        let (major, full) = session.version()?;
-        if major < LIBRARY_COMMANDS {
-            return Err(IpcError::TooOld(full));
+    for client in clients {
+        let version = client.version()?;
+        if version.major < LIBRARY_COMMANDS {
+            let (major, minor, patch) = (version.major, version.minor, version.patch);
+            return Err(IpcError::TooOld(format!("{major}.{minor}.{patch}")));
         }
         let mut rows = Vec::new();
-        for scope in [GLOBAL, PROJECT] {
-            for (nickname, uri) in session.libraries(kind, scope)? {
+        for scope in [LibraryScope::Global, LibraryScope::Project] {
+            for (nickname, uri) in table(client, kind, scope)? {
                 if let Some(sure) = names(&uri, path) {
                     rows.push(Row {
                         nickname,
@@ -212,9 +230,9 @@ fn prepare_with(
                 }
             }
         }
-        session.check_saved(kind, &rows)?;
-        out.sessions.push(Listed {
-            session,
+        check_saved(client, document, &rows)?;
+        out.instances.push(Listed {
+            client: client.clone(),
             kind,
             rows,
         });
@@ -222,19 +240,70 @@ fn prepare_with(
     Ok(out)
 }
 
-const GLOBAL: u64 = 1;
-const PROJECT: u64 = 2;
-/// `DMS_UNMODIFIED`.
-const UNMODIFIED: u64 = 1;
-/// `DMS_MODIFIED`.
-const MODIFIED: u64 = 2;
-
-/// `LT_SYMBOL` or `LT_FOOTPRINT`.
-fn type_number(kind: LibraryKind) -> u64 {
-    match kind {
-        LibraryKind::Symbol => 1,
-        LibraryKind::Footprint => 2,
+/// The answer to a command, or `None` when no editor in this instance handles it.
+fn handled<T>(answer: Result<T, ApiError>) -> Result<Option<T>, ApiError> {
+    match answer {
+        Err(e) if e.is_unsupported() => Ok(None),
+        answer => answer.map(Some),
     }
+}
+
+/// Nickname and location of the libraries in a table. Empty when no editor that uses such
+/// libraries is open: then nothing in KiCad shows them.
+fn table(
+    client: &Client,
+    kind: LibraryType,
+    scope: LibraryScope,
+) -> Result<Vec<(String, String)>, ApiError> {
+    let text = |m: &Message, field: &str| m.text(field).to_owned();
+    let listed = handled(client.libraries(&[kind], scope))?.unwrap_or_default();
+    let listed = listed.iter();
+    let listed = listed.map(|l| (text(l, "entry.nickname"), text(l, "entry.uri")));
+    let mut rows: Vec<_> = listed.collect();
+    if rows.iter().any(|(_, uri)| uri.contains("${")) {
+        // The table command gives the locations with their variables expanded; without it
+        // they stay as they are.
+        let table = handled(client.library_table(kind, scope, true))?;
+        for known in table.unwrap_or_default() {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|(name, _)| name == known.text("nickname"))
+                && !known.text("uri").is_empty()
+            {
+                row.1 = text(&known, "uri");
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Fails when an item of one of these libraries is open in its editor and KiCad does not
+/// say that it is saved.
+fn check_saved(client: &Client, kind: &str, rows: &[Row]) -> Result<(), IpcError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ask = |name: &str| Message::new(&format!("common.commands.{name}"));
+    let open = ask("GetOpenDocuments").with("type", kind);
+    // Not handled when no editor of such items is open.
+    let Some(open) = handled(client.call_for(&open, &["documents.lib_id.entry_name"]))? else {
+        return Ok(());
+    };
+    for document in open.messages("documents") {
+        let library = document.text("lib_id.library_nickname");
+        if !rows.iter().any(|r| r.nickname == library) {
+            continue;
+        }
+        let state = ask("GetDocumentModifiedState").with("document", document.clone());
+        let state = handled(client.call_for(&state, &["state"]))?;
+        let name = document.text("lib_id.entry_name").to_owned();
+        match state.map(|s| s.enumeration("state")).as_deref() {
+            Some("DMS_UNMODIFIED") => {}
+            Some("DMS_MODIFIED") => return Err(IpcError::Unsaved(name)),
+            _ => return Err(IpcError::Unknown(name)),
+        }
+    }
+    Ok(())
 }
 
 /// Whether a library table's location `uri` is `path`: `Some(true)` when it is, `Some(false)`
@@ -440,7 +509,6 @@ impl Session {
     }
 
     /// Whether an answer failed to arrive, so that the connection cannot be used again.
-    #[cfg(feature = "live")]
     pub(crate) fn is_dead(&self) -> bool {
         self.dead
     }
@@ -454,133 +522,9 @@ impl Session {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the connection closed"))?;
         self.wait()
     }
-
-    /// Sends `command` of `kiapi.common.commands`; returns the reply message's fields, or
-    /// `None` when no editor in this instance handles the command.
-    fn call(&mut self, command: &str, body: &Message) -> Result<Option<Vec<u8>>, IpcError> {
-        if self.dead {
-            return Err(IpcError::Failed("the connection to KiCad was lost".into()));
-        }
-        let any = Message::default()
-            .bytes(
-                1,
-                format!("type.googleapis.com/kiapi.common.commands.{command}"),
-            )
-            .bytes(2, &body.0);
-        let header = Message::default().bytes(2, "kicad-tools");
-        let request = Message::default().bytes(1, header.0).bytes(2, any.0);
-        let reply = self.exchange(request.0)?;
-        let reply = Fields(&reply);
-        let status = reply.message(2);
-        match status.number(1) {
-            1 => Ok(Some(reply.message(3).message(2).0.to_vec())),
-            // AS_UNHANDLED and AS_UNIMPLEMENTED.
-            5 | 8 => Ok(None),
-            code => {
-                let text = status.text(2);
-                Err(IpcError::Failed(if text.is_empty() {
-                    format!("status {code}")
-                } else {
-                    text
-                }))
-            }
-        }
-    }
-
-    /// Major version and full version text.
-    fn version(&mut self) -> Result<(u64, String), IpcError> {
-        let reply = self.call("GetVersion", &Message::default())?;
-        let reply = reply.ok_or(IpcError::NoApi)?;
-        let v = Fields(&reply).message(1);
-        Ok((
-            v.number(1),
-            format!("{}.{}.{}", v.number(1), v.number(2), v.number(3)),
-        ))
-    }
-
-    /// Nickname and location of the libraries in a table. Empty when no editor that uses such
-    /// libraries is open: then nothing in KiCad shows them.
-    fn libraries(
-        &mut self,
-        kind: LibraryKind,
-        scope: u64,
-    ) -> Result<Vec<(String, String)>, IpcError> {
-        let entry = |e: Fields| (e.text(1), e.text(2));
-        let m = Message::default()
-            .number(1, type_number(kind))
-            .number(2, scope);
-        let reply = self.call("GetLibraryStatuses", &m)?.unwrap_or_default();
-        let mut rows: Vec<_> = Fields(&reply)
-            .all(1)
-            .map(|library| entry(Fields(library).message(1)))
-            .collect();
-        if rows.iter().any(|(_, uri)| uri.contains("${")) {
-            // The table command gives the locations with their variables expanded; without it
-            // they stay as they are.
-            let table = self.call("GetLibraryTable", &m.number(3, 1))?;
-            for (nickname, uri) in Fields(&table.unwrap_or_default())
-                .all(2)
-                .map(|row| entry(Fields(row)))
-            {
-                if let Some(row) = rows.iter_mut().find(|(name, _)| *name == nickname)
-                    && !uri.is_empty()
-                {
-                    row.1 = uri;
-                }
-            }
-        }
-        Ok(rows)
-    }
-
-    /// Fails when an item of one of these libraries is open in its editor and KiCad does not
-    /// say that it is saved.
-    fn check_saved(&mut self, kind: LibraryKind, rows: &[Row]) -> Result<(), IpcError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let document_type = match kind {
-            LibraryKind::Symbol => 2,
-            LibraryKind::Footprint => 4,
-        };
-        let m = Message::default().number(1, document_type);
-        // Not handled when no editor of such items is open.
-        let open = self.call("GetOpenDocuments", &m)?.unwrap_or_default();
-        for document in Fields(&open).all(1) {
-            let id = Fields(document).message(2);
-            let library = id.text(1);
-            if !rows.iter().any(|r| r.nickname == library) {
-                continue;
-            }
-            let m = Message::default().bytes(1, document);
-            let state = self.call("GetDocumentModifiedState", &m)?;
-            match state.map(|s| Fields(&s).number(1)) {
-                Some(UNMODIFIED) => {}
-                Some(MODIFIED) => return Err(IpcError::Unsaved(id.text(2))),
-                _ => return Err(IpcError::Unknown(id.text(2))),
-            }
-        }
-        Ok(())
-    }
-
-    /// Sends a command answered by a `LibraryCommandStatus`.
-    fn library_command(&mut self, command: &str, m: &Message) -> Result<(), IpcError> {
-        let reply = self.call(command, m)?;
-        let reply = reply.ok_or_else(|| IpcError::Failed(format!("{command} is not handled")))?;
-        let reply = Fields(&reply);
-        if reply.number(1) == 1 {
-            return Ok(());
-        }
-        let text = reply.text(2);
-        Err(IpcError::Failed(if text.is_empty() {
-            format!("{command} failed")
-        } else {
-            text
-        }))
-    }
 }
 
 /// Whether KiCad cannot have carried out the request that [`Session::exchange`] failed with.
-#[cfg(feature = "live")]
 pub(crate) fn is_unsent(e: &io::Error) -> bool {
     wire::is_unsent(e)
 }
@@ -909,136 +853,150 @@ mod pipe_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
     use std::os::unix::net::UnixStream;
 
-    /// A stand-in for KiCad: answers each command with `reply(name, body)` as `(status,
-    /// message)` and reports the commands it got.
-    fn kicad(
-        reply: impl Fn(&str, Fields) -> (u64, Message) + Send + 'static,
-    ) -> (Session, mpsc::Receiver<String>) {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        let (log, seen) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut hello = [0; 8];
-            theirs.read_exact(&mut hello).unwrap();
-            assert_eq!(hello, *b"\0SP\0\0\x30\0\0");
-            theirs.write_all(b"\0SP\0\0\x31\0\0").unwrap();
-            let mut head = [0; 9];
-            while theirs.read_exact(&mut head).is_ok() {
-                let len = u64::from_be_bytes(head[1..].try_into().unwrap());
-                let mut body = vec![0; len as usize];
-                theirs.read_exact(&mut body).unwrap();
-                let any = Fields(&body[4..]).message(2);
-                let url = any.text(1);
-                let name = url.rsplit('.').next().unwrap();
-                let (status, m) = reply(name, any.message(2));
-                let _ = log.send(name.to_owned());
-                let reply = Message::default()
-                    .bytes(2, Message::default().number(1, status).0)
-                    .bytes(3, Message::default().bytes(1, "x/y").bytes(2, m.0).0);
-                let mut out = vec![1];
-                out.extend_from_slice(&(reply.0.len() as u64 + 4).to_be_bytes());
-                out.extend_from_slice(&body[..4]);
-                out.extend_from_slice(&reply.0);
-                theirs.write_all(&out).unwrap();
-            }
-        });
-        (Session::start(ours, TIMEOUT).unwrap(), seen)
+    use super::*;
+    use crate::live::fake::{Answer, Socket, kicad, version};
+
+    fn m(name: &str) -> Message {
+        Message::new(&format!("common.{name}"))
     }
 
-    fn version(major: u64) -> Message {
-        Message::default().bytes(1, Message::default().number(1, major).0)
+    fn give(message: Message) -> Answer {
+        Answer::Reply("AS_OK", message)
     }
 
-    /// KiCad 11 with `/p/Parts.kicad_sym` in its project table and one of its symbols open.
-    fn eleven(modified: bool) -> impl Fn(&str, Fields) -> (u64, Message) + Send + 'static {
-        move |name, body| {
-            let m = Message::default();
-            match name {
-                "GetVersion" => (1, version(11)),
-                "GetLibraryStatuses" if body.number(2) == PROJECT => {
-                    let row = Message::default()
-                        .bytes(1, "Parts")
-                        .bytes(2, "${KIPRJMOD}/Parts.kicad_sym");
-                    (1, m.bytes(1, Message::default().bytes(1, row.0).0))
-                }
-                "GetLibraryStatuses" => (1, m),
-                "GetOpenDocuments" => {
-                    let id = Message::default().bytes(1, "Parts").bytes(2, "OPAMP");
-                    (
-                        1,
-                        m.bytes(1, Message::default().number(1, 2).bytes(2, id.0).0),
-                    )
-                }
-                "GetDocumentModifiedState" => (1, m.number(1, 1 + u64::from(modified))),
-                "ReloadLibrary" => {
-                    assert_eq!((body.number(1), body.number(2)), (1, PROJECT));
-                    assert_eq!(body.text(3), "Parts");
-                    (1, m.number(1, 1))
-                }
-                _ => (5, m),
+    fn unhandled() -> Answer {
+        Answer::Reply("AS_UNHANDLED", Message::new("google.protobuf.Empty"))
+    }
+
+    fn is_project(command: &Message) -> bool {
+        command.enumeration("scope") == "LTS_PROJECT"
+    }
+
+    /// KiCad 11 with `/p/Parts.kicad_sym` in its project table and one of its symbols open, whose state is
+    /// `state`.
+    fn eleven(state: &str) -> impl Fn(&Message) -> Answer + Send + Sync + 'static {
+        let state = state.to_owned();
+        move |command| match command.kind() {
+            "GetVersion" => version(11),
+            "GetLibraryStatuses" => {
+                assert_eq!(command.enums("types"), ["LT_SYMBOL"]);
+                let entry = m("types.LibraryStatusEntry")
+                    .with("entry.nickname", "Parts")
+                    .with("entry.uri", "${KIPRJMOD}/Parts.kicad_sym");
+                let entries = is_project(command).then_some(entry);
+                give(m("commands.LibraryStatusResponse").with_all("libraries", entries))
             }
+            "GetOpenDocuments" => {
+                assert_eq!(command.enumeration("type"), "DOCTYPE_SYMBOL");
+                let document = m("types.DocumentSpecifier")
+                    .with("type", "DOCTYPE_SYMBOL")
+                    .with("lib_id.library_nickname", "Parts")
+                    .with("lib_id.entry_name", "OPAMP");
+                give(m("commands.GetOpenDocumentsResponse").with_all("documents", [document]))
+            }
+            "GetDocumentModifiedState" if state.is_empty() => unhandled(),
+            "GetDocumentModifiedState" => {
+                give(m("commands.GetDocumentModifiedStateResponse").with("state", state.as_str()))
+            }
+            "ReloadLibrary" => {
+                assert_eq!(command.enumeration("type"), "LT_SYMBOL");
+                assert!(is_project(command));
+                assert_eq!(command.texts("nickname"), ["Parts"]);
+                give(m("types.LibraryCommandStatus").with("code", "LCS_OK"))
+            }
+            _ => unhandled(),
         }
     }
 
-    /// [`eleven`] with `uris` in its project table, given with their variables expanded, and
-    /// `state` as the answer about unsaved edits.
+    const SAVED: &str = "DMS_UNMODIFIED";
+
+    /// [`eleven`] that expands the variables of its project table: it has `rows`.
     fn listing(
-        uris: &'static [(&'static str, &'static str)],
-        state: Option<u64>,
-    ) -> impl Fn(&str, Fields) -> (u64, Message) + Send + 'static {
-        let raw = eleven(false);
-        move |name, body| {
-            let rows = |field: u32, wrap: bool| {
-                uris.iter().fold(Message::default(), |m, (name, uri)| {
-                    let uri = if wrap {
-                        "${KIPRJMOD}/Parts.kicad_sym"
-                    } else {
-                        uri
-                    };
-                    let row = Message::default().bytes(1, name).bytes(2, uri);
-                    let row = if wrap {
-                        Message::default().bytes(1, row.0)
-                    } else {
-                        row
-                    };
-                    m.bytes(field, row.0)
-                })
-            };
-            match name {
-                "GetLibraryStatuses" if body.number(2) == PROJECT => (1, rows(1, true)),
-                "GetLibraryTable" => {
-                    assert_eq!((body.number(1), body.number(3)), (1, 1));
-                    (1, rows(2, false))
-                }
-                "GetDocumentModifiedState" => match state {
-                    Some(state) => (1, Message::default().number(1, state)),
-                    None => (5, Message::default()),
-                },
-                _ => raw(name, body),
+        rows: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&Message) -> Answer + Send + Sync + 'static {
+        let raw = eleven(SAVED);
+        move |command| match command.kind() {
+            "GetLibraryStatuses" if is_project(command) => {
+                let entries = rows.iter().map(|(name, _)| {
+                    m("types.LibraryStatusEntry")
+                        .with("entry.nickname", *name)
+                        .with("entry.uri", "${KIPRJMOD}/Parts.kicad_sym")
+                });
+                give(m("commands.LibraryStatusResponse").with_all("libraries", entries))
             }
+            "GetLibraryTable" => {
+                assert!(command.flag("substituted"));
+                let entries = rows.iter().map(|(name, uri)| {
+                    m("types.LibraryTableEntry")
+                        .with("nickname", *name)
+                        .with("uri", *uri)
+                });
+                give(m("commands.LibraryTableResponse").with_all("rows", entries))
+            }
+            _ => raw(command),
         }
     }
+
+    /// Prepares a change of the symbol library at `path` with one KiCad, and gives the names of the commands sent
+    /// to it. The socket goes with the last value.
+    fn prepared(
+        path: &str,
+        answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
+    ) -> (Result<Prepared, IpcError>, impl Fn() -> Vec<String>, Socket) {
+        let (client, seen, socket) = kicad(answer);
+        let done = prepare_with(&[client.unwrap()], Path::new(path), LibraryKind::Symbol);
+        let sent = move || seen.try_iter().map(|c| c.kind().to_owned()).collect();
+        (done, sent, socket)
+    }
+
+    const PARTS: &str = "/p/Parts.kicad_sym";
 
     #[test]
     fn reloads_a_listed_library() {
-        let (session, seen) = kicad(eleven(false));
-        let path = Path::new("/p/Parts.kicad_sym");
-        let mut p = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap();
+        let (p, sent, _socket) = prepared(PARTS, eleven(SAVED));
+        let mut p = p.unwrap();
         assert!(p.kicad_is_open() && p.kicad_lists_it());
         p.reload().unwrap();
-        assert_eq!(seen.try_iter().last().as_deref(), Some("ReloadLibrary"));
+        assert_eq!(sent().last().map(String::as_str), Some("ReloadLibrary"));
     }
 
     #[test]
     fn leaves_libraries_kicad_does_not_list() {
-        let (session, seen) = kicad(eleven(false));
-        let path = Path::new("/p/New.kicad_sym");
-        let mut p = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap();
+        let (p, sent, _socket) = prepared("/p/New.kicad_sym", eleven(SAVED));
+        let mut p = p.unwrap();
         assert!(!p.kicad_lists_it());
         p.reload().unwrap();
-        assert!(!seen.try_iter().any(|c| c == "ReloadLibrary"));
+        assert!(!sent().contains(&"ReloadLibrary".to_owned()));
+    }
+
+    /// KT-IPC-5.3
+    #[test]
+    fn a_busy_kicad_is_asked_again() {
+        let busy = std::sync::atomic::AtomicBool::new(true);
+        let ready = eleven(SAVED);
+        let (p, _, _socket) = prepared(PARTS, move |command| {
+            let once = command.kind() == "GetOpenDocuments"
+                && busy.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if once {
+                return Answer::Reply("AS_BUSY", Message::new("google.protobuf.Empty"));
+            }
+            ready(command)
+        });
+        assert!(p.unwrap().kicad_lists_it());
+    }
+
+    /// KT-IPC-5.2
+    #[test]
+    fn a_refusal_is_told_with_its_reason() {
+        let (p, _, _socket) = prepared(PARTS, |command| match command.kind() {
+            "GetVersion" => version(11),
+            _ => Answer::Reply("AS_BAD_REQUEST", Message::new("google.protobuf.Empty")),
+        });
+        let e = p.unwrap_err();
+        assert_eq!(e.to_string(), "KiCad did not update the library: why");
+        assert!(std::error::Error::source(&e).is_some());
     }
 
     #[test]
@@ -1061,51 +1019,50 @@ mod tests {
 
     #[test]
     fn asks_kicad_for_the_value_of_variables() {
-        let prepared = |uris, path: &str| {
-            let (session, _) = kicad(listing(uris, Some(UNMODIFIED)));
-            prepare_with(vec![session], Path::new(path), LibraryKind::Symbol).unwrap()
-        };
-        let same_name = &[("Parts", "/elsewhere/Parts.kicad_sym")];
-        let p = prepared(same_name, "/p/Parts.kicad_sym");
-        assert!(!p.kicad_lists_it() && p.sessions[0].rows.is_empty());
+        let (p, _, _socket) = prepared(PARTS, listing(&[("Parts", "/elsewhere/Parts.kicad_sym")]));
+        let p = p.unwrap();
+        assert!(!p.kicad_lists_it() && p.instances[0].rows.is_empty());
         let listed = &[("Other", "/p/x.kicad_sym"), ("Parts", "/p/Parts.kicad_sym")];
-        let p = prepared(listed, "/p/Parts.kicad_sym");
-        assert!(p.kicad_lists_it() && p.sessions[0].rows.len() == 1);
+        let (p, _, _socket) = prepared(PARTS, listing(listed));
+        let p = p.unwrap();
+        assert!(p.kicad_lists_it() && p.instances[0].rows.len() == 1);
     }
 
     #[test]
     fn a_relative_path_is_found() {
-        let (session, _) = kicad(eleven(false));
-        let path = Path::new("Parts.kicad_sym");
-        let p = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap();
-        assert!(p.kicad_lists_it());
+        let (p, _, _socket) = prepared("Parts.kicad_sym", eleven(SAVED));
+        assert!(p.unwrap().kicad_lists_it());
         assert!(!Prepared::default().kicad_lists_it());
     }
 
     #[test]
     fn refuses_when_the_state_is_not_known() {
-        let path = Path::new("/p/Parts.kicad_sym");
-        for state in [None, Some(0), Some(7)] {
-            let (session, _) = kicad(listing(&[("Parts", "/p/Parts.kicad_sym")], state));
-            let e = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap_err();
-            assert_eq!(e, IpcError::Unknown("OPAMP".into()), "{state:?}");
+        for state in ["", "DMS_UNKNOWN"] {
+            let (p, _, _socket) = prepared(PARTS, eleven(state));
+            assert_eq!(p.unwrap_err(), IpcError::Unknown("OPAMP".into()), "{state}");
         }
     }
 
     #[test]
     fn a_late_answer_is_not_the_next_one() {
-        let (mut session, _) = kicad(|name, _| {
-            if name == "Slow" {
-                // anti-slop: allow(sleep-in-test) -- KiCad answers after the limit
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            (1, version(11))
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            let mut hello = [0; 8];
+            theirs.read_exact(&mut hello).unwrap();
+            theirs.write_all(b"\0SP\0\0\x31\0\0").unwrap();
+            let mut request = [0; 14];
+            theirs.read_exact(&mut request).unwrap();
+            // anti-slop: allow(sleep-in-test) -- KiCad answers after the limit
+            std::thread::sleep(Duration::from_millis(200));
+            // The connection may be closed by now.
+            let _ = theirs.write_all(&request);
         });
+        let mut session = Session::start(ours, TIMEOUT).unwrap();
         session.timeout = Duration::from_millis(20);
-        assert!(session.call("Slow", &Message::default()).is_err());
+        assert!(session.exchange(vec![1]).is_err());
         // anti-slop: allow(sleep-in-test) -- the late answer has come by then
         std::thread::sleep(Duration::from_millis(400));
-        assert!(session.call("GetVersion", &Message::default()).is_err());
+        assert!(session.is_dead() && session.exchange(vec![1]).is_err());
     }
 
     /// A stream that cannot be closed from another thread, as a named pipe on Windows.
@@ -1247,12 +1204,11 @@ mod tests {
 
     #[test]
     fn refuses_unsaved_edits_and_old_versions() {
-        let path = Path::new("/p/Parts.kicad_sym");
-        let (session, _) = kicad(eleven(true));
-        let e = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap_err();
-        assert_eq!(e, IpcError::Unsaved("OPAMP".into()));
-        let (session, _) = kicad(|_, _| (1, version(10)));
-        let e = prepare_with(vec![session], path, LibraryKind::Symbol).unwrap_err();
+        let (p, _, _socket) = prepared(PARTS, eleven("DMS_MODIFIED"));
+        assert_eq!(p.unwrap_err(), IpcError::Unsaved("OPAMP".into()));
+        let (_, _, socket) = kicad(|_| version(10));
+        let old = connect(std::slice::from_ref(&socket.0), 1).unwrap();
+        let e = prepare_with(&old, Path::new(PARTS), LibraryKind::Symbol).unwrap_err();
         assert_eq!(e, IpcError::TooOld("10.0.0".into()));
     }
 }

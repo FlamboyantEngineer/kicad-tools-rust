@@ -5,11 +5,9 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::client::{deadline, is_over};
 use super::proto::{Message, Value};
-use super::{ApiError, Client, Project};
+use super::{ApiError, Board, Client, DocumentKind, Project, Schematic};
 use crate::paths::without_prefix;
 
 /// What [`Document::found`] reads.
@@ -90,6 +88,78 @@ pub fn item_id(item: &Message) -> &str {
             .filter(|m| m.has_field("value"))
             .map_or("", |m| m.text("value")),
         _ => "",
+    }
+}
+
+/// The documents that are open.
+impl Client {
+    /// The open documents of a type such as `DOCTYPE_PCB`; none when this KiCad has no editor for it.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn documents(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        let command = Message::new("common.commands.GetOpenDocuments").try_with("type", kind)?;
+        match self.call_for(&command, &["documents.type"]) {
+            Ok(reply) => Ok(reply
+                .messages("documents")
+                .map(|d| Document::new(self.clone(), d.clone()))
+                .collect()),
+            Err(e) if e.is_unsupported() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The open board.
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn board(&self) -> Result<Board, ApiError> {
+        let mut found = self.documents("DOCTYPE_PCB")?;
+        if found.is_empty() {
+            return Err(ApiError::NoDocument(DocumentKind::Board));
+        }
+        Ok(Board::new(found.swap_remove(0)))
+    }
+
+    /// The open schematic, all its sheets.
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn schematic(&self) -> Result<Schematic, ApiError> {
+        let mut found = self.documents("DOCTYPE_SCHEMATIC")?;
+        if found.is_empty() {
+            return Err(ApiError::NoDocument(DocumentKind::Schematic));
+        }
+        Ok(Schematic::new(&found.swap_remove(0)))
+    }
+
+    /// Opens a file of type `kind`, such as `DOCTYPE_SCHEMATIC`. Only a KiCad without a window
+    /// ([`Server`](super::Server)) can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("OpenDocument", path, kind)
+    }
+
+    /// Makes a document, with its project if there is none, in memory until it is saved. Only a
+    /// KiCad without a window can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn create_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("CreateDocument", path, kind)
+    }
+
+    fn document_command(&self, name: &str, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        let command = Message::new(&format!("common.commands.{name}"))
+            .try_with("type", kind)?
+            .with("path", full(path)?);
+        let reply = self.call_long_for(&command, &["document.type"])?;
+        let spec = reply.message("document").cloned();
+        let spec =
+            spec.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad opened no document".into()))?;
+        Ok(Document::new(self.clone(), spec))
     }
 }
 
@@ -854,8 +924,9 @@ impl Document {
     }
 
     /// A short description for logs and agents.
+    #[cfg(feature = "live-tools")]
     pub fn summary(&self) -> serde_json::Value {
-        json!({
+        serde_json::json!({
             "type": self.spec.enumeration("type"),
             "project": self.project_name(),
             "path": self.path().map(|p| p.to_string_lossy().into_owned()),
