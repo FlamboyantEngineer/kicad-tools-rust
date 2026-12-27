@@ -817,7 +817,7 @@ fn sheet(
     let mut sheet = super::sheet(&schematic, args.text("sheet")?.unwrap_or("/"))?;
     let mut region = region;
     if region.is_none() && !items.is_empty() {
-        let placed = Placed::read(kicad)?;
+        let placed = Placed::read(kicad.schematic()?)?;
         let mut boxes = Vec::new();
         let mut missing = Vec::new();
         for item in items {

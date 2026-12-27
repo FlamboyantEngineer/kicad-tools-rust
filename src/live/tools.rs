@@ -364,7 +364,6 @@ fn step(
     title: &str,
     change: impl FnOnce() -> Result<Json, ApiError>,
 ) -> Result<Json, ApiError> {
-    expect_revision(document, args)?;
     if is_dry(args)? {
         return Ok(done(false, tried(document, change)?));
     }
@@ -381,7 +380,6 @@ fn edit_step(
     change: impl FnOnce() -> Result<Json, ApiError>,
 ) -> Result<Json, ApiError> {
     if is_dry(args)? {
-        expect_revision(document, args)?;
         return Ok(done(false, change()?));
     }
     step(document, args, title, change)

@@ -9,8 +9,8 @@ use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
 use super::board::wanted_nets;
 use super::pictures::Copy;
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
-    page, revision, sheet,
+    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, expect_revision, fits, invalid,
+    is_board, mm, page, revision, sheet,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -614,6 +614,7 @@ fn schema(_: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 
 fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let document = kicad.document(args)?;
+    expect_revision(&document, args)?;
     if is_board(&document) && args.get("sheet").is_some() {
         return Err(invalid("sheet is for a schematic, and this is a board"));
     }

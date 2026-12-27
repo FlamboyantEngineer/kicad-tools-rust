@@ -152,9 +152,7 @@ pub(super) const TOOLS: &[Entry] = &[
             if is_dry(args)? {
                 return Err(invalid("filling zones has no dry run"));
             }
-            let board = kicad.board()?;
-            expect_revision(&board, args)?;
-            board.refill_zones(&[])?;
+            to_edit(kicad, args)?.refill_zones(&[])?;
             Ok(json!({ "applied": true }))
         },
     },
@@ -213,6 +211,13 @@ pub(super) const TOOLS: &[Entry] = &[
         run: update_from_schematic,
     },
 ];
+
+/// The open board for a tool that edits it, when it is still at the revision the caller expects.
+pub(super) fn to_edit(kicad: &Toolbox, args: &Args) -> Result<Board, ApiError> {
+    let board = kicad.board()?;
+    expect_revision(&board, args)?;
+    Ok(board)
+}
 
 fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     #[derive(Default)]
@@ -375,7 +380,7 @@ fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if changes.is_empty() {
         return Err(invalid("changes is empty: there is nothing to change"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let move_locked = args.flag("move_locked")?.unwrap_or(false);
     // By id, so that a footprint two changes name gets both.
@@ -718,7 +723,7 @@ fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if wanted.is_empty() {
         return Err(invalid("there are no footprints to add"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     load_libraries(board.client(), LibraryType::Footprint);
     step(&board, args, "Add footprints", || {
         let mut placed = Vec::new();
@@ -832,7 +837,7 @@ fn check_via(via: &Message) -> Result<(), ApiError> {
 }
 
 fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let net = net(&board, args.needs_text("net")?)?;
     let class = board.classes_of(std::slice::from_ref(&net))?.pop();
     let class = class.map_or_else(|| Message::new("common.project.NetClass"), |c| c.1);
@@ -943,7 +948,7 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         args.filter("kinds")?,
         args.filter("layers")?,
     );
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let nets = wanted_nets(&board, args)?;
     let on = layers(&board, &on)?;
     let region = args.region("region")?;
@@ -1090,7 +1095,7 @@ fn holes(zone: &Args) -> Result<Vec<Message>, ApiError> {
 }
 
 fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let mut items = Vec::new();
     for zone in args.objects("zones")? {
         let points = corners(zone.places("outline")?)?;
@@ -1206,7 +1211,7 @@ fn by_sheet(all: &[(String, Message)]) -> BTreeMap<&str, Vec<&Message>> {
 }
 
 fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for group in args.objects("groups")? {
@@ -1259,7 +1264,7 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 type Area = (&'static str, String, Vec<String>, f64, Option<[f64; 4]>);
 
 fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let sheets = by_sheet(&all);
     let groups = board.items(&["KOT_PCB_GROUP"])?;
@@ -1362,7 +1367,7 @@ fn around(board: &Board, ids: &[String], margin: f64) -> Result<[f64; 4], ApiErr
 }
 
 fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let sheets = by_sheet(&all);
     let find = |name: &str| {

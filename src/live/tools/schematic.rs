@@ -15,8 +15,8 @@ use super::board::lock;
 use super::files::{inside, plain, real};
 use super::items::{field_text, project_path, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, sheet, step,
-    tried, update,
+    Args, Effect, Entry, Toolbox, at, expect_revision, fits, invalid, library_id, load_libraries,
+    page, sheet, step, tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -392,8 +392,7 @@ pub(super) struct Placed {
 }
 
 impl Placed {
-    pub(super) fn read(kicad: &Toolbox) -> Result<Self, ApiError> {
-        let schematic = kicad.schematic()?;
+    pub(super) fn read(schematic: Schematic) -> Result<Self, ApiError> {
         let sheets = schematic.sheets()?;
         let mut symbols = Vec::new();
         for (at, sheet) in sheets.iter().enumerate() {
@@ -511,8 +510,15 @@ fn pin_nets(schematic: &Schematic) -> Result<BTreeMap<(String, String), String>,
     Ok(out)
 }
 
+/// The open schematic for a tool that edits it, when it is still at the revision the caller expects.
+pub(super) fn to_edit(kicad: &Toolbox, args: &Args) -> Result<Schematic, ApiError> {
+    let schematic = kicad.schematic()?;
+    expect_revision(&schematic, args)?;
+    Ok(schematic)
+}
+
 fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(kicad.schematic()?)?;
     let mut names = BTreeMap::new();
     for (sheet, symbol) in &placed.symbols {
         // Power symbols are how a net is drawn, not what is on it.
@@ -555,7 +561,7 @@ fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(kicad.schematic()?)?;
     let nets = pin_nets(&placed.schematic)?;
     let rows = placed
         .named(&args.texts("references")?)?
@@ -893,7 +899,7 @@ fn no_connect(place: [i64; 2]) -> Message {
 const MAX_UNIT: u32 = 10_000;
 
 fn place_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(to_edit(kicad, args)?)?;
     if placed.sheets.is_empty() {
         return Err(invalid("the schematic has no sheet"));
     }
@@ -1061,7 +1067,7 @@ fn is_on(now: &str, net: &str, sheet: &Sheet, everywhere: bool) -> bool {
 }
 
 fn connect_pins(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(to_edit(kicad, args)?)?;
     let nets = pin_nets(&placed.schematic)?;
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for net in nets.values() {
@@ -1315,7 +1321,7 @@ fn check_renamed(placed: &Placed, changed: &BTreeMap<usize, Message>) -> Result<
 }
 
 fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(to_edit(kicad, args)?)?;
     let id_of = |at: usize| item_id(&placed.symbols[at].1);
     let mut changed: BTreeMap<usize, Message> = BTreeMap::new();
     // What goes to KiCad. A sheet that is used twice has one drawing, which is changed once.
@@ -1744,7 +1750,7 @@ pub(super) fn sheet_symbol(name: &str, file: &str, [x, y]: [f64; 2], [w, h]: [f6
 }
 
 fn add_sheets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let schematic = kicad.schematic()?;
+    let schematic = to_edit(kicad, args)?;
     let sheets = schematic.sheets()?;
     let mut items = Vec::new();
     let mut files = SheetFiles::new(&schematic, &sheets);
@@ -1836,7 +1842,7 @@ pub(super) fn offset(
 }
 
 fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(to_edit(kicad, args)?)?;
     let schematic = &placed.schematic;
     let source = placed.sheet(Some(args.needs_text("source")?))?;
     let from = &placed.sheets[source];

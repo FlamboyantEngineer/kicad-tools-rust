@@ -825,6 +825,29 @@ fn a_refill_keeps_the_revision_and_heeds_it() {
     assert!(named.contains("no argument description"), "{named}");
 }
 
+/// KT-TOOLS-2.3: also when nothing would change, and in a dry run.
+#[test]
+fn an_outdated_revision_is_refused_before_anything_else() {
+    let kicad = channels(true, Vec::new());
+    kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    let place = json!([{"reference": "R1", "x": 10, "y": 14}]);
+    for (name, args) in [
+        ("edit_footprints", json!({"changes": place})),
+        ("repeat_layout", json!({"source": "Channel 1"})),
+        ("fillet_tracks", json!({"radius": 1, "nets": ["GND"]})),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "footprints": ["R1"], "dry_run": true}),
+        ),
+    ] {
+        kicad.run(name, args.clone());
+        let mut stale = args;
+        stale["expected_revision"] = json!("0");
+        let why = kicad.refusal(name, stale);
+        assert!(why.contains("changed since revision 0"), "{name}: {why}");
+    }
+}
+
 /// KT-TOOLS-4.10
 #[test]
 fn changes_are_counted_within_one_document() {

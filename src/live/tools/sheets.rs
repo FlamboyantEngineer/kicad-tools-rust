@@ -16,7 +16,7 @@ use super::files::{Changes, inside, restore};
 use super::items::{field_text, row};
 use super::schematic::{
     Connector, MAX_OFFSET, Pin, Placed, SheetFiles, integer, label, pins_of, place_of, reference,
-    shape_of, sheet_name, sheet_symbol, split_reference, touches, without_sheet,
+    shape_of, sheet_name, sheet_symbol, split_reference, to_edit, touches, without_sheet,
 };
 use super::{Args, Effect, Entry, Toolbox, invalid, step};
 
@@ -138,8 +138,8 @@ fn new_name(reference: &str, pin: &Pin, used: &mut BTreeSet<String>) -> String {
 
 /// Which pins are connected with each other, power symbols left out. What a net is called does not
 /// count.
-fn partition(kicad: &Toolbox) -> Result<BTreeSet<BTreeSet<String>>, ApiError> {
-    let placed = Placed::read(kicad)?;
+fn partition(schematic: &Schematic) -> Result<BTreeSet<BTreeSet<String>>, ApiError> {
+    let placed = Placed::read(schematic.clone())?;
     let mut names = BTreeMap::new();
     for (sheet, symbol) in &placed.symbols {
         if reference(symbol).starts_with('#') {
@@ -160,7 +160,7 @@ fn partition(kicad: &Toolbox) -> Result<BTreeSet<BTreeSet<String>>, ApiError> {
 }
 
 fn move_to_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(to_edit(kicad, args)?)?;
     let schematic = &placed.schematic;
     let (name, file) = (args.needs_text("name")?, args.needs_text("file")?);
     let [x, y] = place_of(args, "the new sheet")?;
@@ -441,7 +441,7 @@ fn move_to_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if args.flag("dry_run")? == Some(true) {
         return Ok(json!({ "applied": false, "plan": plan }));
     }
-    let before = partition(kicad)?;
+    let before = partition(schematic)?;
     let first = step(schematic, args, "Move to sheet", || {
         let made = on.create(&[symbol])?;
         Ok(json!({ "sheet": row(&made[0]), "id": item_id(&made[0]) }))
@@ -465,7 +465,7 @@ fn move_to_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     let mut out = json!({ "applied": true, "sheet": first["sheet"], "plan": plan });
     // The parts are moved: an error now would say that they are not.
-    let after = match partition(kicad) {
+    let after = match partition(schematic) {
         Ok(after) => after,
         Err(e) => {
             out["warning"] = json!(format!("the connections were not compared: {e}"));
@@ -645,7 +645,7 @@ fn sheet_range(text: &str, own: &str) -> Option<Range<usize>> {
 }
 
 fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let placed = Placed::read(kicad)?;
+    let placed = Placed::read(kicad.schematic()?)?;
     let schematic = &placed.schematic;
     let source = &placed.sheets[placed.sheet(Some(args.needs_text("source")?))?];
     let name = args.needs_text("name")?;

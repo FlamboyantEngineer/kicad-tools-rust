@@ -47,7 +47,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   without an id. Only what KiCad has to show first (footprints from a library, new items on a sheet) is made and dropped again. When
   KiCad does not drop it, the call fails with `StepOpen` (KT-LIVE-4.2) and says that the changes are there.
 - **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, also those inside footprints, so
-  refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused.
+  refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused before
+  anything else is looked at, also in a dry run and when there would be nothing to change.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them;
   only `include_locked`, or a call that does nothing but lock or unlock, reaches them.
 - **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.

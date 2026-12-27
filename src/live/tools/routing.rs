@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use super::super::geometry::{self, Motion, point};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
-use super::board::{named, net_filter, parts, put_at, reference, wanted_nets};
+use super::board::{named, net_filter, parts, put_at, reference, to_edit, wanted_nets};
 use super::items::{field_text, is_on, layer_name, net_of, row, rows};
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
@@ -394,7 +394,7 @@ fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if ids.is_empty() && args.filter("nets")?.is_empty() {
         return Err(invalid("give nets or ids"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let mut copper = Copper::read(&board, args)?;
     let known: BTreeSet<_> = copper.tracks.iter().map(item_id).collect();
     if let Some(gone) = ids.iter().find(|i| !known.contains(**i)) {
@@ -505,7 +505,7 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     ids.sort_unstable();
     ids.dedup();
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let origin = board.origin(false)?.map(nm);
     let on = |p: [i64; 2]| {
         let to = [0, 1].map(|i| {
@@ -580,7 +580,7 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let chosen = named(&all, &args.filter("footprints")?)?;
     let other = args

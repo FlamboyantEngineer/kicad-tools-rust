@@ -606,6 +606,17 @@ fn nets_without_a_name_get_one_each() {
         }
     }
 }
+/// KT-TOOLS-2.3
+#[test]
+fn a_plan_for_an_outdated_schematic_is_refused() {
+    let (k, _) = kicad(beside(part("U1", "u1", 50.8, 50.8), vec![]));
+    let mut args = json!({"references": ["U1"], "name": "New", "file": "new.kicad_sch",
+        "x": 100, "y": 100, "dry_run": true});
+    k.call("move_to_sheet", &args).unwrap();
+    args["expected_revision"] = json!("0");
+    let refused = text(&k.call("move_to_sheet", &args));
+    assert!(refused.contains("changed since revision 0"), "{refused}");
+}
 /// KT-TOOLS-4.8
 #[test]
 fn a_made_up_name_is_not_one_in_use() {
