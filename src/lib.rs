@@ -58,6 +58,7 @@
 
 pub mod common;
 mod embedded;
+mod extract;
 pub mod files;
 #[cfg(not(target_family = "wasm"))]
 pub mod install;

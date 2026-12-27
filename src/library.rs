@@ -7,8 +7,9 @@
 //! | --- | --- |
 //! | Add a symbol, or write one anew | [`put_symbol`], [`put_symbol_with_report`] |
 //! | Change, rename or remove a symbol | [`update_symbol`], [`remove_symbol`] |
-//! | Copy or rename a symbol | [`copy_symbol`], [`rename_symbol`] |
+//! | Copy or rename a symbol | [`copy_symbol`], [`replace_symbol`], [`rename_symbol`] |
 //! | Change or rename a footprint | [`update_footprint`], [`rename_footprint`] |
+//! | Take a symbol or a footprint out of a design | [`extract_symbol`] and [`put_extracted_symbol`], [`extract_footprint`] and [`FootprintFolder::put_text`] |
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
 //! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`symbol_text`] |
@@ -69,6 +70,7 @@ use ecad_model::schematic::SchSymbol;
 mod folder;
 mod listing;
 
+pub use crate::extract::{ExtractOptions, Extracted, Pick, extract_footprint, extract_symbol};
 pub use crate::links::{Link, links, relink};
 pub use folder::{
     FolderChange, FootprintFolder, FootprintSummary, footprint_summary, read_footprint_folder,
@@ -453,7 +455,50 @@ pub struct SymbolCopy<'a> {
 /// When there is no such symbol, the new name is empty or taken, the symbol is derived from one
 /// that the other library does not have, or that library is of an older format than this symbol.
 pub fn copy_symbol(copy: &SymbolCopy<'_>) -> Result<String, LibraryError> {
-    crate::links::copy_symbol(copy)
+    crate::links::copy_symbol(copy, false)
+}
+
+/// [`copy_symbol`], which puts the copy in the place of a symbol of the new name when there is one. Unlike
+/// [`put_symbol`] with `replace`, it keeps nothing of the old symbol.
+///
+/// # Errors
+/// As [`copy_symbol`], except for the taken name.
+pub fn replace_symbol(copy: &SymbolCopy<'_>) -> Result<String, LibraryError> {
+    crate::links::copy_symbol(copy, true)
+}
+
+/// Puts the symbol that [`extract_symbol`] gave into the `.kicad_sym` library `text`, or into a new one. One
+/// of the same name is replaced when `replace` is set.
+///
+/// A library of an older format than the sheet keeps its format: the symbol is then written as
+/// [`put_symbol_with_report`] writes one, and what does not fit is in [`Written::left_out`].
+///
+/// # Errors
+/// When `text` is not a symbol library, or the name is taken and `replace` is not set.
+pub fn put_extracted_symbol(
+    text: Option<&str>,
+    symbol: &Extracted,
+    replace: bool,
+) -> Result<Written, LibraryError> {
+    let into = text.map(|t| read_root(t, "kicad_symbol_lib")).transpose()?;
+    let into = into.as_ref().map(version);
+    let source = read_root(&symbol.text, "kicad_symbol_lib")?;
+    let (mut from, mut left_out) = (symbol.text.clone(), Vec::new());
+    if let Some(into) = into.filter(|into| version(&source) > *into) {
+        let empty = format!("(kicad_symbol_lib\n\t(version {into})\n)\n");
+        let read = read_symbol(&symbol.text, &symbol.name)?;
+        let written = put_symbol_with_report(Some(&empty), &read, false)?;
+        (from, left_out) = (written.text, written.left_out);
+        left_out.extend(crate::extract::not_in_the_model(&symbol.text)?);
+    }
+    let copy = SymbolCopy {
+        from: &from,
+        name: &symbol.name,
+        into: text,
+        new_name: &symbol.name,
+    };
+    let text = crate::links::copy_symbol(&copy, replace)?;
+    Ok(Written { text, left_out })
 }
 
 /// Renames the symbol `name`, with its units and the symbols derived from it. A Value field that is

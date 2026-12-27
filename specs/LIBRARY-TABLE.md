@@ -61,3 +61,23 @@
 - **5.3** A name that another footprint has, in any case, gives `Exists`; one that `check_name` refuses is refused.
 - **5.4** `footprint_summary` gives the name, the description and the number of contacts of a footprint file as the reader does, without
   decoding the files embedded in it.
+
+## KT-TABLE-6 Taking items out of a design
+
+- **6.1** `extract_symbol` gives a symbol as the sheet keeps it, also one that was changed there and has a `lib_name` of its own. A part is
+  found by its reference, its id, or the library id; the last also finds a symbol that is kept and not placed. With `project`, the
+  references of a sheet for other projects do not count. A reference that different parts have is `Unsupported`.
+- **6.2** Without `keep_fields` the fields are those of the library symbol. With it, the value, the part number and the other fields of the
+  placed part come along; the reference stays the prefix.
+- **6.3** The new library states the newest version of the symbol library format that is not after that of the sheet. `replace_symbol` puts
+  it in the place of a symbol of its name, and leaves the rest of the library. `put_extracted_symbol` does either, and keeps the format of
+  an older library: the symbol is written in it by [WRITE-SYMBOL.md](WRITE-SYMBOL.md), and `left_out` names what does not fit, such as
+  embedded files, further body styles and alternate pin functions.
+- **6.4** `extract_footprint` gives a footprint at the origin and not turned, with its pads, texts, dimensions and zones. Zones are moved
+  where the board has them in its own frame, before version 20260616. The reference becomes `REF**` and the value the name. Nets, ids,
+  sheets, the lock and "do not populate" go. The other fields go too and are named in `notes`, unless `keep_fields` is set.
+- **6.5** One on the bottom is turned over from top to bottom, as KiCad does, with its layers, inner ones too; 3D models stay. A
+  reference image is left out with a note. A table, or a pad with a shape for each layer, is `Unsupported` there.
+- **6.6** Files that the item names and the design holds, such as 3D models, come along. `notes` names those that the design does not hold,
+  and 3D models that are named from the project's folder. The root sheet has the files of all sheets: give it as `root_sheet`.
+- **6.7** `FootprintFolder::put_text` tells which files a footprint's text changes in a `.pretty` folder.

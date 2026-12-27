@@ -76,13 +76,14 @@ struct Entry {
     run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
 }
 
-const GROUPS: [&[Entry]; 11] = [
+const GROUPS: [&[Entry]; 12] = [
     items::TOOLS,
     board::TOOLS,
     schematic::TOOLS,
     settings::TOOLS,
     library::TOOLS,
     librarian::TOOLS,
+    librarian::extract::TOOLS,
     routing::TOOLS,
     review::TOOLS,
     sheets::TOOLS,
