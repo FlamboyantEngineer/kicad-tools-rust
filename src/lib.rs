@@ -33,7 +33,8 @@
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
 //!
-//! These functions return text and never write files.
+//! These functions return text and never write files. [`library_project`] renames, moves and deletes libraries with
+//! all that use them, and writes the files when asked to.
 //!
 //! # Lower level
 //!
@@ -66,9 +67,11 @@ pub mod install;
 pub mod ipc;
 mod json;
 pub mod library;
+pub mod library_project;
 mod links;
 #[cfg(all(feature = "live", not(target_family = "wasm")))]
 pub mod live;
+pub mod models;
 pub mod paths;
 pub mod pcb;
 mod project;
