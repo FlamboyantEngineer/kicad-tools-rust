@@ -58,13 +58,17 @@ pub fn read_footprint_folder<N: AsRef<str>, T: AsRef<[u8]>>(
                 out.diagnostics.append(&mut read.diagnostics);
             }
             Err(why) => {
-                let message = format!("{}: {why}", file_name(path));
-                let note = Diagnostic::error("kicad.lib.unreadable-footprint", message);
-                out.diagnostics.push(note.in_file(path));
+                out.diagnostics.push(unreadable_footprint(path, &why));
             }
         }
     }
     out
+}
+
+/// The note about the footprint at `path`, which is left out of its library.
+pub(crate) fn unreadable_footprint(path: &str, why: &dyn std::fmt::Display) -> Diagnostic {
+    let message = format!("{}: {why}", file_name(path));
+    Diagnostic::error("kicad.lib.unreadable-footprint", message).in_file(path)
 }
 
 fn set_name(board: &mut Board, name: &str) {

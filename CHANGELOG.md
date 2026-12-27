@@ -26,7 +26,8 @@ are what the readers give.
 | Text that is not UTF-8 was an error in projects, schematics and footprint folders | It is read, with the diagnostic `kicad.project.invalid-text` |
 | `library::read_symbol -> Result<SchSymbol>` | `Result<Read<SchSymbol>>`: `item` and `diagnostics` |
 
-New: `read_any_bytes`; `ReadOptions` with `read_board_with`, `read_footprints_with` and `read_project_from_with`; `design_rules`;
+New: `find_designs` finds the projects, boards, sheets and libraries of a folder or an upload, and `open_design` opens each with its
+reader; `files::FileKind::of_bytes` knows a file without a name; `read_any_bytes`; `ReadOptions` with `read_board_with`, `read_footprints_with` and `read_project_from_with`; `design_rules`;
 `models::unpack_models`; `library::simulation`; ids of tracks, vias, zones, drawings, texts and pads; `Zone::settings` with the clearance, least width, pad
 connection and islands of each copper zone.
 

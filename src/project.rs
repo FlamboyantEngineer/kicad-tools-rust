@@ -81,7 +81,7 @@ pub fn read_project_sheets_from(name: &str, files: &mut dyn SourceFiles) -> Resu
     read_tracked(name, false, &ReadOptions::default(), files)
 }
 
-fn read_tracked(
+pub(crate) fn read_tracked(
     name: &str,
     with_board: bool,
     options: &ReadOptions,

@@ -12,6 +12,7 @@
 //! | [`read_footprint`], [`read_footprints`] | `.kicad_mod` with one, or with several footprints | `footprints`, one board each |
 //! | [`read_symbol_library`] | `.kicad_sym` | `symbols` |
 //! | [`read_any`] | Any single file above | As its reader |
+//! | [`open_design`] | What [`find_designs`] finds in a folder or an upload | As its reader |
 //!
 //! ```
 //! let design = kicad_tools::read_project("docs/samples/sensor-module.kicad_pro".as_ref())?;
@@ -60,6 +61,7 @@
 )]
 
 pub mod common;
+mod designs;
 #[cfg(feature = "edit")]
 pub mod edit;
 mod embedded;
@@ -91,6 +93,7 @@ use std::path::Path;
 
 use ecad_model::files::Folder;
 
+pub use designs::{DesignOptions, find_designs, find_designs_with, open_design};
 pub use pcb::{
     ReadOptions, read_board, read_board_with, read_footprint, read_footprints, read_footprints_with,
 };

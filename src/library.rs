@@ -75,6 +75,7 @@ pub use crate::extract::{
 };
 pub use crate::links::{Link, links, relink};
 pub use crate::sch::simulation;
+pub(crate) use folder::unreadable_footprint;
 pub use folder::{
     FolderChange, FootprintFolder, FootprintSummary, footprint_summary, read_footprint_folder,
 };
