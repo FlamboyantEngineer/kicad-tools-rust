@@ -14,7 +14,9 @@ use crate::write::quote;
 
 use super::super::geometry::point;
 use super::super::proto::Message;
-use super::super::{ApiError, Board, Document, Schematic, Server, find_cli, item_id, to_mm};
+use super::super::{
+    ApiError, Board, Document, DocumentKind, Schematic, Server, find_cli, item_id, to_mm,
+};
 use super::board::named;
 use super::files::{Changes, plain};
 use super::items::{job, layers};
@@ -149,7 +151,7 @@ impl Drop for Scratch {
 }
 
 pub(super) fn io(path: &Path) -> impl Fn(std::io::Error) -> ApiError + '_ {
-    move |e| invalid(format!("{}: {e}", path.display()))
+    move |e| ApiError::io(path, &e)
 }
 
 /// `text` with the project's folder in place of its variable.
@@ -489,9 +491,9 @@ impl Stage {
             let text = format!("{} (at 100 100){}", &text[..after], &text[after..]);
             (text, [100.0, 100.0])
         } else {
-            let board = open.as_ref().ok_or_else(|| {
-                ApiError::NotRunning("no board is open to find a reference on".into())
-            })?;
+            let board = open
+                .as_ref()
+                .ok_or_else(|| ApiError::NoDocument(DocumentKind::Board))?;
             let all = board.footprints()?;
             let found = named(&all, &[name])?;
             let [footprint] = found[..] else {

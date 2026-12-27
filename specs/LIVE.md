@@ -8,26 +8,35 @@ candidate running without a window.
 ## KT-LIVE-1 Connecting
 
 - **1.1** `Client::connect` takes the first KiCad that answers, in the order of KT-IPC-2.1. `connect_all` gives every one.
-- **1.2** A KiCad older than 11, which includes the 10.99 development versions, gives `ApiError::TooOld` with its version.
+- **1.2** A KiCad older than `Options::oldest`, 11 unless a program says otherwise, gives `ApiError::TooOld` with its version and the one needed.
+  10.99, the development version, is older than 11. No KiCad before 11 was tried. By the messages that kicad-python published for them, 9.0.5 and
+  10.0 have the commands to find a board, to read, create, change and delete its items (9.0.5 not by their ids: `items_by_id`, `patch`), for undo steps,
+  the selection, layers, boxes, net classes, text variables, the text of the document and saving it, with the same fields. Those for
+  schematics, libraries, checks, exports, variants, flipping and custom rules came with 11, and teardrops have another form before it. A
+  command that such a KiCad lacks fails as in 2.4, and the text names its version.
 - **1.3** After the first answer every command carries that instance's token, so that another KiCad at the same socket refuses it.
   `KICAD_API_TOKEN` is sent only to the KiCad that `KICAD_API_SOCKET` names: every other one has a token of its own. When that KiCad was
   closed and another is at its socket, the token of the new one counts. `Options::token` is for every instance.
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
   view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
   `find_cli` takes the newest one from the search path and KiCad's usual folders, so an older one on the path is no obstacle.
-  A temporary folder whose path is too long for a socket is an error at once: on Windows KiCad takes 127 characters.
+  Each server has a new folder for its socket in the system's temporary folder, which only this user can read and which goes with the
+  server; `ServerOptions::folder` names another. One whose path is too long for a socket is an error at once: on Windows KiCad takes 127 characters.
 - **1.5** KiCad allows one open step for each program name. The name sent is `Options::name` with the process number, so that a step a
   crashed program left open does not block the next one, and with a number for each `Client`, so that two of one program do
   not share a step. The clones of a `Client` do.
 - **1.6** Where no KiCad can be used, `connect`, `connect_any` and `Toolbox::connect` say why: one that is too old, else one that runs and
   refuses or gives no answer, else that none answers.
 
+- **1.7** `ServerOptions` sets the time to start, one minute by default, variables for that KiCad alone, the folder for the socket and how the
+  client connects. When KiCad ends or does not answer in time, the error has the last ten lines it wrote to its error output.
+
 ## KT-LIVE-2 Commands
 
 - **2.1** `Client::call` sends any message of the API. `src/live/schema.txt` lists them. A field this version does not know is kept
   and sent back unchanged; a type it does not know stays packed.
 - **2.2** While KiCad is busy or not ready, a command is repeated for `Options::busy_wait`.
-- **2.3** An answer may take `Options::timeout`; exports, checks, fills and imports ten minutes. A missing answer gives `NoAnswer`,
+- **2.3** An answer may take `Options::timeout`; exports, checks, fills and imports `Options::long_timeout`, ten minutes by default. A missing answer gives `NoAnswer`,
   for which `is_uncertain` is true: the change may have been made. It is never repeated. The next command connects again.
   A command that could not be sent because this KiCad was closed gives `NotRunning`, and so does one that another KiCad at the
   same socket refuses for the token of the first, unless `Options::token` names it. Neither was carried out.
@@ -35,8 +44,13 @@ candidate running without a window.
   handler for `set_stackup`, text variables, `library_table`, `search_libraries` and `refresh`.
 - **2.5** Names of layers, item types and other enumerations given to a command are checked before it is sent; a wrong one is `Invalid`.
   A value KiCad gave as a number, because this version has no name for it, is accepted. An answer of another type than expected is
-  `Invalid` too.
+  `UnexpectedAnswer`.
 - **2.6** Relative paths start at the program's folder, not at KiCad's. A path that is not valid Unicode is `Invalid`.
+
+- **2.7** `ApiError` tells apart what a program reacts to differently, with a short `code` for each: no KiCad (`NotRunning`) and none with
+  the document (`NoDocument`), a locked item, one that is not there, a document that changed, a file that is there or cannot be
+  written, an argument that makes no sense (`Invalid`) and an answer of KiCad that cannot be read (`UnexpectedAnswer`). `is_not_found` and
+  `is_unreadable_model` also know the words with which KiCad says so.
 
 ## KT-LIVE-3 Reading
 
@@ -65,7 +79,7 @@ candidate running without a window.
 - **5.2** Quarter turns are exact, from any angle. At other angles a rectangle becomes a polygon, its round corners arcs, and places are
   rounded to a nanometre. The API has no form for a text box, a table or a dimension along an axis at other angles: a footprint with one
   is an error, and nothing moves. Whether KiCad takes polygons with arcs and how it counts the height of a dimension was not tried.
-- **5.3** A locked footprint is an error, and nothing moves.
+- **5.3** A locked footprint is the error `Locked` with its id, and nothing moves.
 - **5.4** `update_from_schematic` does what Update PCB from Schematic does. KiCad needs both documents open in the same instance.
   `dry_run` reports and changes nothing.
 - **5.5** A footprint named twice makes both moves and is sent and returned once.

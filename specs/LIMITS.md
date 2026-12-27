@@ -65,7 +65,7 @@
 | Points that arcs add to the outlines and fills of the zones of one board or footprint file, on every layer | 8,388,608 (`MAX_ZONE_ARC_POINTS`) | Further arcs become two straight lines, `kicad.pcb.unsupported` |
 | Text offset ratio of a project | 0 to 10 (`MAX_TEXT_OFFSET_RATIO`) | Clamped, `kicad.project.unsupported` |
 | Sheet files of one project or schematic | 64 nested folders, 65,536 files, 256 MiB of text (`MAX_SHEET_FOLDERS`, `MAX_SHEET_FILES`, `MAX_SHEET_BYTES`) | Sheet not read, `kicad.sch.instance-limit` |
-| Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live` (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
+| Answer of a running KiCad | 64 MiB; 5 s in `ipc`, 15 s or ten minutes in `live`, unless `Options` says otherwise (KT-LIVE-2.3) | `IpcError`, `ApiError::NoAnswer` |
 | Connections given up that cannot be closed (Windows) | 8 (`ipc::MAX_ABANDONED`) | `IpcError::NoApi`, `AS_BUSY` |
 | Messages inside packed messages | 64 levels as JSON (`proto::MAX_DEPTH`), 16 when moved (`geometry::MAX_NESTED`) | Stays packed; not moved, an error |
 | Numbers in the arguments of a tool | ±1,000,000; whole numbers ±2^53 | Error that names the argument |

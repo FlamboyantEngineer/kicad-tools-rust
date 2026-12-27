@@ -42,7 +42,7 @@ pub mod windows;
 pub use board::{Board, ImportOptions, ImportReport};
 pub use burst::BurstBoard;
 pub use checks::{Check, Diagnostic, Severity};
-pub use client::{ApiError, Client, Options, Version};
+pub use client::{ApiError, Client, DocumentKind, Options, Version};
 pub use document::{Document, JobReport, id, item_id, nm, to_mm, vector};
 pub use editor::{
     Editor, OpenError, OpenOptions, Opened, find as find_in_editors, open as open_in_editor,
@@ -50,4 +50,4 @@ pub use editor::{
 pub use libraries::{LibraryScope, LibraryType};
 pub use project::Project;
 pub use schematic::{Net, Schematic, Sheet};
-pub use server::{Server, find_cli};
+pub use server::{Server, ServerOptions, find_cli};

@@ -238,9 +238,9 @@ impl BurstBoard {
         let items = self.items_of(&ids)?;
         for id in ids {
             let item = items.get(id);
-            let item = item.ok_or_else(|| invalid(format!("there is no item {id}")))?;
+            let item = item.ok_or_else(|| ApiError::not_found("item", id))?;
             if item.enumeration("locked") == "LS_LOCKED" {
-                return Err(invalid(format!("the item {id} is locked")));
+                return Err(ApiError::locked("the item", id));
             }
         }
         for (id, position, rotation) in moves {
@@ -315,7 +315,7 @@ fn moved(
     let known = expected.ids.components.iter();
     let mut parts = known.zip(&expected.board.components);
     let part = parts.find(|(i, _)| i.as_deref() == Some(id));
-    let (_, part) = part.ok_or_else(|| invalid(format!("there is no part {id}")))?;
+    let (_, part) = part.ok_or_else(|| ApiError::not_found("part", id))?;
     let mut footprint = item.clone();
     // Both count counterclockwise as seen from the top, but not from the same start on the bottom.
     let angle = footprint.number("orientation.value_degrees") + rotation - part.rotation;
@@ -353,7 +353,7 @@ impl Target for BurstBoard {
             None,
             None,
         );
-        let (design, ids) = read.map_err(|e| invalid(e.to_string()))?;
+        let (design, ids) = read.map_err(|e| ApiError::UnexpectedAnswer(e.to_string()))?;
         let mut board = design.board.unwrap_or_default();
         let rules = self.rules(&mut board)?;
         let ids = BoardIds {

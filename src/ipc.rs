@@ -717,8 +717,8 @@ fn windows_pipes(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Only direct children of the editor directory count. A private api-server
-/// lives one level below it, in kicad-tools.
+/// Only direct children of the editor directory count. What is in a folder below it
+/// is no editor's.
 fn editor_pipe(dir: &str, name: &str) -> bool {
     let plain = |path: &str| path.replace('/', r"\").trim_end_matches('\\').to_owned();
     let Some((parent, file)) = name.rsplit_once(['\\', '/']) else {

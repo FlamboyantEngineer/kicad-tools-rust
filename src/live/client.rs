@@ -10,16 +10,37 @@ use super::proto::Message;
 use super::{Board, Document, Schematic};
 use crate::ipc::{self, Parent, Session};
 
+/// The first major version with every command that this library sends.
+const FULL_API: u32 = 11;
 /// How often a busy KiCad is asked again.
 const BUSY_PAUSE: Duration = Duration::from_millis(200);
 
-/// Why a command failed.
+/// A kind of document that KiCad has open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DocumentKind {
+    /// A board.
+    Board,
+    /// A schematic.
+    Schematic,
+    /// Either of the two.
+    Any,
+}
+
+/// Why a command failed. [`ApiError::code`] is a short name for each reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApiError {
-    /// No KiCad answers, or none has the wanted document open. Nothing was sent.
+    /// No KiCad answers. Nothing was sent.
     NotRunning(String),
-    /// This KiCad, of the given version, is older than 11.
-    TooOld(String),
+    /// KiCad answers and has no such document open.
+    NoDocument(DocumentKind),
+    /// This KiCad is older than [`Options::oldest`].
+    TooOld {
+        /// Its version.
+        version: String,
+        /// The major version that is needed.
+        needed: u32,
+    },
     /// The answer did not arrive. KiCad may have carried the command out all the same: read the
     /// document again before repeating a change.
     NoAnswer(String),
@@ -39,8 +60,44 @@ pub enum ApiError {
         /// KiCad's reason.
         message: String,
     },
-    /// The answer or the input makes no sense.
+    /// KiCad's answer, or a design that it gave, cannot be read.
+    UnexpectedAnswer(String),
+    /// What the caller gave makes no sense. Nothing was changed.
     Invalid(String),
+    /// The document is not the one the caller has read: read it again and decide anew.
+    Changed {
+        /// The revision the caller has.
+        expected: String,
+        /// The revision of the document.
+        now: String,
+    },
+    /// The document or the libraries do not have what the caller named.
+    NotFound {
+        /// What was looked for, such as `footprint`.
+        what: &'static str,
+        /// The name or identifier given.
+        name: String,
+        /// The names there are instead, where they are few.
+        known: Vec<String>,
+    },
+    /// An item is locked. It can be changed once it is unlocked.
+    Locked {
+        /// What it is, such as `footprint`.
+        what: &'static str,
+        /// Its name or identifier.
+        name: String,
+    },
+    /// A file or folder to write is there already.
+    Exists(PathBuf),
+    /// A file or folder could not be read or written.
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The kind of failure, such as [`std::io::ErrorKind::StorageFull`].
+        kind: std::io::ErrorKind,
+        /// The system's reason.
+        reason: String,
+    },
     /// A change failed, and KiCad did not confirm that it dropped the undo step
     /// ([`Document::commit`]): what was changed until then may still be there, and later changes
     /// may join it. Undo in KiCad, or load the file again.
@@ -53,6 +110,78 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// A failure of the file system at `path`.
+    pub fn io(path: &Path, e: &std::io::Error) -> Self {
+        Self::Io {
+            path: path.to_owned(),
+            kind: e.kind(),
+            reason: e.to_string(),
+        }
+    }
+
+    /// `name` is not there.
+    pub(super) fn not_found(what: &'static str, name: impl Into<String>) -> Self {
+        Self::NotFound {
+            what,
+            name: name.into(),
+            known: Vec::new(),
+        }
+    }
+
+    /// `name` is locked.
+    pub(super) fn locked(what: &'static str, name: impl Into<String>) -> Self {
+        Self::Locked {
+            what,
+            name: name.into(),
+        }
+    }
+
+    /// A name for the reason that stays when the text is worded anew, such as `not_running`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotRunning(_) => "not_running",
+            Self::NoDocument(_) => "no_document",
+            Self::TooOld { .. } => "too_old",
+            Self::NoAnswer(_) => "no_answer",
+            Self::Refused { .. } if self.is_busy() => "busy",
+            Self::Refused { .. } if self.is_unsupported() => "unsupported",
+            Self::Refused { .. } if self.is_not_found() => "not_found",
+            Self::Refused { .. } => "refused",
+            Self::Rejected { .. } => "rejected",
+            Self::UnexpectedAnswer(_) => "unexpected_answer",
+            Self::Invalid(_) => "invalid",
+            Self::Changed { .. } => "changed",
+            Self::NotFound { .. } => "not_found",
+            Self::Locked { .. } => "locked",
+            Self::Exists(_) => "exists",
+            Self::Io { .. } => "io",
+            Self::StepOpen { .. } => "step_open",
+        }
+    }
+
+    /// Whether no KiCad that answers has the document. One that was opened since the last look may have it.
+    pub fn is_not_open(&self) -> bool {
+        matches!(self, Self::NotRunning(_) | Self::NoDocument(_))
+    }
+
+    /// Whether what was named is not there, by this library's search or by KiCad's own words.
+    pub fn is_not_found(&self) -> bool {
+        match self {
+            Self::NotFound { .. } => true,
+            Self::Refused { status, message } => {
+                status == "AS_BAD_REQUEST"
+                    && message.contains("none of the requested items were found")
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether KiCad could not read the file of a 3D model during an export.
+    pub fn is_unreadable_model(&self) -> bool {
+        matches!(self, Self::Refused { message, .. }
+            if message.contains("Cannot identify actual file type"))
+    }
+
     /// Whether this KiCad does not have the command, or its editor is not open.
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::Refused { status, .. }
@@ -80,7 +209,17 @@ impl fmt::Display for ApiError {
                 "No KiCad to talk to: {why}. Open the project in KiCad and turn on its API in \
                  Preferences > Plugins"
             ),
-            Self::TooOld(version) => write!(f, "KiCad {version} is open, and KiCad 11 is needed"),
+            Self::NoDocument(kind) => {
+                let kind = match kind {
+                    DocumentKind::Board => "board",
+                    DocumentKind::Schematic => "schematic",
+                    DocumentKind::Any => "board or schematic",
+                };
+                write!(f, "no {kind} is open in KiCad")
+            }
+            Self::TooOld { version, needed } => {
+                write!(f, "KiCad {version} is open, and KiCad {needed} is needed")
+            }
             Self::NoAnswer(why) => write!(
                 f,
                 "KiCad did not answer ({why}). It may have carried the command out; read the \
@@ -95,7 +234,21 @@ impl fmt::Display for ApiError {
                 status,
                 message,
             } => write!(f, "KiCad rejected item {index}: {status} {message}"),
-            Self::Invalid(why) => f.write_str(why),
+            Self::UnexpectedAnswer(why) | Self::Invalid(why) => f.write_str(why),
+            Self::Changed { expected, now } => write!(
+                f,
+                "the document has changed since revision {expected}: read it again; it is {now} now"
+            ),
+            Self::NotFound { what, name, known } => {
+                write!(f, "there is no {what} {name}")?;
+                if known.is_empty() {
+                    return Ok(());
+                }
+                write!(f, "; the {what}s are {}", known.join(" "))
+            }
+            Self::Locked { what, name } => write!(f, "{what} {name} is locked"),
+            Self::Exists(path) => write!(f, "{} exists already", path.display()),
+            Self::Io { path, reason, .. } => write!(f, "{}: {reason}", path.display()),
             Self::StepOpen { cause, drop } => write!(
                 f,
                 "{cause}. The changes made until then could not be dropped ({drop}): undo them in \
@@ -105,7 +258,14 @@ impl fmt::Display for ApiError {
     }
 }
 
-impl std::error::Error for ApiError {}
+impl std::error::Error for ApiError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::StepOpen { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 /// How to connect.
 #[derive(Debug, Clone)]
@@ -117,11 +277,17 @@ pub struct Options {
     /// that `KICAD_API_SOCKET` names, as it does for the plugins it starts, and accepts whichever other
     /// instance answers.
     pub token: String,
-    /// How long one answer may take. Exports and checks get ten minutes.
+    /// How long one answer may take, but for what [`Options::long_timeout`] is for.
     pub timeout: Duration,
     /// How long to keep asking while KiCad says it is busy. A busy KiCad has not run the command,
     /// so asking again does not repeat a change.
     pub busy_wait: Duration,
+    /// How long exports, checks and loading may take, each.
+    pub long_timeout: Duration,
+    /// The oldest major version to talk to. Default 11, which has all that this library uses. KiCad 9 and 10 have
+    /// the commands to read, create, change and delete the items of a board, not those for schematics,
+    /// libraries, exports and checks. What a version lacks fails with [`ApiError::is_unsupported`].
+    pub oldest: u32,
 }
 
 impl Default for Options {
@@ -131,6 +297,8 @@ impl Default for Options {
             token: String::new(),
             timeout: Duration::from_secs(15),
             busy_wait: Duration::from_secs(10),
+            long_timeout: Duration::from_mins(10),
+            oldest: FULL_API,
         }
     }
 }
@@ -177,7 +345,7 @@ fn has_fields(command: &Message, reply: Message, fields: &[&str]) -> Result<Mess
     if fields.iter().all(|f| reply.has_field(f)) {
         return Ok(reply);
     }
-    Err(ApiError::Invalid(format!(
+    Err(ApiError::UnexpectedAnswer(format!(
         "KiCad answered {} with {}, which this version cannot read",
         command.name(),
         reply.name()
@@ -187,6 +355,8 @@ fn has_fields(command: &Message, reply: Message, fields: &[&str]) -> Result<Mess
 struct State {
     session: Option<Session>,
     token: String,
+    /// The major version; 0 until it is known.
+    major: u32,
 }
 
 impl fmt::Debug for Client {
@@ -214,7 +384,7 @@ fn answering(
 /// The error that tells most of why no KiCad can be used.
 fn none(why: Vec<ApiError>) -> ApiError {
     let rank = |e: &ApiError| match e {
-        ApiError::TooOld(_) => 0,
+        ApiError::TooOld { .. } => 0,
         ApiError::NotRunning(_) => 2,
         _ => 1,
     };
@@ -269,7 +439,7 @@ impl Client {
     /// [`Client::connect_all`] for a caller that needs at least one.
     ///
     /// # Errors
-    /// When none answers: [`ApiError::TooOld`] when one is older than KiCad 11, else what a KiCad that runs
+    /// When none answers: [`ApiError::TooOld`] when one is older than [`Options::oldest`], else what a KiCad that runs
     /// said, such as that it is busy, else [`ApiError::NotRunning`].
     pub fn connect_any(options: &Options) -> Result<Vec<Self>, ApiError> {
         let (clients, why) = answering(&ipc::sockets(), options, &Parent::current());
@@ -294,7 +464,7 @@ impl Client {
     /// Connects to the KiCad behind `socket`, a path that may start with `ipc://`.
     ///
     /// # Errors
-    /// When it is older than KiCad 11, does not answer or belongs to an instance with another token.
+    /// When it is older than [`Options::oldest`], does not answer or belongs to an instance with another token.
     pub fn open(socket: &Path, options: Options) -> Result<Self, ApiError> {
         Self::open_as(socket, options, &Parent::current())
     }
@@ -323,6 +493,7 @@ impl Client {
             state: Mutex::new(State {
                 session: None,
                 token,
+                major: 0,
             }),
         }));
         let mut version = client.version();
@@ -332,15 +503,25 @@ impl Client {
             version = client.version();
         }
         let version = version?;
-        if version.major < 11 {
-            return Err(ApiError::TooOld(version.full));
+        let needed = client.0.options.oldest;
+        if version.major < needed {
+            return Err(ApiError::TooOld {
+                version: version.full,
+                needed,
+            });
         }
+        client.state().major = version.major;
         Ok(client)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         let state = self.0.state.lock();
         state.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How this client was asked to connect.
+    pub fn options(&self) -> &Options {
+        &self.0.options
     }
 
     /// The socket this client uses.
@@ -381,7 +562,7 @@ impl Client {
         command: &Message,
         fields: &[&str],
     ) -> Result<Message, ApiError> {
-        let reply = self.call_within(command, super::document::LONG)?;
+        let reply = self.call_within(command, self.0.options.long_timeout)?;
         has_fields(command, reply, fields)
     }
 
@@ -425,10 +606,19 @@ impl Client {
             ));
         }
         if status != "AS_OK" {
-            return Err(ApiError::Refused {
-                status,
-                message: reply.text("status.error_message").into(),
-            });
+            let refused = |message: String| ApiError::Refused {
+                status: status.clone(),
+                message,
+            };
+            let why = refused(reply.text("status.error_message").into());
+            if (1..FULL_API).contains(&state.major) && why.is_unsupported() {
+                return Err(refused(format!(
+                    "KiCad {} does not have {}, and KiCad {FULL_API} may be needed",
+                    state.major,
+                    command.kind()
+                )));
+            }
+            return Err(why);
         }
         if state.token.is_empty() {
             state.token = reply.text("header.kicad_token").into();
@@ -438,7 +628,7 @@ impl Client {
         };
         any.unpack().ok_or_else(|| {
             let what = any.text("type_url");
-            ApiError::Invalid(format!("KiCad answered with an unknown message {what}"))
+            ApiError::UnexpectedAnswer(format!("KiCad answered with an unknown message {what}"))
         })
     }
 
@@ -481,7 +671,7 @@ impl Client {
     pub fn board(&self) -> Result<Board, ApiError> {
         let mut found = self.documents("DOCTYPE_PCB")?;
         if found.is_empty() {
-            return Err(ApiError::NotRunning("no board is open".into()));
+            return Err(ApiError::NoDocument(DocumentKind::Board));
         }
         Ok(Board::new(found.swap_remove(0)))
     }
@@ -493,7 +683,7 @@ impl Client {
     pub fn schematic(&self) -> Result<Schematic, ApiError> {
         let mut found = self.documents("DOCTYPE_SCHEMATIC")?;
         if found.is_empty() {
-            return Err(ApiError::NotRunning("no schematic is open".into()));
+            return Err(ApiError::NoDocument(DocumentKind::Schematic));
         }
         Ok(Schematic::new(&found.swap_remove(0)))
     }
@@ -522,7 +712,8 @@ impl Client {
             .with("path", super::document::full(path)?);
         let reply = self.call_long_for(&command, &["document.type"])?;
         let spec = reply.message("document").cloned();
-        let spec = spec.ok_or_else(|| ApiError::Invalid("KiCad opened no document".into()))?;
+        let spec =
+            spec.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad opened no document".into()))?;
         Ok(Document::new(self.clone(), spec))
     }
 
@@ -738,7 +929,88 @@ pub(super) mod tests {
     #[test]
     fn refuses_a_kicad_before_11() {
         let (client, _, _socket) = kicad(|_| version(10));
-        assert!(matches!(client, Err(ApiError::TooOld(_))));
+        let why = client.unwrap_err();
+        assert!(matches!(why, ApiError::TooOld { needed: 11, .. }), "{why}");
+    }
+
+    /// KT-LIVE-1.2
+    #[test]
+    fn a_host_can_talk_to_an_older_kicad_and_learns_what_it_lacks() {
+        let (_, _, socket) = kicad(|command| match command.kind() {
+            "GetVersion" => version(9),
+            "Ping" => ok(),
+            _ => Answer::Reply("AS_UNHANDLED", Message::new("google.protobuf.Empty")),
+        });
+        let options = Options {
+            timeout: Duration::from_secs(20),
+            oldest: 9,
+            ..Options::default()
+        };
+        let client = Client::open(&socket.0, options).unwrap();
+        client.call(&Message::new("common.commands.Ping")).unwrap();
+        let lacks = client.paths().unwrap_err();
+        assert_eq!(
+            (lacks.is_unsupported(), lacks.code()),
+            (true, "unsupported")
+        );
+        let text = lacks.to_string();
+        assert!(text.contains("KiCad 9 does not have GetPaths"), "{text}");
+    }
+
+    /// KT-LIVE-2.7
+    #[test]
+    fn a_failure_has_a_code_and_the_words_for_a_person() {
+        let what = "footprint";
+        let known = vec!["/".into(), "/A/".into()];
+        let full = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        for (error, code, text) in [
+            (
+                ApiError::not_found(what, "U1"),
+                "not_found",
+                "there is no footprint U1",
+            ),
+            (
+                ApiError::NotFound {
+                    what: "sheet",
+                    name: "B".into(),
+                    known,
+                },
+                "not_found",
+                "there is no sheet B; the sheets are / /A/",
+            ),
+            (
+                ApiError::locked(what, "U1"),
+                "locked",
+                "footprint U1 is locked",
+            ),
+            (
+                ApiError::Exists("a.pdf".into()),
+                "exists",
+                "a.pdf exists already",
+            ),
+            (
+                ApiError::io(Path::new("a.pdf"), &full),
+                "io",
+                &format!("a.pdf: {full}"),
+            ),
+            (
+                ApiError::NoDocument(DocumentKind::Board),
+                "no_document",
+                "no board is open in KiCad",
+            ),
+        ] {
+            assert_eq!((error.code(), error.to_string().as_str()), (code, text));
+        }
+        let refused = |message: &str| ApiError::Refused {
+            status: "AS_BAD_REQUEST".into(),
+            message: message.into(),
+        };
+        assert_eq!(
+            refused("none of the requested items were found").code(),
+            "not_found"
+        );
+        assert!(refused("Cannot identify actual file type").is_unreadable_model());
+        assert_eq!(refused("no").code(), "refused");
     }
 
     /// KT-LIVE-2.2, 2.4
@@ -760,7 +1032,10 @@ pub(super) mod tests {
         assert!(refused.is_unsupported() && refused.to_string().contains("why"));
         // An editor that is not there has no documents.
         assert!(client.documents("DOCTYPE_PCB").unwrap().is_empty());
-        assert!(matches!(client.board(), Err(ApiError::NotRunning(_))));
+        assert!(matches!(
+            client.board(),
+            Err(ApiError::NoDocument(DocumentKind::Board))
+        ));
     }
 
     fn board(command: &Message) -> Answer {
@@ -861,7 +1136,10 @@ pub(super) mod tests {
         assert!(matches!(why(&[]), ApiError::NotRunning(_)));
         assert!(matches!(why(&[&gone]), ApiError::NotRunning(_)));
         assert!(why(&[&gone, &busy]).is_busy());
-        assert!(matches!(why(&[&busy, &old, &gone]), ApiError::TooOld(_)));
+        assert!(matches!(
+            why(&[&busy, &old, &gone]),
+            ApiError::TooOld { .. }
+        ));
         assert_eq!(
             answering(
                 &sockets(&[&old, &good, &gone]),
@@ -938,6 +1216,7 @@ pub(super) mod tests {
             state: Mutex::new(State {
                 session: None,
                 token: String::new(),
+                major: 0,
             }),
         }));
         assert_eq!(

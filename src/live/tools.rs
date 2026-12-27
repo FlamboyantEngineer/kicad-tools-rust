@@ -39,7 +39,10 @@ pub use pictures::{Picture, PictureFormat};
 
 use super::client::renewed;
 use super::proto::Message;
-use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
+use super::{
+    ApiError, Board, Client, Document, DocumentKind, LibraryType, Options, Schematic, Sheet, nm,
+    to_mm,
+};
 
 /// One tool.
 #[derive(Debug, Clone)]
@@ -225,6 +228,9 @@ impl Toolbox {
                 Err(e) => return Err(e),
             }
         }
+        if self.clients.is_empty() {
+            closed = Some(ApiError::NotRunning("nothing is open".into()));
+        }
         closed
             .filter(|_| answers.is_empty())
             .map_or(Ok(answers), Err)
@@ -262,9 +268,7 @@ impl Toolbox {
                 let boards = self.find("DOCTYPE_PCB")?;
                 let schematics = self.find("DOCTYPE_SCHEMATIC")?;
                 match (boards.is_empty(), schematics.is_empty()) {
-                    (true, true) => {
-                        Err(ApiError::NotRunning("no board or schematic is open".into()))
-                    }
+                    (true, true) => Err(ApiError::NoDocument(DocumentKind::Any)),
                     (false, true) => Ok((*only_board(boards)?).clone()),
                     (true, false) => Ok((*only_schematic(schematics)?).clone()),
                     (false, false) => Err(invalid(
@@ -295,7 +299,7 @@ fn with_args<T>(
 fn only_board(mut found: Vec<Document>) -> Result<Board, ApiError> {
     match found.len() {
         1 => Ok(Board::new(found.remove(0))),
-        0 => Err(ApiError::NotRunning("no board is open".into())),
+        0 => Err(ApiError::NoDocument(DocumentKind::Board)),
         _ => Err(invalid("more than one board is open; close the others")),
     }
 }
@@ -304,7 +308,7 @@ fn only_schematic(mut found: Vec<Document>) -> Result<Schematic, ApiError> {
     found.dedup_by_key(|d| (d.folder(), d.project_name().to_owned()));
     match found.len() {
         1 => Ok(Schematic::new(&found[0])),
-        0 => Err(ApiError::NotRunning("no schematic is open".into())),
+        0 => Err(ApiError::NoDocument(DocumentKind::Schematic)),
         _ => Err(invalid("more than one schematic is open; close the others")),
     }
 }
@@ -335,9 +339,10 @@ fn expect_revision(document: &Document, args: &Args) -> Result<(), ApiError> {
     if let Some(expected) = args.text("expected_revision")? {
         let now = revision(document)?;
         if now != expected {
-            return Err(invalid(format!(
-                "the document has changed since revision {expected}: read it again; it is {now} now"
-            )));
+            return Err(ApiError::Changed {
+                expected: expected.to_owned(),
+                now,
+            });
         }
     }
     Ok(())
@@ -441,7 +446,7 @@ fn existing(document: &Document, ids: &[&str]) -> Result<Vec<Message>, ApiError>
     if found.len() < ids.len() {
         let known: Vec<_> = found.iter().map(super::item_id).collect();
         ids.retain(|i| !known.contains(i));
-        return Err(invalid(format!("there is no item {}", ids.join(", "))));
+        return Err(ApiError::not_found("item", ids.join(", ")));
     }
     Ok(found)
 }
@@ -720,11 +725,12 @@ fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet, ApiError> {
             "more than one sheet is named {name}: give its path"
         ))),
         (None, _) => {
-            let names: Vec<_> = sheets.iter().map(|s| s.names.as_str()).collect();
-            Err(invalid(format!(
-                "there is no sheet {name}; the sheets are {}",
-                names.join(" ")
-            )))
+            let known = sheets.iter().map(|s| s.names.clone());
+            Err(ApiError::NotFound {
+                what: "sheet",
+                name: name.to_owned(),
+                known: known.collect(),
+            })
         }
     }
 }

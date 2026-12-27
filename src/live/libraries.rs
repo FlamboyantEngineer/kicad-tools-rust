@@ -127,7 +127,7 @@ impl Client {
     pub fn load_libraries(&self, kinds: &[LibraryType]) -> Result<(), ApiError> {
         let command = command("LoadAllLibraries").with_all("type", kinds.iter().map(|k| k.name()));
         done(&self.call_long_for(&command, DONE)?)?;
-        self.wait_for_libraries(kinds, super::document::LONG)
+        self.wait_for_libraries(kinds, self.options().long_timeout)
             .map(drop)
     }
 
@@ -227,14 +227,24 @@ impl Client {
         }
         let found = Document::found(&self.call_for(&command, super::document::FOUND)?)?;
         if found.len() == items.len() {
-            Ok(found)
-        } else {
-            Err(ApiError::Invalid(format!(
+            return Ok(found);
+        }
+        let has = |(library, name): &&(&str, &str)| {
+            let is_it = |f: &Message| {
+                f.text("id.library_nickname") == *library && f.text("id.entry_name") == *name
+            };
+            found.iter().any(is_it)
+        };
+        let missing = items.iter().filter(|item| !has(item));
+        let missing: Vec<_> = missing.map(|(l, n)| format!("{l}:{n}")).collect();
+        if missing.is_empty() {
+            return Err(ApiError::UnexpectedAnswer(format!(
                 "the libraries have {} of the {} items",
                 found.len(),
                 items.len()
-            )))
+            )));
         }
+        Err(ApiError::not_found("library item", missing.join(", ")))
     }
 
     /// Opens a footprint in the footprint editor, which has to be open.

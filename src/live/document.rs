@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use serde_json::json;
 
+use super::client::{deadline, is_over};
 use super::proto::{Message, Value};
 use super::{ApiError, Client, Project};
 use crate::paths::without_prefix;
-
-/// How long exports, checks and loading may take.
-pub(super) const LONG: Duration = Duration::from_mins(10);
 
 /// What [`Document::found`] reads.
 pub(super) const FOUND: &[&str] = &["status", "items"];
@@ -413,7 +411,7 @@ impl Document {
         match self.call_for(Self::command("BeginCommit"), &["id.value"]) {
             Ok(reply) => open.step = reply.message("id").cloned(),
             // KiCad opens the step once it gets to the command, or has opened it.
-            Err(e @ (ApiError::NoAnswer(_) | ApiError::Invalid(_))) => {
+            Err(e @ (ApiError::NoAnswer(_) | ApiError::UnexpectedAnswer(_))) => {
                 return Err(match open.cancel(e) {
                     // There is no step to drop.
                     ApiError::StepOpen { cause, drop }
@@ -773,10 +771,11 @@ impl Document {
 
     /// Starts a task of KiCad and waits for it. Returns the token its result is asked for with.
     pub(super) fn task(&self, start: Message) -> Result<Message, ApiError> {
-        let end = std::time::Instant::now() + LONG;
+        let end = deadline(self.client.options().long_timeout);
         let reply = self.call_long_for(start, &["token.value"])?;
         let token = reply.message("token").cloned();
-        let token = token.ok_or_else(|| ApiError::Invalid("KiCad started no task".into()))?;
+        let token =
+            token.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad started no task".into()))?;
         let ask = Message::new("common.tasks.GetTaskStatus").with("token", token.clone());
         let mut pause = Duration::from_millis(20);
         loop {
@@ -784,7 +783,7 @@ impl Document {
             let state = reply.enumeration("state");
             match state.as_str() {
                 "TS_COMPLETED" => return Ok(token),
-                "TS_RUNNING" if std::time::Instant::now() < end => {
+                "TS_RUNNING" if !is_over(end) => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(500));
                 }
@@ -834,7 +833,7 @@ impl Document {
         }
         for (id, change) in changes {
             let item = places.get(&same_id(id)).and_then(|p| out[*p].as_mut());
-            let item = item.ok_or_else(|| ApiError::Invalid(format!("there is no item {id}")))?;
+            let item = item.ok_or_else(|| ApiError::not_found("item", *id))?;
             item.merge_json(change)
                 .map_err(|e| ApiError::Invalid(e.to_string()))?;
             if same_id(item_id(item)) != same_id(id) {

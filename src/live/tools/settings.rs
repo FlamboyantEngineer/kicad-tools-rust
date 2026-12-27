@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value as Json, json};
 
 use super::super::proto::{Message, ProtoError};
-use super::super::{ApiError, Document};
+use super::super::{ApiError, Document, DocumentKind};
 use super::items::layer_name;
 use super::schematic::{integer, length};
 use super::{Args, Effect, Entry, Toolbox, invalid, is_board};
@@ -72,11 +72,9 @@ fn either(kicad: &Toolbox, args: &Args) -> Result<Document, ApiError> {
     match kicad.board() {
         Ok(board) => Ok((*board).clone()),
         // Two boards, or one that does not answer, are no reason to change the schematic.
-        Err(ApiError::NotRunning(_)) => match kicad.schematic() {
+        Err(e) if e.is_not_open() => match kicad.schematic() {
             Ok(schematic) => Ok((*schematic).clone()),
-            Err(ApiError::NotRunning(_)) => {
-                Err(ApiError::NotRunning("no board or schematic is open".into()))
-            }
+            Err(e) if e.is_not_open() => Err(ApiError::NoDocument(DocumentKind::Any)),
             Err(e) => Err(e),
         },
         Err(e) => Err(e),

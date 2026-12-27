@@ -237,7 +237,7 @@ pub(super) fn layer(board: &Board, name: &str) -> Result<String, ApiError> {
         found => found?,
     };
     if none(&found) {
-        return Err(invalid(format!("there is no layer {name}")));
+        return Err(ApiError::not_found("layer", name));
     }
     Ok(found)
 }
@@ -872,7 +872,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         output.exists()
     };
     if taken && !args.flag("overwrite")?.unwrap_or(false) {
-        return Err(invalid(format!("{} exists already", output.display())));
+        return Err(ApiError::Exists(output));
     }
     let parent = if folder {
         Some(output.as_path())
@@ -881,7 +881,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     };
     if let Some(parent) = parent {
         let made = std::fs::create_dir_all(parent);
-        made.map_err(|e| invalid(format!("{}: {e}", parent.display())))?;
+        made.map_err(|e| ApiError::io(parent, &e))?;
     }
     let bad = |e: super::super::proto::ProtoError| invalid(e.to_string());
     let mut job = Message::from_json(name, &preset).map_err(bad)?;
