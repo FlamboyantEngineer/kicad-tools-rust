@@ -20,12 +20,14 @@ mod connectivity;
 pub(super) mod fillet;
 pub(super) mod items;
 pub(super) mod names;
+mod repeat;
 pub(super) mod step;
 
 pub use connectivity::{OpenNet, connectivity};
 pub use fillet::{
     Corner, FilletOptions, FilletReport, NotRounded, SkippedCorner, fillet, sharp_corners,
 };
+pub use repeat::{RepeatOptions, RepeatReport, RepeatedChannel, repeat_layout};
 pub use step::Step;
 
 use super::ApiError;

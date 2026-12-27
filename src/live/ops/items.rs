@@ -1,5 +1,7 @@
 //! What KiCad's messages say about an item, and names of items.
 
+use std::collections::BTreeMap;
+
 use super::super::geometry;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, item_id};
@@ -231,4 +233,63 @@ pub(in crate::live) fn check_nets(board: &Board, names: &[&str]) -> Result<(), A
         }
     }
     Ok(())
+}
+
+pub(in crate::live) fn is_back(footprint: &Message) -> bool {
+    footprint.enumeration("layer") == "BL_B_Cu"
+}
+
+pub(in crate::live) fn symbol_of(footprint: &Message) -> Option<&str> {
+    footprint
+        .messages("symbol_path.path")
+        .last()
+        .map(|p| p.text("value"))
+}
+
+/// The footprints of every sheet by the sheet's name, such as `/Channel 1/`.
+pub(in crate::live) fn by_sheet(all: &[(String, Message)]) -> BTreeMap<&str, Vec<&Message>> {
+    let mut out: BTreeMap<&str, Vec<&Message>> = BTreeMap::new();
+    for (_, footprint) in all {
+        let sheet = footprint.text("symbol_sheet_name");
+        if !sheet.is_empty() && symbol_of(footprint).is_some() {
+            out.entry(sheet).or_default().push(footprint);
+        }
+    }
+    out
+}
+
+/// How a footprint is shown in a dry run that turns it over. KiCad moves what is in it as well.
+pub(in crate::live) fn flipped(footprint: &Message) -> Message {
+    let layer = if is_back(footprint) {
+        "BL_F_Cu"
+    } else {
+        "BL_B_Cu"
+    };
+    footprint.clone().with("layer", layer)
+}
+
+/// The box around items with a margin.
+pub(in crate::live) fn around(
+    board: &Board,
+    ids: &[String],
+    margin: f64,
+) -> Result<[f64; 4], ApiError> {
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+    if ids.is_empty() {
+        return Err(invalid("an area needs footprints or a region"));
+    }
+    let start = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let boxes = board.bounds(&ids, false)?;
+    if boxes.is_empty() {
+        return Err(invalid("KiCad does not say where the area's items are"));
+    }
+    let [l, t, r, b] = boxes.into_iter().fold(start, |all, (_, one)| {
+        [
+            all[0].min(one[0]),
+            all[1].min(one[1]),
+            all[2].max(one[2]),
+            all[3].max(one[3]),
+        ]
+    });
+    Ok([l - margin, t - margin, r + margin, b + margin])
 }

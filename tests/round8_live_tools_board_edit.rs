@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use kicad_tools::live::ops::{self, FilletOptions, FilletReport, NotRounded, Step};
+use kicad_tools::live::ops::{self, FilletOptions, FilletReport, NotRounded, RepeatOptions, Step};
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
 use kicad_tools::live::{ApiError, BurstBoard, Client, Options, geometry, item_id, vector};
@@ -1791,6 +1791,31 @@ fn a_sheet_named_twice_is_laid_out_once() {
     assert_eq!(kicad.count("Track"), 2);
     assert_eq!(done["moved"][0]["name"], "R2");
     assert_eq!(kicad.item("r2").int("position.y_nm"), 14_000_000);
+}
+
+/// KT-OPS-2.3
+#[test]
+fn a_program_repeats_a_layout() {
+    let kicad = channels(true, vec![track("t", "CH1_A", [10.0, 10.0], [10.0, 12.0])]);
+    let board = kicad.client.board().unwrap();
+    let options = RepeatOptions::new("Channel 1");
+    let look = Step {
+        dry_run: true,
+        ..Step::default()
+    };
+    let plan = ops::repeat_layout(&board, &options, &look).unwrap();
+    assert!(!plan.applied && kicad.count("Track") == 1);
+    let done = ops::repeat_layout(&board, &options, &Step::default()).unwrap();
+    assert!(done.applied);
+    assert_eq!(plan.channels, done.channels);
+    let channel = &done.channels[0];
+    assert_eq!(
+        (&*channel.sheet, &*channel.anchor, channel.copied),
+        ("/Channel 2/", "J2", 1)
+    );
+    assert_eq!(done.moved.iter().map(item_id).collect::<Vec<_>>(), ["r2"]);
+    let again = ops::repeat_layout(&board, &options, &Step::default()).unwrap();
+    assert!(!again.applied && again.moved.is_empty());
 }
 
 /// KT-TOOLS-3.3
