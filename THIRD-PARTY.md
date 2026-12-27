@@ -42,4 +42,5 @@ Cargo downloads these; no source of theirs is in this repository. `Cargo.lock` h
 | --- | --- |
 | `base64` | MIT OR Apache-2.0 |
 | `ruzstd` | MIT |
+| `i_overlay`, with the feature `live` | MIT OR Apache-2.0 |
 | `serde_json`, with the feature `live` | MIT OR Apache-2.0 |
