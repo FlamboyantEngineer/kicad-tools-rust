@@ -2,11 +2,9 @@
 
 use ecad_model::geometry::{Color, Contour, Fill, Point, Polygon, Shape, Stroke, Text, mm};
 use ecad_model::schematic::{Field, Pin, SchGraphic, SchSymbol};
-use kicad_tools::library::{
-    LibraryError, put_symbol, put_symbol_with_report, symbol_names, update_symbol,
-};
+use kicad_tools::library::{LibraryError, put_symbol, symbol_names, update_symbol};
 use kicad_tools::read_symbol_library;
-use kicad_tools::write::{SYMBOL_VERSION, symbol_with_report};
+use kicad_tools::write::{SYMBOL_VERSION, symbol};
 
 const EFFECTS: &str = "(effects (font (size 1.27 1.27)))";
 
@@ -69,9 +67,9 @@ fn pins_that_exchange_their_numbers_keep_their_functions() {
         assert!(sda.contains("UART_TX") && !sda.contains("UART_RX"), "{new}");
         assert!(scl.contains("UART_RX") && !scl.contains("UART_TX"), "{new}");
     };
-    check(&update_symbol(&text, "A", &s).unwrap());
-    let w = put_symbol_with_report(Some(&text), &s, true).unwrap();
-    assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+    check(&update_symbol(&text, "A", &s).unwrap().text);
+    let w = put_symbol(Some(&text), &s, true).unwrap();
+    assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
     check(&w.text);
 
     // A pin without other functions takes none from the one whose number it gets.
@@ -79,8 +77,8 @@ fn pins_that_exchange_their_numbers_keep_their_functions() {
     s.pins[0].number = "3".into();
     s.pins[2].number = "1".into();
     for new in [
-        update_symbol(&text, "A", &s).unwrap(),
-        put_symbol(Some(&text), &s, true).unwrap(),
+        update_symbol(&text, "A", &s).unwrap().text,
+        put_symbol(Some(&text), &s, true).unwrap().text,
     ] {
         assert!(of_pin(&new, "SDA").contains("UART_TX"), "{new}");
         assert!(!of_pin(&new, "EN").contains("alternate"), "{new}");
@@ -91,8 +89,8 @@ fn pins_that_exchange_their_numbers_keep_their_functions() {
     s.pins[0].position.x = mm(20.0);
     s.pins[1].name = "CLK".into();
     for new in [
-        update_symbol(&text, "A", &s).unwrap(),
-        put_symbol(Some(&text), &s, true).unwrap(),
+        update_symbol(&text, "A", &s).unwrap().text,
+        put_symbol(Some(&text), &s, true).unwrap().text,
     ] {
         assert!(of_pin(&new, "SDA").contains("UART_TX"), "{new}");
         assert!(of_pin(&new, "CLK").contains("UART_RX"), "{new}");
@@ -107,9 +105,9 @@ fn stacked_pins_all_keep_their_functions() {
     ));
     let s = a(&text);
     assert_eq!(s.pins.len(), 3);
-    let w = put_symbol_with_report(Some(&text), &s, true).unwrap();
+    let w = put_symbol(Some(&text), &s, true).unwrap();
     assert_eq!(w.text.matches("(alternate \"X\"").count(), 3, "{}", w.text);
-    assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+    assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
 }
 
 #[test]
@@ -119,7 +117,7 @@ fn a_library_without_a_version_has_the_newest_rules() {
         let text = library(version, &body);
         let mut s = a(&text);
         s.pins[0].name = String::new();
-        let new = update_symbol(&text, "A", &s).unwrap();
+        let new = update_symbol(&text, "A", &s).unwrap().text;
         assert_eq!(a(&new).pins[0].name, "");
     }
 }
@@ -143,7 +141,7 @@ fn new_fields_have_ids_of_their_own() {
         for name in ["MPN", "Maker", "Rating"].into_iter().take(count) {
             s.properties.insert(name.into(), "x".into());
         }
-        let new = update_symbol(&text, "A", &s).unwrap();
+        let new = update_symbol(&text, "A", &s).unwrap().text;
         for id in 0..4 + count {
             assert_eq!(new.matches(&format!("(id {id})")).count(), 1, "{id} {new}");
         }
@@ -247,7 +245,9 @@ fn a_change_made_in_one_place_holds_in_all() {
     for (what, change, holds) in cases {
         let mut s = a(&text);
         change(&mut s);
-        let new = update_symbol(&text, "A", &s).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let new = update_symbol(&text, "A", &s)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .text;
         assert!(holds(&a(&new)), "{what}: {new}");
         assert_eq!(
             new.lines().count(),
@@ -259,8 +259,7 @@ fn a_change_made_in_one_place_holds_in_all() {
 #[test]
 fn a_change_without_a_form_is_an_error() {
     let text = new_library(&format!("(symbol \"A_1_1\" {})", pin("1", "a", 0.0, "")));
-    let changes: [fn(&mut SchSymbol); 7] = [
-        |s| s.pins[0].pad_numbers = vec!["7".into(), "8".into()],
+    let changes: [fn(&mut SchSymbol); 6] = [
         |s| s.pins[0].color = Some(Color::rgb(1, 2, 3)),
         |s| s.pins[0].decoration_width = Some(5),
         |s| s.pins[0].direction = f64::NAN,
@@ -278,8 +277,8 @@ fn a_change_without_a_form_is_an_error() {
             matches!(result, Err(LibraryError::Unsupported(_))),
             "{i} {result:?}"
         );
-        if i < 5 {
-            let lost = symbol_with_report(&s, SYMBOL_VERSION).left_out;
+        if i < 4 {
+            let lost = symbol(&s, SYMBOL_VERSION).diagnostics;
             assert_eq!(lost.len(), 1, "{i} {lost:?}");
         }
     }
@@ -305,13 +304,18 @@ fn a_symbol_has_no_number_that_is_not_finite() {
         stroke: Stroke::default(),
         fill: Fill::None,
     });
-    let w = symbol_with_report(&s, SYMBOL_VERSION);
+    let w = symbol(&s, SYMBOL_VERSION);
     assert!(
         !w.text.contains("NaN") && !w.text.contains("inf"),
         "{}",
         w.text
     );
-    assert_eq!(w.left_out.len(), 2 + s.fields.len(), "{:?}", w.left_out);
+    assert_eq!(
+        w.diagnostics.len(),
+        2 + s.fields.len(),
+        "{:?}",
+        w.diagnostics
+    );
 }
 
 #[test]
@@ -334,7 +338,7 @@ fn new_pins_of_a_unit_share_its_body() {
         };
         s.pins = new_pins(["1", "2"]);
         s.other_units[0].pins = new_pins(["3", "4"]);
-        let new = update_symbol(&text, "A", &s).unwrap();
+        let new = update_symbol(&text, "A", &s).unwrap().text;
         for unit in ["\"A_1_1\"", "\"A_2_1\""] {
             assert_eq!(new.matches(unit).count(), 1, "{new}");
         }
@@ -360,7 +364,7 @@ fn a_new_field_keeps_the_line_ends() {
     let mut second = s.pins[0].clone();
     second.number = "2".into();
     s.pins.push(second);
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert_eq!(
         new.matches('\n').count(),
         new.matches("\r\n").count(),
@@ -377,22 +381,22 @@ fn a_pin_text_of_size_zero_stays() {
     ));
     let mut s = a(&text);
     assert_eq!((s.pins[0].name_size, s.pins[0].number_size), (0, 0));
-    let new = put_symbol(Some(&text), &s, true).unwrap();
+    let new = put_symbol(Some(&text), &s, true).unwrap().text;
     assert_eq!(a(&new).pins, s.pins);
     s.pins[0].position.x = mm(1.0);
     s.pins[0].name_size = mm(1.0);
     s.pins[1].name_size = 0;
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert_eq!(a(&new).pins, s.pins);
     // Moved and numbered anew at once.
     s = a(&text);
     s.pins[0].position.x = mm(1.0);
     s.pins[0].number = "7".into();
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert!(a(&new).pins.contains(&s.pins[0]), "{new}");
     // A pin made in code without a size gets the default one.
     s.pins = vec![Pin::default()];
-    let new = put_symbol(None, &s, false).unwrap();
+    let new = put_symbol(None, &s, false).unwrap().text;
     assert_eq!(a(&new).pins[0].name_size, 1_270_000);
 }
 
@@ -401,7 +405,7 @@ fn a_symbol_derived_from_itself_is_renamed() {
     let text = r#"(kicad_symbol_lib (version 20241209) (symbol "LED" (extends "LED") (property "Value" "LED")) (symbol "RED" (extends "LED")))"#;
     let mut s = read(text, "LED");
     s.lib_id = "NEW".into();
-    let new = update_symbol(text, "LED", &s).unwrap();
+    let new = update_symbol(text, "LED", &s).unwrap().text;
     assert_eq!(symbol_names(&new).unwrap(), ["NEW", "RED"]);
     assert_eq!(new.matches("(extends \"NEW\")").count(), 2, "{new}");
 }
@@ -412,7 +416,7 @@ fn renaming_a_symbol_defined_twice_leaves_none_behind() {
     let mut s = read(text, "D");
     assert_eq!(s.value, "b");
     s.lib_id = "F".into();
-    let new = update_symbol(text, "D", &s).unwrap();
+    let new = update_symbol(text, "D", &s).unwrap().text;
     assert_eq!(symbol_names(&new).unwrap(), ["F", "E"]);
     assert_eq!(read(&new, "F").value, "b");
 }
@@ -432,7 +436,7 @@ fn a_full_turn_is_a_circle() {
                 stroke: Stroke::default(),
                 fill: Fill::None,
             }];
-            let entry = symbol_with_report(&s, version).text;
+            let entry = symbol(&s, version).text;
             let back = a(&format!("(kicad_symbol_lib (version {version})\n{entry})"));
             let round: f64 = back
                 .graphics
@@ -469,10 +473,10 @@ fn lower_case_fields_that_go_are_reported() {
     ] {
         s.properties.insert(key.into(), value.into());
     }
-    let lost = put_symbol_with_report(None, &s, false).unwrap().left_out;
+    let lost = put_symbol(None, &s, false).unwrap().diagnostics;
     for key in ["\"description\"", "\"datasheet\"", "\"value\""] {
         assert_eq!(
-            lost.iter().filter(|l| l.contains(key)).count(),
+            lost.iter().filter(|l| l.message.contains(key)).count(),
             1,
             "{lost:?}"
         );
@@ -481,7 +485,7 @@ fn lower_case_fields_that_go_are_reported() {
     s.properties.insert("description".into(), "a".into());
     s.properties.remove("datasheet");
     s.properties.remove("value");
-    let lost = put_symbol_with_report(None, &s, false).unwrap().left_out;
+    let lost = put_symbol(None, &s, false).unwrap().diagnostics;
     assert!(lost.is_empty(), "{lost:?}");
 }
 
@@ -499,8 +503,8 @@ fn old_libraries_get_old_overbars() {
         s.pins[0].name = name.into();
         s.value = name.into();
         for new in [
-            update_symbol(&text, "A", &s).unwrap(),
-            put_symbol(Some(&text), &s, true).unwrap(),
+            update_symbol(&text, "A", &s).unwrap().text,
+            put_symbol(Some(&text), &s, true).unwrap().text,
         ] {
             assert!(new.contains(&format!("(name \"{stored}\"")), "{new}");
             assert!(
@@ -510,13 +514,13 @@ fn old_libraries_get_old_overbars() {
         }
         // The next version has the new notation.
         let later = text.replace("20201005", "20210606");
-        let new = update_symbol(&later, "A", &s).unwrap();
+        let new = update_symbol(&later, "A", &s).unwrap().text;
         assert!(new.contains(&format!("(name \"{name}\"")), "{new}");
     }
     let mut s = a(&text);
     s.pins[0].name = "~{A B}".into();
-    let w = put_symbol_with_report(Some(&text), &s, true).unwrap();
-    assert_eq!(w.left_out.len(), 1, "{:?}", w.left_out);
+    let w = put_symbol(Some(&text), &s, true).unwrap();
+    assert_eq!(w.diagnostics.len(), 1, "{:?}", w.diagnostics);
 }
 
 #[test]
@@ -534,7 +538,7 @@ fn a_field_given_as_a_text_is_added() {
             ..s.fields[0].clone()
         });
     }
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert_eq!(a(&new).properties["Description"], "x");
     assert_eq!(a(&new).properties["Maker"], "x");
 }
@@ -612,7 +616,7 @@ fn drawings_change_in_place() {
         assert_eq!(before.graphics.len(), 1);
         let mut s = before.clone();
         s.graphics.extend(artwork());
-        let drawn = update_symbol(&text, "A", &s).unwrap();
+        let drawn = update_symbol(&text, "A", &s).unwrap().text;
         for kept in [rect, &pin, hidden] {
             assert!(drawn.contains(kept), "{drawn}");
         }
@@ -634,20 +638,20 @@ fn drawings_change_in_place() {
         if let Shape::Circle { center, .. } = &mut s.graphics[2].shape {
             *center = Point::from_mm(20.0, 0.0);
         }
-        let changed = update_symbol(&drawn, "A", &s).unwrap();
+        let changed = update_symbol(&drawn, "A", &s).unwrap().text;
         assert_eq!(a(&changed).graphics, s.graphics, "{changed}");
         assert!(changed.contains("(uuid \"kept\")"));
 
         // Nothing is left of the drawings when all go.
         s.graphics = before.graphics;
-        assert_eq!(update_symbol(&changed, "A", &s).unwrap(), text);
+        assert_eq!(update_symbol(&changed, "A", &s).unwrap().text, text);
         s.graphics.clear();
-        let bare = update_symbol(&text, "A", &s).unwrap();
+        let bare = update_symbol(&text, "A", &s).unwrap().text;
         assert_eq!(a(&bare).graphics, []);
         assert!(bare.contains(hidden) && bare.contains(&pin), "{bare}");
         // And one can be drawn there again.
         s.graphics = artwork().split_off(2);
-        let again = update_symbol(&bare, "A", &s).unwrap();
+        let again = update_symbol(&bare, "A", &s).unwrap().text;
         assert_eq!(a(&again).graphics.len(), 4, "{again}");
         assert!(again.contains(&pin), "{again}");
     }
@@ -664,7 +668,7 @@ fn a_unit_without_a_body_gets_its_drawings() {
         pin("1", "a", 0.0, "")
     )))
     .pins;
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert_eq!(new.matches("\"A_1_1\"").count(), 1, "{new}");
     assert_eq!(a(&new).graphics.len(), 6, "{new}");
     assert_eq!(a(&new).pins, s.pins, "{new}");
@@ -691,7 +695,7 @@ fn drawings_belong_to_their_units() {
     let error = update_symbol(&text, "A", &s).unwrap_err().to_string();
     assert!(error.contains("several units share"), "{error}");
     s.other_units[0].graphics.remove(0);
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert!(
         !new.contains("(xy 1 0)") && new.contains("(xy 2 0)"),
         "{new}"
@@ -699,7 +703,7 @@ fn drawings_belong_to_their_units() {
 
     let mut s = before.clone();
     s.other_units[0].graphics.extend(artwork());
-    let new = update_symbol(&text, "A", &s).unwrap();
+    let new = update_symbol(&text, "A", &s).unwrap().text;
     assert_eq!(a(&new).graphics, before.graphics);
     assert_eq!(a(&new).other_units[0].graphics.len(), 8, "{new}");
 }

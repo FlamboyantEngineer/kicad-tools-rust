@@ -152,9 +152,9 @@ fn a_sheet_inside_itself_is_reported() {
     assert!(message.contains("back in c.kicad_sch"), "{message}");
 }
 
-/// KS8-17: a file that is there but is not UTF-8 is unreadable, not missing.
+/// KS8-17: a file that is there but is not UTF-8 is read with a warning, and is not missing.
 #[test]
-fn a_child_sheet_that_is_not_utf8_is_unreadable() {
+fn a_child_sheet_that_is_not_utf8_is_read() {
     let dir = fixture::Fixture::new();
     let children = sheet("A", "a", "c.kicad_sch") + &sheet("B", "b", "none.kicad_sch");
     let root = doc(20_250_114, "ROOT", "", &children);
@@ -163,9 +163,17 @@ fn a_child_sheet_that_is_not_utf8_is_unreadable() {
     *child.iter_mut().find(|b| **b == b'X').unwrap() = 0xB5;
     std::fs::write(dir.join("c.kicad_sch"), &child).unwrap();
     let design = kicad_tools::read_schematic(&dir.join("r.kicad_sch"));
+    let design = design.unwrap();
+    assert_eq!(codes(&design), ["kicad.sch.missing-sheet"]);
+    let replaced = design.diagnostics.iter();
+    let replaced: Vec<_> = replaced
+        .filter(|d| d.code == "kicad.project.invalid-text")
+        .map(|d| d.file.as_deref())
+        .collect();
+    assert_eq!(replaced, [Some("c.kicad_sch")]);
     assert_eq!(
-        codes(&design.unwrap()),
-        ["kicad.sch.unreadable-sheet", "kicad.sch.missing-sheet"]
+        design.schematic.unwrap().sheets[1].texts[0].text,
+        "10 \u{fffd}"
     );
 }
 

@@ -5,16 +5,17 @@ use std::collections::BTreeSet;
 use serde_json::{Map, Value as Json, json};
 
 use super::super::proto::{Message, ProtoError};
-use super::super::{ApiError, Document};
+use super::super::{ApiError, Document, DocumentKind};
 use super::items::layer_name;
 use super::schematic::{integer, length};
-use super::{Args, Effect, Entry, Toolbox, invalid, is_board};
+use super::{Args, Effect, Entry, Scope, Toolbox, invalid, is_board};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
         name: "get_settings",
         description: "Settings of the open board, schematic and project, in the JSON form that update_settings takes: lengths in nanometres. rules: minimum sizes and clearances, predefined sizes, teardrops, severities. custom_rules: the .kicad_dru rules. layers: copper count and enabled layers.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"], "description": "For title_block, page and variants when both are open. Default pcb."},
             "sections": {"type": "array", "items": {"enum": ["rules", "custom_rules", "stackup", "layers", "text_defaults", "plot", "origins", "title_block", "page", "variants", "net_classes", "net_class_assignments", "text_variables"]}}"#,
@@ -31,6 +32,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "update_settings",
         description: "Change one section of get_settings. values has only the members to change, as get_settings shows them; a list replaces the whole list. origins takes grid and drill as [x, y] in mm. layers takes copper (a count) and others (names). variants takes add, delete, rename {from, to} and show. Settings are not in KiCad's undo.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"], "description": "For title_block, page and variants. Default pcb."},
             "section": {"enum": ["rules", "custom_rules", "stackup", "layers", "plot", "origins", "title_block", "page", "variants", "text_variables"]},
@@ -42,6 +44,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "update_net_classes",
         description: "Add net classes or change those that exist, and put nets in classes. Only the values given change. Not in KiCad's undo.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "classes": {"type": "array", "items": {"type": "object", "properties": {
                 "name": {"type": "string"}, "clearance": {"type": "number"}, "track_width": {"type": "number"},
@@ -72,14 +75,22 @@ fn either(kicad: &Toolbox, args: &Args) -> Result<Document, ApiError> {
     match kicad.board() {
         Ok(board) => Ok((*board).clone()),
         // Two boards, or one that does not answer, are no reason to change the schematic.
-        Err(ApiError::NotRunning(_)) => match kicad.schematic() {
+        Err(e) if e.is_not_open() => match kicad.schematic() {
             Ok(schematic) => Ok((*schematic).clone()),
-            Err(ApiError::NotRunning(_)) => {
-                Err(ApiError::NotRunning("no board or schematic is open".into()))
-            }
+            Err(e) if e.is_not_open() => Err(ApiError::NoDocument(DocumentKind::Any)),
             Err(e) => Err(e),
         },
         Err(e) => Err(e),
+    }
+}
+
+/// The document whose settings a call changes.
+pub(super) fn document(kicad: &Toolbox, args: &Args) -> Result<Document, ApiError> {
+    match args.text("section")? {
+        Some("rules" | "custom_rules" | "stackup" | "layers" | "plot" | "origins") => {
+            Ok((*kicad.board()?).clone())
+        }
+        _ => either(kicad, args),
     }
 }
 
@@ -119,7 +130,7 @@ fn change_variants(document: &Document, values: &Args) -> Result<(), ApiError> {
     let show = values.text("show")?;
     let now = document.variants()?;
     let mut names: BTreeSet<&str> = now.iter().map(|(name, _)| name.as_str()).collect();
-    let none = |name: &str| invalid(format!("there is no variant {name}"));
+    let none = |name: &str| ApiError::not_found("variant", name);
     let fresh = |new: bool, name: &str| {
         if name.trim().is_empty() {
             return Err(invalid("a variant needs a name"));
@@ -370,7 +381,7 @@ fn net_classes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             if name == "Default" {
                 return Err(invalid("the class Default cannot be deleted"));
             }
-            let at = at.ok_or_else(|| invalid(format!("there is no net class {name}")))?;
+            let at = at.ok_or_else(|| ApiError::not_found("net class", name))?;
             classes.remove(at);
             deleted.insert(name);
             continue;

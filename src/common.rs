@@ -4,7 +4,6 @@
 //! become nanometres and Y points up. [`LayerMap`] turns layer names into [`Layer`]s, and
 //! [`Placement`] moves the items of a footprint to their place on the board.
 
-use ecad_model::Diagnostic;
 use ecad_model::geometry::{
     Color, Coord, Dash, Fill, HAlign, LineEnding, LineEndingStyle, Point, Shape, Stroke, Text,
     TextStyle, VAlign, mm,
@@ -43,9 +42,11 @@ pub fn length(node: &Node, name: &str) -> Option<Coord> {
 /// Millimetres to nanometres, clamped to ±2.147 m as KiCad clamps board units, so that later
 /// sums and negations cannot overflow.
 pub fn board_mm(value: f64) -> Coord {
-    const LIMIT_MM: f64 = 2_147.483_637;
-    mm(value.clamp(-LIMIT_MM, LIMIT_MM))
+    mm(value.clamp(-BOARD_LIMIT_MM, BOARD_LIMIT_MM))
 }
+
+/// The limit of [`board_mm`], in millimetres.
+pub(crate) const BOARD_LIMIT_MM: f64 = 2_147.483_637;
 
 /// The ±2.147 m board limit of [`board_mm`], in nanometres.
 const BOARD_LIMIT: Coord = 2_147_483_637;
@@ -914,41 +915,6 @@ pub(crate) fn title_block_var<'a>(tb: &'a BTreeMap<String, String>, name: &str) 
         }
     };
     tb.get(key).map(String::as_str)
-}
-
-/// Most kinds of items of one diagnostic code that a document lists by name.
-const MAX_NOTE_KINDS: usize = 8;
-
-/// Turns the counted notes of a document, by code and kind, into one diagnostic for each kind.
-/// The kinds are words of the file, so past [`MAX_NOTE_KINDS`] of one code the rest share one
-/// diagnostic. Items with the code `skipped` were left out.
-pub(crate) fn push_notes(
-    notes: BTreeMap<(&'static str, String), usize>,
-    skipped: &str,
-    out: &mut Vec<Diagnostic>,
-) {
-    let mut listed: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut rest: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
-    for ((code, what), count) in notes {
-        let kinds = listed.entry(code).or_default();
-        *kinds += 1;
-        if *kinds > MAX_NOTE_KINDS {
-            let (kinds, items) = rest.entry(code).or_default();
-            *kinds += 1;
-            *items += count;
-            continue;
-        }
-        let message = if code == skipped {
-            format!("skipped {count} unsupported `{what}` item(s)")
-        } else {
-            format!("{what}: {count} item(s)")
-        };
-        out.push(Diagnostic::info(code, message));
-    }
-    for (code, (kinds, items)) in rest {
-        let message = format!("and {kinds} more kinds: {items} item(s)");
-        out.push(Diagnostic::info(code, message));
-    }
 }
 
 #[cfg(test)]

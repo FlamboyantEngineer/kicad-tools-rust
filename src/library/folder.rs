@@ -1,22 +1,23 @@
 //! A `.pretty` folder: one library with a file for each footprint.
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use ecad_model::board::{Board, Component};
 use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::files::{FileKind, file_name, stem};
-use crate::sexpr::root_lists;
+use crate::pcb::ReadOptions;
+use crate::project::Decoder;
 use crate::write::{self, FootprintOptions};
 
-use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint_item};
+use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint};
 
 /// Reads the footprints of a `.pretty` folder as one library. `files` gives the path and content of each
 /// file, in the order wanted; those that are no `.kicad_mod` are passed over.
 ///
 /// A footprint is named after its file, as KiCad does, whatever name is written inside. A file that does
-/// not read is left out, with the diagnostic `kicad.lib.unreadable-footprint`.
+/// not read is left out, with the diagnostic `kicad.lib.unreadable-footprint`. Each diagnostic names its file by
+/// the path given.
 ///
 /// ```
 /// use kicad_tools::library::read_footprint_folder;
@@ -40,23 +41,27 @@ pub fn read_footprint_folder<N: AsRef<str>, T: AsRef<[u8]>>(
         if FileKind::of(path) != Some(FileKind::Footprint) {
             continue;
         }
-        let read = std::str::from_utf8(content.as_ref()).map_err(|e| e.to_string());
-        let read = read.and_then(|text| {
-            crate::read_footprints(file_name(path), text).map_err(|e| e.to_string())
-        });
-        match read {
+        let mut decoder = Decoder::default();
+        let text = decoder.text(path, content.as_ref());
+        match crate::read_footprints(file_name(path), &text) {
             Ok(mut read) => {
                 // A file with several, which KiCad does not write here, has no name for each.
                 if let [one] = read.footprints.as_mut_slice() {
                     set_name(one, stem(path));
                 }
                 out.footprints.append(&mut read.footprints);
+                decoder.report(&mut read.diagnostics);
+                for note in &mut read.diagnostics {
+                    // The reader knows the name of the file only.
+                    note.file = Some(path.to_owned());
+                }
                 out.diagnostics.append(&mut read.diagnostics);
             }
-            Err(why) => out.diagnostics.push(Diagnostic::error(
-                "kicad.lib.unreadable-footprint",
-                format!("{}: {why}", file_name(path)),
-            )),
+            Err(why) => {
+                let message = format!("{}: {why}", file_name(path));
+                let note = Diagnostic::error("kicad.lib.unreadable-footprint", message);
+                out.diagnostics.push(note.in_file(path));
+            }
         }
     }
     out
@@ -95,7 +100,8 @@ pub struct FootprintSummary {
 /// # Errors
 /// When `text` is not one footprint.
 pub fn footprint_summary(text: &str) -> Result<FootprintSummary, crate::Error> {
-    let read = crate::read_footprint("", &without_embedded(text))?;
+    let options = ReadOptions::default().without_embedded_models();
+    let read = crate::read_footprints_with("", text, &options)?;
     let Some(board) = read.footprints.first() else {
         return Ok(FootprintSummary::default());
     };
@@ -107,19 +113,6 @@ pub fn footprint_summary(text: &str) -> Result<FootprintSummary, crate::Error> {
         description: component.map_or("", Component::description).to_owned(),
         contacts: numbers.len(),
     })
-}
-
-/// `text` without the files embedded in it. One that does not parse stays, for the reader to refuse.
-fn without_embedded(text: &str) -> Cow<'_, str> {
-    let root = root_lists(text).ok();
-    let lists = root.iter().flat_map(|root| &root.lists);
-    let embedded = lists.filter(|(_, n)| n.is("embedded_files"));
-    let mut out = Cow::Borrowed(text);
-    // From the end, so that the places before stay as they are.
-    for (range, _) in embedded.collect::<Vec<_>>().into_iter().rev() {
-        out.to_mut().replace_range(range.clone(), "");
-    }
-    out
 }
 
 /// The names of the files in a `.pretty` folder, from which it is told what a change does to them. It does
@@ -147,6 +140,7 @@ pub struct FootprintFolder {
 
 /// What a change does to the files of a [`FootprintFolder`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FolderChange {
     /// The files to write and, with `None`, to delete, in the order to do it in: so that no footprint is
     /// gone when the second step fails, except where a name changes in case alone, which is one file on some
@@ -154,8 +148,8 @@ pub struct FolderChange {
     pub files: Vec<(String, Option<String>)>,
     /// The footprint as the new file reads. `None` when it was removed.
     pub footprint: Option<Board>,
-    /// What the file does not hold of what was given, one line for each.
-    pub left_out: Vec<String>,
+    /// What the file does not hold of what was given. The codes are in `specs/LIMITS.md`.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl FootprintFolder {
@@ -180,7 +174,7 @@ impl FootprintFolder {
         found.map(String::as_str)
     }
 
-    /// Adds the first component of `board`, or with `replace` puts it in the place of the footprint of its
+    /// Adds the component of `board`, or with `replace` puts it in the place of the footprint of its
     /// name.
     ///
     /// # Errors
@@ -197,14 +191,14 @@ impl FootprintFolder {
         if old.is_some() && !replace {
             return Err(LibraryError::Exists(name.to_owned()));
         }
-        let written = write::footprint_with_report(board, options)
+        let written = write::footprint(board, options)
             .map_err(|e| LibraryError::Unsupported(e.to_string()))?;
         let read = crate::read_footprint("", &written.text);
         let footprint = read.ok().and_then(|mut design| design.footprints.pop());
         Ok(FolderChange {
             files: moved(old, name, written.text),
             footprint,
-            left_out: written.left_out,
+            diagnostics: written.diagnostics,
         })
     }
 
@@ -226,7 +220,7 @@ impl FootprintFolder {
         Ok(FolderChange {
             files: moved(old, name, text.to_owned()),
             footprint: Some(board),
-            left_out: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 
@@ -249,11 +243,11 @@ impl FootprintFolder {
         if new.is_some_and(|new| new != old) {
             return Err(LibraryError::Exists(new_name.to_owned()));
         }
-        let changed = update_footprint_item(text, after)?;
+        let changed = update_footprint(text, after)?;
         Ok(FolderChange {
             files: moved(Some(old), new_name, changed.text),
             footprint: Some(changed.item),
-            left_out: Vec::new(),
+            diagnostics: changed.diagnostics,
         })
     }
 
@@ -267,7 +261,7 @@ impl FootprintFolder {
         Ok(FolderChange {
             files: vec![(file.to_owned(), None)],
             footprint: None,
-            left_out: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 }
@@ -365,7 +359,7 @@ mod tests {
                 .unwrap()
                 .footprints
                 .remove(0);
-            let model = write::footprint_with_report(
+            let model = write::footprint(
                 &Board {
                     components: vec![Component {
                         models: vec![Model3d {
@@ -386,7 +380,6 @@ mod tests {
             );
             let with_model = model.unwrap().text;
             embedded += usize::from(with_model.contains("(embedded_files"));
-            assert!(!without_embedded(&with_model).contains("embedded_files"));
             let numbers: BTreeSet<_> = whole.pads.iter().map(|p| &p.number).collect();
             let expected = FootprintSummary {
                 name: whole.components[0].footprint.clone(),
@@ -444,7 +437,7 @@ mod tests {
         assert_eq!(rename("B"), Err(LibraryError::Exists("B".into())));
         for bad in ["x/y", r"..\x", "x?"] {
             assert!(
-                matches!(rename(bad), Err(LibraryError::Unsupported(_))),
+                matches!(rename(bad), Err(LibraryError::BadName(_))),
                 "{bad}"
             );
         }

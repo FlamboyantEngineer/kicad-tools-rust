@@ -1,5 +1,5 @@
 //! Pictures and measuring against stand-ins for KiCad and for `kicad-cli` (KT-TOOLS-8).
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 
@@ -61,7 +61,13 @@ fn stand_in_for_kicad_cli() {
             out
         };
         if c.kind() == "RunBoardJobExport3D" {
-            let there = models.iter().filter(|(name, _)| !name.contains("missing"));
+            // It also fails on models inside the board, as 11.0.0-rc1 can.
+            let is_there = |name: &str| {
+                !name.contains("missing")
+                    && !name.starts_with("kicad-embed:")
+                    && (!Path::new(name).is_absolute() || Path::new(name).is_file())
+            };
+            let there = models.iter().filter(|(name, _)| is_there(name));
             std::fs::write(&file, glb(there)).unwrap();
         } else {
             std::fs::write(&file, SVG).unwrap();
@@ -227,6 +233,27 @@ fn a_model_is_found_from_the_projects_folder() {
     let file = out["models"][0]["file"].as_str().unwrap();
     assert_eq!(Path::new(file), c.at("3d/a.step"));
     assert_eq!(out["not_measured"], json!(["3d/missing.step"]));
+}
+
+/// KT-TOOLS-8.9
+#[test]
+fn a_model_inside_the_board_is_measured_from_a_file() {
+    let c = with_cli("embedded");
+    let data = "|KLUv/SAf+QAASVNPLTEwMzAzLTIxOwpFTkQtSVNPLTEwMzAzLTIxOw==|";
+    let model = |name: &str| format!("(model \"kicad-embed://{name}.step\" (offset (xyz 0 0 0)))");
+    let text = board(&format!("{} {}", model("lost"), model("part")));
+    let store =
+        format!("(embedded_files (file (name \"part.step\") (type model) (data {data})))\n)\n");
+    {
+        let mut w = c.world.lock().unwrap();
+        w.board = Some(text.trim_end().trim_end_matches(')').to_owned() + &store);
+        w.footprints = vec![footprint(&[])];
+    }
+    let args = json!({"footprint": "R0"});
+    let out = c.call("measure_3d_models", args).unwrap();
+    assert_eq!(out["models"][0]["file"], "kicad-embed://part.step", "{out}");
+    assert_eq!(out["models"].as_array().unwrap().len(), 1);
+    assert_eq!(out["not_measured"], json!(["kicad-embed://lost.step"]));
 }
 
 fn forget(picture: &Json) {
@@ -446,4 +473,62 @@ fn a_footprint_picture_says_what_is_wrong() {
             "{error}"
         );
     }
+}
+
+/// KT-LIVE-8.3, KT-TOOLS-5.3
+#[test]
+fn an_export_without_a_window_has_the_changes() {
+    use kicad_tools::live::export::Kind;
+    for window in [false, true] {
+        let c = with_cli(&format!("current-{window}"));
+        let live = board("(property \"State\" \"UNSAVED\")");
+        c.put("a.kicad_pcb", board("(property \"State\" \"SAVED\")"));
+        {
+            let mut w = c.world.lock().unwrap();
+            w.board = Some(live);
+            w.window = window;
+        }
+        let board = c.kicad.board().unwrap();
+        let output = c.root.join("out.svg");
+        let made = board.export_current(Kind::BoardSvg.job(), &output);
+        if window {
+            // The open KiCad is asked itself, and this stand-in for it has no exports.
+            assert!(made.unwrap_err().is_unsupported());
+            continue;
+        }
+        assert_eq!(made.unwrap().files, std::slice::from_ref(&output));
+        assert!(output.is_file());
+        let copy = std::fs::read_to_string(c.root.join("seen/a.kicad_pcb")).unwrap();
+        assert!(copy.contains("UNSAVED"));
+    }
+}
+
+/// KT-TOOLS-5.1
+#[test]
+fn an_export_goes_into_the_folders_the_host_allows() {
+    let c = with_cli("folders");
+    {
+        let mut w = c.world.lock().unwrap();
+        w.board = Some(board(""));
+        w.window = false;
+    }
+    let (out, other) = (c.root.join("out"), c.root.join("other"));
+    let args = |file: PathBuf| json!({"kind": "pcb_svg", "output": file});
+    let error = c.call("export_file", args(out.join("a.svg"))).unwrap_err();
+    assert!(error.contains("not a path inside the project's folder"));
+
+    let kicad = c.kicad.clone().output_folders(vec![out.clone()]);
+    let export = |file: PathBuf| kicad.call("export_file", &args(file));
+    export(out.join("deep/a.svg")).unwrap();
+    assert!(out.join("deep/a.svg").is_file());
+    // The project's folder stays, by a path from it.
+    export("a.svg".into()).unwrap();
+    assert!(c.at("a.svg").is_file());
+    for no in [other.join("a.svg"), out.join("../other/a.svg")] {
+        assert!(export(no).is_err());
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, out.join("link")).unwrap();
+    assert!(export(out.join("link/a.svg")).is_err());
+    assert!(!other.join("a.svg").exists());
 }

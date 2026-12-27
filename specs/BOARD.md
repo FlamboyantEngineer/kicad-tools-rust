@@ -19,6 +19,8 @@
 - **1.5** Mask and silkscreen colors come from the stack-up, the top one first. Colors are `#RRGGBB`,
   `#RRGGBBAA` or one of the names in KT-BOARD-9; other names give no color. `copper_finish` becomes the finish.
 - **1.6** `dielectric_constraints`, `edge_connector` and `edge_plating` become the build options of the board.
+- **1.7** Tracks, vias, zones, drawings and texts have the `uuid` or `tstamp` of their item as `id`, also a locked one. All that one item
+  draws, such as the lines of a dimension or a zone on several layers, has the same.
 
 ## KT-BOARD-2 Nets
 
@@ -26,7 +28,7 @@
   net.
 - **2.2** KiCad 5 `net_class` members set the class of their nets. Other classes come from the project
   ([PROJECT.md](PROJECT.md)).
-- **2.3** Differential pairs are inferred from net names, and routed lengths are computed, for every board.
+- **2.3** Differential pairs are inferred from net names for every board. Routed lengths are left to the caller (KT-PROJECT-1.10).
 - **2.4** Pads of a footprint that one entry of `jumper_pad_groups` names, and with `duplicate_pad_numbers_are_jumpers` pads
   of one number, are a `Jumper` that is not drawn: they miss no connection. The file holds no ratsnest lines;
   `ecad_model::ratsnest` works them out.
@@ -95,7 +97,7 @@
   every unknown item of the board or of a footprint.
 - **7.2** An item on an unknown layer, or without one, is dropped with `kicad.pcb.unknown-layer`. The same code names
   every unknown layer of a pad or zone, which keeps its other layers, and that of a footprint, which goes to the top.
-- **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and plot settings other
+- **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and KT-PROJECT-8, and plot settings other
   than `viasonmask` are ignored without a diagnostic.
 
 ## KT-BOARD-8 Dimensions
@@ -161,16 +163,19 @@ dimension; a line of no length is left out.
   layer table and names of layers get new text. The rest of the file keeps its bytes.
 - **10.2** An attribute that did not change keeps its text, and so do attributes and items this crate does not know. All
   dielectrics between two copper layers are written as one item with sublayers, numbered from the top, and paste
-  layers stay. A dielectric with a permittivity or a loss tangent has a material too (`Unnamed` without one, with a note),
+  layers stay. A dielectric with a permittivity or a loss tangent has a material too (`Unnamed` without one, which a diagnostic tells),
   because KiCad drops the figures otherwise.
-- **10.3** What KiCad has no place for is not written and is listed in `StackupChanged::notes`: thermal and mechanical figures,
-  names of dielectrics, plating, a second finish, and before file version 20260511 the frequency and the model.
+- **10.3** What KiCad has no place for is not written and is told in `StackupChanged::diagnostics`: thermal and mechanical figures,
+  names of dielectrics, plating, a second finish, and before file version 20260511 the frequency and the model. `StackupChanged::lost` has the
+  figures of materials among them, by layer, and `stack` is the stack-up as the new file reads.
 - **10.4** When copper layers are added or removed, the inner layers are named `In1.Cu` and on from the top and get
   the numbers of the file's version. Tracks, zones, vias, pads and drawings go with their layer. A removed layer must have
   nothing on it; the error counts what is there. A changed name of a copper layer becomes the user's name in the layer
   table.
-- **10.5** Refused are an odd number of copper layers, a dielectric outside the outer copper, a second coat of a kind on a side,
+- **10.5** Refused are an odd number of copper layers, more than 32 of them, a dielectric outside the outer copper, a second coat of a kind on a side,
   coverlay, adhesive and stiffener layers, and all that `Stackup::check_change` refuses.
 - **10.6** A file without a stack-up gets one.
 - **10.7** Line ends stay as they are. The result is read again, and an error is returned when its layers are not the new
   ones or the number of items on the board changed.
+- **10.8** `pcb::stackup_support(version)` tells what a file of a version stores. A stack-up that is written reads back as
+  `StackupSupport::trimmed` gives it, except that KiCad names the layers without a name.

@@ -251,9 +251,9 @@ fn old_overbars_survive_a_change_in_place() {
         ("~{U}", "~{CS}")
     );
     let update = kicad_tools::library::update_symbol;
-    assert_eq!(update(library, "U", &symbol).unwrap(), library);
+    assert_eq!(update(library, "U", &symbol).unwrap().text, library);
     symbol.pins[0].name = "~{WR}".into();
-    let new = update(library, "U", &symbol).unwrap();
+    let new = update(library, "U", &symbol).unwrap().text;
     assert_eq!(new, library.replace("~CS~", "~WR~"));
     assert_eq!(read(&new).pins, symbol.pins);
 }

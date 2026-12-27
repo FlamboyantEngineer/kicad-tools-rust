@@ -1,6 +1,6 @@
 # Tools for agents on the open board and schematic
 
-`live::tools` offers what [LIVE.md](LIVE.md) can do as tools: a name, a description and a JSON schema for each, and one call that takes
+`live::tools`, with the feature `live-tools`, offers what [LIVE.md](LIVE.md) can do as tools: a name, a description and a JSON schema for each, and one call that takes
 and returns JSON. A server for the Model Context Protocol passes them on as they are. Tested with KiCad 11.0.0-rc1
 on Linux with and without a window, and on Windows 11 through `kicad-cli api-server` without a window.
 
@@ -23,11 +23,13 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   by its path, such as `changes[2].side`. `null` counts as not given, and one text as a list of one. The names of fields, nets and
   settings are free.
 - **1.3** `Effect` says whether a tool only reads, edits the document in one undo step, or writes files or settings outside KiCad's undo.
+  `Scope` says what it works on: the board, the schematic, either, libraries or every KiCad.
 - **1.4** Lengths are millimetres with Y down, angles degrees. `get_items`, `edit_items`, `get_settings`, `update_settings` and
   `send_command` use KiCad's own messages in JSON, with nanometres.
 - **1.5** `Toolbox` holds every KiCad that answers. A tool takes the board or schematic that is open; where both are, `document` says
-  which. Several open boards, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
+  which. Several open boards, which the error names, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
   instead. A KiCad that was closed is left out. Library tools ask each until one has the libraries. `reload_libraries` asks all.
+  When none of them did it, the error is that of a KiCad that has the command.
 - **1.6** Long lists come in parts, with `total` and `next_offset`.
 - **1.7** A list that limits what a tool takes (`ids`, `nets`, `kinds`, `layers`, `targets`, ...) is an error when it is empty: it fits nothing, and
   is never taken for all. A net name or an id that is not there is an error; a pattern that fits nothing is not. An argument for the other
@@ -39,6 +41,11 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   box for are counted in `without_place`.
 - **1.10** `Toolbox::refresh` lets go of a KiCad that was closed or started anew and takes in new ones. A connection to one that still runs, also one that
   is busy or gives no answer, stays with its snapshots. `board`, `schematic` and `clients` give what the tools work on.
+  `Session` keeps a `Toolbox` for a program that runs longer than KiCad's windows. It connects at the first call and refreshes when what a
+  call needs is not open. It repeats that call once, unless KiCad got a command before that may have changed something.
+- **1.11** `Toolbox::target` gives the document a call would change, or whose project it would, with the same rules as the call. It is `None`
+  for reads, dry runs, exports and libraries, and for a `send_command` that is not for one document or whose name starts with `Get`.
+- **1.12** `Toolbox::on` limits the tools to documents of the host's choice, and to the KiCads that have them open.
 
 ## KT-TOOLS-2 Editing
 
@@ -48,7 +55,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   without an id. Only what KiCad has to show first (footprints from a library, new items on a sheet) is made and dropped again. When
   KiCad does not drop it, the call fails with `StepOpen` (KT-LIVE-4.2) and says that the changes are there.
 - **2.3** `get_session` gives a revision of each document, made from its items. Zone fills do not count, also those inside footprints, so
-  refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused.
+  refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused before
+  anything else is looked at, also in a dry run and when there would be nothing to change.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them;
   only `include_locked`, or a call that does nothing but lock or unlock, reaches them. A locked zone is an error (KT-TOOLS-9.4).
 - **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
@@ -68,9 +76,10 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   that do not are named. Copper that is there already is not added again, nor is a sheet laid out twice that is named twice. Rule areas
   whose outline is around the source's footprints are copied with their rules; placement areas, teardrops and copper without a net are
   not.
-- **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity.
+- **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity. One
+  question goes along all nets at once, so their number does not add to the questions.
 - **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
-  locked tracks and where a track is too short, and says so. It also skips a corner when an end, a crossing track, an arc, a via or a pad
+  locked tracks and where a track is too short, and says so with a text and a code (KT-OPS-2.2). It also skips a corner when an end, a crossing track, an arc, a via or a pad
   of the net touches a piece that the arc replaces and not what stays of the tracks: it would lose its contact.
 - **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
@@ -105,7 +114,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   hierarchical label and a sheet pin, or a power symbol or global label when it had one. A local power symbol counts as a local label. A net
   without a name gets one from a pin, `U1_Q`, or `U1_Q_N` for a pin with a bar; when that is in use, one with the pin's number. It compares the pins that are connected
   before and after, and lists differences with a warning. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
-  through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates.
+  through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates. Each
+  problem has a code (KT-OPS-3.6).
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back. The files are backed up and changed as in 7.6, and the reply names the backup. Refused before anything
@@ -115,10 +125,14 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **4.11** A new sheet's name is not empty, has no slash, and is not that of another sheet below the same parent.
 - **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
   is an error.
+- **4.13** Symbols are named as footprints are (3.1): by reference or id, and only when none has that name by a pattern, so `R?` is the part
+  without a number while there is one. A `reference` that names one part, for a change, a connection or the end of a wire, is an error when it
+  fits several. The units of a part with a number are one part; several parts called `R?` are told apart by their ids.
 
 ## KT-TOOLS-5 Exports and settings
 
-- **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked.
+- **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked. `Toolbox::output_folders` allows other
+  folders, which a whole path names. A link that leads out of one does not count as inside.
 - **5.2** `update_settings` changes the members given and leaves the others. A member that the section does not have is an error. Without
   `document` it is the board, and the schematic only when no board is open; the reply names the document. The names of variants are checked
   before the first change.
@@ -136,7 +150,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 ## KT-TOOLS-7 Changing libraries
 
 The tools change the files themselves, because 11.0.0-rc1 has no command for it. The open project is the one of the open documents;
-`projects` names others that follow.
+`projects` names others that follow. The work on the files is that of [LIBRARY-PROJECT.md](LIBRARY-PROJECT.md).
 
 - **7.1** `find_library_uses` lists where a library or an item is used: symbols on sheets and their copies in the file, footprint fields of
   symbols on sheets and in libraries, and footprints on boards. The open designs count as they are, the others as their files are. The
@@ -199,6 +213,8 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   region may have its corners in any order.
 - **8.8** `Toolbox::capture` takes the same picture and returns its bytes, its format, and what the tool says of it. No file or folder stays.
   `Picture::with_background` puts a color behind a drawing.
+- **8.9** A 3D model that a footprint or its board holds is written to a file for the picture or the measurement, because 11.0.0-rc1 can fail to
+  read it from the board. The answer has the name of the design.
 
 ## KT-TOOLS-9 Zones
 

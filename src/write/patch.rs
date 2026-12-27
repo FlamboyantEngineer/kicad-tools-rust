@@ -12,8 +12,8 @@ use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 
 use super::symbol::NEWEST;
-use super::{FootprintOptions, Form, quote};
-use crate::library::{LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
+use super::{FootprintOptions, Form, Losses, Unmodelled, quote};
+use crate::library::{Changed, LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -104,7 +104,7 @@ pub(crate) fn with_line_ends(written: String, line_end: &str) -> String {
 }
 
 /// `new` on a line of its own after `at`, indented like the line of `at`.
-fn line_after(text: &str, at: usize, new: &str) -> String {
+pub(crate) fn line_after(text: &str, at: usize, new: &str) -> String {
     let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let indent: String = text[line..]
         .chars()
@@ -162,7 +162,13 @@ fn unread(head: &str, atom: &Node<'_>, more: bool, leaf: bool) -> bool {
     match head {
         "attr" => !matches!(
             text,
-            "smd" | "through_hole" | "virtual" | "board_only" | "exclude_from_bom" | "dnp"
+            "smd"
+                | "through_hole"
+                | "virtual"
+                | "board_only"
+                | "exclude_from_pos_files"
+                | "exclude_from_bom"
+                | "dnp"
         ),
         // A pad can also be on drawing layers.
         "layers" => ![".Cu", ".Mask", ".Paste"].iter().any(|k| text.ends_with(k)),
@@ -698,27 +704,15 @@ fn reconcile(before: &SchSymbol, after: &mut SchSymbol) {
     }
 }
 
-/// What the writer leaves out of an item after the change and not before it: the file could not
-/// hold the change. A note about another pad, text or count is the same note.
-fn newly_lost(before: &[String], after: &[String]) -> Result<(), LibraryError> {
-    let kind = |line: &String| -> String {
-        let outside = line.split('"').step_by(2);
-        let words = outside.flat_map(|part| part.split(' '));
-        words
-            .filter(|w| !w.contains(|c: char| c.is_ascii_digit()))
-            .collect()
-    };
-    let mut known: Vec<String> = before.iter().map(kind).collect();
-    for line in after {
-        let kind = kind(line);
-        let Some(i) = known.iter().position(|k| *k == kind) else {
-            return Err(LibraryError::Unsupported(format!(
-                "the file cannot hold {line}"
-            )));
-        };
-        known.swap_remove(i);
+/// Fails when the writer leaves something out of an item after the change that it does not before it: the
+/// file could not hold the change.
+fn newly_lost(before: &Losses, after: &Losses) -> Result<(), LibraryError> {
+    match after.new_since(before) {
+        Some(what) => Err(LibraryError::Unsupported(format!(
+            "the file cannot hold {what}"
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `after` with the texts of the fields whose property alone was changed or removed.
@@ -824,10 +818,7 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
         crate::Error::Syntax(e) => LibraryError::Syntax(e),
         _ => wrong_file(text, "footprint"),
     })?;
-    let options = FootprintOptions {
-        embed_models: true,
-        ..FootprintOptions::default()
-    };
+    let options = FootprintOptions::default();
     let version = design.source.version.as_ref();
     let version = version.and_then(|v| v.parse::<u32>().ok());
     let form = Form {
@@ -837,11 +828,10 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     let line_end = line_end(text);
     let written = |b: &Board| {
         let written = super::footprint_as(b, &options, form);
-        let mut written = written.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
-        written.text = with_line_ends(written.text, line_end);
-        Ok::<_, LibraryError>(written)
+        let (text, lost) = written.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
+        Ok::<_, LibraryError>((with_line_ends(text, line_end), lost))
     };
-    let write = |b: &Board| written(b).map(|w| w.text);
+    let write = |b: &Board| written(b).map(|(text, _)| text);
     let read = |t: &str| crate::read_footprint("", t).ok()?.footprints.pop();
     let before = design.footprints.into_iter().next();
     let mut before = before.ok_or_else(|| Unmatched("footprint".to_owned()))?;
@@ -874,12 +864,9 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
         follow_names(&before, &new, &mut after);
         (before, entry) = (new, renamed.into());
     }
-    let (b, a) = (
-        written(&before)?,
-        written(&with_field_texts(&before, &after))?,
-    );
-    newly_lost(&b.left_out, &a.left_out)?;
-    let (b, a) = (b.text, a.text);
+    let (b, lost_before) = written(&before)?;
+    let (a, lost_after) = written(&with_field_texts(&before, &after))?;
+    newly_lost(&lost_before, &lost_after)?;
     let new = patch(&entry, &b, &a)?;
     let new = format!("{head}{new}{tail}");
     let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
@@ -897,9 +884,13 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
 /// Fails unless the pads that `after` has from `before` are in `result` as they were. Two pads at
 /// one place can be written alike and differ in what this crate does not write.
 fn same_pads_stay(before: &Board, after: &Board, result: &Board) -> Result<(), LibraryError> {
-    let mut old: Vec<&Pad> = before.pads.iter().collect();
-    let mut new: Vec<&Pad> = result.pads.iter().collect();
-    for pad in &after.pads {
+    // Of two pads that are alike but for their ids, either may be the one that goes.
+    let pads = |b: &Board| -> Vec<Pad> {
+        let pads = b.pads.iter().cloned();
+        pads.map(|pad| Pad { id: None, ..pad }).collect()
+    };
+    let (mut old, mut new) = (pads(before), pads(result));
+    for pad in pads(after) {
         let Some(i) = old.iter().position(|p| *p == pad) else {
             continue;
         };
@@ -1112,7 +1103,7 @@ pub(crate) fn symbol(
     text: &str,
     name: &str,
     after: &SchSymbol,
-) -> Result<(String, SchSymbol), LibraryError> {
+) -> Result<Changed<SchSymbol>, LibraryError> {
     let unsupported = |why: String| Err(LibraryError::Unsupported(why));
     let missing = || LibraryError::Missing(name.to_owned());
     let root = read_root(text, "kicad_symbol_lib")?;
@@ -1124,11 +1115,18 @@ pub(crate) fn symbol(
     let version = crate::library::version(&root);
     let line_end = line_end(text);
     let entry = &text[range.clone()];
-    let new_name = super::base_name(after);
+    let mut told = Losses::default();
+    // A name that stays can have a colon of its own.
+    let new_name = if after.lib_id == name {
+        name
+    } else {
+        super::base_name(after)
+    };
+    super::symbol::name_in(after, new_name, &mut told);
     if new_name.is_empty() {
         return Err(LibraryError::NoName);
     }
-    if let Some(what) = super::symbol::not_finite(after).first() {
+    if let Some(what) = super::symbol::not_finite(after).new_since(&Losses::default()) {
         return unsupported(format!("the file cannot hold {what}"));
     }
     let placed = |s: &SchSymbol| {
@@ -1141,10 +1139,12 @@ pub(crate) fn symbol(
         );
     }
     let mut after = after.clone();
+    super::symbol::number_by_pads(&mut after, &mut told);
     reconcile(before, &mut after);
     let after = &after;
-    let lost = |s: &SchSymbol| super::symbol_with_report(s, version).left_out;
-    newly_lost(&lost(before), &lost(after))?;
+    let nothing = Unmodelled::default();
+    let written = |s: &SchSymbol, name: &str| super::symbol::entry(s, name, version, &nothing);
+    newly_lost(&written(before, name).1, &written(after, name).1)?;
 
     // The pins and drawings, in the units they are in.
     let lists = root_lists(entry)?;
@@ -1279,7 +1279,7 @@ pub(crate) fn symbol(
             other_units: Vec::new(),
             ..s.clone()
         };
-        with_line_ends(super::symbol(&bare, version), line_end)
+        with_line_ends(written(&bare, name).0, line_end)
     };
     let mut entry = patch(&changed, &bare(before), &bare(after))?;
 
@@ -1309,9 +1309,11 @@ pub(crate) fn symbol(
         }
     }
     let new = out.apply(text);
-    let wanted = super::symbol(after, version);
-    let result = read_symbol(&new, new_name).map_err(|_| Unmatched("symbol".to_owned()))?;
-    if wanted == super::symbol(before, version) {
+    let wanted = written(after, new_name).0;
+    let result = read_symbol(&new, new_name)
+        .map_err(|_| Unmatched("symbol".to_owned()))?
+        .item;
+    if wanted == written(before, name).0 {
         let pins = |s: &SchSymbol| -> Vec<[Coord; 2]> {
             let pins = units(s).into_iter().flat_map(|(_, pins, _)| pins);
             pins.map(|p| [p.name_size, p.number_size]).collect()
@@ -1320,12 +1322,16 @@ pub(crate) fn symbol(
             return unsupported("the file cannot hold the text size of a pin".to_owned());
         }
     } else {
-        check(&super::symbol(&result, version), &wanted, || {
+        check(&written(&result, new_name).0, &wanted, || {
             let alone = format!("(kicad_symbol_lib (version {version}) {wanted})");
-            Some(super::symbol(&read_symbol(&alone, new_name).ok()?, version))
+            Some(written(&read_symbol(&alone, new_name).ok()?.item, new_name).0)
         })?;
     }
-    Ok((new, result))
+    Ok(Changed {
+        text: new,
+        item: result,
+        diagnostics: told.into_diagnostics(),
+    })
 }
 
 /// The symbol `entry` and its units under a new name.
@@ -1424,7 +1430,9 @@ mod tests {
     #[test]
     fn unchanged_items_keep_their_text() {
         for name in ["BUF", "BUF2"] {
-            let same = update_symbol(SYMBOLS, name, &read(SYMBOLS, name)).unwrap();
+            let same = update_symbol(SYMBOLS, name, &read(SYMBOLS, name))
+                .unwrap()
+                .text;
             assert_eq!(same, SYMBOLS);
         }
     }
@@ -1434,7 +1442,7 @@ mod tests {
         let mut s = read(SYMBOLS, "BUF");
         s.pins[1].name = "~{A}".into();
         s.pins[1].decoration = PinDecoration::Inverted;
-        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap();
+        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap().text;
         let (added, removed) = changed(SYMBOLS, &new);
         assert_eq!(
             added,
@@ -1463,7 +1471,7 @@ mod tests {
                 p.electrical = PinElectrical::Passive;
             }
         }
-        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap();
+        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap().text;
         let back = read(&new, "BUF");
         let numbers = |s: &SchSymbol| -> Vec<String> {
             let mut n: Vec<_> = s.pins.iter().map(|p| p.number.clone()).collect();
@@ -1492,7 +1500,7 @@ mod tests {
                 min.y = -7_620_000;
             }
         }
-        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap();
+        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap().text;
         let back = read(&new, "BUF");
         assert_eq!(back.properties["MPN"], "NEW \"1\"");
         assert_eq!(back.properties["Maker"], "ACME");
@@ -1515,7 +1523,10 @@ mod tests {
         ));
         s.properties.insert("Sim.Pins".into(), "2=in 1=out".into());
         let changed = update_symbol(&text, "BUF", &s).unwrap();
-        assert_eq!(read(&changed, "BUF2").properties["Sim.Pins"], "2=in 1=out");
+        assert_eq!(
+            read(&changed.text, "BUF2").properties["Sim.Pins"],
+            "2=in 1=out"
+        );
     }
 
     #[test]
@@ -1532,7 +1543,7 @@ mod tests {
         extra.position = Point::from_mm(-7.62, -2.54);
         s.pins.insert(2, extra);
         let changed = update_symbol(&text, "BUF", &s).unwrap();
-        let inherited = read(&changed, "AMP");
+        let inherited = read(&changed.text, "AMP");
         assert_eq!(inherited.pins[1].name, "IN");
         assert!(inherited.pins.iter().any(|p| p.number == "4"));
         assert_eq!(inherited.properties["Sim.Pins"], "1=in 2=out");
@@ -1544,7 +1555,12 @@ mod tests {
         ));
         let unrelated = text.replace(r#"(extends "BUF2")"#, "");
         let changed = update_symbol(&unrelated, "BUF", &s).unwrap();
-        assert!(read(&changed, "BUF").pins.iter().all(|p| p.number != "2"));
+        assert!(
+            read(&changed.text, "BUF")
+                .pins
+                .iter()
+                .all(|p| p.number != "2")
+        );
     }
 
     #[test]
@@ -1557,7 +1573,7 @@ mod tests {
             let mut s = read(&text, "BUF");
             s.pins.retain(|p| p.number != "2");
             let changed = update_symbol(&text, "BUF", &s).unwrap();
-            let child = read(&changed, "BUF2");
+            let child = read(&changed.text, "BUF2");
             assert_eq!(child.properties["Sim.Pins"].trim(), "");
             assert!(child.pins.iter().all(|p| p.number != "2"));
         }
@@ -1567,7 +1583,7 @@ mod tests {
     fn derived_symbols_follow_a_rename() {
         let mut s = read(SYMBOLS, "BUF");
         s.lib_id = "GATE".into();
-        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap();
+        let new = update_symbol(SYMBOLS, "BUF", &s).unwrap().text;
         assert!(new.contains("(symbol \"GATE_2_1\"") && new.contains("(extends \"GATE\")"));
         assert_eq!(read(&new, "BUF2").pins.len(), 3);
         s.lib_id = "BUF2".into();
@@ -1578,7 +1594,7 @@ mod tests {
 
         let mut d = read(SYMBOLS, "BUF2");
         d.value = "X".into();
-        let new = update_symbol(SYMBOLS, "BUF2", &d).unwrap();
+        let new = update_symbol(SYMBOLS, "BUF2", &d).unwrap().text;
         assert_eq!(changed(SYMBOLS, &new).0.len(), 1);
         d.pins[0].name = "Z".into();
         assert!(update_symbol(SYMBOLS, "BUF2", &d).is_err());
@@ -1606,13 +1622,26 @@ mod tests {
         d.footprints.into_iter().next().unwrap()
     }
 
+    /// KT-WFOOT-7.6
+    #[test]
+    fn one_of_two_pads_that_differ_in_their_ids_alone_can_go() {
+        let twin = FOOTPRINT.replace("\"2\" smd roundrect (at 1 ", "\"1\" smd roundrect (at -1 ");
+        let twin = twin.replace(" (thermal_bridge_angle 45)", "");
+        for gone in 0..2 {
+            let mut b = board(&twin);
+            b.pads.remove(gone);
+            let new = update_footprint(&twin, &b).unwrap().text;
+            assert_eq!(board(&new).pads.len(), 1);
+        }
+    }
+
     #[test]
     fn pads_change_in_place() {
         let mut b = board(FOOTPRINT);
-        assert_eq!(update_footprint(FOOTPRINT, &b).unwrap(), FOOTPRINT);
+        assert_eq!(update_footprint(FOOTPRINT, &b).unwrap().text, FOOTPRINT);
         b.pads[0].size.width = 700_000;
         b.pads[0].position.x = -1_100_000;
-        let new = update_footprint(FOOTPRINT, &b).unwrap();
+        let new = update_footprint(FOOTPRINT, &b).unwrap().text;
         let (added, _) = changed(FOOTPRINT, &new);
         // The ratio follows the size, as the radius stays.
         assert_eq!(added.len(), 1, "{added:?}");
@@ -1624,6 +1653,7 @@ mod tests {
             number: "3".into(),
             position: Point::from_mm(0.0, 0.95),
             shape: PadShape::Rect,
+            id: None,
             ..b.pads[1].clone()
         };
         b.pads.push(extra);
@@ -1632,7 +1662,7 @@ mod tests {
             .properties
             .insert("description".into(), "new".into());
         b.components[0].footprint = "SOT-2".into();
-        let new = update_footprint(FOOTPRINT, &b).unwrap();
+        let new = update_footprint(FOOTPRINT, &b).unwrap().text;
         let back = board(&new);
         assert_eq!(back.pads, b.pads);
         assert_eq!(back.components[0].footprint, "SOT-2");
@@ -1649,7 +1679,7 @@ mod tests {
         let properties = &mut b.components[0].properties;
         assert_eq!(properties["description"], "old");
         properties.insert("description".into(), "new".into());
-        let new = update_footprint(FOOTPRINT, &b).unwrap();
+        let new = update_footprint(FOOTPRINT, &b).unwrap().text;
         assert_eq!(new.matches("(descr ").count(), 1);
         assert!(new.contains("(descr \"new\")"));
     }
@@ -1664,12 +1694,12 @@ mod tests {
             name: "a.step".into(),
             data: b"ISO-10303-21;\nX\n".to_vec().into(),
         };
-        let new = update_footprint(FOOTPRINT, &b).unwrap();
+        let new = update_footprint(FOOTPRINT, &b).unwrap().text;
         assert!(!new.contains("KICAD9_3DMODEL_DIR"));
         let back = board(&new);
         assert_eq!(back.components[0].models, b.components[0].models);
         // The same model again changes nothing.
-        assert_eq!(update_footprint(&new, &back).unwrap(), new);
+        assert_eq!(update_footprint(&new, &back).unwrap().text, new);
     }
 
     /// Changes `from` to `to` in the old text of a footprint before reading it.
@@ -1680,20 +1710,20 @@ mod tests {
 
     #[test]
     fn settings_the_reader_does_not_know_survive_a_change_beside_them() {
-        let text = footprint_with("(attr smd)", "(attr smd exclude_from_pos_files)");
+        let text = footprint_with("(attr smd)", "(attr smd allow_missing_courtyard)");
         let mut b = board(&text);
         b.components[0].do_not_populate = true;
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert!(
-            new.contains("(attr smd dnp exclude_from_pos_files)"),
+            new.contains("(attr smd dnp allow_missing_courtyard)"),
             "{new}"
         );
         for p in &mut b.pads {
             p.copper = None;
         }
         b.components[0].do_not_populate = false;
-        let new = update_footprint(&text, &b).unwrap();
-        assert!(new.contains("(attr exclude_from_pos_files)"), "{new}");
+        let new = update_footprint(&text, &b).unwrap().text;
+        assert!(new.contains("(attr allow_missing_courtyard)"), "{new}");
 
         // Pads on a drawing layer, and with words of older versions.
         let text = footprint_with(
@@ -1703,7 +1733,7 @@ mod tests {
         let mut b = board(&text);
         b.pads[1].number = "3".into();
         b.pads[1].paste = [false; 2];
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert!(new.contains("(pad \"3\" smd roundrect locked "), "{new}");
         assert!(new.contains("F.SilkS"), "{new}");
         assert_eq!(board(&new).pads, b.pads);
@@ -1715,7 +1745,7 @@ mod tests {
         let mut b = board(&text);
         let t = b.texts.iter_mut().find(|t| t.text.text == "T").unwrap();
         t.text.position.x = 1_000_000;
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert!(new.contains("(at 1 3 0 unlocked)"), "{new}");
     }
 
@@ -1729,14 +1759,14 @@ mod tests {
             name: "a.step".into(),
             data: b"ISO-10303-21;\nX\n".to_vec().into(),
         };
-        let one = update_footprint(FOOTPRINT, &b).unwrap();
+        let one = update_footprint(FOOTPRINT, &b).unwrap().text;
         let font = "(file (name \"f.ttf\") (type font) (data |AAAA|) (checksum \"0\"))";
         let start = one.find("(embedded_files").unwrap() + "(embedded_files".len();
         let two = format!("{} {font}{}", &one[..start], &one[start..]);
         for (text, kept) in [(&one, false), (&two, true)] {
             let mut b = board(text);
             b.components[0].models.clear();
-            let new = update_footprint(text, &b).unwrap();
+            let new = update_footprint(text, &b).unwrap().text;
             assert!(!new.contains("a.step"));
             assert_eq!(new.contains(font), kept);
             assert_eq!(new.contains("embedded_files"), kept);
@@ -1751,7 +1781,7 @@ mod tests {
         let five = "(xy 0 0) (xy 2 -1) (xy 4 0) (xy 4 4) (xy 0 4)";
         let with_five = text.replace("(xy 0 0) (xy 4 0) (xy 4 4) (xy 0 4)", five);
         b.graphics = board(&with_five).graphics;
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert_eq!(board(&new).graphics, b.graphics);
         assert!(new.contains("(uuid \"p\")"));
     }
@@ -1772,12 +1802,12 @@ mod tests {
         let properties = &mut b.components[0].properties;
         properties.insert("MPN".into(), "NEW".into());
         properties.insert("description".into(), "other".into());
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert!(new.contains(&field("NEW")), "{new}");
         assert!(new.contains(&described.replace("text", "other")), "{new}");
         assert!(!new.contains("fp_text"), "{new}");
         b.components[0].properties.remove("MPN");
-        let new = update_footprint(&text, &b).unwrap();
+        let new = update_footprint(&text, &b).unwrap().text;
         assert!(!new.contains("MPN") && !new.contains("fp_text"), "{new}");
     }
 
@@ -1799,7 +1829,7 @@ mod tests {
                 t.text.text = "R2".into();
             }
         }
-        let new = update_footprint(text, &b).unwrap();
+        let new = update_footprint(text, &b).unwrap().text;
         assert!(!new.contains("property"), "{new}");
         assert!(new.contains("(fp_text value \"R2\" (at 1 2 0) (layer \"F.Fab\") hide "));
         assert_eq!(board(&new).texts, b.texts);
@@ -1824,7 +1854,7 @@ mod tests {
             panic!("a rectangle");
         };
         max.y = 3_000_000;
-        let new = update_symbol(&text, "D", &s).unwrap();
+        let new = update_symbol(&text, "D", &s).unwrap().text;
         assert!(new.contains(&unit(2)), "{new}");
         assert_eq!(read(&new, "D").graphics, s.graphics);
         assert_eq!(read(&new, "D").pins, s.pins);
@@ -1843,20 +1873,20 @@ mod tests {
         let mut s = read(&text, "P");
         s.pins[0].electrical = PinElectrical::Passive;
         s.properties.insert("A".into(), "a".into());
-        let new = update_symbol(&text, "P", &s).unwrap();
+        let new = update_symbol(&text, "P", &s).unwrap().text;
         assert!(new.contains(&pin.replace("power_in", "passive")), "{new}");
         assert!(
             new.contains("\"Z\" \"z\" (id 9)") && new.contains("(id 10)"),
             "{new}"
         );
         s.pins[0].hidden = false;
-        let new = update_symbol(&text, "P", &s).unwrap();
+        let new = update_symbol(&text, "P", &s).unwrap().text;
         let field = "(property \"ki_description\" \"old\" (id 5) (at 0 0 0) (effects (font (size 1 1)) hide))";
         let described = text.replace("(symbol \"P_1_1\"", &format!("{field} (symbol \"P_1_1\""));
         let mut d = read(&described, "P");
         d.properties.insert("description".into(), "new".into());
         assert_eq!(
-            update_symbol(&described, "P", &d).unwrap(),
+            update_symbol(&described, "P", &d).unwrap().text,
             described.replace("\"old\"", "\"new\"")
         );
         assert!(!new.contains("(length 2.54) hide"), "{new}");
@@ -1907,7 +1937,7 @@ mod tests {
         );
         let mut s = read(&twice, "BUF2");
         s.value = "X".into();
-        let new = update_symbol(&twice, "BUF2", &s).unwrap();
+        let new = update_symbol(&twice, "BUF2", &s).unwrap().text;
         assert_eq!(read(&new, "BUF2").value, "X");
         assert_eq!(
             remove_symbol(&twice, "BUF2")

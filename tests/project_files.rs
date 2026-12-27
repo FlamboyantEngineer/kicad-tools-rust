@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use kicad_tools::{
     ProjectFiles, project_files, read_project_from, read_project_sheets_from, read_project_with,
+    sch::sheet_files,
 };
 
 const PCB: &str = r#"(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (gr_text "board" (at 0 0) (layer "F.SilkS")))"#;
@@ -46,8 +47,14 @@ impl Disk {
     fn files(&self, name: &str) -> ProjectFiles {
         let found = project_files(
             name,
+            self.0
+                .get(&format!("{}.kicad_pro", name.rsplit_once('.').unwrap().0))
+                .map(|bytes| &**bytes),
             |path| self.0.contains_key(path),
-            |path| self.0.get(path),
+            |path| {
+                let text = std::str::from_utf8(self.0.get(path)?).unwrap();
+                Some(sheet_files(text))
+            },
         );
         let read = read_project_from(name, &mut self.0.clone()).unwrap();
         assert_eq!(read.design.source.board_file, found.board);

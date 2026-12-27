@@ -283,10 +283,10 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String
         return Err(LibraryError::Exists(copy.new_name.to_owned()));
     }
     if let Some(base) = base.filter(|b| named(&target, b).is_none()) {
-        return Err(LibraryError::Unsupported(format!(
-            "{} is derived from {base}, which has to be in the library first",
-            copy.name
-        )));
+        return Err(LibraryError::MissingParent {
+            symbol: copy.name.to_owned(),
+            parent: base,
+        });
     }
     if version(&source) > version(&target) {
         return Err(LibraryError::Unsupported(
@@ -459,7 +459,10 @@ mod tests {
             into: None,
             new_name: "B",
         };
-        assert!(matches!(copy_symbol(&b), Err(LibraryError::Unsupported(_))));
+        assert!(matches!(
+            copy_symbol(&b),
+            Err(LibraryError::MissingParent { .. })
+        ));
         let a = copy_symbol(&SymbolCopy {
             name: "A",
             new_name: "A",

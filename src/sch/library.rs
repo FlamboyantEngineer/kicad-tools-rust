@@ -151,13 +151,20 @@ impl<'s> SymbolLibrary<'s> {
                     lib.names.push(name);
                 }
             } else {
-                diagnostics.push(Diagnostic::warning(
-                    "kicad.sch.duplicate-lib-symbol",
-                    format!("duplicate library symbol {name}, using the last definition"),
-                ));
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "kicad.sch.duplicate-lib-symbol",
+                        format!("duplicate library symbol {name}, using the last definition"),
+                    )
+                    .about(name),
+                );
             }
         }
         lib
+    }
+
+    pub fn node(&self, name: &str) -> Option<&'s Node<'s>> {
+        self.nodes.get(name).copied()
     }
 
     /// The definition of `name` without what it inherits.
@@ -195,10 +202,13 @@ impl<'s> SymbolLibrary<'s> {
                 break Some(def.clone());
             }
             if let Some(start) = visited.insert(key, chain.len()) {
-                diagnostics.push(Diagnostic::warning(
-                    "kicad.sch.inheritance-cycle",
-                    format!("cyclic symbol inheritance at {key}"),
-                ));
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "kicad.sch.inheritance-cycle",
+                        format!("cyclic symbol inheritance at {key}"),
+                    )
+                    .about(key),
+                );
                 for (id, symbol) in chain.drain(start..) {
                     self.resolved.insert(
                         id,
@@ -224,10 +234,13 @@ impl<'s> SymbolLibrary<'s> {
                     .get_key_value(format!("{library}:{base}").as_str())
             });
             let Some((&id, &symbol)) = next else {
-                diagnostics.push(Diagnostic::warning(
-                    "kicad.sch.missing-parent",
-                    format!("symbol {key} extends missing library symbol {base}"),
-                ));
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "kicad.sch.missing-parent",
+                        format!("symbol {key} extends missing library symbol {base}"),
+                    )
+                    .about(key),
+                );
                 break None;
             };
             (key, node) = (id, symbol);
