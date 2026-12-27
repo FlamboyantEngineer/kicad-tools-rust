@@ -6,7 +6,7 @@ use ecad_model::layer::{Layer, StackEntry, StackMaterial};
 use ecad_model::stackup::{
     DielectricKind, DielectricModel, EdgeConnector, StackLayer, Stackup, SurfaceFinish,
 };
-use kicad_tools::pcb::{StackupError, change_stackup};
+use kicad_tools::pcb::{StackupError, change_stackup, stackup_support};
 use kicad_tools::read_board;
 
 const FOUR: &str = r##"(kicad_pcb
@@ -59,7 +59,8 @@ fn board(text: &str) -> Board {
 
 fn change(text: &str, stack: &Stackup) -> (String, Vec<String>) {
     let changed = change_stackup("b.kicad_pcb", text, stack).unwrap();
-    (changed.text, changed.notes)
+    let messages = changed.diagnostics.into_iter().map(|d| d.message);
+    (changed.text, messages.collect())
 }
 
 fn refusal(text: &str, stack: &Stackup) -> String {
@@ -269,6 +270,75 @@ fn what_kicad_cannot_hold_is_refused() {
         .layers
         .push(new_layer(StackMaterial::Dielectric, 0.3, "film"));
     assert!(refusal(FOUR, &outside).contains("film"));
+
+    let mut deep = board(FOUR).stack();
+    let i = at(&deep, "GND plane") + 1;
+    let pairs = (0..30).flat_map(|_| {
+        [
+            new_layer(StackMaterial::Dielectric, 0.1, ""),
+            new_layer(StackMaterial::Copper, 0.0175, ""),
+        ]
+    });
+    deep.layers.splice(i..i, pairs);
+    assert_eq!(deep.copper().len(), 34);
+    assert!(refusal(FOUR, &deep).contains("32"));
+    deep.layers.drain(i..i + 4);
+    assert_eq!(board(&change(FOUR, &deep).0).stack().copper().len(), 32);
+}
+
+/// KT-BOARD-10.8
+#[test]
+fn a_file_stores_what_its_support_says() {
+    for version in ["20241229", "20260601"] {
+        let mut text = FOUR.replace("20260601", version);
+        if version == "20241229" {
+            // Files of this version do not have them.
+            text = text
+                .replace(" (spec_frequency 1000000000)", "")
+                .replace(" (dielectric_model djordjevic_sarkar)", "");
+        }
+        let mut asked = board(&text).stack();
+        for layer in &mut asked.layers {
+            let e = &mut layer.entry;
+            if e.material != StackMaterial::Dielectric {
+                continue;
+            }
+            e.thickness_locked = true;
+            e.dielectric_constant = Some(3.5);
+            e.loss_tangent = Some(0.01);
+            e.properties.frequency_hz = Some(5e9);
+            e.properties.dielectric_model = Some(DielectricModel::DjordjevicSarkar);
+            e.properties.glass_transition_c = Some(170.0);
+            e.properties.density_g_cm3 = Some(1.9);
+        }
+        let changed = change_stackup("b.kicad_pcb", &text, &asked).unwrap();
+        let read = board(&changed.text).stack();
+        assert_eq!(changed.stack, read);
+        let source = read_board("b", &text).unwrap().source;
+        assert_eq!(source.version.as_deref(), Some(version));
+        let support = stackup_support(source.version.as_deref());
+        // KiCad names the layers that have no name of a user.
+        let nameless = |stack: &Stackup| {
+            let mut stack = stack.clone();
+            for layer in &mut stack.layers {
+                layer.entry.name.clear();
+            }
+            stack
+        };
+        assert_eq!(nameless(&read), nameless(&support.trimmed(&asked)));
+
+        assert_eq!(changed.lost.len(), 4);
+        for lost in &changed.lost {
+            assert_eq!(lost.properties.density_g_cm3, Some(1.9));
+            assert_eq!(lost.properties.glass_transition_c, Some(170.0));
+            assert_eq!(
+                lost.properties.frequency_hz.is_some(),
+                version == "20241229"
+            );
+        }
+        let again = change_stackup("b.kicad_pcb", &changed.text, &changed.stack).unwrap();
+        assert_eq!((again.lost, again.diagnostics), (vec![], vec![]));
+    }
 }
 
 /// KT-BOARD-10.6

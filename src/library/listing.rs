@@ -21,11 +21,15 @@ pub struct LibraryPlace<'a> {
 
 /// What [`list_library`] found or added.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Listed {
     /// The name that symbols and footprints of the library are used by, as in `Parts:R_0603`.
     pub nickname: String,
     /// The table's new text. `None` when it lists the library already.
     pub table: Option<String>,
+    /// The table lists the library in a row that is switched off, so KiCad does not find what is in it. Clear
+    /// [`TableRow::disabled`] with [`change_table_row`](super::change_table_row) to have it loaded.
+    pub disabled: bool,
     /// Nicknames of rows that may be this library too: its path ends in what they have after a variable that
     /// is not known.
     pub unclear: Vec<String>,
@@ -154,7 +158,8 @@ enum Same {
 ///
 /// A library is known however the table writes its place: with `${KIPRJMOD}` or `$(KIPRJMOD)`, by its full
 /// path, or with another variable that `variables` has a value for. Where case alone differs, it counts as the
-/// same when no other row fits better.
+/// same when no other row fits better. A row that is switched off counts when no other row has the library, and
+/// [`Listed::disabled`] says so.
 ///
 /// # Errors
 /// When `table` is not a table of this kind, or the library has no name.
@@ -190,11 +195,19 @@ pub fn list_library(
     let unclear = rows.iter().zip(&same);
     let unclear = unclear.filter(|(row, same)| same.is_none() && at.ends_like(&row.uri));
     let unclear = unclear.map(|(row, _)| row.name.clone()).collect();
-    let find = |wanted| same.iter().position(|s| *s == Some(wanted));
-    if let Some(row) = find(Same::Exactly).or_else(|| find(Same::ButForCase)) {
+    let find = |wanted: Same, disabled: bool| {
+        let mut rows = rows.iter().zip(&same);
+        rows.find(|(row, same)| **same == Some(wanted) && row.disabled == disabled)
+    };
+    let found = find(Same::Exactly, false)
+        .or_else(|| find(Same::ButForCase, false))
+        .or_else(|| find(Same::Exactly, true))
+        .or_else(|| find(Same::ButForCase, true));
+    if let Some((row, _)) = found {
         return Ok(Listed {
-            nickname: rows[row].name.clone(),
+            nickname: row.name.clone(),
             table: None,
+            disabled: row.disabled,
             unclear,
         });
     }
@@ -207,14 +220,12 @@ pub fn list_library(
     let others = (2..=rows.len() + 2).map(|i| format!("{name}_{i}"));
     let mut names = std::iter::once(name.to_owned()).chain(others);
     let nickname = names.find(|n| !taken(n)).ok_or(LibraryError::NoName)?;
-    let row = TableRow {
-        name: nickname.clone(),
-        uri: at.uri(),
-    };
+    let row = TableRow::new(nickname.as_str(), at.uri());
     let table = put_table_row(table, kind, &row)?;
     Ok(Listed {
         nickname,
         table,
+        disabled: false,
         unclear,
     })
 }

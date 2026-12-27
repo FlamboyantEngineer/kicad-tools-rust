@@ -1,9 +1,12 @@
 //! What KiCad knows about the lines of the ratsnest: colours, what is hidden and jumper pads.
 
+use std::collections::{HashMap, HashSet};
+
 use ecad_model::Board;
 use ecad_model::board::{ComponentId, Jumper};
 use ecad_model::geometry::Color;
 
+use crate::common::unescape_text;
 use crate::json::Json;
 use crate::sexpr::Node;
 
@@ -11,7 +14,7 @@ use crate::sexpr::Node;
 /// [`Board::net_display`]: hidden nets and net classes, the ratsnest switched off, and colours of
 /// nets switched off. Text that is no JSON changes nothing.
 ///
-/// Like [`hidden_copper_layers`](super::hidden_copper_layers) this is a view preference of one
+/// Like [`hidden_layers`](super::hidden_layers) this is a view preference of one
 /// person, so that reading a project does not ask for the file.
 pub fn apply_ratsnest_settings(board: &mut Board, settings: &str) {
     let Some(json) = Json::parse(settings) else {
@@ -24,10 +27,13 @@ pub fn apply_ratsnest_settings(board: &mut Board, settings: &str) {
         let list = settings.get(key).map_or(&[][..], Json::as_array);
         list.iter().filter_map(Json::as_str).collect()
     };
-    let (nets, classes) = (names("hidden_nets"), names("hidden_netclasses"));
+    // Net names are stored with their escapes, which the names of the board have lost.
+    let nets = names("hidden_nets").into_iter().map(unescape_text);
+    let nets: HashSet<String> = nets.collect();
+    let classes = names("hidden_netclasses");
     for (id, net) in board.nets.iter().enumerate() {
         let class = net.class.as_deref().unwrap_or("Default");
-        if nets.contains(&net.name.as_str()) || classes.contains(&class) {
+        if nets.contains(&net.name) || classes.contains(&class) {
             board.net_display.hidden.insert(id);
         }
     }
@@ -50,16 +56,20 @@ pub fn curved_ratsnest(settings: &str) -> Option<bool> {
 
 /// The colours that `net_settings` of the project gives nets, or else their classes.
 pub(crate) fn read_net_colors(board: &mut Board, settings: &Json) {
-    let nets = settings.get("net_colors").map_or(&[][..], Json::members);
+    // Of names that are equal without their escapes the first counts.
+    let mut nets: HashMap<String, &Json> = HashMap::new();
+    for (name, value) in settings.get("net_colors").map_or(&[][..], Json::members) {
+        nets.entry(unescape_text(name)).or_insert(value);
+    }
     let classes = settings.get("classes").map_or(&[][..], Json::as_array);
     let of_class = |name: &str| {
         let class = |c: &&Json| c.get("name").and_then(Json::as_str) == Some(name);
         css_color(classes.iter().find(class)?.get("pcb_color")?.as_str()?)
     };
     for (id, net) in board.nets.iter().enumerate() {
-        let own = nets.iter().find(|(name, _)| *name == net.name);
+        let own = nets.get(&net.name);
         let color = own
-            .and_then(|(_, value)| css_color(value.as_str()?))
+            .and_then(|value| css_color(value.as_str()?))
             .or_else(|| of_class(net.class.as_deref()?))
             .or_else(|| of_class("Default"));
         if let Some(color) = color {
@@ -72,14 +82,8 @@ pub(crate) fn read_net_colors(board: &mut Board, settings: &Json) {
 /// for none.
 fn css_color(text: &str) -> Option<Color> {
     let text = text.trim();
-    if let Some(hex) = text.strip_prefix('#') {
-        let value = u32::from_str_radix(hex, 16).ok()?;
-        let [r, g, b, a] = match hex.len() {
-            6 => (value << 8 | 0xff).to_be_bytes(),
-            8 => value.to_be_bytes(),
-            _ => return None,
-        };
-        return (a > 0).then(|| Color::rgba(r, g, b, a));
+    if text.starts_with('#') {
+        return text.parse().ok().filter(|c: &Color| c.a > 0);
     }
     let (_, values) = text.strip_suffix(')')?.split_once('(')?;
     let mut values = values.split(',').map(|v| v.trim().parse::<f64>().ok());
@@ -134,8 +138,8 @@ mod tests {
 
     fn board(nets: &[(&str, Option<&str>)]) -> Board {
         let net = |(name, class): &(&str, Option<&str>)| Net {
-            name: (*name).into(),
             class: class.map(Into::into),
+            ..Net::new(*name)
         };
         Board {
             nets: nets.iter().map(net).collect(),

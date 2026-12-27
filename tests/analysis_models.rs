@@ -3,7 +3,7 @@
 use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSet, ModelSource};
 use ecad_model::geometry::{Point3, mm};
 use kicad_tools::library::update_footprint;
-use kicad_tools::write::{FootprintOptions, footprint, footprint_with_report};
+use kicad_tools::write::{FootprintOptions, footprint};
 use kicad_tools::{read_board, read_footprint};
 
 /// STEP text of whole 16-byte blocks, which is stored without padding.
@@ -62,8 +62,8 @@ fn both_models_are_stored_and_only_one_is_attached() {
     let shown = step("SOIC-8.step", "simple");
     let detailed = step("SOIC-8.analysis.step", "detailed");
     let board = part(vec![shown.clone()], vec![detailed.clone()]);
-    let written = footprint_with_report(&board, &embedding()).unwrap();
-    assert_eq!(written.left_out, Vec::<String>::new());
+    let written = footprint(&board, &embedding()).unwrap();
+    assert_eq!(written.diagnostics, []);
     let text = written.text;
     assert_eq!(text.matches("(model \"").count(), 1, "{text}");
     assert!(text.contains("(model \"kicad-embed://SOIC-8.step\""));
@@ -80,9 +80,10 @@ fn both_models_are_stored_and_only_one_is_attached() {
     // The detailed one is stored even when the other is a file of its own.
     let options = FootprintOptions {
         model_paths: vec!["${KIPRJMOD}/SOIC-8.step".into()],
+        embed_models: false,
         ..FootprintOptions::default()
     };
-    let back = read(&footprint(&board, &options).unwrap());
+    let back = read(&footprint(&board, &options).unwrap().text);
     assert_eq!(names(&back.models), ["${KIPRJMOD}/SOIC-8.step"]);
     assert_eq!(names(&back.analysis_models), ["SOIC-8.analysis.step"]);
 }
@@ -97,7 +98,11 @@ fn a_detailed_model_of_any_name_is_found_again() {
         step("B.ANALYSIS.stp", "three"),
         step("C", "four"),
     ];
-    let back = read(&footprint(&part(vec![shown], detailed), &embedding()).unwrap());
+    let back = read(
+        &footprint(&part(vec![shown], detailed), &embedding())
+            .unwrap()
+            .text,
+    );
     assert_eq!(names(&back.models), ["A.step"]);
     assert_eq!(
         names(&back.analysis_models),
@@ -141,7 +146,7 @@ fn a_detailed_model_keeps_its_place() {
         ),
     ] {
         let board = part(models, vec![detailed]);
-        let text = footprint(&board, &embedding()).unwrap();
+        let text = footprint(&board, &embedding()).unwrap().text;
         let back = read(&text);
         assert_eq!(back.models, board.components[0].models);
         assert_eq!(back.analysis_models, board.components[0].analysis_models);
@@ -149,11 +154,14 @@ fn a_detailed_model_keeps_its_place() {
         assert_eq!(placement.map(String::as_str), property);
         // What was read is written the same way again, and after a move back without the property.
         let mut read = read_footprint("part.kicad_mod", &text).unwrap();
-        assert_eq!(footprint(&read.footprints[0], &embedding()).unwrap(), text);
+        assert_eq!(
+            footprint(&read.footprints[0], &embedding()).unwrap().text,
+            text
+        );
         let part = &mut read.footprints[0].components[0];
         part.models.clear();
         part.analysis_models = vec![step("A.analysis.step", "detailed")];
-        let text = footprint(&read.footprints[0], &embedding()).unwrap();
+        let text = footprint(&read.footprints[0], &embedding()).unwrap().text;
         assert!(!text.contains("offset 3"), "{text}");
         let back = crate::read(&text);
         assert_eq!(back.analysis_models[0].offset, Point3::default());
@@ -162,7 +170,7 @@ fn a_detailed_model_keeps_its_place() {
     // A part of the placement alone, and a text that says nothing.
     let text = |placement: &str| {
         let board = part(vec![], vec![same.clone()]);
-        let text = footprint(&board, &embedding()).unwrap();
+        let text = footprint(&board, &embedding()).unwrap().text;
         text.replace("offset 1 -0.25 0.1 rotate 90 0 0 scale 1 1 2.5", placement)
     };
     let back = &read(&text("rotate 0 0 90")).analysis_models[0];
@@ -189,7 +197,7 @@ fn a_board_gives_each_footprint_its_detailed_model() {
         vec![step("A.step", "simple")],
         vec![step("A.analysis.step", "detailed")],
     );
-    let text = footprint(&board, &embedding()).unwrap();
+    let text = footprint(&board, &embedding()).unwrap().text;
     let store = &text[text.find("(embedded_files").unwrap()..text.rfind(')').unwrap()];
     let names_only = r#"(embedded_files (file (name "A.analysis.step") (type model) (checksum "0"))
         (file (name "A.step") (type model) (checksum "0"))
@@ -219,11 +227,13 @@ fn a_board_gives_each_footprint_its_detailed_model() {
 /// KT-EMBED-3.5 and KT-LIB: the detailed model of a library file can be added, kept and removed.
 #[test]
 fn a_library_footprint_gets_and_loses_a_detailed_model() {
-    let plain = footprint(&part(vec![step("A.step", "simple")], vec![]), &embedding()).unwrap();
+    let plain = footprint(&part(vec![step("A.step", "simple")], vec![]), &embedding())
+        .unwrap()
+        .text;
     let edited = |text: &str, change: &dyn Fn(&mut Component)| {
         let mut board = read_footprint("part.kicad_mod", text).unwrap();
         change(&mut board.footprints[0].components[0]);
-        update_footprint(text, &board.footprints[0])
+        update_footprint(text, &board.footprints[0]).map(|c| c.text)
     };
     let detailed = Model3d {
         offset: Point3 {
@@ -251,9 +261,10 @@ fn a_library_footprint_gets_and_loses_a_detailed_model() {
         name: "A.analysis.step".into(),
         data: Vec::new().into(),
     };
-    let written = footprint_with_report(&part(vec![], vec![empty]), &embedding()).unwrap();
-    assert_eq!(
-        written.left_out,
-        ["the 3D model for analysis A.analysis.step (it holds no data)"]
-    );
+    let written = footprint(&part(vec![], vec![empty]), &embedding()).unwrap();
+    let [told] = written.diagnostics.as_slice() else {
+        panic!("{:?}", written.diagnostics);
+    };
+    assert_eq!(told.code, "kicad.lib.model-not-written");
+    assert_eq!(told.items, ["A.analysis.step"]);
 }

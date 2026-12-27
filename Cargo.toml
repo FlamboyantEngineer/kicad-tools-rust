@@ -1,6 +1,6 @@
 [package]
 name = "kicad-tools"
-description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model, and writes footprints and symbols"
+description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model, writes footprints and symbols, and changes boards and schematics in place"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -28,14 +28,20 @@ serde_json = { version = "1", optional = true }
 i_overlay = { version = "9.3.0", default-features = false, optional = true }
 
 [dev-dependencies]
+# Compares a part taken off a board with its library.
+ecad-project = { path = "../pcb-viewer-rust/crates/ecad-project", version = "0.1.0", default-features = false }
 # Has the rule for the folders of 3D models. The tests give it the places that `install` finds.
 pcb-scene3d = { path = "../pcb-viewer-rust/crates/pcb-scene3d", version = "0.1.0", features = ["kicad"] }
 
 [features]
-# Talks to a running KiCad through its API socket. Native only; adds no dependency.
+# The connection to a running KiCad, and its libraries. Native only; adds no dependency.
 ipc = []
-# Reads and edits the board and schematic open in KiCad. Adds serde_json and i_overlay.
-live = ["ipc", "dep:ecad-edit", "dep:i_overlay", "dep:serde_json"]
+# Reads and edits the board and schematic open in KiCad. Adds serde_json.
+live = ["ipc", "edit", "dep:serde_json"]
+# Offers all this to agents as tools with JSON in and out. Adds i_overlay.
+live-tools = ["live", "dep:i_overlay"]
+# Changes boards and fields of schematics that are not open in KiCad (`edit`). Also for WebAssembly.
+edit = ["dep:ecad-edit"]
 
 [profile.dev]
 debug = 0
@@ -123,3 +129,11 @@ struct_excessive_bools = "allow"
 [[example]]
 name = "add_symbol"
 required-features = ["ipc"]
+
+[[test]]
+name = "edit"
+required-features = ["edit"]
+
+[[test]]
+name = "edit_fields"
+required-features = ["edit"]

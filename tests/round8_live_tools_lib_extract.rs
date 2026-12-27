@@ -1,5 +1,5 @@
 //! `extract_library_items` against a stand-in for KiCad (KT-TOOLS-7.15).
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 
@@ -94,9 +94,9 @@ fn symbols_of_the_open_sheets_go_into_a_library() {
     c.call(TOOL, &call).unwrap();
     let text = c.read("sym.kicad_sym");
     for (name, pin) in [("New", "PA"), ("B", "PB")] {
-        assert_eq!(read_symbol(&text, name).unwrap().pins[0].name, pin);
+        assert_eq!(read_symbol(&text, name).unwrap().item.pins[0].name, pin);
     }
-    assert_eq!(read_symbol(&text, "A").unwrap().pins, []);
+    assert_eq!(read_symbol(&text, "A").unwrap().item.pins, []);
 }
 
 /// KT-TOOLS-7.15

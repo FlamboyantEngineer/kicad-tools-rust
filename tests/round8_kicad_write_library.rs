@@ -20,7 +20,7 @@ fn named(name: &str) -> SchSymbol {
 #[test]
 fn a_library_without_a_version_has_the_newest_rules() {
     for text in ["(kicad_symbol_lib)", "(kicad_symbol_lib (version x))"] {
-        let new = put_symbol(Some(text), &named("A"), false).unwrap();
+        let new = put_symbol(Some(text), &named("A"), false).unwrap().text;
         let read = read_symbol_library("", &new).unwrap();
         assert_eq!(read.symbols[0].pins[0].name, "", "{new}");
     }
@@ -36,8 +36,8 @@ fn a_symbol_defined_twice_goes_as_a_whole() {
 #[test]
 fn a_symbol_added_or_replaced_keeps_the_line_ends() {
     let text = "(kicad_symbol_lib (version 20241209)\r\n)\r\n";
-    let one = put_symbol(Some(text), &named("A"), false).unwrap();
-    let two = put_symbol(Some(&one), &named("A"), true).unwrap();
+    let one = put_symbol(Some(text), &named("A"), false).unwrap().text;
+    let two = put_symbol(Some(&one), &named("A"), true).unwrap().text;
     for new in [one, two] {
         assert_eq!(
             new.matches('\n').count(),

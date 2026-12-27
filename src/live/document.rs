@@ -5,14 +5,10 @@ use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::json;
-
+use super::client::{deadline, is_over};
 use super::proto::{Message, Value};
-use super::{ApiError, Client, Project};
+use super::{ApiError, Board, Client, DocumentKind, Project, Schematic};
 use crate::paths::without_prefix;
-
-/// How long exports, checks and loading may take.
-pub(super) const LONG: Duration = Duration::from_mins(10);
 
 /// What [`Document::found`] reads.
 pub(super) const FOUND: &[&str] = &["status", "items"];
@@ -92,6 +88,78 @@ pub fn item_id(item: &Message) -> &str {
             .filter(|m| m.has_field("value"))
             .map_or("", |m| m.text("value")),
         _ => "",
+    }
+}
+
+/// The documents that are open.
+impl Client {
+    /// The open documents of a type such as `DOCTYPE_PCB`; none when this KiCad has no editor for it.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn documents(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
+        let command = Message::new("common.commands.GetOpenDocuments").try_with("type", kind)?;
+        match self.call_for(&command, &["documents.type"]) {
+            Ok(reply) => Ok(reply
+                .messages("documents")
+                .map(|d| Document::new(self.clone(), d.clone()))
+                .collect()),
+            Err(e) if e.is_unsupported() => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The open board.
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn board(&self) -> Result<Board, ApiError> {
+        let mut found = self.documents("DOCTYPE_PCB")?;
+        if found.is_empty() {
+            return Err(ApiError::NoDocument(DocumentKind::Board));
+        }
+        Ok(Board::new(found.swap_remove(0)))
+    }
+
+    /// The open schematic, all its sheets.
+    ///
+    /// # Errors
+    /// When none is open, or as [`Client::call`].
+    pub fn schematic(&self) -> Result<Schematic, ApiError> {
+        let mut found = self.documents("DOCTYPE_SCHEMATIC")?;
+        if found.is_empty() {
+            return Err(ApiError::NoDocument(DocumentKind::Schematic));
+        }
+        Ok(Schematic::new(&found.swap_remove(0)))
+    }
+
+    /// Opens a file of type `kind`, such as `DOCTYPE_SCHEMATIC`. Only a KiCad without a window
+    /// ([`Server`](super::Server)) can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("OpenDocument", path, kind)
+    }
+
+    /// Makes a document, with its project if there is none, in memory until it is saved. Only a
+    /// KiCad without a window can.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn create_document(&self, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        self.document_command("CreateDocument", path, kind)
+    }
+
+    fn document_command(&self, name: &str, path: &Path, kind: &str) -> Result<Document, ApiError> {
+        let command = Message::new(&format!("common.commands.{name}"))
+            .try_with("type", kind)?
+            .with("path", full(path)?);
+        let reply = self.call_long_for(&command, &["document.type"])?;
+        let spec = reply.message("document").cloned();
+        let spec =
+            spec.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad opened no document".into()))?;
+        Ok(Document::new(self.clone(), spec))
     }
 }
 
@@ -413,7 +481,7 @@ impl Document {
         match self.call_for(Self::command("BeginCommit"), &["id.value"]) {
             Ok(reply) => open.step = reply.message("id").cloned(),
             // KiCad opens the step once it gets to the command, or has opened it.
-            Err(e @ (ApiError::NoAnswer(_) | ApiError::Invalid(_))) => {
+            Err(e @ (ApiError::NoAnswer(_) | ApiError::UnexpectedAnswer(_))) => {
                 return Err(match open.cancel(e) {
                     // There is no step to drop.
                     ApiError::StepOpen { cause, drop }
@@ -737,9 +805,12 @@ impl Document {
 
     // ---- Exports ----
 
-    /// Runs one of KiCad's exports on the document with its unsaved changes. `job` is a command such as
-    /// `board.jobs.RunBoardJobExportGerbers` or `schematic.jobs.RunSchematicJobExportPdf` with its
-    /// options; `output` is the file or folder.
+    /// Has this KiCad run an export. `job` is a command such as `board.jobs.RunBoardJobExportGerbers` or
+    /// `schematic.jobs.RunSchematicJobExportPdf` with its options; [`export::Kind::job`](super::export::Kind::job) gives
+    /// ones that work. `output` is the file or folder.
+    ///
+    /// A KiCad with a window exports what is open. One without a window, such as a [`Server`](super::Server), exports the design
+    /// as it was when it was opened: use [`Document::export_current`] unless nothing has changed since.
     ///
     /// # Errors
     /// When KiCad reports an error, or as [`Client::call`].
@@ -773,10 +844,11 @@ impl Document {
 
     /// Starts a task of KiCad and waits for it. Returns the token its result is asked for with.
     pub(super) fn task(&self, start: Message) -> Result<Message, ApiError> {
-        let end = std::time::Instant::now() + LONG;
+        let end = deadline(self.client.options().long_timeout);
         let reply = self.call_long_for(start, &["token.value"])?;
         let token = reply.message("token").cloned();
-        let token = token.ok_or_else(|| ApiError::Invalid("KiCad started no task".into()))?;
+        let token =
+            token.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad started no task".into()))?;
         let ask = Message::new("common.tasks.GetTaskStatus").with("token", token.clone());
         let mut pause = Duration::from_millis(20);
         loop {
@@ -784,7 +856,7 @@ impl Document {
             let state = reply.enumeration("state");
             match state.as_str() {
                 "TS_COMPLETED" => return Ok(token),
-                "TS_RUNNING" if std::time::Instant::now() < end => {
+                "TS_RUNNING" if !is_over(end) => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(500));
                 }
@@ -834,7 +906,7 @@ impl Document {
         }
         for (id, change) in changes {
             let item = places.get(&same_id(id)).and_then(|p| out[*p].as_mut());
-            let item = item.ok_or_else(|| ApiError::Invalid(format!("there is no item {id}")))?;
+            let item = item.ok_or_else(|| ApiError::not_found("item", *id))?;
             item.merge_json(change)
                 .map_err(|e| ApiError::Invalid(e.to_string()))?;
             if same_id(item_id(item)) != same_id(id) {
@@ -855,8 +927,9 @@ impl Document {
     }
 
     /// A short description for logs and agents.
+    #[cfg(feature = "live-tools")]
     pub fn summary(&self) -> serde_json::Value {
-        json!({
+        serde_json::json!({
             "type": self.spec.enumeration("type"),
             "project": self.project_name(),
             "path": self.path().map(|p| p.to_string_lossy().into_owned()),

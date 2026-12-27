@@ -46,3 +46,10 @@ hold for the symbols embedded in a schematic.
 - **4.3** A named map that is missing falls back to the associated one, and an unknown mode to pin numbers, both with
   `kicad.sch.unsupported`. Edits of the override replace single entries; the first edit of a pin counts.
 - **4.4** Symbols read from a library have no map applied.
+
+## KT-SYMBOL-5 Models for simulation
+
+- **5.1** `library::simulation` gives the SPICE model that the `Sim.*` fields of a symbol describe, the inverse of what the writer makes of
+  `SchSymbol::simulation`: name, kind, file, parameters, and the nodes that go to a pin. The text of the file is left to the caller. The
+  readers leave `SchSymbol::simulation` empty.
+- **5.2** Body styles after the first, alternate pin functions and pin maps of a library are not kept, with `kicad.sch.unsupported`.

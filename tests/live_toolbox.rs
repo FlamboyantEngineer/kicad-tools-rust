@@ -1,5 +1,5 @@
 //! What a program gets from a [`Toolbox`] besides its tools, against a stand-in for KiCad.
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 

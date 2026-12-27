@@ -8,7 +8,7 @@
 //! drawings and texts of a footprint come out in board coordinates and point back at their component.
 //!
 //! A board read alone knows nothing of its project. [`crate::read_project`] adds net classes, length
-//! rules and text variables. [`hidden_copper_layers`] and
+//! rules and text variables. [`hidden_layers`] and
 //! [`apply_ratsnest_settings`] read the view settings beside a project.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,6 +27,8 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::Error;
 use crate::common::{self, LayerMap, Placement};
+use crate::faults::{self, Fault};
+use crate::notes::{self, Notes};
 use crate::sch::ProjectText;
 use crate::sexpr::{self, Node};
 
@@ -36,59 +38,94 @@ pub(crate) mod ratsnest;
 mod stackup;
 
 pub use ratsnest::{apply_ratsnest_settings, curved_ratsnest};
-pub use stackup::{StackupChanged, StackupError, change_stackup};
+pub use stackup::{StackupChanged, StackupError, change_stackup, stackup_support};
 
-/// Copper layers hidden in KiCad's local project settings (`.kicad_prl`).
-/// Only the modern 128-bit mask uses these even layer IDs. Missing, malformed
-/// and legacy settings should leave the caller's layer defaults in place.
-/// This is a local view preference, independent of the saved board geometry.
-pub fn hidden_copper_layers(board: &Board, settings: &str) -> Vec<Layer> {
-    let mask = crate::json::Json::parse(settings).and_then(|json| {
-        let value = json.path(&["board", "visible_layers"])?.as_str()?;
-        let digits = value.replace('_', "");
-        if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u128::from_str_radix(&digits, 16).ok()
-    });
-    let Some(bits) = mask else {
-        return vec![];
-    };
-    board
-        .copper_layers()
-        .into_iter()
-        .filter(|layer| {
-            let bit = match *layer {
-                Layer::TOP_COPPER => 0,
-                Layer::BOTTOM_COPPER => 2,
-                Layer::Copper(i) => 2 * (u32::from(i) + 1),
-                _ => return false,
-            };
-            bit < 128 && bits & (1_u128 << bit) == 0
-        })
-        .collect()
+/// The layers of `board` that KiCad's local project settings, the text of a `.kicad_prl`, hide. `None` when the
+/// settings do not say in a form that is known, so that the caller's own choice stays.
+///
+/// Only the 128-bit mask of KiCad 9 and later is read; the bits of older ones have other meanings. This is a
+/// view preference of one person, which reading a project does not ask for.
+///
+/// ```
+/// use kicad_tools::pcb::hidden_layers;
+///
+/// let board = ecad_model::Board::new(2);
+/// let settings = r#"{"board": {"visible_layers": "ffffffff_ffffffff_ffffffff_fffffffe"}}"#;
+/// assert_eq!(hidden_layers(&board, settings), Some(vec![ecad_model::Layer::TOP_COPPER]));
+/// assert_eq!(hidden_layers(&board, "{}"), None);
+/// ```
+pub fn hidden_layers(board: &Board, settings: &str) -> Option<Vec<Layer>> {
+    let json = crate::json::Json::parse(settings)?;
+    let value = json.path(&["board", "visible_layers"])?.as_str()?;
+    let digits = value.replace('_', "");
+    if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bits = u128::from_str_radix(&digits, 16).ok()?;
+    let mut layers = board.copper_layers();
+    let others = board.layers.iter().map(|info| info.layer);
+    layers.extend(others.filter(|l| !matches!(l, Layer::Copper(_))));
+    layers.retain(|&layer| layer_bit(layer).is_some_and(|bit| bits & (1_u128 << bit) == 0));
+    Some(layers)
 }
 
-#[test]
-fn local_copper_visibility_uses_kicad_layer_ids() {
-    let board = Board {
-        copper_layer_count: 4,
-        ..Default::default()
+/// KiCad's number of a layer from version 9 on, below 128.
+fn layer_bit(layer: Layer) -> Option<u32> {
+    let side = |side: Side, top: u32| top + 2 * u32::from(side == Side::Bottom);
+    let bit = match layer {
+        Layer::TOP_COPPER => 0,
+        Layer::BOTTOM_COPPER => 2,
+        Layer::Copper(n) => 2 * (u32::from(n) + 1),
+        Layer::SolderMask(s) => side(s, 1),
+        Layer::Silkscreen(s) => side(s, 5),
+        Layer::Adhesive(s) => side(s, 9),
+        Layer::SolderPaste(s) => side(s, 13),
+        Layer::User(n @ 0..=3) => 17 + 2 * u32::from(n),
+        Layer::BoardOutline => 25,
+        Layer::Mechanical(0) => 27,
+        Layer::Courtyard(Side::Bottom) => 29,
+        Layer::Courtyard(Side::Top) => 31,
+        Layer::Fabrication(Side::Bottom) => 33,
+        Layer::Fabrication(Side::Top) => 35,
+        Layer::Mechanical(n) => 37 + 2 * u32::from(n),
+        Layer::User(_) | Layer::KeepOut | Layer::Drill => return None,
     };
-    for (mask, hidden) in [
-        (
-            "ffffffff_ffffffff_fffffff5_ffffffaf",
-            vec![Layer::Copper(1), Layer::Copper(2)],
-        ),
-        (
-            "ffffffff_ffffffff_ffffffff_fffffffa",
-            vec![Layer::TOP_COPPER, Layer::BOTTOM_COPPER],
-        ),
-        ("ffffffff_ffffffaf", vec![]),
-        ("invalid", vec![]),
-    ] {
-        let settings = format!(r#"{{"board":{{"visible_layers":"{mask}"}}}}"#);
-        assert_eq!(hidden_copper_layers(&board, &settings), hidden);
+    (bit < 128).then_some(bit)
+}
+
+/// What a reader does with a file. The default is what the readers without options do.
+///
+/// ```
+/// use kicad_tools::ReadOptions;
+///
+/// let options = ReadOptions::default().without_embedded_models();
+/// let path = "docs/samples/sensor-module.kicad_pcb";
+/// let design = kicad_tools::read_board_with(path, &std::fs::read_to_string(path)?, &options)?;
+/// assert!(design.board.is_some());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadOptions {
+    /// Whether 3D models that are stored in the file are unpacked, which can be most of the work and memory.
+    /// Without it they keep their path, `kicad-embed://<name>`.
+    pub embedded_models: bool,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        Self {
+            embedded_models: true,
+        }
+    }
+}
+
+impl ReadOptions {
+    /// Leaves the 3D models that are stored in the file packed: for a parts list, a net check or a search.
+    #[must_use]
+    pub fn without_embedded_models(mut self) -> Self {
+        self.embedded_models = false;
+        self
     }
 }
 
@@ -109,25 +146,39 @@ fn local_copper_visibility_uses_kicad_layer_ids() {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_board(file_name: &str, text: &str) -> Result<Design, Error> {
-    read_board_with(file_name, text, &ProjectText::default(), None, None)
+    read_board_with(file_name, text, &ReadOptions::default())
 }
 
-/// [`read_board`] with the project's name and text variables, which board texts may use.
-pub(crate) fn read_board_with(
+/// [`read_board`] with options.
+///
+/// # Errors
+///
+/// The same as [`read_board`].
+pub fn read_board_with(
     file_name: &str,
     text: &str,
-    project: &ProjectText,
-    settings: Option<&crate::json::Json>,
-    dru: Option<&str>,
+    options: &ReadOptions,
 ) -> Result<Design, Error> {
-    read_board_and_ids(file_name, text, project, settings, dru).map(|(design, _)| design)
+    let alone = Project::default();
+    read_board_of(file_name, text, &alone, options).map(|(design, _)| design)
+}
+
+/// What a project adds to its board.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Project<'p> {
+    /// Its name and text variables, which board texts may use.
+    pub(crate) text: Option<&'p ProjectText>,
+    /// The `.kicad_pro`.
+    pub(crate) settings: Option<&'p crate::json::Json>,
+    /// The text of the `.kicad_dru`.
+    pub(crate) rules: Option<&'p str>,
 }
 
 /// KiCad's identifiers of a board's items that are not locked, each list beside the one of the same name in [`Board`].
 #[derive(Debug, Default)]
 #[cfg_attr(
-    not(feature = "live"),
-    allow(dead_code, reason = "read by the live board only")
+    not(feature = "edit"),
+    allow(dead_code, reason = "read for changes only")
 )]
 pub(crate) struct ItemIds {
     pub(crate) components: Vec<Option<String>>,
@@ -135,13 +186,15 @@ pub(crate) struct ItemIds {
     pub(crate) vias: Vec<Option<String>>,
 }
 
-/// An item's `uuid`, or `tstamp` in files of KiCad 7 and older. `None` when it is locked.
+/// An item's `uuid`, or `tstamp` in files of KiCad 7 and older.
+fn uuid<'n>(n: &'n Node) -> Option<&'n str> {
+    let id = n.value("uuid").or_else(|| n.value("tstamp"));
+    id.filter(|id| !id.is_empty())
+}
+
+/// [`uuid`], or `None` when the item is locked.
 fn item_id(n: &Node) -> Option<String> {
-    if item_is_locked(n) {
-        return None;
-    }
-    let id = n.value("uuid").or_else(|| n.value("tstamp"))?;
-    Some(id.to_owned())
+    uuid(n).filter(|_| !item_is_locked(n)).map(str::to_owned)
 }
 
 /// The identifiers of all members of locked groups, and of the groups in them: KiCad locks those too.
@@ -167,17 +220,35 @@ fn in_locked_groups(root: &Node) -> HashSet<String> {
     out
 }
 
-fn item_is_locked(n: &Node) -> bool {
+pub(crate) fn item_is_locked(n: &Node) -> bool {
     n.flag("locked") || n.has_atom("locked")
 }
 
-/// [`read_board_with`], and the identifiers of the items.
+/// [`read_board`] with a project, and the identifiers of the items.
+#[cfg_attr(
+    not(feature = "live"),
+    allow(dead_code, reason = "used by the live board only")
+)]
 pub(crate) fn read_board_and_ids(
     file_name: &str,
     text: &str,
     project: &ProjectText,
     settings: Option<&crate::json::Json>,
     dru: Option<&str>,
+) -> Result<(Design, ItemIds), Error> {
+    let project = Project {
+        text: Some(project),
+        settings,
+        rules: dru,
+    };
+    read_board_of(file_name, text, &project, &ReadOptions::default())
+}
+
+pub(crate) fn read_board_of(
+    file_name: &str,
+    text: &str,
+    project: &Project<'_>,
+    options: &ReadOptions,
 ) -> Result<(Design, ItemIds), Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     design.source.board_file = Some(file_name.to_owned());
@@ -198,12 +269,18 @@ pub(crate) fn read_board_and_ids(
             .map(common::title_block)
             .unwrap_or_default(),
         file_name: base.to_owned(),
-        project_name: project.name.clone().unwrap_or_else(|| {
-            base.rsplit_once('.')
-                .map_or(base, |(stem, _)| stem)
-                .to_owned()
-        }),
-        variables: project.variables.clone(),
+        project_name: project
+            .text
+            .and_then(|p| p.name.clone())
+            .unwrap_or_else(|| {
+                base.rsplit_once('.')
+                    .map_or(base, |(stem, _)| stem)
+                    .to_owned()
+            }),
+        variables: project
+            .text
+            .map(|p| p.variables.clone())
+            .unwrap_or_default(),
         stored: root
             .children("property")
             .filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.arg_str(1)?.to_owned())))
@@ -216,9 +293,10 @@ pub(crate) fn read_board_and_ids(
     for id in lists.into_iter().flatten() {
         id.take_if(|id| locked.contains(id));
     }
-    let mut board = reader.finish();
-    crate::embedded::resolve(&root, &mut board, &mut design.diagnostics);
-    crate::rules::finish_board(&mut board, settings, dru, &mut design.diagnostics);
+    let mut board = reader.finish(file_name, text);
+    crate::embedded::resolve(&root, &mut board, options, &mut design.diagnostics);
+    crate::rules::finish_board(&mut board, file_name, project, &mut design.diagnostics);
+    notes::in_file(file_name, &mut design.diagnostics);
     design.board = Some(board);
     Ok((design, ids))
 }
@@ -243,22 +321,19 @@ pub(crate) fn read_board_and_ids(
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
-    let mut design = Design::new(SourceFormat::KiCad, file_name);
-    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
-    // Nightly .kicad_mod files wrap the one definition in a library header.
-    let footprint = match root.head() {
-        Some("footprint" | "module") => Some(&root),
+    let options = ReadOptions::default();
+    read_footprint_file(file_name, text, &options, |root| match root.head() {
+        // Nightly .kicad_mod files wrap the one definition in a library header.
         Some("kicad_footprint_lib") => {
             let mut entries = root.children("footprint");
-            match (entries.next(), entries.next()) {
-                (Some(entry), None) => Some(entry),
-                _ => None,
-            }
+            entries
+                .next()
+                .filter(|_| entries.next().is_none())
+                .into_iter()
+                .collect()
         }
-        _ => None,
-    }
-    .ok_or_else(|| not_a_footprint(&root))?;
-    Ok(footprint_design(design, &root, &[footprint]))
+        _ => footprints(root),
+    })
 }
 
 /// Reads every footprint of a `.kicad_mod` file: a single `footprint` (or `module`), or each
@@ -270,17 +345,46 @@ pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
 /// Fails when the text is not an S-expression, not a KiCad footprint, or a library without
 /// footprints.
 pub fn read_footprints(file_name: &str, text: &str) -> Result<Design, Error> {
-    let mut design = Design::new(SourceFormat::KiCad, file_name);
-    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
-    let footprints: Vec<&Node> = match root.head() {
-        Some("footprint" | "module") => vec![&root],
+    read_footprints_with(file_name, text, &ReadOptions::default())
+}
+
+/// [`read_footprints`] with options.
+///
+/// # Errors
+///
+/// The same as [`read_footprints`].
+pub fn read_footprints_with(
+    file_name: &str,
+    text: &str,
+    options: &ReadOptions,
+) -> Result<Design, Error> {
+    read_footprint_file(file_name, text, options, footprints)
+}
+
+fn footprints<'n>(root: &'n Node<'n>) -> Vec<&'n Node<'n>> {
+    match root.head() {
+        Some("footprint" | "module") => vec![root],
         Some("kicad_footprint_lib") => root.children("footprint").collect(),
         _ => Vec::new(),
-    };
+    }
+}
+
+/// Reads the footprints that `pick` takes from the root of the file.
+fn read_footprint_file(
+    file_name: &str,
+    text: &str,
+    options: &ReadOptions,
+    pick: impl for<'n> FnOnce(&'n Node<'n>) -> Vec<&'n Node<'n>>,
+) -> Result<Design, Error> {
+    let mut design = Design::new(SourceFormat::KiCad, file_name);
+    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
+    let footprints = pick(&root);
     if footprints.is_empty() {
         return Err(not_a_footprint(&root));
     }
-    Ok(footprint_design(design, &root, &footprints))
+    read_definitions(&mut design, text, &root, &footprints, options);
+    notes::in_file(file_name, &mut design.diagnostics);
+    Ok(design)
 }
 
 fn not_a_footprint(root: &Node) -> Error {
@@ -292,11 +396,13 @@ fn not_a_footprint(root: &Node) -> Error {
 
 /// Fills `design` with a board per footprint; `root` carries the version, the generator and
 /// embedded files.
-fn footprint_design<'n>(
-    mut design: Design,
+fn read_definitions<'n>(
+    design: &mut Design,
+    text: &str,
     root: &'n Node<'n>,
     footprints: &[&'n Node<'n>],
-) -> Design {
+    options: &ReadOptions,
+) {
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
     // One for all footprints of the file.
@@ -315,15 +421,16 @@ fn footprint_design<'n>(
         reader.board.copper_layer_count = copper_count;
         reader.read_footprint(footprint);
         budget = reader.budget;
-        design.footprints.push(reader.finish());
+        let board = reader.finish(&design.source.file_name, text);
+        design.footprints.push(board);
     }
     crate::embedded::resolve_footprints(
         root,
         footprints,
         &mut design.footprints,
+        options,
         &mut design.diagnostics,
     );
-    design
 }
 
 // Mask and paste settings are inherited independently, pad over footprint over board. A
@@ -369,6 +476,10 @@ const TRAILING: &str = "kicad.pcb.trailing-text";
 const UNKNOWN_LAYER: &str = "kicad.pcb.unknown-layer";
 /// Diagnostic code for pad shapes the reader does not know.
 const UNKNOWN_PAD_SHAPE: &str = "kicad.pcb.unknown-pad-shape";
+/// Diagnostic code for numbers that are replaced because they do not parse or are too large.
+const INVALID_NUMBER: &str = "kicad.pcb.invalid-number";
+/// Diagnostic code for words that are replaced because KiCad has none such.
+const UNKNOWN_VALUE: &str = "kicad.pcb.unknown-value";
 /// Diagnostic code for details of read items that the model cannot carry.
 const UNSUPPORTED: &str = "kicad.pcb.unsupported";
 
@@ -417,6 +528,16 @@ impl Budget {
     }
 }
 
+pub(crate) fn pad_kind(word: &str) -> Option<PadKind> {
+    Some(match word {
+        "thru_hole" => PadKind::ThroughHole,
+        "np_thru_hole" => PadKind::NonPlated,
+        "connect" => PadKind::Connector,
+        "smd" => PadKind::Smd,
+        _ => return None,
+    })
+}
+
 /// What a file loses past [`MAX_DERIVED_SHAPES`].
 const STROKE_LEFT_OUT: &str = "stroke of a fill or pad shape left out (too many shapes)";
 
@@ -427,16 +548,16 @@ fn added_points(node: &Node, points: usize) -> usize {
 }
 
 /// The first file version whose vias can be filled, capped, plugged or covered.
-const VIA_PROTECTION_VERSION: u64 = 20_250_228;
+pub(crate) const VIA_PROTECTION_VERSION: u64 = 20_250_228;
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
-const FIRST_NEW_OVERBARS: u64 = 20_210_606;
+pub(crate) const FIRST_NEW_OVERBARS: u64 = 20_210_606;
 
 /// What a `module` or `footprint` file without a version is read as: KiCad 5, the last to write
 /// footprint files without one.
 const UNVERSIONED_FOOTPRINT: u64 = 20_171_130;
 
 /// The first file version that stores footprint zones in the footprint's own frame.
-const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
+pub(crate) const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
 
 /// KiCad's default graphic line width, 0.1 mm.
 const DEFAULT_LINE_WIDTH: Coord = 100_000;
@@ -474,7 +595,7 @@ struct UnusedLayers {
 
 /// What a footprint can hold besides things to draw. The reader takes some of these from the
 /// footprint itself; the others have no place in the model and change nothing that is drawn.
-const FOOTPRINT_SETTINGS: &[&str] = &[
+pub(crate) const FOOTPRINT_SETTINGS: &[&str] = &[
     "allow_missing_courtyard",
     "allow_soldermask_bridges",
     "at",
@@ -547,6 +668,42 @@ struct BoardVars {
     stored: BTreeMap<String, String>,
 }
 
+/// What the board setup says of vias that make no choice of their own.
+#[derive(Clone, Copy)]
+pub(crate) struct ViaDefaults {
+    /// Whether the solder mask covers them on top and below.
+    pub(crate) tented: [bool; 2],
+    pub(crate) protection: ViaProtection,
+}
+
+impl ViaDefaults {
+    pub(crate) fn of(setup: Option<&Node>) -> Self {
+        let mut out = Self {
+            tented: [true; 2],
+            protection: ViaProtection::default(),
+        };
+        let Some(setup) = setup else { return out };
+        // A side the board setting leaves out is not tented.
+        // Files older than the `tenting` token keep the choice in the plot settings.
+        if setup.child("tenting").is_some() {
+            out.tented = sides(setup, "tenting").map(|t| t.unwrap_or(false));
+        } else if let Some(on_mask) = setup
+            .child("pcbplotparams")
+            .and_then(|p| p.value("viasonmask"))
+        {
+            let tent = !matches!(on_mask, "true" | "yes");
+            out.tented = [tent; 2];
+        }
+        out.protection = ViaProtection {
+            filled: yes(setup, "filling").unwrap_or(false),
+            capped: yes(setup, "capping").unwrap_or(false),
+            plugged: sides(setup, "plugging").map(|s| s.unwrap_or(false)),
+            covered: sides(setup, "covering").map(|s| s.unwrap_or(false)),
+        };
+        out
+    }
+}
+
 struct BoardReader<'d> {
     board: Board,
     ids: ItemIds,
@@ -563,16 +720,18 @@ struct BoardReader<'d> {
     /// The via drills of the file's `net_class` items by class name (KiCad 5 and older).
     class_drills: HashMap<String, ClassDrills>,
     edge_shapes: Vec<Shape>,
-    default_tented: [bool; 2],
-    /// What closes the vias that make no choice of their own.
-    default_protection: ViaProtection,
+    vias: ViaDefaults,
     pad_margins: PadMargins,
     /// The file format version (`YYYYMMDD`); `u64::MAX` when the file has none.
     version: u64,
     /// The board's `pad_to_mask_clearance`, the mask expansion of tracks and shapes.
     board_mask_margin: Option<Coord>,
     diagnostics: &'d mut Vec<Diagnostic>,
-    unknown: BTreeMap<(&'static str, String), usize>,
+    notes: Notes,
+    /// The footprint being read, for the notes.
+    footprint: Option<ComponentId>,
+    /// The number of the pad being read, empty outside pads.
+    pad: String,
     budget: Budget,
 }
 
@@ -602,13 +761,14 @@ impl<'d> BoardReader<'d> {
             raw_nets: HashMap::new(),
             class_drills: HashMap::new(),
             edge_shapes: Vec::new(),
-            default_tented: [true; 2],
-            default_protection: ViaProtection::default(),
+            vias: ViaDefaults::of(None),
             pad_margins: PadMargins::default(),
             version,
             board_mask_margin: None,
             diagnostics,
-            unknown: BTreeMap::new(),
+            notes: Notes::default(),
+            footprint: None,
+            pad: String::new(),
             budget: Budget::default(),
         };
         if let Some(setup) = root.child("setup") {
@@ -618,23 +778,7 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_setup(&mut self, setup: &Node) {
-        // A side the board setting leaves out is not tented.
-        // Files older than the `tenting` token keep the choice in the plot settings.
-        if setup.child("tenting").is_some() {
-            self.default_tented = sides(setup, "tenting").map(|t| t.unwrap_or(false));
-        } else if let Some(on_mask) = setup
-            .child("pcbplotparams")
-            .and_then(|p| p.value("viasonmask"))
-        {
-            let tent = !matches!(on_mask, "true" | "yes");
-            self.default_tented = [tent; 2];
-        }
-        self.default_protection = ViaProtection {
-            filled: yes(setup, "filling").unwrap_or(false),
-            capped: yes(setup, "capping").unwrap_or(false),
-            plugged: sides(setup, "plugging").map(|s| s.unwrap_or(false)),
-            covered: sides(setup, "covering").map(|s| s.unwrap_or(false)),
-        };
+        self.vias = ViaDefaults::of(Some(setup));
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
@@ -652,25 +796,58 @@ impl<'d> BoardReader<'d> {
 
     /// Counts one item the model does not carry. Every `(code, what)` pair becomes one
     /// diagnostic with the count when the board is finished.
-    fn note(&mut self, code: &'static str, what: &str) {
-        self.note_n(code, what, 1);
+    fn note(&mut self, code: &'static str, what: &str, node: &Node) {
+        self.note_n(code, what, 1, Some(node));
     }
 
-    fn note_n(&mut self, code: &'static str, what: &str, count: usize) {
-        *self.unknown.entry((code, what.to_owned())).or_default() += count;
+    fn note_n(&mut self, code: &'static str, what: &str, count: usize, node: Option<&Node>) {
+        let component = self
+            .footprint
+            .and_then(|id| self.board.components.get(id))
+            .map(|c| match c.designator.as_str() {
+                // A footprint file has no designator of its own.
+                name if self.vars.is_some() && !name.is_empty() => name,
+                _ => c.footprint.as_str(),
+            });
+        let pad = self.pad.as_str();
+        self.notes.add(code, what, count, node, || {
+            let component = component.filter(|c| !c.is_empty())?;
+            Some(if pad.is_empty() {
+                component.to_owned()
+            } else {
+                format!("{component}.{pad}")
+            })
+        });
+    }
+
+    /// Notes the values in `node` that are no KiCad values.
+    fn check(&mut self, node: &Node) {
+        faults::find(node, &mut |fault, what, node| {
+            let code = match fault {
+                Fault::Number => INVALID_NUMBER,
+                Fault::Value => UNKNOWN_VALUE,
+            };
+            self.note(code, what, node);
+        });
     }
 
     /// Expands the board's text variables in a text on `layer`, as KiCad shows it: the title
     /// block (`${TITLE}`, `${REVISION}`, `${ISSUE_DATE}`, `${COMPANY}`, `${COMMENT<N>}`),
     /// `${FILENAME}`, `${PROJECTNAME}`, `${LAYER}`, then the project's variables, then the copies
     /// of them in the board. Unknown names stay as written. Footprint fields take priority, including in standalone libraries.
-    fn expand_vars(&mut self, text: &mut String, layer: Layer, component: Option<ComponentId>) {
+    fn expand_vars(
+        &mut self,
+        n: &Node,
+        text: &mut String,
+        layer: Layer,
+        component: Option<ComponentId>,
+    ) {
         const TOO_LARGE: &str = "text variable expansion too large";
         if !text.contains("${") {
             return;
         }
         if self.budget.text == 0 {
-            self.note(UNSUPPORTED, TOO_LARGE);
+            self.note(UNSUPPORTED, TOO_LARGE, n);
             return;
         }
         let footprint = component.map(|id| &self.board.components[id]);
@@ -719,7 +896,7 @@ impl<'d> BoardReader<'d> {
         }
         self.budget.expansion = expansion;
         if too_large > 0 {
-            self.note_n(UNSUPPORTED, TOO_LARGE, too_large);
+            self.note_n(UNSUPPORTED, TOO_LARGE, too_large, Some(n));
         }
     }
 
@@ -757,6 +934,9 @@ impl<'d> BoardReader<'d> {
             );
         }
         for n in root.lists() {
+            if !n.is("footprint") && !n.is("module") {
+                self.check(n);
+            }
             match n.head().unwrap_or("") {
                 "footprint" | "module" => self.read_footprint(n),
                 "segment" | "arc" => self.read_track(n),
@@ -774,12 +954,12 @@ impl<'d> BoardReader<'d> {
                 "table" => self.read_table(n, None, Placement::default()),
                 "target" => self.read_target(n),
                 "image" | "point" | "barcode" => {
-                    self.note(SKIPPED, n.head().unwrap_or(""));
+                    self.note(SKIPPED, n.head().unwrap_or(""), n);
                 }
                 "group" | "layers" | "general" | "setup" | "paper" | "title_block" | "version"
                 | "generator" | "generator_version" | "host" | "page" | "property"
                 | "embedded_fonts" | "embedded_files" | "generated" | "net" | "net_class" => {}
-                other => self.note(SKIPPED, other),
+                other => self.note(SKIPPED, other, n),
             }
         }
     }
@@ -854,7 +1034,11 @@ impl<'d> BoardReader<'d> {
                 .or_else(|| node.child("layers").and_then(|l| l.arg_str(0)))
                 .unwrap_or("")
                 .to_owned();
-            self.note(UNKNOWN_LAYER, &format!("item on unknown layer `{name}`"));
+            self.note(
+                UNKNOWN_LAYER,
+                &format!("item on unknown layer `{name}`"),
+                node,
+            );
         }
         layer
     }
@@ -884,6 +1068,7 @@ impl<'d> BoardReader<'d> {
     /// A segment or arc track.
     fn read_track(&mut self, n: &Node) {
         let Some(shape) = common::shape(n) else {
+            self.note(SKIPPED, "track without a start or an end", n);
             return;
         };
         let Some(layer) = self.layer_or_note(n) else {
@@ -893,6 +1078,7 @@ impl<'d> BoardReader<'d> {
         let net = self.net(n);
         if let Some((side, margin)) = self.item_mask(n, layer, width) {
             self.board.graphics.push(Graphic {
+                id: uuid(n).map(str::to_owned),
                 layer: Layer::SolderMask(side),
                 shape: shape.clone(),
                 stroke: Stroke {
@@ -908,6 +1094,7 @@ impl<'d> BoardReader<'d> {
         }
         self.ids.tracks.push(item_id(n));
         self.board.tracks.push(Track {
+            id: uuid(n).map(str::to_owned),
             layer,
             width,
             shape,
@@ -949,7 +1136,7 @@ impl<'d> BoardReader<'d> {
         if self.version < VIA_PROTECTION_VERSION {
             return ViaProtection::default();
         }
-        let board = self.default_protection;
+        let board = self.vias.protection;
         let own = |name, default: [bool; 2]| {
             let [front, back] = sides(n, name);
             [front.unwrap_or(default[0]), back.unwrap_or(default[1])]
@@ -981,6 +1168,7 @@ impl<'d> BoardReader<'d> {
                     self.note(
                         UNKNOWN_LAYER,
                         &format!("skipped via with invalid copper span `{first}` to `{last}`"),
+                        n,
                     );
                     return;
                 }
@@ -996,6 +1184,7 @@ impl<'d> BoardReader<'d> {
                 self.note(
                     UNSUPPORTED,
                     "via without a drill (net class default unknown, 0 used)",
+                    n,
                 );
                 0
             });
@@ -1016,6 +1205,8 @@ impl<'d> BoardReader<'d> {
             }
         }
         let mut via = Via {
+            id: uuid(n).map(str::to_owned),
+            component: None,
             position,
             diameter,
             drill,
@@ -1029,8 +1220,8 @@ impl<'d> BoardReader<'d> {
         // the board's mask expansion, which never shrinks it below nothing.
         let [front, back] = sides(n, "tenting");
         let tented = [
-            front.unwrap_or(self.default_tented[0]),
-            back.unwrap_or(self.default_tented[1]),
+            front.unwrap_or(self.vias.tented[0]),
+            back.unwrap_or(self.vias.tented[1]),
         ];
         for side in [Side::Top, Side::Bottom] {
             let outer = match side {
@@ -1062,6 +1253,7 @@ impl<'d> BoardReader<'d> {
         self.note(
             UNSUPPORTED,
             "arcs of a zone drawn as straight lines (too many points)",
+            node,
         );
         common::coarse_pts(node)
     }
@@ -1084,7 +1276,7 @@ impl<'d> BoardReader<'d> {
         for name in n.value("layer").into_iter().chain(names) {
             let expanded = self.layers.expand(name);
             if expanded.is_empty() && name != "*In.Cu" {
-                self.note(UNKNOWN_LAYER, &format!("unknown zone layer `{name}`"));
+                self.note(UNKNOWN_LAYER, &format!("unknown zone layer `{name}`"), n);
             }
             for layer in expanded {
                 if !layers.contains(&layer) {
@@ -1125,6 +1317,7 @@ impl<'d> BoardReader<'d> {
                     self.note(
                         UNKNOWN_LAYER,
                         &format!("skipped fill outside zone layers `{name}`"),
+                        f,
                     );
                     continue;
                 };
@@ -1137,7 +1330,7 @@ impl<'d> BoardReader<'d> {
             if pts.len() >= 3 {
                 let fill = fills.entry(layer).or_default();
                 if half_stroke > 0 && !self.budget.take_shapes(added_points(f, pts.len())) {
-                    self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                    self.note(UNSUPPORTED, STROKE_LEFT_OUT, f);
                 } else if half_stroke > 0 {
                     for (i, &a) in pts.iter().enumerate() {
                         let b = pts[(i + 1) % pts.len()];
@@ -1171,6 +1364,8 @@ impl<'d> BoardReader<'d> {
         while let Some(layer) = layers.next() {
             let last = layers.peek().is_none();
             self.board.zones.push(Zone {
+                settings: None,
+                id: uuid(n).map(str::to_owned),
                 layer,
                 net,
                 outline: if last {
@@ -1194,7 +1389,7 @@ impl<'d> BoardReader<'d> {
 
     fn read_graphic(&mut self, n: &Node, component: Option<ComponentId>, place: Placement) {
         let Some(local) = common::shape(n).or_else(|| ellipse(n)) else {
-            self.note(SKIPPED, n.head().unwrap_or(""));
+            self.note(SKIPPED, n.head().unwrap_or(""), n);
             return;
         };
         let Some(layer) = self.layer_or_note(n) else {
@@ -1250,13 +1445,14 @@ impl<'d> BoardReader<'d> {
         {
             let lines = hatch::lines(&shape, slopes, stroke.width, self.budget.shapes);
             if lines.is_none() {
-                self.note(UNSUPPORTED, "hatch lines left out (too many shapes)");
+                self.note(UNSUPPORTED, "hatch lines left out (too many shapes)", n);
             }
             // The next ones need not be tried.
             let used = lines.as_ref().map_or(self.budget.shapes, Vec::len);
             self.budget.shapes -= used;
             for (start, end) in lines.unwrap_or_default() {
                 self.board.graphics.push(Graphic {
+                    id: uuid(n).map(str::to_owned),
                     layer,
                     shape: Shape::Line { start, end },
                     stroke: Stroke {
@@ -1273,6 +1469,7 @@ impl<'d> BoardReader<'d> {
             }
         }
         let graphic = Graphic {
+            id: uuid(n).map(str::to_owned),
             clear: false,
             keepout: None,
             layer,
@@ -1337,9 +1534,10 @@ impl<'d> BoardReader<'d> {
             // KiCad shows every board-level text; `hide` is not supported there.
             text.visible = true;
         }
-        self.expand_vars(&mut text.text, layer, component);
+        self.expand_vars(n, &mut text.text, layer, component);
         text.rotation = normalize_degrees(text.rotation);
         self.board.texts.push(BoardText {
+            id: uuid(n).map(str::to_owned),
             layer,
             text,
             role,
@@ -1452,6 +1650,7 @@ impl<'d> BoardReader<'d> {
             };
             if border && stroke.width > 0 && cell.is_none() {
                 self.board.graphics.push(Graphic {
+                    id: uuid(n).map(str::to_owned),
                     layer,
                     shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
                     stroke,
@@ -1463,9 +1662,10 @@ impl<'d> BoardReader<'d> {
                 });
             }
         }
-        self.expand_vars(&mut text.text, layer, component);
+        self.expand_vars(n, &mut text.text, layer, component);
         let angle = text.rotation;
         self.board.texts.push(BoardText {
+            id: uuid(n).map(str::to_owned),
             layer,
             text,
             role: TextRole::Plain,
@@ -1492,7 +1692,7 @@ impl<'d> BoardReader<'d> {
         let layer = named.and_then(|name| self.layers.layer(name));
         if let (Some(name), None) = (named, layer) {
             let what = format!("footprint on unknown layer `{name}` (placed on the top)");
-            self.note(UNKNOWN_LAYER, &what);
+            self.note(UNKNOWN_LAYER, &what, n);
         }
         let side = match layer {
             Some(Layer::BOTTOM_COPPER) => Side::Bottom,
@@ -1513,6 +1713,7 @@ impl<'d> BoardReader<'d> {
                 .or_else(|| n.value("uuid"))
                 .or_else(|| n.value("tstamp"))
                 .map(str::to_owned),
+            id: uuid(n).map(str::to_owned),
             ..Component::default()
         };
         // Metadata first: footprint texts substitute the designator and value.
@@ -1572,6 +1773,8 @@ impl<'d> BoardReader<'d> {
                     // KiCad 5's `virtual` excluded the part from the BOM and position files.
                     component.exclude_from_bom |=
                         c.has_atom("exclude_from_bom") || c.has_atom("virtual");
+                    component.exclude_from_position |=
+                        c.has_atom("exclude_from_pos_files") || c.has_atom("virtual");
                     component.do_not_populate |= c.has_atom("dnp");
                 }
                 // The file's offset and rotation are stored as written, for both sides: the
@@ -1583,9 +1786,9 @@ impl<'d> BoardReader<'d> {
                     None => match common::length(c, "overall_height").filter(|&h| h > 0) {
                         Some(h) => {
                             component.height.get_or_insert(h);
-                            self.note(UNSUPPORTED, "extruded 3D body (read as a height only)");
+                            self.note(UNSUPPORTED, "extruded 3D body (read as a height only)", c);
                         }
-                        None => self.note(SKIPPED, "3D model without a file (extruded body)"),
+                        None => self.note(SKIPPED, "3D model without a file (extruded body)", c),
                     },
                 },
                 _ => {}
@@ -1596,14 +1799,20 @@ impl<'d> BoardReader<'d> {
             component.height = Some(h);
         }
         component.exclude_from_bom |= n.flag("exclude_from_bom");
+        component.exclude_from_position |= n.flag("exclude_from_pos_files");
         component.do_not_populate |= n.flag("dnp");
         self.ids.components.push(item_id(n));
         self.board.components.push(component);
         let id = self.board.components.len() - 1;
+        self.footprint = Some(id);
         // A footprint with its own `(stackup …)` keeps its pads' layers as listed.
         let custom_stackup = n.child("stackup").is_some();
 
         for c in n.lists() {
+            if c.is("pad") {
+                self.pad.push_str(c.arg_str(0).unwrap_or(""));
+            }
+            self.check(c);
             match c.head().unwrap_or("") {
                 "property" => {
                     if c.child("at").is_some() && c.child("layer").is_some() {
@@ -1641,9 +1850,11 @@ impl<'d> BoardReader<'d> {
                 "dimension" => self.read_dimension(c, Some(id)),
                 "table" => self.read_table(c, Some(id), place),
                 other if FOOTPRINT_SETTINGS.contains(&other) => {}
-                other => self.note(SKIPPED, other),
+                other => self.note(SKIPPED, other, c),
             }
+            self.pad.clear();
         }
+        self.footprint = None;
         ratsnest::read_jumpers(&mut self.board, n, id);
     }
 
@@ -1656,12 +1867,7 @@ impl<'d> BoardReader<'d> {
         custom_stackup: bool,
     ) {
         let number = n.arg_str(0).unwrap_or("").to_owned();
-        let kind = match n.arg_str(1) {
-            Some("thru_hole") => PadKind::ThroughHole,
-            Some("np_thru_hole") => PadKind::NonPlated,
-            Some("connect") => PadKind::Connector,
-            _ => PadKind::Smd,
-        };
+        let kind = n.arg_str(1).and_then(pad_kind).unwrap_or(PadKind::Smd);
         let (local, rotation) = common::at(n);
         let rotation = normalize_degrees(rotation);
         // A footprint scale acts on the pad's sizes in the pad's own frame.
@@ -1704,7 +1910,7 @@ impl<'d> BoardReader<'d> {
                 let expanded = self.layers.expand(name);
                 // A two-layer board has no inner layers for `*In.Cu`.
                 if expanded.is_empty() && name != "*In.Cu" {
-                    self.note(UNKNOWN_LAYER, &format!("unknown pad layer `{name}`"));
+                    self.note(UNKNOWN_LAYER, &format!("unknown pad layer `{name}`"), n);
                 }
                 for l in expanded {
                     match l {
@@ -1795,6 +2001,7 @@ impl<'d> BoardReader<'d> {
                     self.note(
                         UNSUPPORTED,
                         "custom pad of inner layers read as its anchor (too many shapes)",
+                        l,
                     );
                 }
                 // Layer offsets are measured from the hole like the primary one.
@@ -1862,7 +2069,12 @@ impl<'d> BoardReader<'d> {
         // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
         // `tenting` in the padstack but uses it for vias only.
         let mut pad = Pad {
+            id: uuid(n).map(str::to_owned),
             component: Some(component),
+            function: n
+                .value("pinfunction")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
             number,
             kind,
             position,
@@ -1949,10 +2161,10 @@ impl<'d> BoardReader<'d> {
                                 Some((more, whole)) => {
                                     polygons.extend(more);
                                     if !whole {
-                                        self.note(UNSUPPORTED, STROKE_LEFT_OUT);
+                                        self.note(UNSUPPORTED, STROKE_LEFT_OUT, p);
                                     }
                                 }
-                                None => self.note(SKIPPED, "pad primitive"),
+                                None => self.note(SKIPPED, "pad primitive", p),
                             },
                         }
                     }
@@ -1963,6 +2175,7 @@ impl<'d> BoardReader<'d> {
                 self.note(
                     UNKNOWN_PAD_SHAPE,
                     &format!("pad shape `{other}` (drawn as a circle)"),
+                    n,
                 );
                 PadShape::Circle
             }
@@ -2096,7 +2309,8 @@ impl<'d> BoardReader<'d> {
         }
     }
 
-    fn finish(mut self) -> Board {
+    /// `text` is that of `file`, which was read.
+    fn finish(mut self, file: &str, text: &str) -> Board {
         self.remove_unused_layers();
         let (o, flat) = ecad_model::outline::assemble_counted(
             &self.edge_shapes,
@@ -2104,7 +2318,7 @@ impl<'d> BoardReader<'d> {
         );
         if flat > 0 {
             let what = "Edge.Cuts shape without an area (not in the outline)";
-            self.note_n(UNSUPPORTED, what, flat);
+            self.note_n(UNSUPPORTED, what, flat, None);
         }
         let (mut outlines, mut cutouts) = (o.outlines, o.cutouts);
         if o.open_segments > 0 {
@@ -2119,8 +2333,9 @@ impl<'d> BoardReader<'d> {
         }
         self.board.outlines = outlines;
         self.board.cutouts = cutouts;
-        let notes = std::mem::take(&mut self.unknown);
-        common::push_notes(notes, SKIPPED, self.diagnostics);
+        let mut notes = std::mem::take(&mut self.notes);
+        notes.locate(text);
+        notes.report(SKIPPED, file, self.diagnostics);
         self.board
     }
 }
@@ -3032,7 +3247,7 @@ fn hole_land(drill: &Drill) -> PadCopper {
 
 /// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
 /// Children use this same origin and rotation, while 3D offsets remain local to the component.
-fn footprint_placement(node: &Node) -> Placement {
+pub(crate) fn footprint_placement(node: &Node) -> Placement {
     if let Some(transform) = node.child("transform")
         && node.child("at").is_none()
     {
@@ -3067,7 +3282,7 @@ fn footprint_placement(node: &Node) -> Placement {
 /// canonical name (`F.Cu`, `B.Cu`, `In{n}.Cu`) is that layer wherever it stands. KiCad 5 let users
 /// rename copper layers and wrote the new name everywhere; such entries take the layers still free
 /// by their place in the table: the first is the top, the last the bottom, the others go inwards.
-fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
+pub(crate) fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
     let entries: Vec<&Node> = root
         .child("layers")
         .map(|l| l.lists().collect())
@@ -3136,6 +3351,7 @@ fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
             layer,
             name: user.map_or_else(|| name.to_owned(), ToString::to_string),
             color: None,
+            function: None,
         });
     }
     (map, infos)
@@ -3172,7 +3388,7 @@ fn upright(degrees: f64) -> f64 {
 }
 
 /// The `(version …)` of a file, or `u64::MAX` (newest) when it has none.
-fn file_version(root: &Node) -> u64 {
+pub(crate) fn file_version(root: &Node) -> u64 {
     root.value("version")
         .and_then(|v| v.parse().ok())
         .unwrap_or(u64::MAX)
@@ -3526,13 +3742,8 @@ const NAMED_COLORS: [(&str, Color); 15] = [
 ];
 
 fn named_color(name: &str) -> Option<Color> {
-    if let Some(hex) = name.strip_prefix('#') {
-        let v = u32::from_str_radix(hex, 16).ok()?;
-        return Some(match hex.len() {
-            6 => Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8),
-            8 => Color::rgba((v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8),
-            _ => return None,
-        });
+    if name.starts_with('#') {
+        return name.parse().ok();
     }
     NAMED_COLORS
         .iter()

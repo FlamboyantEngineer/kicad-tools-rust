@@ -45,14 +45,14 @@ fn main() -> Result<()> {
     // Both library parts are written by this library and read back.
     let text = std::fs::read_to_string(samples.join("parts.kicad_sym"))?;
     let read = kicad_tools::read_symbol_library("parts.kicad_sym", &text)?;
-    let text = put_symbol(None, &read.symbols[0], false)?;
+    let text = put_symbol(None, &read.symbols[0], false)?.text;
     let written = kicad_tools::read_symbol_library("written.kicad_sym", &text)?;
     symbol_picture(&written.symbols[0], &out.join("symbol.png"))?;
 
     let file = "QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
     let text = std::fs::read_to_string(samples.join("parts.pretty").join(file))?;
     let read = kicad_tools::read_footprint(file, &text)?;
-    let text = footprint(&read.footprints[0], &FootprintOptions::default())?;
+    let text = footprint(&read.footprints[0], &FootprintOptions::default())?.text;
     let written = kicad_tools::read_footprint(file, &text)?;
     footprint_picture(&written.footprints[0], &out.join("footprint.png"))
 }

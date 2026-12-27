@@ -16,10 +16,11 @@
 
 - **1.7** The models for analysis (KT-EMBED-3) have a limit of 128 MiB of their own, so that they never take the place of a model
   to show.
+- **1.8** With `ReadOptions::without_embedded_models` nothing is decoded: every model keeps its path, and nothing is reported.
 
 ## KT-EMBED-2 Writing
 
-- **2.1** With `FootprintOptions::embed_models`, the data of embedded models is written into the footprint as one
+- **2.1** Unless `FootprintOptions::embed_models` is off, the data of embedded models is written into the footprint as one
   Zstandard frame that states its size, in base64 lines of 76 characters.
 - **2.2** The checksum is MurmurHash3 (x64, 128 bits, seed `0xABBA2345`) in upper-case hexadecimal.
 - **2.3** STEP and VRML text is filled up with line ends to a multiple of 16 bytes, because KiCad 9 and later versions hash
@@ -45,3 +46,9 @@ with KiCad 9.0.8: saving a library and a board twice kept both files, and the ST
   name that lacks it. The property is written when the first of them is not where the reader would put it.
 - **3.5** A model for analysis without data, one that is a generated body, and a place other than that of the first one are
   reported as left out.
+
+## KT-EMBED-4 Models as files
+
+- **4.1** `models::unpack_models` gives a board or footprint with paths of files in place of its visible embedded models, and what each
+  file has to hold. The caller names the folder and writes the files. The names are numbered, so that none of the design is used as a
+  path; parts with the same model share its file. A model that is hidden, missing or damaged keeps its path. All other text stays.

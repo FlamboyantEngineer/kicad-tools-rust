@@ -2,22 +2,24 @@
 
 use std::path::Path;
 
+use ecad_model::Diagnostic;
 use serde_json::{Value as Json, json};
 
 use crate::library::{
     ExtractOptions, Extracted, FootprintFolder, LibraryError, LibraryKind, Pick, extract_footprint,
     extract_symbol, put_extracted_symbol,
 };
+use crate::library_project::{ChangeSet, Disk, LibraryProjectError};
 
 use super::super::super::{ApiError, Schematic};
-use super::super::files::Changes;
-use super::super::{Args, Effect, Entry, Toolbox, invalid, is_board};
-use super::{Folders, Place, kind, only_files};
+use super::super::{Args, Effect, Entry, Scope, Toolbox, invalid, is_board};
+use super::{Place, kind, options as edit_options};
 
 pub(in super::super) const TOOLS: &[Entry] = &[Entry {
     name: "extract_library_items",
     description: "Take symbols out of the open schematic, or footprints out of the open board, into a library, also when the library they came from is lost or has changed. Takes them as they are in the open design, with unsaved changes. A footprint loses its place, side and nets; its reference becomes REF** and its value its name. The design keeps its links to the old library. Everything is backed up. Create a new library with manage_library first.",
     effect: Effect::Writes,
+    scope: Scope::Libraries,
     properties: r#"
         "kind": {"enum": ["symbol", "footprint"]},
         "items": {"type": "array", "items": {"type": "object", "properties": {
@@ -86,23 +88,23 @@ fn find(
 /// Puts the item into the library at `path`. Returns what an older library cannot hold of it.
 fn add(
     kind: LibraryKind,
-    changes: &mut Changes,
+    changes: &mut ChangeSet<'_>,
     path: &Path,
     item: &Extracted,
     replace: bool,
-) -> Result<Vec<String>, ApiError> {
+) -> Result<Vec<Diagnostic>, ApiError> {
     let mut left_out = Vec::new();
     let failed = |e: LibraryError| invalid(format!("{}: {e}", item.name));
     match kind {
         LibraryKind::Symbol => {
             if path.is_dir() {
-                return Err(only_files(path));
+                return Err(LibraryProjectError::FolderOfSymbols(path.to_owned()).into());
             }
             let into = changes.text(path)?;
             let into = into.ok_or_else(|| invalid(format!("{} is missing", path.display())))?;
             let new = put_extracted_symbol(Some(&into), item, replace).map_err(failed)?;
             changes.write(path, new.text);
-            left_out = new.left_out;
+            left_out = new.diagnostics;
         }
         LibraryKind::Footprint => {
             let there = path.read_dir().into_iter().flatten().flatten();
@@ -137,7 +139,7 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let texts = open_texts(&place, kind)?;
     let project = place.documents.first().map(|d| d.project_name().to_owned());
     let replace = args.flag("replace")?.unwrap_or(false);
-    let mut changes = Changes::default();
+    let mut changes = ChangeSet::new(&Disk);
     let (mut rows, mut notes) = (Vec::new(), Vec::new());
     for item in &items {
         let pick = match (item.text("reference")?, item.text("id")?) {
@@ -155,27 +157,25 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             keep_fields: args.flag("keep_fields")?.unwrap_or(false),
             project: project.as_deref().filter(|p| !p.is_empty()),
             root_sheet: texts.first().map(String::as_str),
+            ..ExtractOptions::default()
         };
         let taken = find(kind, &texts, pick, &options)?;
         let id = format!("{library}:{}", taken.name);
         if rows.iter().any(|row: &Json| row["id"] == id.as_str()) {
             return Err(invalid(format!("two items would become {id}")));
         }
-        let path = place.library(kind, library, &changes)?;
+        let path = place.library(kind, library)?;
         for lost in add(kind, &mut changes, &path, &taken, replace)? {
             notes.push(format!(
-                "{id}: the library is of an older format and does not hold: {lost}"
+                "{id}: the library is of an older format. {}",
+                lost.message
             ));
         }
-        notes.extend(taken.notes.iter().map(|n| format!("{id}: {n}")));
+        let told = taken.diagnostics.iter();
+        notes.extend(told.map(|d| format!("{id}: {}", d.message)));
         rows.push(json!({ "id": id, "reference": taken.reference }));
     }
     let out = json!({ "items": rows, "notes": notes });
-    place.finish(
-        args,
-        changes,
-        "extract library items",
-        out,
-        &Folders::default(),
-    )
+    let edit = place.work.ready(changes, edit_options(args, false)?)?;
+    place.finish(args, edit, "extract library items", out)
 }

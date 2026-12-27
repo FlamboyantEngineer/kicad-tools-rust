@@ -1,5 +1,6 @@
 //! Footprints read from files, written and read again stay the same.
 
+use ecad_model::Diagnostic;
 use ecad_model::board::{
     Board, Component, Drill, Graphic, Hole, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape,
 };
@@ -7,7 +8,7 @@ use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use kicad_tools::common::LayerMap;
 use kicad_tools::read_footprint;
-use kicad_tools::write::{FootprintOptions, WriteError, footprint_with_report, layer_name};
+use kicad_tools::write::{FootprintOptions, WriteError, footprint, layer_name};
 
 fn read(text: &str) -> Board {
     read_footprint("t.kicad_mod", text)
@@ -16,9 +17,9 @@ fn read(text: &str) -> Board {
         .remove(0)
 }
 
-fn write(board: &Board) -> (String, Vec<String>) {
-    let w = footprint_with_report(board, &FootprintOptions::default()).unwrap();
-    (w.text, w.left_out)
+fn write(board: &Board) -> (String, Vec<Diagnostic>) {
+    let w = footprint(board, &FootprintOptions::default()).unwrap();
+    (w.text, w.diagnostics)
 }
 
 #[test]
@@ -155,7 +156,7 @@ fn an_octagon_keeps_its_cut() {
 #[test]
 fn pads_kicad_cannot_express_are_refused() {
     let refused = |b: &Board| {
-        let e = footprint_with_report(b, &FootprintOptions::default()).unwrap_err();
+        let e = footprint(b, &FootprintOptions::default()).unwrap_err();
         assert!(
             matches!(&e, WriteError::Pad { number, .. } if number == "7"),
             "{e}"
@@ -292,7 +293,7 @@ fn free_holes_and_slots_become_unplated_pads() {
         assert!(pad.copper_on(Layer::TOP_COPPER).is_none());
     }
     b.holes[0].drill.plated = true;
-    assert!(write(&b).1[0].starts_with("1 holes without a pad"));
+    assert!(write(&b).1[0].message.contains("1 holes without a pad"));
 }
 
 #[test]
@@ -370,6 +371,7 @@ fn a_filled_in_description_field_goes_before_the_library_text() {
 
 fn graphic(layer: Layer, shape: Shape) -> Graphic {
     Graphic {
+        id: None,
         layer,
         shape,
         stroke: ecad_model::geometry::Stroke::default(),
@@ -443,7 +445,11 @@ fn what_is_left_out_is_reported() {
         "{text}"
     );
     assert_eq!(left_out.len(), 4, "{left_out:?}");
-    assert!(left_out.iter().any(|l| l.contains("kicad-embed://a.step")));
+    assert!(
+        left_out
+            .iter()
+            .any(|l| l.message.contains("kicad-embed://a.step"))
+    );
 }
 
 #[test]
@@ -463,7 +469,7 @@ fn embedded_models_of_one_name_keep_their_own_data() {
         embed_models: true,
         ..FootprintOptions::default()
     };
-    let w = footprint_with_report(&b, &options).unwrap();
+    let w = footprint(&b, &options).unwrap();
     assert_eq!(w.text.matches("(type model)").count(), 2);
     let back = read(&w.text);
     let read: Vec<_> = back.components[0]

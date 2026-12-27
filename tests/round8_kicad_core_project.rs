@@ -35,14 +35,6 @@ impl Folder {
     }
 }
 
-/// `text` with one Latin-1 byte in place of its first `e`, so that it is not UTF-8.
-fn latin1(text: &str) -> Vec<u8> {
-    let mut bytes = text.as_bytes().to_vec();
-    let at = bytes.iter().position(|b| *b == b'e').unwrap();
-    bytes[at] = 0xb5;
-    bytes
-}
-
 fn top_level(file: &str) -> String {
     format!(r#"{{"schematic":{{"top_level_sheets":[{{"filename":"{file}","name":"Main"}}]}}}}"#)
 }
@@ -90,24 +82,35 @@ fn a_renamed_project_reads_the_sheet_of_its_own_name() {
 #[test]
 fn an_unreadable_half_fails_the_project_with_its_path() {
     let dir = Folder::new();
-    let board = dir.write("p.kicad_pcb", &latin1(PCB));
-    let sheet = dir.write("p.kicad_sch", SCH.as_bytes());
+    // A folder in the place of a file is there and cannot be read.
+    let (board, sheet) = (dir.0.join("p.kicad_pcb"), dir.0.join("p.kicad_sch"));
     let failure = |path: &PathBuf| match read_project(path) {
         Err(Error::Io(path, e)) => (path, e.kind()),
         other => panic!("{other:?}"),
     };
-    let expected = (board.display().to_string(), std::io::ErrorKind::InvalidData);
-    assert_eq!(failure(&board), expected);
-    assert_eq!(failure(&sheet), expected);
-
+    std::fs::create_dir(&board).unwrap();
+    dir.write("p.kicad_sch", SCH.as_bytes());
+    for asked in [&board, &sheet] {
+        let (path, kind) = failure(asked);
+        assert_eq!(path, board.display().to_string());
+        assert_ne!(kind, std::io::ErrorKind::NotFound);
+    }
+    std::fs::remove_dir(&board).unwrap();
+    std::fs::remove_file(&sheet).unwrap();
     dir.write("p.kicad_pcb", PCB.as_bytes());
+    std::fs::create_dir(&sheet).unwrap();
+    assert_eq!(failure(&board).0, sheet.display().to_string());
+    std::fs::remove_dir(&sheet).unwrap();
+    // UTF-16 is no KiCad file, whatever is replaced in it.
     let utf16: Vec<u8> = [0xff, 0xfe]
         .into_iter()
         .chain(SCH.encode_utf16().flat_map(u16::to_le_bytes))
         .collect();
     dir.write("p.kicad_sch", &utf16);
-    let expected = (sheet.display().to_string(), std::io::ErrorKind::InvalidData);
-    assert_eq!(failure(&board), expected);
+    assert!(matches!(
+        read_project(&board),
+        Err(Error::Syntax(_) | Error::NotKicad { .. })
+    ));
 
     // A project without any file still names the path that was asked for.
     let none = dir.0.join("none.kicad_pro");
@@ -126,10 +129,11 @@ fn unreadable_settings_and_child_sheets_are_reported() {
     };
     let root = SCH.replace("(text", &format!("{} {} (text", child(1), child(2)));
     let path = dir.write("p.kicad_sch", root.as_bytes());
-    dir.write("c1.kicad_sch", &latin1(SCH));
+    std::fs::create_dir(dir.0.join("c1.kicad_sch")).unwrap();
     dir.write("p.kicad_pcb", PCB.as_bytes());
-    dir.write("p.kicad_pro", &latin1("{\"text_variables\":{}}"));
-    dir.write("p.kicad_dru", &latin1("(version 1)"));
+    for settings in ["p.kicad_pro", "p.kicad_dru"] {
+        std::fs::create_dir(dir.0.join(settings)).unwrap();
+    }
     let design = read_project(&path).unwrap();
     assert!(design.board.is_some() && design.schematic.is_some());
     let mut codes = codes(&design);

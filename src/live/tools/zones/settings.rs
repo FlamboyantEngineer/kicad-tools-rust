@@ -2,10 +2,10 @@
 
 use serde_json::{Map, Value as Json, json};
 
+use super::super::super::ops::items::{depth, known_net, net_of};
 use super::super::super::proto::Message;
 use super::super::super::{ApiError, item_id, nm, to_mm};
-use super::super::board::known_net;
-use super::super::items::{depth, layer_name, net_of};
+use super::super::items::layer_name;
 use super::super::{Args, at, invalid, mm, vector_nm};
 use super::hidden::Hidden;
 

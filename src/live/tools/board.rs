@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion, point};
+use super::super::ops::items::{
+    around, by_sheet, check_nets, depth, distance, flipped, is_back, is_on, known_net, net_of,
+    parts, put_at, reference, within,
+};
+use super::super::ops::{self, RepeatOptions, names};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
-use super::items::{
-    copper_layer, depth, field_text, is_on, layer, layer_name, layers, net_of, row, rows, same_net,
-    within,
-};
+use super::items::{copper_layer, layer, layer_name, layers, row, rows, same_net};
 use super::zones::area::{corners, polygon};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, fits, invalid, is_dry,
-    library_id, load_libraries, nanometres, on_document, page, step, update, vector_nm,
+    Args, Effect, Entry, Scope, Toolbox, at, created, delete, done, edit_step, existing,
+    expect_revision, fits, invalid, is_dry, library_id, load_libraries, nanometres, on_document,
+    page, step, step_of, update, vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -22,6 +25,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_nets",
         description: "The nets of the open board with their class, number of pads, tracks, arcs and vias, and routed length in mm.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "query": {"type": "string", "description": "Part of a name, or a pattern with * and ?."},
             "offset": {"type": "integer"},
@@ -33,6 +37,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_footprint_pads",
         description: "The pads of footprints on the open board: number, net, place on the board, size, layers.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Only pads on these nets."}"#,
@@ -43,6 +48,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_footprints",
         description: "Move, turn, flip and change footprints on the board in one undo step. Pads and texts go along; tracks stay. Each change names one footprint, or with footprints several that get the same change.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
@@ -75,6 +81,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_footprints",
         description: "Place footprints from libraries that belong to no symbol, such as mounting holes, fiducials and logos. Parts of the schematic come with update_pcb_from_schematic.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "footprints": {"type": "array", "items": {"type": "object", "properties": {
                 "library_id": {"type": "string", "description": "Such as Resistor_SMD:R_0603_1608Metric."},
@@ -87,6 +94,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_tracks",
         description: "Draw tracks and vias on a net in one undo step. Each track is a line through points on one layer; put a via where it changes layer. Sizes come from the net's class unless given. Run run_design_checks afterwards.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "net": {"type": "string"},
             "tracks": {"type": "array", "items": {"type": "object", "properties": {
@@ -105,6 +113,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_tracks",
         description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed; an empty list and a name or id that is not there are errors. The reply counts them; use dry_run first for a wide filter.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "ids": {"type": "array", "items": {"type": "string"}},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
@@ -126,6 +135,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "create_groups",
         description: "Group items of the board: each group by name with footprints or item ids, or one group for each schematic sheet with per_sheet.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "groups": {"type": "array", "items": {"type": "object", "properties": {
                 "name": {"type": "string"},
@@ -139,6 +149,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "create_placement_areas",
         description: "Add placement rule areas, which keep the footprints of a sheet, group or component class together and which KiCad's Repeat Layout uses. Each goes around its footprints with a margin, or over a region.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "areas": {"type": "array", "items": {"type": "object", "properties": {
                 "sheet": {"type": "string", "description": "A sheet path such as /Channel 1/."},
@@ -154,6 +165,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "repeat_layout",
         description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too, and rule areas around its parts.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "source": {"type": "string", "description": "Sheet name or path of the finished channel, such as /Channel 1/."},
             "targets": {"type": "array", "items": {"type": "string"}, "description": "Sheets to lay out. Default all others with the same file."},
@@ -167,6 +179,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "update_pcb_from_schematic",
         description: "Change the board to match the open schematic, as Update PCB from Schematic does. New footprints land beside the board. Both documents have to be open in the same KiCad.",
         effect: Effect::Writes,
+        scope: Scope::Board,
         properties: r#"
             "dry_run": {"type": "boolean", "description": "Report what would change. Default false."},
             "match_by_reference": {"type": "boolean", "description": "Match footprints by reference, not by their link to the symbol."},
@@ -177,6 +190,40 @@ pub(super) const TOOLS: &[Entry] = &[
         run: update_from_schematic,
     },
 ];
+
+/// The open board for a tool that edits it, when it is still at the revision the caller expects.
+pub(super) fn to_edit(kicad: &Toolbox, args: &Args) -> Result<Board, ApiError> {
+    let board = kicad.board()?;
+    expect_revision(&board, args)?;
+    Ok(board)
+}
+
+/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
+/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
+pub(super) fn named<'a>(
+    all: &'a [(String, Message)],
+    names: &[&str],
+) -> Result<Vec<&'a Message>, ApiError> {
+    let mut out: Vec<&Message> = Vec::new();
+    for name in names {
+        let names = all.iter().map(|(r, f)| (r.as_str(), item_id(f)));
+        let found = names::named(names, name);
+        if found.is_empty() {
+            return Err(ApiError::not_found("footprint", *name));
+        }
+        for at in found {
+            let (_, footprint) = &all[at];
+            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
+                out.push(footprint);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn lock(locked: bool) -> &'static str {
+    if locked { "LS_LOCKED" } else { "LS_UNLOCKED" }
+}
 
 fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     #[derive(Default)]
@@ -236,10 +283,6 @@ fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     page(args, "nets", rows.collect(), 100)
 }
 
-fn distance(a: [i64; 2], b: [i64; 2]) -> f64 {
-    ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
-}
-
 fn arc_length(arc: &Message) -> f64 {
     let [a, m, b] = ["start", "mid", "end"].map(|f| arc.message(f).map(point).unwrap_or_default());
     let (chord, half) = (distance(a, b), distance(a, m));
@@ -252,53 +295,6 @@ fn arc_length(arc: &Message) -> f64 {
     let radius = half * other * chord / (2.0 * cross.abs());
     let angle = |c: f64| 2.0 * (c / (2.0 * radius)).clamp(-1.0, 1.0).asin();
     radius * (angle(half) + angle(other))
-}
-
-/// Whether a net fits one of the names or patterns; any does when there are none.
-pub(super) fn net_filter<'a>(names: &[&'a str]) -> impl Fn(&str) -> bool + use<'a> {
-    let names = names.to_vec();
-    move |net| {
-        let fit = |n: &&str| *n == net || n.contains(['*', '?']) && fits(n, net);
-        names.is_empty() || names.iter().any(fit)
-    }
-}
-
-/// The items of one kind in a footprint.
-pub(super) fn parts(footprint: &Message, kind: &'static str) -> impl Iterator<Item = Message> {
-    let items = footprint.messages("definition.items");
-    let items = items.filter_map(Message::unpack);
-    items.filter(move |i| i.kind() == kind)
-}
-
-pub(super) fn reference(footprint: &Message) -> &str {
-    field_text(footprint, "reference_field")
-}
-
-/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
-/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
-pub(super) fn named<'a>(
-    all: &'a [(String, Message)],
-    names: &[&str],
-) -> Result<Vec<&'a Message>, ApiError> {
-    let mut out: Vec<&Message> = Vec::new();
-    for name in names {
-        let same = |(reference, footprint): &&(String, Message)| {
-            reference == name || item_id(footprint) == *name
-        };
-        let mut found: Vec<_> = all.iter().filter(same).collect();
-        if found.is_empty() && name.contains(['*', '?']) {
-            found.extend(all.iter().filter(|(reference, _)| fits(name, reference)));
-        }
-        if found.is_empty() {
-            return Err(invalid(format!("there is no footprint {name}")));
-        }
-        for (_, footprint) in found {
-            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
-                out.push(footprint);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -334,16 +330,12 @@ fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 /// A change of [`footprints`] with the ids of those it is for.
 type Plan<'a> = (Args<'a>, Vec<String>);
 
-fn is_back(footprint: &Message) -> bool {
-    footprint.enumeration("layer") == "BL_B_Cu"
-}
-
 fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let changes = args.objects("changes")?;
     if changes.is_empty() {
         return Err(invalid("changes is empty: there is nothing to change"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let move_locked = args.flag("move_locked")?.unwrap_or(false);
     // By id, so that a footprint two changes name gets both.
@@ -365,7 +357,7 @@ fn footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let moves = moves.iter().any(|k| change.get(k).is_some());
         for footprint in &chosen {
             if moves && !move_locked && footprint.enumeration("locked") == "LS_LOCKED" {
-                return Err(invalid(format!("{} is locked", reference(footprint))));
+                return Err(ApiError::locked("footprint", reference(footprint)));
             }
             let id = item_id(footprint).to_owned();
             if let Some(side) = change.text("side")? {
@@ -428,19 +420,13 @@ fn chosen<'a>(
     change: &Args,
     which: &str,
 ) -> Result<Vec<&'a Message>, ApiError> {
-    let ids = |found: &[&Message]| {
-        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
-        ids.join(", ")
-    };
     let mut names = change.filter("footprints")?;
     if let Some(name) = change.text("reference")? {
         let found = named(all, &[name])?;
         if found.len() > 1 {
-            return Err(invalid(format!(
-                "{which}.reference: {} footprints are called {name}; give an id: {}",
-                found.len(),
-                ids(&found)
-            )));
+            let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
+            let error = names::several("footprints", name, &ids);
+            return Err(invalid(format!("{which}.reference: {error}")));
         }
         names.push(name);
     }
@@ -449,10 +435,11 @@ fn chosen<'a>(
     }
     let found = named(all, &names)?;
     if found.len() > 1 && change.get("x").is_some() && change.get("y").is_some() {
+        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
         return Err(invalid(format!(
             "{which} puts {} footprints on one place: {}",
             found.len(),
-            ids(&found)
+            ids.join(", ")
         )));
     }
     Ok(found)
@@ -476,42 +463,6 @@ fn change_footprints(
         }
     }
     Ok(())
-}
-
-/// How a footprint is shown in a dry run that turns it over. KiCad moves what is in it as well.
-fn flipped(footprint: &Message) -> Message {
-    let layer = if is_back(footprint) {
-        "BL_F_Cu"
-    } else {
-        "BL_B_Cu"
-    };
-    footprint.clone().with("layer", layer)
-}
-
-/// Flips footprints. A dry run only says so, as [`update`] does.
-fn flip_over(
-    board: &Board,
-    args: &Args,
-    all: &[(String, Message)],
-    ids: &[&str],
-) -> Result<Vec<Message>, ApiError> {
-    if !is_dry(args)? {
-        return board.flip(ids, false);
-    }
-    let footprints = all.iter().filter(|(_, f)| ids.contains(&item_id(f)));
-    Ok(footprints
-        .map(|(_, footprint)| flipped(footprint))
-        .collect())
-}
-
-/// Puts a footprint at a place with everything in it, or says which one cannot go there whole.
-pub(super) fn put_at(
-    footprint: &mut Message,
-    place: [i64; 2],
-    angle: Option<f64>,
-) -> Result<(), ApiError> {
-    let moved = geometry::try_place(footprint, place, angle);
-    moved.map_err(|e| invalid(format!("{}: {e}", reference(footprint))))
 }
 
 /// Makes one change on a footprint. The models it removes are taken out of `left`.
@@ -602,10 +553,6 @@ fn change_footprint(
     Ok(())
 }
 
-pub(super) fn lock(locked: bool) -> &'static str {
-    if locked { "LS_LOCKED" } else { "LS_UNLOCKED" }
-}
-
 /// Changes a field of a footprint, one of its own or one the user added.
 fn change_field(
     board: &Board,
@@ -691,7 +638,7 @@ fn add_footprints(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if wanted.is_empty() {
         return Err(invalid("there are no footprints to add"));
     }
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     load_libraries(board.client(), LibraryType::Footprint);
     step(&board, args, "Add footprints", || {
         let mut placed = Vec::new();
@@ -707,33 +654,11 @@ fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
     known_net(&board.nets(&[])?, name).cloned()
 }
 
-pub(super) fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
-    let found = nets.iter().find(|n| n.text("name") == name);
-    found.ok_or_else(|| {
-        let near = nets
-            .iter()
-            .map(|n| n.text("name"))
-            .filter(|n| fits(name, n));
-        let near: Vec<_> = near.take(5).collect();
-        invalid(format!(
-            "there is no net {name}; similar: {}",
-            near.join(" ")
-        ))
-    })
-}
-
 /// The names and patterns of the argument `nets`; none when it is not given. A name that no net has is an
 /// error, a pattern that fits none is not.
 pub(super) fn wanted_nets<'a>(board: &Board, args: &Args<'a>) -> Result<Vec<&'a str>, ApiError> {
     let names = args.filter("nets")?;
-    let exact = |n: &&&str| !n.is_empty() && !n.contains(['*', '?']);
-    let mut exact = names.iter().filter(exact).peekable();
-    if exact.peek().is_some() {
-        let nets = board.nets(&[])?;
-        for name in exact {
-            known_net(&nets, name)?;
-        }
-    }
+    check_nets(board, &names)?;
     Ok(names)
 }
 
@@ -805,7 +730,7 @@ fn check_via(via: &Message) -> Result<(), ApiError> {
 }
 
 fn add_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let net = net(&board, args.needs_text("net")?)?;
     let class = board.classes_of(std::slice::from_ref(&net))?.pop();
     let class = class.map_or_else(|| Message::new("common.project.NetClass"), |c| c.1);
@@ -916,7 +841,7 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         args.filter("kinds")?,
         args.filter("layers")?,
     );
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let nets = wanted_nets(&board, args)?;
     let on = layers(&board, &on)?;
     let region = args.region("region")?;
@@ -1012,27 +937,8 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
-fn symbol_of(footprint: &Message) -> Option<&str> {
-    footprint
-        .messages("symbol_path.path")
-        .last()
-        .map(|p| p.text("value"))
-}
-
-/// The footprints of every sheet by the sheet's name, such as `/Channel 1/`.
-fn by_sheet(all: &[(String, Message)]) -> BTreeMap<&str, Vec<&Message>> {
-    let mut out: BTreeMap<&str, Vec<&Message>> = BTreeMap::new();
-    for (_, footprint) in all {
-        let sheet = footprint.text("symbol_sheet_name");
-        if !sheet.is_empty() && symbol_of(footprint).is_some() {
-            out.entry(sheet).or_default().push(footprint);
-        }
-    }
-    out
-}
-
 fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for group in args.objects("groups")? {
@@ -1085,7 +991,7 @@ fn create_groups(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 type Area = (&'static str, String, Vec<String>, f64, Option<[f64; 4]>);
 
 fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
+    let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
     let sheets = by_sheet(&all);
     let groups = board.items(&["KOT_PCB_GROUP"])?;
@@ -1114,7 +1020,7 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             )
         } else if let Some(name) = area.text("group")? {
             let group = groups.iter().find(|g| g.text("name") == name);
-            let group = group.ok_or_else(|| invalid(format!("there is no group {name}")))?;
+            let group = group.ok_or_else(|| ApiError::not_found("group", name))?;
             let items = group.messages("items").map(|i| i.text("value").to_owned());
             ("PRST_GROUP", name.to_owned(), items.collect())
         } else {
@@ -1165,287 +1071,24 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
-/// The box around items with a margin.
-fn around(board: &Board, ids: &[String], margin: f64) -> Result<[f64; 4], ApiError> {
-    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-    if ids.is_empty() {
-        return Err(invalid("an area needs footprints or a region"));
-    }
-    let start = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    let boxes = board.bounds(&ids, false)?;
-    if boxes.is_empty() {
-        return Err(invalid("KiCad does not say where the area's items are"));
-    }
-    let [l, t, r, b] = boxes.into_iter().fold(start, |all, (_, one)| {
-        [
-            all[0].min(one[0]),
-            all[1].min(one[1]),
-            all[2].max(one[2]),
-            all[3].max(one[3]),
-        ]
-    });
-    Ok([l - margin, t - margin, r + margin, b + margin])
-}
-
 fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
-    let all = board.footprints()?;
-    let sheets = by_sheet(&all);
-    let find = |name: &str| {
-        let found = sheets
-            .iter()
-            .find(|(s, _)| s.trim_matches('/') == name.trim_matches('/'));
-        let names = || sheets.keys().copied().collect::<Vec<_>>().join(" ");
-        found.ok_or_else(|| {
-            invalid(format!(
-                "no footprint is of the sheet {name}; the sheets are {}",
-                names()
-            ))
-        })
+    let options = RepeatOptions {
+        targets: &args.filter("targets")?,
+        anchor: args.text("anchor")?,
+        copy_routing: args.flag("copy_routing")?.unwrap_or(true),
+        move_locked: args.flag("move_locked")?.unwrap_or(false),
+        ..RepeatOptions::new(args.needs_text("source")?)
     };
-    let (source_name, source) = find(args.needs_text("source")?)?;
-    let file = source[0].text("symbol_sheet_filename");
-    let mut targets = Vec::new();
-    for name in args.filter("targets")? {
-        let target = find(name)?;
-        if target.0 == source_name {
-            return Err(invalid(format!("{name} is the source itself")));
-        }
-        // A sheet has a name and a path, and can be given by both.
-        if !targets.iter().any(|(name, _)| *name == target.0) {
-            targets.push(target);
-        }
-    }
-    if targets.is_empty() {
-        let same = |f: &[&Message]| f[0].text("symbol_sheet_filename") == file;
-        targets.extend(sheets.iter().filter(|(s, f)| *s != source_name && same(f)));
-    }
-    if targets.is_empty() {
-        return Err(invalid(format!("no other sheet uses {file}")));
-    }
-    let anchor = match args.text("anchor")? {
-        Some(name) => source.iter().find(|f| reference(f) == name),
-        None => source.iter().max_by_key(|f| parts(f, "Pad").count()),
-    };
-    let anchor = anchor.ok_or_else(|| invalid("the anchor is not on the source sheet"))?;
-    let copper = if args.flag("copy_routing")?.unwrap_or(true) {
-        board.items(&[
-            "KOT_PCB_TRACE",
-            "KOT_PCB_ARC",
-            "KOT_PCB_VIA",
-            "KOT_PCB_ZONE",
-        ])?
-    } else {
-        Vec::new()
-    };
-    let move_locked = args.flag("move_locked")?.unwrap_or(false);
-    let nets = |footprint: &Message| -> BTreeMap<String, String> {
-        parts(footprint, "Pad")
-            .map(|p| (p.text("number").to_owned(), net_of(&p).to_owned()))
-            .collect()
-    };
-    let (mut moved, mut copies, mut report) = (Vec::new(), Vec::new(), Vec::new());
-    let mut flip: Vec<&str> = Vec::new();
-    for (name, target) in &targets {
-        let twin = |f: &Message| {
-            target
-                .iter()
-                .find(|t| symbol_of(t) == symbol_of(f))
-                .copied()
-        };
-        let base = twin(anchor);
-        let base =
-            base.ok_or_else(|| invalid(format!("{name} has no part like {}", reference(anchor))))?;
-        if base.enumeration("layer") != anchor.enumeration("layer") {
-            return Err(invalid(format!(
-                "{} and {} are on different sides",
-                reference(base),
-                reference(anchor)
-            )));
-        }
-        let place = |f: &Message| f.message("position").map(point).unwrap_or_default();
-        let angle = |f: &Message| f.number("orientation.value_degrees");
-        let motion = Motion {
-            center: place(anchor),
-            angle: geometry::normalized(angle(base) - angle(anchor)),
-            shift: [
-                place(base)[0] - place(anchor)[0],
-                place(base)[1] - place(anchor)[1],
-            ],
-        };
-        // The nets of the source, by what they are called in this channel.
-        let mut net_map: BTreeMap<String, String> = BTreeMap::new();
-        let mut mixed = BTreeSet::new();
-        let mut missing = Vec::new();
-        for footprint in source {
-            let Some(other) = twin(footprint) else {
-                missing.push(reference(footprint).to_owned());
-                continue;
-            };
-            let theirs = nets(other);
-            for (pad, net) in nets(footprint) {
-                let Some(to) = theirs.get(&pad).filter(|_| !net.is_empty()) else {
-                    continue;
-                };
-                let before = net_map.insert(net.clone(), to.clone());
-                if to.is_empty() || before.is_some_and(|old| old != *to) {
-                    mixed.insert(net);
-                }
-            }
-            if item_id(other) == item_id(base) {
-                continue;
-            }
-            let to = motion.apply(place(footprint));
-            let turned = geometry::normalized(angle(footprint) + motion.angle);
-            let turns = other.enumeration("layer") != footprint.enumeration("layer");
-            let off = geometry::normalized(turned - angle(other)).abs();
-            if !turns && to == place(other) && off < 1e-6 {
-                continue;
-            }
-            if other.enumeration("locked") == "LS_LOCKED" && !move_locked {
-                return Err(invalid(format!("{} is locked", reference(other))));
-            }
-            on_document(&format!("the place of {}", reference(other)), to)?;
-            // Looked at before anything is sent.
-            put_at(&mut other.clone(), to, Some(turned))?;
-            if turns {
-                flip.push(item_id(other));
-            }
-            moved.push((other.clone(), to, turned));
-        }
-        // A net that other parts of the board share would get copper from every channel twice.
-        let area = around(
-            &board,
-            &source
-                .iter()
-                .map(|f| item_id(f).to_owned())
-                .collect::<Vec<_>>(),
-            1.0,
-        );
-        let area = if copper.is_empty() { [0.0; 4] } else { area? };
-        let mut count = 0;
-        for item in &copper {
-            let is_zone = item.kind() == "Zone";
-            let kind = if is_zone {
-                item.enumeration("type")
-            } else {
-                String::new()
-            };
-            let to = match kind.as_str() {
-                // KiCad makes these itself.
-                "ZT_TEARDROP" => continue,
-                // It has no net to go by. The placement area of the source stays the source's.
-                "ZT_RULE_AREA" => {
-                    let placement = item.flag("rule_area_settings.placement_enabled");
-                    if placement || !inside_area(item, area) {
-                        continue;
-                    }
-                    None
-                }
-                _ => {
-                    let net = net_of(item);
-                    let Some(to) = net_map.get(net).filter(|_| !mixed.contains(net)) else {
-                        continue;
-                    };
-                    if to == net && !inside_area(item, area) {
-                        continue;
-                    }
-                    Some(to)
-                }
-            };
-            let mut copy = item.clone();
-            copy.clear("id").clear("parent");
-            geometry::try_transform(&mut copy, &motion)?;
-            if let Some(to) = to {
-                let field = if is_zone {
-                    "copper_settings.net"
-                } else {
-                    "net"
-                };
-                let net = Message::new("board.types.Net").with("name", to.as_str());
-                copy.set(field, net);
-            }
-            if is_zone {
-                copy.clear("filled_polygons").set("filled", false);
-            }
-            if !copper.iter().chain(&copies).any(|c| same_place(c, &copy)) {
-                copies.push(copy);
-                count += 1;
-            }
-        }
-        report.push(
-            json!({ "sheet": name, "anchor": reference(base), "copied": count, "missing": missing,
-            "nets_left_out": mixed }),
-        );
-    }
-    if moved.is_empty() && copies.is_empty() {
-        return Ok(json!({ "applied": false, "channels": report, "moved": [] }));
-    }
-    edit_step(&board, args, "Repeat layout", || {
-        let mut flipped = BTreeMap::new();
-        if !flip.is_empty() {
-            for footprint in flip_over(&board, args, &all, &flip)? {
-                flipped.insert(item_id(&footprint).to_owned(), footprint);
-            }
-        }
-        let mut items = Vec::new();
-        for (footprint, to, angle) in moved {
-            let mut footprint = flipped.remove(item_id(&footprint)).unwrap_or(footprint);
-            put_at(&mut footprint, to, Some(angle))?;
-            items.push(footprint);
-        }
-        // Before the change of footprints: see [`update`] on dropping one.
-        if !copies.is_empty() {
-            created(&board, args, &copies)?;
-        }
-        let moved = if items.is_empty() {
-            Vec::new()
-        } else {
-            update(&board, args, items)?
-        };
-        Ok(json!({ "channels": report, "moved": rows(&moved) }))
-    })
-}
-
-fn inside_area(item: &Message, area: [f64; 4]) -> bool {
-    if item.kind() != "Zone" {
-        return within(item, area);
-    }
-    let corners = item
-        .messages("outline.polygons")
-        .flat_map(|p| p.messages("outline.nodes"));
-    let mut corners = corners.filter_map(|n| n.message("point")).map(point);
-    corners.all(|[x, y]| {
-        let (x, y) = (to_mm(x), to_mm(y));
-        (area[0]..=area[2]).contains(&x) && (area[1]..=area[3]).contains(&y)
-    })
-}
-
-/// Whether two copper items or rule areas lie on each other.
-fn same_place(a: &Message, b: &Message) -> bool {
-    let of = |i: &Message, f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
-    let ends = |i: &Message| {
-        let mut ends = [of(i, "start").or(of(i, "position")), of(i, "end")];
-        ends.sort_unstable();
-        ends
-    };
-    // The halves of a ring have the same ends. A micrometre is for places that KiCad worked out again.
-    let bend = || match (of(a, "mid"), of(b, "mid")) {
-        (Some(a), Some(b)) => distance(a, b) < 1000.0,
-        _ => true,
-    };
-    let layers = |i: &Message| {
-        let field = ["layer", "layers"].into_iter().find(|f| i.has_field(f));
-        let mut layers = field.map_or_else(Vec::new, |f| i.enums(f));
-        layers.sort_unstable();
-        layers
-    };
-    let zones = || {
-        a.kind() != "Zone"
-            || a.message("outline") == b.message("outline")
-                && a.enumeration("type") == b.enumeration("type")
-    };
-    a.kind() == b.kind() && layers(a) == layers(b) && ends(a) == ends(b) && bend() && zones()
+    let report = ops::repeat_layout(&to_edit(kicad, args)?, &options, &step_of(args)?)?;
+    let channels = report.channels.iter().map(|c| {
+        json!({ "sheet": c.sheet, "anchor": c.anchor, "copied": c.copied, "missing": c.missing,
+            "nets_left_out": c.nets_left_out })
+    });
+    let channels: Vec<_> = channels.collect();
+    Ok(done(
+        report.applied,
+        json!({ "channels": channels, "moved": rows(&report.moved) }),
+    ))
 }
 
 fn update_from_schematic(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
