@@ -1,6 +1,6 @@
 //! Many changes of the open board in one step, through [`ecad_edit`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use ecad_edit::{
@@ -195,6 +195,19 @@ fn length_limits(rules: &[Message]) -> String {
     out
 }
 
+/// The explicit classes that make up the class in force for a net. KiCad names that one after the net.
+fn parts_of(class: &Message) -> Vec<String> {
+    let parts = class.texts("constituents");
+    let mut parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    if parts.is_empty() {
+        parts.push(class.text("name").to_owned());
+    }
+    if parts.len() > 1 {
+        parts.retain(|part| part != "Default");
+    }
+    parts
+}
+
 impl BurstBoard {
     /// Changes `board` in bursts.
     pub fn new(board: Board) -> Self {
@@ -207,8 +220,11 @@ impl BurstBoard {
     }
 
     /// The sizes and distances of the board setup and of the class in force for each net, whose name goes
-    /// in the net.
-    fn rules(&self, board: &mut ecad_model::Board) -> Result<Rules, ApiError> {
+    /// in the net. Then the classes of each net that has several.
+    fn rules(
+        &self,
+        board: &mut ecad_model::Board,
+    ) -> Result<(Rules, HashMap<usize, Vec<String>>), ApiError> {
         let setup = self.0.rules()?;
         let least = |field: &str| setup.int(&format!("constraints.{field}.value_nm"));
         let size = |class: &Message| {
@@ -236,13 +252,18 @@ impl BurstBoard {
         let mut classes = BTreeMap::new();
         let mut of_net = BTreeMap::new();
         for (net, class) in self.0.classes_of(&self.0.nets(&[])?)? {
-            let name = class.text("name").to_owned();
-            classes.entry(name.clone()).or_insert_with(|| size(&class));
-            of_net.insert(net, name);
+            let parts = parts_of(&class);
+            let name = parts.join(", ");
+            classes.entry(name).or_insert_with(|| size(&class));
+            of_net.insert(net, parts);
         }
-        for net in &mut board.nets {
-            if let Some(class) = of_net.get(&net.name) {
-                net.class = Some(class.clone());
+        let mut several = HashMap::new();
+        for (id, net) in board.nets.iter_mut().enumerate() {
+            if let Some(parts) = of_net.remove(&net.name) {
+                net.class = Some(parts.join(", "));
+                if parts.len() > 1 {
+                    several.insert(id, parts);
+                }
             }
         }
         let mut out = Rules {
@@ -254,7 +275,7 @@ impl BurstBoard {
         if let Some(default) = out.classes.get("Default") {
             out.default = *default;
         }
-        Ok(out)
+        Ok((out, several))
     }
 
     /// The items with these ids that are there.
@@ -407,13 +428,13 @@ impl Target for BurstBoard {
         );
         let (design, ids) = read.map_err(|e| invalid(e.to_string()))?;
         let mut board = design.board.unwrap_or_default();
-        let rules = self.rules(&mut board)?;
+        let (rules, several) = self.rules(&mut board)?;
         // KiCad itself tells the user about rules with an error, and uses none of them then.
         let custom = match self.0.custom_rules() {
             Err(ApiError::Refused { .. }) => Vec::new(),
             custom => custom?,
         };
-        board.length_rules = crate::rules::length_rules(&board, &length_limits(&custom));
+        board.length_rules = crate::rules::length_rules(&board, &several, &length_limits(&custom));
         let ids = BoardIds {
             components: ids.components,
             tracks: ids.tracks,
@@ -523,6 +544,23 @@ mod tests {
 
     /// KT-LIVE-10.3
     #[test]
+    fn the_class_in_force_is_named_after_its_parts() {
+        let class = |name: &str, parts: &[&str]| {
+            let new = Message::new("common.project.NetClass").with("name", name);
+            new.with_all("constituents", parts.iter().copied())
+        };
+        let own = "Effective for net: USB_P";
+        assert_eq!(parts_of(&class(own, &["USB", "Default"])), ["USB"]);
+        assert_eq!(
+            parts_of(&class(own, &["USB", "Fast", "Default"])),
+            ["USB", "Fast"]
+        );
+        assert_eq!(parts_of(&class("Default", &["Default"])), ["Default"]);
+        assert_eq!(parts_of(&class("USB", &[])), ["USB"]);
+    }
+
+    /// KT-LIVE-10.3
+    #[test]
     fn length_limits_of_custom_rules() {
         let rule = |json: &str| {
             Message::from_json("board.CustomRule", &serde_json::from_str(json).unwrap()).unwrap()
@@ -544,7 +582,8 @@ mod tests {
         ];
         let text = length_limits(&rules);
         assert_eq!(text.lines().count(), 2, "{text}");
-        let read = crate::rules::length_rules(&ecad_model::board::Board::default(), &text);
+        let read =
+            crate::rules::length_rules(&ecad_model::Board::default(), &HashMap::new(), &text);
         assert_eq!(read.len(), 2, "{text}");
         assert!(read[0].within_pairs && read[0].enabled);
         assert_eq!(read[0].name, "pair \"a\"");

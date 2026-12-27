@@ -83,10 +83,16 @@ fn unreadable_values(rules: &[String]) -> Diagnostic {
 }
 
 /// The length and skew limits of custom rules in the text of a `.kicad_dru` file, for a board whose nets have
-/// their classes. Rules that cannot be read are left out.
+/// their classes. `several` has the classes of nets with more than one. Rules that cannot be read are left out.
 #[cfg(feature = "live")]
-pub(crate) fn length_rules(board: &Board, dru: &str) -> Vec<LengthRule> {
-    read_dru(dru, board, &HashMap::new()).map_or_else(|_| Vec::new(), |read| read.rules)
+pub(crate) fn length_rules(
+    board: &Board,
+    several: &HashMap<NetId, Vec<String>>,
+    dru: &str,
+) -> Vec<LengthRule> {
+    let extra = several.iter();
+    let extra = extra.map(|(&net, names)| (net, names.iter().map(String::as_str).collect()));
+    read_dru(dru, board, &extra.collect()).map_or_else(|_| Vec::new(), |read| read.rules)
 }
 
 /// What a `.kicad_dru` file gives.
