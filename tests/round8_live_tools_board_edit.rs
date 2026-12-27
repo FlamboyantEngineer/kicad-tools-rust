@@ -40,9 +40,24 @@ struct World {
     locked: Vec<String>,
     /// The selection, when there is a window to select in.
     selected: Option<Vec<String>>,
+    /// The version in words.
+    version: &'static str,
+    /// What becomes of tuning patterns.
+    patterns: Patterns,
 }
 
-const TYPES: [(&str, &str); 9] = [
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Patterns {
+    #[default]
+    Work,
+    /// No teeth fit.
+    Short,
+    /// They come too near to something.
+    Clash,
+}
+
+const TYPES: [(&str, &str); 10] = [
+    ("TuningPattern", "KOT_PCB_GENERATOR"),
     ("Track", "KOT_PCB_TRACE"),
     ("Arc", "KOT_PCB_ARC"),
     ("Via", "KOT_PCB_VIA"),
@@ -86,6 +101,115 @@ impl World {
         all
     }
 
+    /// Takes the teeth of a pattern away and lays the straight track again, also when they are gone already.
+    fn straighten(&mut self, pattern: &str) {
+        let Some(place) = self.items.iter().position(|i| item_id(i) == pattern) else {
+            return;
+        };
+        let old = self.items[place].clone();
+        if old.kind() != "TuningPattern" || old.messages("members").count() == 0 {
+            return;
+        }
+        let members: Vec<String> = Self::ids(&old, "members");
+        self.items
+            .retain(|i| !members.iter().any(|id| id == item_id(i)));
+        let place = self.place(pattern);
+        self.items[place].clear("members");
+        self.made += 1;
+        let ends = ["origin", "end"].map(|f| old.message(f).unwrap().clone());
+        let [start, end] = ends;
+        let net = &old.messages("custom_properties").next().unwrap();
+        let line = track(
+            &format!("base-{}", self.made),
+            net.text("value"),
+            [0.0; 2],
+            [0.0; 2],
+        );
+        self.items.push(line.with("start", start).with("end", end));
+    }
+
+    /// What KiCad makes of a pattern on a track along x: here it is one tooth that is as high as it has to be.
+    fn tuned(&mut self, item: Message) -> Message {
+        if item.kind() != "TuningPattern" {
+            return item;
+        }
+        self.straighten(item_id(&item));
+        let [from, to] = ["origin", "end"].map(|f| geometry::point(item.message(f).unwrap()));
+        // KiCad takes what lies in one line together.
+        let ends = |i: &Message| ["start", "end"].map(|f| geometry::point(i.message(f).unwrap()));
+        let level = |i: &Message| i.kind() == "Track" && ends(i).iter().all(|at| at[1] == from[1]);
+        let under = |i: &&Message| {
+            let [a, b] = ends(i).map(|at| at[0]);
+            level(i) && (a.min(b)..=a.max(b)).contains(&i64::midpoint(from[0], to[0]))
+        };
+        let base = self.items.iter().find(|i| i.kind() == "Track" && under(i));
+        let mut base = base.expect("a track under it").clone();
+        let net = base.text("net.name").to_owned();
+        let all = |i: &Message| i.kind() == "Track" && i.text("net.name") == net && level(i);
+        let line = self.items.iter().filter(|i| all(i)).flat_map(ends);
+        let (min, max) = (line.clone().min().unwrap(), line.max().unwrap());
+        for (field, [x, y]) in [("start", min), ("end", max)] {
+            base.set(field, vector(x as f64 / 1e6, y as f64 / 1e6));
+        }
+        self.items.retain(|i| !all(i));
+        let length = |i: &Message| {
+            let [a, b] = ["start", "end"].map(|f| geometry::point(i.message(f).unwrap()));
+            ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
+        };
+        let of_net = self
+            .items
+            .iter()
+            .filter(|i| i.kind() == "Track" && i.text("net.name") == net);
+        let now = (of_net.map(length).sum::<f64>() + length(&base)).round() as i64;
+        let missing = item.int("target_length.opt") - now;
+        let (status, high) = match missing {
+            ..0 => ("TPS_TOO_LONG", 0),
+            _ if self.patterns == Patterns::Short => ("TPS_TOO_SHORT", 0),
+            _ => ("TPS_TUNED", missing / 2),
+        };
+        let [start, end] = ["start", "end"].map(|f| geometry::point(base.message(f).unwrap()));
+        let [first, last] = if (start[0] < end[0]) == (from[0] < to[0]) {
+            [start, end]
+        } else {
+            [end, start]
+        };
+        let corners = [
+            first,
+            from,
+            [from[0], from[1] + high],
+            [to[0], to[1] + high],
+            to,
+            last,
+        ];
+        let mut members = Vec::new();
+        for (n, ends) in corners
+            .windows(2)
+            .enumerate()
+            .filter(|(_, ends)| ends[0] != ends[1])
+        {
+            self.made += 1;
+            let id = format!("made-{}", self.made);
+            let [a, b] = [ends[0], ends[1]].map(|p| p.map(|v| v as f64 / 1e6));
+            self.items.push(track(&id, &net, a, b));
+            if (1..4).contains(&n) {
+                members.push(m("common.types.KIID").with("value", id));
+            }
+        }
+        let mut item = item;
+        item.clear("members");
+        item.clear("custom_properties");
+        // The stand-in remembers the net there.
+        let note = m("common.types.CustomProperty").with("value", net);
+        let item = item
+            .with_all("members", members)
+            .with_all("custom_properties", [note])
+            .with("state.status", status)
+            .with("state.tuning_value", now + 2 * high);
+        let place = self.place(item_id(&item));
+        self.items[place] = item.clone();
+        item
+    }
+
     fn answer(&mut self, command: &Message) -> Result<Message, &'static str> {
         let items = |found: Vec<Message>| {
             m("common.commands.GetItemsResponse")
@@ -116,7 +240,9 @@ impl World {
             });
         }
         Ok(match kind {
-            "GetVersion" => m("common.commands.GetVersionResponse").with("version.major", 11),
+            "GetVersion" => m("common.commands.GetVersionResponse")
+                .with("version.major", 11)
+                .with("version.full_version", self.version),
             "GetOpenDocuments" => {
                 let wanted = command.enumeration("type");
                 if let Some((_, status)) = self.refuse.filter(|r| r.0 == wanted) {
@@ -154,6 +280,16 @@ impl World {
                 };
                 items(self.all().into_iter().filter(fits).collect())
             }
+            "GetItemsByNet" => {
+                let nets: Vec<_> = command.messages("nets").map(|n| n.text("name")).collect();
+                let wanted = command.enums("types");
+                let fits = |i: &Message| {
+                    let of_kind = TYPES.iter().find(|t| t.0 == i.kind());
+                    of_kind.is_some_and(|t| wanted.iter().any(|w| w == t.1))
+                        && nets.contains(&i.text("net.name"))
+                };
+                items(self.items.iter().filter(|i| fits(i)).cloned().collect())
+            }
             "GetItemsById" => {
                 let ids = Self::ids(command, "items");
                 let found = |i: &Message| ids.iter().any(|id| id == item_id(i));
@@ -166,7 +302,7 @@ impl World {
                     let id = format!("new-{}", self.made);
                     let item = item.unpack().unwrap().with("id.value", id);
                     self.items.push(item.clone());
-                    done.push(item);
+                    done.push(self.tuned(item));
                 }
                 accepted(
                     "common.commands.CreateItemsResponse",
@@ -176,15 +312,16 @@ impl World {
                 )
             }
             "UpdateItems" => {
-                let done: Vec<_> = command
+                let mut done: Vec<_> = command
                     .messages("items")
                     .filter_map(Message::unpack)
                     .collect();
-                for item in &done {
+                for item in &mut done {
                     let place = self.place(item_id(item));
                     // KiCad 11.0.0-rc1 unlocks a zone that is updated.
                     self.locked.retain(|id| id != item_id(item));
                     self.items[place] = item.clone();
+                    *item = self.tuned(item.clone());
                 }
                 accepted(
                     "common.commands.UpdateItemsResponse",
@@ -210,6 +347,9 @@ impl World {
             }
             "DeleteItems" => {
                 let ids = Self::ids(command, "item_ids");
+                for id in &ids {
+                    self.straighten(id);
+                }
                 self.items
                     .retain(|i| !ids.iter().any(|id| id == item_id(i)));
                 let done = ids.iter().map(|id| {
@@ -319,7 +459,19 @@ impl World {
             "GetBoardDesignRules" => m("board.commands.BoardDesignRulesResponse")
                 .with("rules", m("board.BoardDesignRules")),
             "RevertDocument" => m("google.protobuf.Empty"),
-            "StartRefillZonesTask" => {
+            "GetDrcTaskResult" => {
+                let mut found = m("board.tasks.DrcTaskResult");
+                let pattern = self.items.iter().find(|i| i.kind() == "TuningPattern");
+                if let Some(pattern) = pattern.filter(|_| self.patterns == Patterns::Clash) {
+                    let marker = m("board.DrcMarker")
+                        .with("severity", "RS_ERROR")
+                        .with("error_type", "DRCET_CLEARANCE");
+                    let members = pattern.messages("members").cloned();
+                    found.push("violations", marker.with_all("items", members));
+                }
+                found
+            }
+            "StartDrcTask" | "StartRefillZonesTask" => {
                 m("common.tasks.StartTaskResponse").with("token.value", "task")
             }
             "GetTaskStatus" => m("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED"),
@@ -843,6 +995,182 @@ fn a_burst_names_what_kicad_cannot_take() {
         kicad.item("f1").message("position"),
         Some(&vector(20.0, 20.0))
     );
+}
+
+/// A net with a row of two teeth, and one without.
+fn meander() -> World {
+    let mut world = board();
+    world.text = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#;
+    let mut corners = vec![[60.0, 40.0]];
+    for from in [62.0, 63.4] {
+        let tooth = [
+            [0.0, 0.0],
+            [0.24, 0.24],
+            [0.24, 1.76],
+            [0.48, 2.0],
+            [0.8, 2.0],
+            [1.04, 1.76],
+            [1.04, 0.24],
+            [1.28, 0.0],
+        ];
+        corners.extend(tooth.map(|[x, y]| [from + x, 40.0 - y]));
+    }
+    corners.extend([[70.0, 40.0], [72.0, 42.0]]);
+    let tracks = corners.windows(2).enumerate();
+    let tracks = tracks.map(|(n, at)| track(&format!("m{n}"), "CH1_A", at[0], at[1]));
+    world.items.extend(tracks);
+    world
+}
+
+impl KiCad {
+    /// The tracks of a net, without their ids, and their length in millimetres.
+    fn copper(&self, net: &str) -> (Vec<Message>, f64) {
+        let world = self.world();
+        let of_net = |i: &&Message| i.kind() == "Track" && i.text("net.name") == net;
+        let mut tracks: Vec<Message> = world.items.iter().filter(of_net).cloned().collect();
+        let length = tracks.iter().map(|t| {
+            let [a, b] = ["start", "end"].map(|f| geometry::point(t.message(f).unwrap()));
+            ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64) / 1e6
+        });
+        let length = length.sum();
+        for track in &mut tracks {
+            track.clear("id");
+        }
+        (tracks, length)
+    }
+
+    fn patterns(&self) -> Vec<Message> {
+        let world = self.world();
+        let patterns = world.items.iter().filter(|i| i.kind() == "TuningPattern");
+        patterns.cloned().collect()
+    }
+}
+
+/// KT-LIVE-10.7
+#[test]
+fn teeth_become_a_tuning_pattern_of_the_same_length() {
+    use ecad_edit::Target;
+    let kicad = KiCad::new(meander());
+    let mut target = BurstBoard::new(kicad.client.board().unwrap());
+    let before = kicad.copper("CH1_A").1;
+    let done = target.use_tuning_patterns(&["GND", "CH1_A"]).unwrap();
+    assert_eq!((done.nets, done.left), (vec!["CH1_A".to_owned()], vec![]));
+    let after = kicad.copper("CH1_A").1;
+    assert!((before - after).abs() < 0.001, "{before} {after}");
+    let [pattern] = kicad.patterns().try_into().unwrap();
+    assert_eq!(pattern.enumeration("mode"), "TPM_SINGLE");
+    assert_eq!(pattern.enumeration("settings.initial_side"), "TPMS_LEFT");
+    assert_eq!(pattern.int("settings.max_amplitude.value_nm"), 2_000_000);
+    assert_eq!(pattern.int("settings.min_spacing.value_nm"), 800_000);
+    assert!(pattern.flag("override_custom_rules") && pattern.flag("settings.single_sided"));
+    // It reaches into the straight track on both sides, not past its end.
+    let [from, to] = ["origin", "end"].map(|f| geometry::point(pattern.message(f).unwrap())[0]);
+    assert_eq!([from, to], [60_800_000, 65_880_000]);
+
+    // KT-LIVE-10.8: whoever takes the tracks away takes the pattern along, and no straight track comes back.
+    let read = target.read().unwrap();
+    let gone = kicad.world().items.clone();
+    let gone = gone
+        .iter()
+        .filter(|i| i.kind() == "Track" && i.text("net.name") == "CH1_A");
+    let gone: Vec<_> = gone
+        .map(|i| ecad_edit::Change::RemoveTrack {
+            id: item_id(i).to_owned(),
+        })
+        .collect();
+    target.apply("Unroute", &read, &gone).unwrap();
+    assert_eq!(kicad.patterns(), []);
+    assert_eq!(kicad.copper("CH1_A").0, []);
+}
+
+/// KT-LIVE-10.7
+#[test]
+fn teeth_stay_where_a_pattern_does_no_good() {
+    for (patterns, says) in [
+        (Patterns::Short, "did not make the teeth"),
+        (Patterns::Clash, "KiCad's check found an error"),
+    ] {
+        let mut world = meander();
+        world.patterns = patterns;
+        let kicad = KiCad::new(world);
+        let mut target = BurstBoard::new(kicad.client.board().unwrap());
+        let before = kicad.copper("CH1_A").0;
+        let done = target.use_tuning_patterns(&["CH1_A"]).unwrap();
+        assert_eq!(done.nets, [""; 0]);
+        assert_eq!(done.left[0].0, "CH1_A");
+        assert!(done.left[0].1.contains(says), "{done:?}");
+        assert_eq!(kicad.copper("CH1_A").0, before);
+        assert_eq!(kicad.patterns(), []);
+    }
+}
+
+/// KT-LIVE-10.7
+#[test]
+fn nets_that_get_no_pattern_say_why() {
+    let left = |world: World| {
+        let kicad = KiCad::new(world);
+        let mut target = BurstBoard::new(kicad.client.board().unwrap());
+        let done = target.use_tuning_patterns(&["CH1_A", "D_N"]).unwrap();
+        assert!(kicad.world().log.is_empty(), "{:?}", kicad.world().log);
+        assert_eq!(done.nets, [""; 0]);
+        done.left
+    };
+    let mut world = meander();
+    let locked = world.items.last_mut().unwrap();
+    locked.set("locked", "LS_LOCKED");
+    assert!(left(world)[0].1.contains("locked"));
+    assert_eq!(left(board_with_text()), []);
+    // The other net of a pair, half a pitch below.
+    let pair = || {
+        let mut world = meander();
+        world.text = PAIR;
+        for track in &mut world.items {
+            if track.kind() == "Track" && track.text("net.name") == "CH1_A" {
+                track.set("net.name", "D_P");
+            }
+        }
+        let of_pair = |i: &&Message| i.kind() == "Track" && i.text("net.name") == "D_P";
+        let mut other: Vec<_> = world.items.iter().filter(of_pair).cloned().collect();
+        for track in &mut other {
+            for field in ["start.y_nm", "end.y_nm"] {
+                track.set(field, track.int(field) + 400_000);
+            }
+            track.set("net.name", "D_N");
+            track.set("id.value", format!("n-{}", item_id(track)));
+        }
+        world.items.extend(other);
+        world
+    };
+    let mut world = pair();
+    world.version = "11.0.0-rc1";
+    let both = left(world);
+    assert_eq!(both[0].0, "D_P, D_N");
+    assert!(both[0].1.contains("cannot tune pairs"), "{both:?}");
+    let mut world = pair();
+    let low = world
+        .items
+        .iter_mut()
+        .filter(|i| i.kind() == "Track" && i.text("net.name") == "D_N");
+    for track in low {
+        for field in ["start.y_nm", "end.y_nm"] {
+            track.set(field, track.int(field) + 5_000_000);
+        }
+    }
+    assert!(left(world)[0].1.contains("not side by side"));
+}
+
+const PAIR: &str = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+    (layers (0 "F.Cu" signal) (2 "B.Cu" signal)) (net 1 "D_P") (net 2 "D_N")
+    (footprint "A" (layer "F.Cu") (uuid "a1") (at 60 40)
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net 1 "D_P"))
+        (pad "2" smd rect (at 0 2) (size 1 1) (layers "F.Cu") (net 2 "D_N"))))"#;
+
+fn board_with_text() -> World {
+    World {
+        items: board().items,
+        ..meander()
+    }
 }
 
 /// KT-TOOLS-2.5

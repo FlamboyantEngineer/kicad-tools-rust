@@ -30,7 +30,11 @@ use crate::edit::{any_gone, board_ids, downwards};
 /// # Ok::<(), kicad_tools::live::ApiError>(())
 /// ```
 #[derive(Debug, Clone)]
-pub struct BurstBoard(Board);
+pub struct BurstBoard {
+    board: Board,
+    /// What the last check found, while nothing was changed after it.
+    pub(super) checked: Option<Vec<String>>,
+}
 
 /// Findings of KiCad's check that say that copper or parts are where they must not be.
 const BREAKS: [&str; 13] = [
@@ -48,6 +52,9 @@ const BREAKS: [&str; 13] = [
     "shorting_items",
     "tracks_crossing",
 ];
+
+/// Code of the diagnostic for a tuning pattern that is left without tracks.
+const EMPTY_PATTERN: &str = "kicad.pcb.empty-tuning-pattern";
 
 fn invalid(why: String) -> ApiError {
     ApiError::Invalid(why)
@@ -248,18 +255,21 @@ fn parts_of(class: &Message) -> Vec<String> {
 impl BurstBoard {
     /// Changes `board` in bursts.
     pub fn new(board: Board) -> Self {
-        Self(board)
+        Self {
+            board,
+            checked: None,
+        }
     }
 
     /// The open board.
     pub fn board(&self) -> &Board {
-        &self.0
+        &self.board
     }
 
     /// The sizes and distances of the board setup and of the class in force for each net, whose name goes
     /// in the net, with all its classes when it has several.
     fn rules(&self, board: &mut ecad_model::Board) -> Result<Rules, ApiError> {
-        let setup = self.0.rules()?;
+        let setup = self.board.rules()?;
         let least = |field: &str| setup.int(&format!("constraints.{field}.value_nm"));
         let size = |class: &Message| {
             let land = class.messages("board.via_stack.copper_layers").next();
@@ -285,7 +295,7 @@ impl BurstBoard {
         };
         let mut classes = BTreeMap::new();
         let mut of_net = BTreeMap::new();
-        for (net, class) in self.0.classes_of(&self.0.nets(&[])?)? {
+        for (net, class) in self.board.classes_of(&self.board.nets(&[])?)? {
             let parts = parts_of(&class);
             let name = parts.join(", ");
             classes.entry(name).or_insert_with(|| size(&class));
@@ -314,7 +324,7 @@ impl BurstBoard {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let items = self.0.items_by_id(ids)?.into_iter();
+        let items = self.board.items_by_id(ids)?.into_iter();
         Ok(items.map(|i| (item_id(&i).to_owned(), i)).collect())
     }
 
@@ -456,9 +466,9 @@ impl Target for BurstBoard {
     }
 
     fn read(&mut self) -> Result<Snapshot, ApiError> {
-        let name = self.0.path().unwrap_or_default();
+        let name = self.board.path().unwrap_or_default();
         let name = name.file_name().unwrap_or_default().to_string_lossy();
-        let text = self.0.to_text()?;
+        let text = self.board.to_text()?;
         let read = crate::pcb::read_board_and_ids(
             &name,
             &text,
@@ -470,7 +480,7 @@ impl Target for BurstBoard {
         let mut board = design.board.unwrap_or_default();
         let rules = self.rules(&mut board)?;
         // KiCad itself tells the user about rules with an error, and uses none of them then.
-        let custom = match self.0.custom_rules() {
+        let custom = match self.board.custom_rules() {
             Err(ApiError::Refused { .. }) => Vec::new(),
             custom => custom?,
         };
@@ -522,17 +532,23 @@ impl Target for BurstBoard {
             return Err(ApplyError::Changed);
         }
         let commands = self.commands(expected, changes)?;
-        let added = self.0.commit(title, |board| {
+        let gone: Vec<&str> = commands.delete.iter().map(String::as_str).collect();
+        let patterns = self.patterns_with(&gone)?;
+        self.checked = None;
+        let added = self.board.commit(title, |board| {
             let added = board.create(&commands.create)?;
-            let ids: Vec<&str> = commands.delete.iter().map(String::as_str).collect();
-            board.delete(&ids)?;
+            board.delete(&gone)?;
             board.update(&commands.update)?;
             Ok(added)
         })?;
         let mut diagnostics = Vec::new();
+        if let Err(e) = self.remove_empty(&patterns, &gone) {
+            let message = format!("a tuning pattern without tracks could not be removed: {e}");
+            diagnostics.push(Diagnostic::warning(EMPTY_PATTERN, message));
+        }
         // The burst is there already, so this is no failure of it.
         if expected.board.zones.iter().any(|z| z.keepout.is_none())
-            && let Err(e) = self.0.refill_zones(&[])
+            && let Err(e) = self.board.refill_zones(&[])
         {
             let message = format!("the zones could not be filled again: {e}");
             diagnostics.push(Diagnostic::warning(NOT_FILLED, message));
@@ -546,7 +562,7 @@ impl Target for BurstBoard {
     /// The errors about copper and parts that are in each other's way. Open connections and findings
     /// about looks are not among them.
     fn errors(&mut self) -> Result<Option<Vec<String>>, ApiError> {
-        let found = self.0.check()?.findings;
+        let found = self.board.check()?.findings;
         let errors = found
             .into_iter()
             .map(|f| f.diagnostic)
@@ -557,7 +573,9 @@ impl Target for BurstBoard {
             let items: Vec<_> = items.into_iter().collect();
             format!("{}: {}", f.code, items.join(", "))
         });
-        Ok(Some(errors.collect()))
+        let errors: Vec<String> = errors.collect();
+        self.checked = Some(errors.clone());
+        Ok(Some(errors))
     }
 }
 

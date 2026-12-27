@@ -136,6 +136,15 @@ pcb-viewer-rust.
 - **10.6** The changes KiCad has no form for (5.2, 5.7, a via between a layer and itself) are left out of a burst as conflicts, with the
   reference or the net they are about, and the rest is applied. `apply` alone, given such a change, fails as a whole with the same
   text.
+- **10.7** `use_tuning_patterns` makes KiCad's own tuning patterns out of rows of teeth that an autorouter drew as straight tracks: out,
+  along and back, with corners cut at 45 degrees, one or more on one line. Small bumps stay tracks. A pattern has the height, the
+  distance and the side of its teeth and none on the other side, may use one and a half teeth of straight track more on both ends, and has as its target the length
+  the net had, as KiCad measures it. The two nets of a pair get one pattern. The copper of a net is as long afterwards as before, to
+  0.02 mm. The nets keep their teeth, with a reason, when that fails, when KiCad's check finds a new error (10.5), when a track
+  of the net is locked or in a pattern, and pairs in KiCad 11.0.0-rc1, which finds no coupled tracks in them. A pattern is made
+  outside of a commit, so that a net takes several undo steps.
+- **10.8** A burst that deletes all tracks of a tuning pattern removes the pattern too. KiCad would keep it without tracks, and lay a
+  straight track when it is deleted.
 
 ## KT-LIVE-11 Opening an editor
 

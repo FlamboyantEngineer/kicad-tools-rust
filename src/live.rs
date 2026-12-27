@@ -68,6 +68,8 @@ mod server;
 #[cfg(feature = "live-tools")]
 pub mod tools;
 #[cfg(feature = "live")]
+mod tuning;
+#[cfg(feature = "live")]
 pub mod windows;
 
 pub use client::{ApiError, Client, DocumentKind, Options, Version};
@@ -84,4 +86,5 @@ pub use {
     project::Project,
     schematic::{Net, Schematic, Sheet},
     server::{Server, ServerOptions, find_cli},
+    tuning::Tuned,
 };
