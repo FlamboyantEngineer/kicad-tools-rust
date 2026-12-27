@@ -18,13 +18,14 @@ use super::schematic::{
     Connector, MAX_OFFSET, Pin, Placed, SheetFiles, integer, label, pins_of, place_of, reference,
     shape_of, sheet_name, sheet_symbol, split_reference, touches, without_sheet,
 };
-use super::{Args, Effect, Entry, Toolbox, invalid, step};
+use super::{Args, Effect, Entry, Scope, Toolbox, invalid, step};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
         name: "move_to_sheet",
         description: "Move parts, and the wiring that only serves them, from a sheet to a new sheet with its own new file. Where a net goes on to parts that stay, the new sheet gets a hierarchical label and a sheet pin; nets with a power symbol or global label go on through one. References and places stay. Two undo steps. The reply lists every connection that is not as before; there should be none, and a warning says when there are.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "references": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids. All on one sheet, with all their units there."},
             "name": {"type": "string"}, "file": {"type": "string", "description": "A new .kicad_sch file, from the project's folder."},
@@ -36,6 +37,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "reuse_sheet",
         description: "Add another sheet that uses the same file as an existing one, such as for the next channel: later edits of the drawing show in both. References are numbered on by reference_offset. KiCad has no command for this, so the tool changes the saved files and has KiCad read them again: the schematic has to be saved, and its undo history is lost. restore_library_backup with the backup in the reply brings the old files back. copy_sheet makes an independent copy.",
         effect: Effect::Writes,
+        scope: Scope::Schematic,
         properties: r#"
             "source": {"type": "string", "description": "A sheet's name or path."},
             "name": {"type": "string"},

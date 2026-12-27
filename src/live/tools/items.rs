@@ -8,9 +8,10 @@ use super::super::export::Kind;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry, item_id};
 use super::board::wanted_nets;
+use super::files::{inside, plain};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
-    page, revision, sheet,
+    Args, Effect, Entry, Scope, Toolbox, at, created, edit_step, existing, fits, invalid, is_board,
+    mm, page, revision, sheet,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -18,6 +19,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_session",
         description: "What is open in KiCad: each document with its project, unsaved changes and revision, and the sheets of the schematic. The revision changes with every edit; pass it to an edit to be sure nothing changed since you read.",
         effect: Effect::Reads,
+        scope: Scope::Session,
         properties: "",
         required: &[],
         run: session,
@@ -26,6 +28,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_items",
         description: "List items of the open board or schematic, one short row each: id, kind, place, layer, net, text. Filters combine.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "kinds": {"type": "array", "items": {"type": "string"}, "description": "pcb: footprint pad track arc via zone text textbox shape dimension group table image barcode field marker point. schematic: symbol wire junction no_connect label global_label hierarchical_label directive_label sheet text textbox shape image table bus_entry group rule_area. All when left out."},
@@ -43,6 +46,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_items",
         description: "Every property of items by id, in the JSON form that edit_items takes: lengths in nanometres.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "ids": {"type": "array", "items": {"type": "string"}}"#,
@@ -53,6 +57,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_item_schema",
         description: "The properties of a KiCad message such as board.types.Track, schematic.types.GlobalLabel or board.jobs.RunBoardJobExportGerbers, for edit_items, export_file and send_command. Without a name, the names that hold query.",
         effect: Effect::Reads,
+        scope: Scope::Session,
         properties: r#"
             "name": {"type": "string"},
             "query": {"type": "string"},
@@ -64,6 +69,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_items",
         description: "Create, change and delete items of any kind in one undo step. Use the narrower tools where they fit. create takes whole items with an @type; update takes an id and only the properties to change; both as get_items shows them.",
         effect: Effect::Edits,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "sheet": {"type": "string", "description": "Schematic: the sheet new items go to. Default the root."},
@@ -77,6 +83,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_selection",
         description: "The items the user has selected in KiCad's window, as short rows.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: selection,
@@ -85,6 +92,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "select_items",
         description: "Select items in KiCad's window in place of what is selected, and bring them into view, to show them to the user. No ids clears the selection.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "ids": {"type": "array", "items": {"type": "string"}},
@@ -96,6 +104,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "run_design_checks",
         description: "Run KiCad's DRC on the open board or ERC on the open schematic, unsaved changes included. counts has every code with its number; findings can be filtered.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "severity": {"enum": ["error", "warning"]},
@@ -109,6 +118,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "save_document",
         description: "Save the open board or schematic in KiCad.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: |kicad, args| {
@@ -120,6 +130,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "revert_document",
         description: "Load the open board or schematic again from disk. Unsaved changes and the undo history are lost.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: |kicad, args| {
@@ -131,6 +142,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "export_file",
         description: "Write an export of the open document, unsaved changes included.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "kind": {"enum": ["gerbers", "drill", "position", "ipc2581", "odb", "ipcd356", "step", "glb", "stats", "pcb_pdf", "pcb_svg", "render", "schematic_pdf", "schematic_svg", "bom", "netlist", "spice"]},
             "output": {"type": "string", "description": "The file, or for gerbers and drill the folder, from the project's folder."},
@@ -144,6 +156,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "send_command",
         description: "Send any command of KiCad's API, for what no other tool does. The open document is filled in. get_item_schema with query commands lists the commands. Changes made this way are not grouped into an undo step.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "command": {"type": "string", "description": "Such as common.commands.GetVersion."},
@@ -767,6 +780,15 @@ pub(super) fn project_path(document: &Document, given: &str) -> Result<PathBuf, 
     Ok(document.folder().join(given))
 }
 
+/// Where an export may go: into the project's folder, or by a whole path into one the host allows.
+fn output_path(kicad: &Toolbox, document: &Document, given: &str) -> Result<PathBuf, ApiError> {
+    let path = Path::new(given);
+    if path.is_absolute() && kicad.outputs.iter().any(|folder| inside(folder, path)) {
+        return Ok(plain(path));
+    }
+    project_path(document, given)
+}
+
 fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let kind = args.needs_text("kind")?;
     let kind =
@@ -777,7 +799,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         (*kicad.schematic()?).clone()
     };
-    let output = project_path(&document, args.needs_text("output")?)?;
+    let output = output_path(kicad, &document, args.needs_text("output")?)?;
     let taken = if output.is_dir() {
         !folder || output.read_dir().is_ok_and(|mut d| d.next().is_some())
     } else {
@@ -816,7 +838,8 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(out)
 }
 
-fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+/// The command of `send_command`, and whether it is for one document.
+fn command(args: &Args) -> Result<(Message, bool), ApiError> {
     let name = args.needs_text("command")?;
     let name = name.strip_prefix("kiapi.").unwrap_or(name);
     // `SaveDocument` is enough for `common.commands.SaveDocument`.
@@ -829,6 +852,17 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let of_a_document = ["document", "board", "schematic", "header"]
         .iter()
         .any(|f| has(f));
+    Ok((command, of_a_document))
+}
+
+/// Whether the command of `send_command` changes a document, by its name.
+pub(super) fn is_change(args: &Args) -> Result<bool, ApiError> {
+    let (command, of_a_document) = command(args)?;
+    Ok(of_a_document && !command.is_question())
+}
+
+fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let (command, of_a_document) = command(args)?;
     let reply = if of_a_document {
         kicad.document(args)?.call(command)?
     } else {

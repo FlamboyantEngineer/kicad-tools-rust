@@ -28,14 +28,17 @@ mod pictures;
 mod review;
 mod routing;
 mod schematic;
+mod session;
 mod settings;
 mod sheets;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 
 pub use pictures::{Picture, PictureFormat};
+pub use session::Session;
 
 use super::client::renewed;
 use super::proto::Message;
@@ -53,6 +56,8 @@ pub struct Tool {
     pub description: &'static str,
     /// What it may change.
     pub effect: Effect,
+    /// What it works on. [`Toolbox::target`] gives the document that a call changes.
+    pub scope: Scope,
     /// The JSON schema of its arguments.
     pub schema: Json,
 }
@@ -68,16 +73,35 @@ pub enum Effect {
     Writes,
 }
 
+/// What a tool works on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The open board.
+    Board,
+    /// The open schematic.
+    Schematic,
+    /// The open board or schematic, or the project it is of.
+    Either,
+    /// Libraries, and every design that uses them.
+    Libraries,
+    /// Every KiCad that runs.
+    Session,
+}
+
 /// A tool with its code.
 struct Entry {
     name: &'static str,
     description: &'static str,
     effect: Effect,
+    scope: Scope,
     /// The properties of the arguments' schema, as the inside of a JSON object.
     properties: &'static str,
     required: &'static [&'static str],
     run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
 }
+
+/// The kinds of documents the tools work on.
+const KINDS: [&str; 2] = ["DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"];
 
 const GROUPS: [&[Entry]; 12] = [
     items::TOOLS,
@@ -111,6 +135,7 @@ pub fn tools() -> Vec<Tool> {
             name: e.name,
             description: e.description,
             effect: e.effect,
+            scope: e.scope,
             schema: schema(e),
         })
         .collect()
@@ -144,6 +169,9 @@ fn object(inside: &str) -> Map<String, Json> {
 pub struct Toolbox {
     clients: Vec<Client>,
     snapshots: Arc<review::Snapshots>,
+    /// The documents it is limited to, when it is.
+    chosen: Option<Vec<Document>>,
+    outputs: Vec<PathBuf>,
 }
 
 impl Toolbox {
@@ -160,7 +188,32 @@ impl Toolbox {
         Self {
             clients,
             snapshots: Arc::default(),
+            chosen: None,
+            outputs: Vec::new(),
         }
+    }
+
+    /// Limits the tools to these documents and their libraries, for when several boards or projects are open. Only the
+    /// KiCad of each is asked, also after [`Toolbox::refresh`], which finds a document by its file.
+    #[must_use]
+    pub fn on(mut self, documents: Vec<Document>) -> Self {
+        self.clients.clear();
+        for document in &documents {
+            let client = document.client();
+            if !self.clients.iter().any(|c| c.socket() == client.socket()) {
+                self.clients.push(client.clone());
+            }
+        }
+        self.chosen = Some(documents);
+        self
+    }
+
+    /// Lets the tool `export_file` write into these folders too, by a whole path. Without them it writes
+    /// into the project's folder only.
+    #[must_use]
+    pub fn output_folders(mut self, folders: Vec<PathBuf>) -> Self {
+        self.outputs = folders;
+        self
     }
 
     /// The connections, one for each KiCad.
@@ -175,8 +228,43 @@ impl Toolbox {
     /// # Errors
     /// When no KiCad is left. The toolbox then stays as it is, so that it can be tried again.
     pub fn refresh(&mut self) -> Result<(), ApiError> {
-        self.clients = renewed(&self.clients, &crate::ipc::sockets())?;
+        self.refresh_from(&crate::ipc::sockets())
+    }
+
+    fn refresh_from(&mut self, sockets: &[PathBuf]) -> Result<(), ApiError> {
+        let mut clients = renewed(&self.clients, sockets)?;
+        if self.chosen.is_some() {
+            // One that is busy or gives no answer may have a chosen document.
+            clients.retain(|c| {
+                let open = KINDS.map(|kind| c.documents(kind));
+                let mut open = open.iter();
+                open.any(|found| {
+                    let found = found.as_deref();
+                    found.map_or(true, |all| all.iter().any(|d| self.takes(d)))
+                })
+            });
+            if clients.is_empty() {
+                return Err(ApiError::NotRunning(
+                    "none of the chosen documents is open".into(),
+                ));
+            }
+        }
+        self.clients = clients;
         Ok(())
+    }
+
+    /// Whether the tools may work on this document.
+    fn takes(&self, document: &Document) -> bool {
+        let same = |a: &Document, b: &Document| {
+            a.folder() == b.folder() && a.project_name() == b.project_name()
+        };
+        let kind = |d: &Document| d.spec().enumeration("type");
+        self.chosen.as_ref().is_none_or(|chosen| {
+            chosen.iter().any(|c| match kind(document).as_str() {
+                "DOCTYPE_PROJECT" => same(c, document),
+                kind_of => kind_of == kind(c) && same(c, document) && c.path() == document.path(),
+            })
+        })
     }
 
     /// Runs a tool.
@@ -185,11 +273,33 @@ impl Toolbox {
     /// When there is no such tool, an argument does not fit, or KiCad refuses. The text is for the
     /// agent. After [`ApiError::is_uncertain`] it has to look before it tries again.
     pub fn call(&self, name: &str, arguments: &Json) -> Result<Json, ApiError> {
-        let mut entries = GROUPS.iter().copied().flatten();
-        let Some(tool) = entries.find(|e| e.name == name) else {
-            return Err(invalid(format!("there is no tool {name}")));
-        };
+        let tool = entry(name)?;
         with_args(tool, arguments, |args| (tool.run)(self, args))
+    }
+
+    /// The document that [`Toolbox::call`] with these arguments changes, or whose project it changes, for a host that
+    /// saves, locks or logs it before. It is `None` for a call that changes no open document of its own: one that only
+    /// reads, a dry run, an export, and one that changes libraries with all designs that use them.
+    ///
+    /// # Errors
+    /// When there is no such tool, an argument does not fit, or the document cannot be told, as for the call.
+    pub fn target(&self, name: &str, arguments: &Json) -> Result<Option<Document>, ApiError> {
+        let tool = entry(name)?;
+        with_args(tool, arguments, |args| {
+            if tool.effect == Effect::Reads || is_dry(args)? {
+                return Ok(None);
+            }
+            Ok(match (tool.scope, name) {
+                (Scope::Libraries | Scope::Session, _) | (_, "export_file") => None,
+                (Scope::Board, _) => Some((*self.board()?).clone()),
+                (Scope::Schematic, _) => Some((*self.schematic()?).clone()),
+                (Scope::Either, "update_settings" | "update_net_classes") => {
+                    Some(settings::document(self, args)?)
+                }
+                (Scope::Either, "send_command") if !items::is_change(args)? => None,
+                (Scope::Either, _) => Some(self.document(args)?),
+            })
+        })
     }
 
     /// Takes the picture that the tool `capture_image` with these arguments takes, and returns it instead of
@@ -237,7 +347,9 @@ impl Toolbox {
     }
 
     fn find(&self, kind: &str) -> Result<Vec<Document>, ApiError> {
-        Ok(self.each(|c| c.documents(kind))?.concat())
+        let mut found = self.each(|c| c.documents(kind))?.concat();
+        found.retain(|d| self.takes(d));
+        Ok(found)
     }
 
     /// The open board, such as for a [`BurstBoard`](super::BurstBoard).
@@ -280,6 +392,12 @@ impl Toolbox {
     }
 }
 
+fn entry(name: &str) -> Result<&'static Entry, ApiError> {
+    let mut entries = GROUPS.iter().copied().flatten();
+    let tool = entries.find(|e| e.name == name);
+    tool.ok_or_else(|| invalid(format!("there is no tool {name}")))
+}
+
 /// Runs `run` with the arguments of a tool once they fit its schema.
 fn with_args<T>(
     tool: &Entry,
@@ -300,7 +418,7 @@ fn only_board(mut found: Vec<Document>) -> Result<Board, ApiError> {
     match found.len() {
         1 => Ok(Board::new(found.remove(0))),
         0 => Err(ApiError::NoDocument(DocumentKind::Board)),
-        _ => Err(invalid("more than one board is open; close the others")),
+        _ => Err(several("board", &found)),
     }
 }
 
@@ -309,8 +427,19 @@ fn only_schematic(mut found: Vec<Document>) -> Result<Schematic, ApiError> {
     match found.len() {
         1 => Ok(Schematic::new(&found[0])),
         0 => Err(ApiError::NoDocument(DocumentKind::Schematic)),
-        _ => Err(invalid("more than one schematic is open; close the others")),
+        _ => Err(several("schematic", &found)),
     }
+}
+
+fn several(kind: &str, found: &[Document]) -> ApiError {
+    let files = found.iter().map(|d| match d.path() {
+        Some(path) => path.display().to_string(),
+        None => d.project_name().to_owned(),
+    });
+    let files = files.collect::<Vec<_>>().join(", ");
+    invalid(format!(
+        "more than one {kind} is open: {files}; close the others"
+    ))
 }
 
 fn invalid(why: impl Into<String>) -> ApiError {
@@ -737,6 +866,9 @@ fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::path::Path;
+
     use super::*;
 
     /// KT-TOOLS-1.1
@@ -914,5 +1046,171 @@ mod tests {
         assert!(fits("r*", "R12") && fits("*NET?", "a net1") && fits("12", "R123"));
         assert!(!fits("r?", "R12") && !fits("r*", "CR1"));
         assert!(!fits(&"*a".repeat(30), &format!("{}b", "a".repeat(200))));
+    }
+
+    /// Documents by type, project name and folder, as one KiCad has them open.
+    #[cfg(unix)]
+    type Open = &'static [(&'static str, &'static str, &'static str)];
+
+    #[cfg(unix)]
+    fn with_open(
+        open: Open,
+    ) -> (
+        Client,
+        std::sync::mpsc::Receiver<Message>,
+        super::super::fake::Socket,
+    ) {
+        use super::super::fake::{Answer, kicad, ok, version};
+        let (client, seen, file) = kicad(move |c| match c.kind() {
+            "GetVersion" => version(11),
+            "GetOpenDocuments" => {
+                let kind = c.enumeration("type");
+                let open = open.iter().filter(|(k, ..)| *k == kind);
+                let open = open.map(|(kind, name, folder)| {
+                    let document = Message::new("common.types.DocumentSpecifier")
+                        .with("type", *kind)
+                        .with("project.name", *name)
+                        .with("project.path", *folder);
+                    if *kind == "DOCTYPE_PCB" {
+                        document.with("board_filename", format!("{name}.kicad_pcb"))
+                    } else {
+                        document
+                    }
+                });
+                let reply = Message::new("common.commands.GetOpenDocumentsResponse");
+                Answer::Reply("AS_OK", reply.with_all("documents", open))
+            }
+            "GetItems" => Answer::Reply(
+                "AS_OK",
+                Message::new("common.commands.GetItemsResponse").with("status", "IRS_OK"),
+            ),
+            _ => ok(),
+        });
+        (client.unwrap(), seen, file)
+    }
+
+    #[cfg(unix)]
+    const BOTH: Open = &[
+        ("DOCTYPE_PCB", "a", "/work"),
+        ("DOCTYPE_SCHEMATIC", "a", "/work"),
+    ];
+
+    /// A value that fits a schema.
+    #[cfg(unix)]
+    fn sample(schema: &Json) -> Json {
+        if let Some(one) = schema["enum"].as_array() {
+            return one[0].clone();
+        }
+        match schema["type"].as_str().unwrap_or("array") {
+            "string" => json!("a"),
+            "number" | "integer" => json!(1),
+            "boolean" => json!(true),
+            "array" => json!([sample(&schema["items"])]),
+            _ => {
+                let required = schema["required"].as_array().into_iter().flatten();
+                let members = required.map(|key| {
+                    let key = key.as_str().unwrap();
+                    (key.to_owned(), sample(&schema["properties"][key]))
+                });
+                Json::Object(members.collect())
+            }
+        }
+    }
+
+    /// KT-TOOLS-1.11
+    #[cfg(unix)]
+    #[test]
+    fn a_host_learns_which_document_a_call_changes() {
+        let (client, _seen, _file) = with_open(BOTH);
+        let kicad = Toolbox::new(vec![client]);
+        let target = |name: &str, args: &Json| {
+            let found = kicad.target(name, args);
+            let found = found.unwrap_or_else(|e| panic!("{name} {args}: {e}"));
+            found.map(|d| is_board(&d))
+        };
+        for tool in tools() {
+            let mut args = sample(&tool.schema);
+            if tool.schema["properties"].get("document").is_some() {
+                args["document"] = json!("schematic");
+            }
+            let expected = match (tool.effect, tool.scope) {
+                (Effect::Reads, _) | (_, Scope::Libraries | Scope::Session) => None,
+                // Tested below.
+                (_, Scope::Either) if tool.effect == Effect::Writes => continue,
+                (_, Scope::Board) => Some(true),
+                (_, Scope::Schematic | Scope::Either) => Some(false),
+            };
+            assert_eq!(target(tool.name, &args), expected, "{}", tool.name);
+            if tool.schema["properties"].get("dry_run").is_some() {
+                args["dry_run"] = json!(true);
+                assert_eq!(target(tool.name, &args), None, "{}", tool.name);
+            }
+        }
+        let set = |section: &str, more: Json| {
+            let mut args = json!({"section": section, "values": {"a": 1}});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            target("update_settings", &args)
+        };
+        assert_eq!(set("title_block", json!({})), Some(true));
+        assert_eq!(set("page", json!({"document": "schematic"})), Some(false));
+        // The board's, whatever the argument says.
+        assert_eq!(set("rules", json!({"document": "schematic"})), Some(true));
+        let of = json!({"document": "schematic"});
+        assert_eq!(target("save_document", &of), Some(false));
+        assert_eq!(target("update_net_classes", &json!({})), Some(true));
+        let out = json!({"kind": "gerbers", "output": "out"});
+        assert_eq!(target("export_file", &out), None);
+        let send = |command: &str| {
+            target(
+                "send_command",
+                &json!({"command": command, "document": "pcb"}),
+            )
+        };
+        assert_eq!(send("GetTitleBlockInfo"), None);
+        assert_eq!(send("SetTitleBlockInfo"), Some(true));
+        assert_eq!(send("GetVersion"), None);
+        // The call would be refused too.
+        assert!(kicad.target("edit_items", &json!({"create": []})).is_err());
+        assert!(kicad.target("edit_items", &json!({"x": 1})).is_err());
+    }
+
+    /// KT-TOOLS-1.12
+    #[cfg(unix)]
+    #[test]
+    fn tools_can_be_limited_to_one_of_several_boards() {
+        let (client, seen, _file) = with_open(&[
+            ("DOCTYPE_PCB", "a", "/work/a"),
+            ("DOCTYPE_PCB", "b", "/work/b"),
+            ("DOCTYPE_SCHEMATIC", "a", "/work/a"),
+        ]);
+        let (other, other_seen, other_file) = with_open(&[("DOCTYPE_PCB", "c", "/work/c")]);
+        let all = Toolbox::new(vec![client.clone(), other]);
+        let error = all.board().unwrap_err().to_string();
+        for name in ["a", "b", "c"] {
+            let file = Path::new("/work").join(name);
+            let file = file.join(format!("{name}.kicad_pcb"));
+            assert!(error.contains(&file.display().to_string()), "{error}");
+        }
+        let args = json!({"document": "pcb"});
+        assert!(all.call("list_items", &args).is_err());
+
+        let boards = client.documents("DOCTYPE_PCB").unwrap();
+        let mut one = all.on(vec![boards[1].clone()]);
+        assert_eq!(one.board().unwrap().project_name(), "b");
+        assert!(one.schematic().unwrap_err().is_not_open());
+        while seen.try_recv().is_ok() {}
+        while other_seen.try_recv().is_ok() {}
+        one.call("list_items", &args).unwrap();
+        let asked = seen.try_iter().find(|c| c.kind() == "GetItems").unwrap();
+        assert_eq!(asked.text("header.document.project.name"), "b");
+        assert!(other_seen.try_recv().is_err());
+
+        // A look for new ones does not bring back the others.
+        one.refresh_from(&[client.socket().into(), other_file.0.clone()])
+            .unwrap();
+        assert_eq!(one.clients().len(), 1);
+        assert_eq!(one.board().unwrap().project_name(), "b");
     }
 }

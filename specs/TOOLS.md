@@ -22,10 +22,11 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   by its path, such as `changes[2].side`. `null` counts as not given, and one text as a list of one. The names of fields, nets and
   settings are free.
 - **1.3** `Effect` says whether a tool only reads, edits the document in one undo step, or writes files or settings outside KiCad's undo.
+  `Scope` says what it works on: the board, the schematic, either, libraries or every KiCad.
 - **1.4** Lengths are millimetres with Y down, angles degrees. `get_items`, `edit_items`, `get_settings`, `update_settings` and
   `send_command` use KiCad's own messages in JSON, with nanometres.
 - **1.5** `Toolbox` holds every KiCad that answers. A tool takes the board or schematic that is open; where both are, `document` says
-  which. Several open boards, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
+  which. Several open boards, which the error names, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
   instead. A KiCad that was closed is left out. Library tools ask each until one has the libraries. `reload_libraries` asks all.
   When none of them did it, the error is that of a KiCad that has the command.
 - **1.6** Long lists come in parts, with `total` and `next_offset`.
@@ -39,6 +40,11 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   box for are counted in `without_place`.
 - **1.10** `Toolbox::refresh` lets go of a KiCad that was closed or started anew and takes in new ones. A connection to one that still runs, also one that
   is busy or gives no answer, stays with its snapshots. `board`, `schematic` and `clients` give what the tools work on.
+  `Session` keeps a `Toolbox` for a program that runs longer than KiCad's windows. It connects at the first call and refreshes when what a
+  call needs is not open. It repeats that call once, unless KiCad got a command before that may have changed something.
+- **1.11** `Toolbox::target` gives the document a call would change, or whose project it would, with the same rules as the call. It is `None`
+  for reads, dry runs, exports and libraries, and for a `send_command` that is not for one document or whose name starts with `Get`.
+- **1.12** `Toolbox::on` limits the tools to documents of the host's choice, and to the KiCads that have them open.
 
 ## KT-TOOLS-2 Editing
 
@@ -118,7 +124,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 
 ## KT-TOOLS-5 Exports and settings
 
-- **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked.
+- **5.1** `export_file` writes inside the project's folder only, and does not overwrite unless asked. `Toolbox::output_folders` allows other
+  folders, which a whole path names. A link that leads out of one does not count as inside.
 - **5.2** `update_settings` changes the members given and leaves the others. A member that the section does not have is an error. Without
   `document` it is the board, and the schematic only when no board is open; the reply names the document. The names of variants are checked
   before the first change.

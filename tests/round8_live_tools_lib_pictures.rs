@@ -475,3 +475,33 @@ fn an_export_without_a_window_has_the_changes() {
         assert!(copy.contains("UNSAVED"));
     }
 }
+
+/// KT-TOOLS-5.1
+#[test]
+fn an_export_goes_into_the_folders_the_host_allows() {
+    let c = with_cli("folders");
+    {
+        let mut w = c.world.lock().unwrap();
+        w.board = Some(board(""));
+        w.window = false;
+    }
+    let (out, other) = (c.root.join("out"), c.root.join("other"));
+    let args = |file: PathBuf| json!({"kind": "pcb_svg", "output": file});
+    let error = c.call("export_file", args(out.join("a.svg"))).unwrap_err();
+    assert!(error.contains("not a path inside the project's folder"));
+
+    let kicad = c.kicad.clone().output_folders(vec![out.clone()]);
+    let export = |file: PathBuf| kicad.call("export_file", &args(file));
+    export(out.join("deep/a.svg")).unwrap();
+    assert!(out.join("deep/a.svg").is_file());
+    // The project's folder stays, by a path from it.
+    export("a.svg".into()).unwrap();
+    assert!(c.at("a.svg").is_file());
+    for no in [other.join("a.svg"), out.join("../other/a.svg")] {
+        assert!(export(no).is_err());
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, out.join("link")).unwrap();
+    assert!(export(out.join("link/a.svg")).is_err());
+    assert!(!other.join("a.svg").exists());
+}

@@ -19,7 +19,7 @@ use super::items::layers;
 use super::librarian::{Place, good_name, shown};
 use super::review::extent;
 use super::schematic::Placed;
-use super::{Args, Effect, Entry, Toolbox, invalid, library_id};
+use super::{Args, Effect, Entry, Scope, Toolbox, invalid, library_id};
 
 pub(super) const TOOLS: &[Entry] = &[CAPTURE];
 
@@ -27,6 +27,7 @@ pub(super) const CAPTURE: Entry = Entry {
     name: "capture_image",
     description: "A picture of the board, of one sheet, or of one footprint alone, to look at. Drawings are SVG files, 3D views PNG files, in a temporary folder. Unsaved changes show; zone fills are as they were last filled. Measure with the data tools, not in pictures.",
     effect: Effect::Reads,
+    scope: Scope::Either,
     properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "sheet": {"type": "string", "description": "A sheet's name or path. Default the first."},

@@ -11,13 +11,14 @@ use crate::library::{
 
 use super::super::super::{ApiError, Schematic};
 use super::super::files::Changes;
-use super::super::{Args, Effect, Entry, Toolbox, invalid, is_board};
+use super::super::{Args, Effect, Entry, Scope, Toolbox, invalid, is_board};
 use super::{Folders, Place, kind, only_files};
 
 pub(in super::super) const TOOLS: &[Entry] = &[Entry {
     name: "extract_library_items",
     description: "Take symbols out of the open schematic, or footprints out of the open board, into a library, also when the library they came from is lost or has changed. Takes them as they are in the open design, with unsaved changes. A footprint loses its place, side and nets; its reference becomes REF** and its value its name. The design keeps its links to the old library. Everything is backed up. Create a new library with manage_library first.",
     effect: Effect::Writes,
+    scope: Scope::Libraries,
     properties: r#"
         "kind": {"enum": ["symbol", "footprint"]},
         "items": {"type": "array", "items": {"type": "object", "properties": {

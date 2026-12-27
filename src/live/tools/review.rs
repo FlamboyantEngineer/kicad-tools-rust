@@ -10,13 +10,14 @@ use super::super::proto::Message;
 use super::super::{ApiError, Document, Schematic, item_id, nm, to_mm};
 use super::items::{row, types};
 use super::schematic::body;
-use super::{Args, Effect, Entry, Toolbox, at, digest, invalid, is_board, page, sheet};
+use super::{Args, Effect, Entry, Scope, Toolbox, at, digest, invalid, is_board, page, sheet};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
         name: "get_design_changes",
         description: "The items added, removed or changed since an earlier call, whoever changed them. The first call, without since, only remembers the design and gives the revision to ask about later. The last eight are remembered.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "since": {"type": "string", "description": "A revision this tool gave."},
             "document": {"enum": ["pcb", "schematic"]},
@@ -29,6 +30,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "check_schematic_layout",
         description: "Look over the drawing of the schematic: symbols on each other, labels on symbols or on each other, wires through symbols, and what is off the grid. Loose ends are in run_design_checks. Sizes of texts are estimates.",
         effect: Effect::Reads,
+        scope: Scope::Schematic,
         properties: r#"
             "sheet": {"type": "string", "description": "A sheet's name or path. Default all."},
             "grid": {"type": "number", "description": "In mm. Default 1.27."},

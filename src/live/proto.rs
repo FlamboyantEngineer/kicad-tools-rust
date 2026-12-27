@@ -429,6 +429,11 @@ impl Message {
         self.name().rsplit('.').next().unwrap_or_default()
     }
 
+    /// Whether KiCad changes nothing on this command, by its name.
+    pub(super) fn is_question(&self) -> bool {
+        self.kind().starts_with("Get")
+    }
+
     /// Whether messages of this type can have a value at `path`.
     pub fn has_field(&self, path: &str) -> bool {
         let mut ty = Some(self.schema());

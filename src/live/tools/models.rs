@@ -5,12 +5,13 @@ use serde_json::{Value as Json, json};
 use super::super::ApiError;
 use super::board::{parts, reference};
 use super::pictures::{Stage, io, picture};
-use super::{Args, Effect, Entry, Toolbox, invalid};
+use super::{Args, Effect, Entry, Scope, Toolbox, invalid};
 
 pub(super) const TOOLS: &[Entry] = &[Entry {
     name: "measure_3d_models",
     description: "The size of a footprint's 3D models and how they sit: heights are in mm from where KiCad seats parts on the footprint's side, away from the board; below 0 is into the board. x and y are the footprint's own, before it is turned, Y down. Regions, such as pads, give the lowest and highest point over them.",
     effect: Effect::Reads,
+    scope: Scope::Board,
     properties: r#"
             "footprint": {"type": "string", "description": "A reference on the board, or a library's such as Resistor_SMD:R_0603_1608Metric."},
             "regions": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Each [left, top, right, bottom] in mm in the footprint."}"#,

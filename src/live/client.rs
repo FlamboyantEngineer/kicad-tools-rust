@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -326,6 +326,8 @@ struct Inner {
     /// The name sent. No other client has it.
     name: String,
     state: Mutex<State>,
+    /// How many commands KiCad got from it that may have changed something.
+    changes: AtomicU64,
 }
 
 /// When a wait of `limit` ends. `None` is never: the limit is beyond what the clock can count.
@@ -529,6 +531,7 @@ impl Client {
             socket,
             options,
             name,
+            changes: AtomicU64::new(0),
             state: Mutex::new(State {
                 session: None,
                 token,
@@ -612,6 +615,20 @@ impl Client {
     }
 
     fn call_once(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
+        let reply = self.exchange(command, limit);
+        if !command.is_question() && !matches!(reply, Err(ApiError::NotRunning(_))) {
+            self.0.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        reply
+    }
+
+    /// How many commands KiCad got from this client and its clones that may have changed something.
+    #[cfg(feature = "live-tools")]
+    pub(super) fn changes(&self) -> u64 {
+        self.0.changes.load(Ordering::Relaxed)
+    }
+
+    fn exchange(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
         let mut state = self.state();
         if state.session.as_ref().is_none_or(Session::is_dead) {
             let stream = ipc::open(&self.0.socket).map_err(|e| not_running(&e))?;
@@ -1071,6 +1088,7 @@ mod tests {
             socket: "/nothing/here.sock".into(),
             options: slow.0.options.clone(),
             name: "gone".into(),
+            changes: AtomicU64::new(0),
             state: Mutex::new(State {
                 session: None,
                 token: String::new(),

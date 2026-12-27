@@ -12,9 +12,9 @@ use super::items::{
     within,
 };
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
-    invalid, is_dry, library_id, load_libraries, nanometres, nanometres_of, on_document, page,
-    step, update, vector_nm,
+    Args, Effect, Entry, Scope, Toolbox, at, created, delete, edit_step, existing, expect_revision,
+    fits, invalid, is_dry, library_id, load_libraries, nanometres, nanometres_of, on_document,
+    page, step, update, vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -22,6 +22,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_nets",
         description: "The nets of the open board with their class, number of pads, tracks, arcs and vias, and routed length in mm.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "query": {"type": "string", "description": "Part of a name, or a pattern with * and ?."},
             "offset": {"type": "integer"},
@@ -33,6 +34,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_footprint_pads",
         description: "The pads of footprints on the open board: number, net, place on the board, size, layers.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Only pads on these nets."}"#,
@@ -43,6 +45,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_footprints",
         description: "Move, turn, flip and change footprints on the board in one undo step. Pads and texts go along; tracks stay. Each change names one footprint, or with footprints several that get the same change.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
@@ -75,6 +78,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_footprints",
         description: "Place footprints from libraries that belong to no symbol, such as mounting holes, fiducials and logos. Parts of the schematic come with update_pcb_from_schematic.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "footprints": {"type": "array", "items": {"type": "object", "properties": {
                 "library_id": {"type": "string", "description": "Such as Resistor_SMD:R_0603_1608Metric."},
@@ -87,6 +91,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_tracks",
         description: "Draw tracks and vias on a net in one undo step. Each track is a line through points on one layer; put a via where it changes layer. Sizes come from the net's class unless given. Run run_design_checks afterwards.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "net": {"type": "string"},
             "tracks": {"type": "array", "items": {"type": "object", "properties": {
@@ -105,6 +110,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_tracks",
         description: "Change or delete the tracks, arcs and vias that fit every filter given, in one undo step. At least one filter is needed; an empty list and a name or id that is not there are errors. The reply counts them; use dry_run first for a wide filter.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "ids": {"type": "array", "items": {"type": "string"}},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
@@ -126,6 +132,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_zones",
         description: "Add copper zones, or rule areas that keep copper, tracks, vias, pads or footprints out. Then refill_zones.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "zones": {"type": "array", "items": {"type": "object", "properties": {
                 "net": {"type": "string", "description": "For copper."},
@@ -145,6 +152,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "refill_zones",
         description: "Fill the copper zones of the open board again and wait for it.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#""description": null"#,
         required: &[],
         run: |kicad, args| {
@@ -161,6 +169,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "create_groups",
         description: "Group items of the board: each group by name with footprints or item ids, or one group for each schematic sheet with per_sheet.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "groups": {"type": "array", "items": {"type": "object", "properties": {
                 "name": {"type": "string"},
@@ -174,6 +183,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "create_placement_areas",
         description: "Add placement rule areas, which keep the footprints of a sheet, group or component class together and which KiCad's Repeat Layout uses. Each goes around its footprints with a margin, or over a region.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "areas": {"type": "array", "items": {"type": "object", "properties": {
                 "sheet": {"type": "string", "description": "A sheet path such as /Channel 1/."},
@@ -189,6 +199,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "repeat_layout",
         description: "Lay out other channels like a finished one. Each target sheet's footprints go where the same parts of the source sheet are, relative to an anchor footprint that stays where it is in the target. The channels have to use the same sheet file. Tracks, arcs, vias and zones that touch only source nets of the channel can be copied too, and rule areas around its parts.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "source": {"type": "string", "description": "Sheet name or path of the finished channel, such as /Channel 1/."},
             "targets": {"type": "array", "items": {"type": "string"}, "description": "Sheets to lay out. Default all others with the same file."},
@@ -202,6 +213,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "update_pcb_from_schematic",
         description: "Change the board to match the open schematic, as Update PCB from Schematic does. New footprints land beside the board. Both documents have to be open in the same KiCad.",
         effect: Effect::Writes,
+        scope: Scope::Board,
         properties: r#"
             "dry_run": {"type": "boolean", "description": "Report what would change. Default false."},
             "match_by_reference": {"type": "boolean", "description": "Match footprints by reference, not by their link to the symbol."},

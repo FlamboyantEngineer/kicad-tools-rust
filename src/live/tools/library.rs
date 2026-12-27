@@ -5,13 +5,14 @@ use serde_json::{Value as Json, json};
 use super::super::proto::Message;
 use super::super::{ApiError, Client, LibraryScope, LibraryType};
 use super::items::row;
-use super::{Args, Effect, Entry, Toolbox, fits, invalid, library_id, load_libraries, page};
+use super::{Args, Effect, Entry, Scope, Toolbox, fits, invalid, library_id, load_libraries, page};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
         name: "list_libraries",
         description: "The symbol or footprint libraries KiCad knows, with location and state.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#"
             "kind": {"enum": ["symbol", "footprint"]},
             "query": {"type": "string"},
@@ -25,6 +26,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "find_library_items",
         description: "Find symbols or footprints by name, in the libraries given or in all.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#"
             "kind": {"enum": ["symbol", "footprint"]},
             "query": {"type": "string", "description": "Part of a name, or a pattern with * and ?."},
@@ -38,6 +40,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_library_item",
         description: "A library symbol with its pins, or a footprint with its pads. Places are in mm from its origin, Y down.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#"
             "kind": {"enum": ["symbol", "footprint"]},
             "id": {"type": "string", "description": "Such as Device:R or Resistor_SMD:R_0603_1608Metric."}"#,
@@ -48,6 +51,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "reload_libraries",
         description: "Have KiCad read libraries again after their files changed. Placed symbols and footprints stay as they are.",
         effect: Effect::Writes,
+        scope: Scope::Libraries,
         properties: r#"
             "kind": {"enum": ["symbol", "footprint"]},
             "scope": {"enum": ["project", "global"]},
@@ -65,6 +69,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "open_footprint",
         description: "Show a library footprint in KiCad's footprint editor, which has to be open.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#""id": {"type": "string", "description": "Such as Resistor_SMD:R_0603_1608Metric."}"#,
         required: &["id"],
         run: |kicad, args| {
