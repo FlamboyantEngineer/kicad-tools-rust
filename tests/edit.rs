@@ -385,7 +385,7 @@ fn a_via_that_comes_back_keeps_its_mask_filling_and_lands() {
 fn a_finish_that_the_file_has_no_place_for_is_told() {
     let told = |changed: &Changed| -> Vec<_> {
         let told = changed.diagnostics.iter();
-        told.map(|d| (d.code.to_string(), d.count, d.at)).collect()
+        told.map(|d| (d.code.clone(), d.count, d.at)).collect()
     };
     let at = Point::from_mm(6.0, -6.0);
     // KiCad 8 has no filled vias and no mask for one via alone.

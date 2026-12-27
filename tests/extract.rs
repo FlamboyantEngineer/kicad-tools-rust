@@ -80,7 +80,7 @@ fn a_symbol_comes_as_the_sheet_has_it() {
     let pin = |reference: &str, name| {
         let options = ExtractOptions { name, ..PLAIN };
         let taken = extract_symbol(&text, Pick::Reference(reference), &options).unwrap();
-        let symbol = read_symbol(&taken.text, &taken.name).unwrap();
+        let symbol = read_symbol(&taken.text, &taken.name).unwrap().item;
         (taken.name, symbol.pins[0].name.clone())
     };
     assert_eq!(pin("R1", None), ("R".into(), "IN".into()));
@@ -120,7 +120,10 @@ fn short_names_must_identify_one_library_item() {
         let take = |name| extract_symbol(&text, Pick::Name(name), &PLAIN);
         assert!(matches!(take("R"), Err(LibraryError::Unsupported(_))));
         let taken = take("B:R").unwrap();
-        assert_eq!(read_symbol(&taken.text, "R").unwrap().pins[0].name, "B");
+        assert_eq!(
+            read_symbol(&taken.text, "R").unwrap().item.pins[0].name,
+            "B"
+        );
     }
     let text = board(
         20_241_229,
@@ -149,7 +152,7 @@ fn distinct_sheet_copies_need_a_placement_to_choose_between_them() {
     );
     let taken = extract_symbol(&edited, Pick::Name("R"), &PLAIN).unwrap();
     assert_eq!(
-        read_symbol(&taken.text, "R").unwrap().pins[0].name,
+        read_symbol(&taken.text, "R").unwrap().item.pins[0].name,
         "CHANGED"
     );
 }
@@ -207,7 +210,7 @@ fn fields_of_the_part_come_when_asked_for() {
             ..PLAIN
         };
         let taken = extract_symbol(&text, Pick::Reference("R1"), &options).unwrap();
-        let symbol = read_symbol(&taken.text, "R").unwrap();
+        let symbol = read_symbol(&taken.text, "R").unwrap().item;
         ["Reference", "Value", "Footprint", "MPN"]
             .map(|key| symbol.properties.get(key).cloned().unwrap_or_default())
     };
@@ -233,7 +236,7 @@ fn an_extracted_symbol_goes_into_a_library() {
     };
     assert_eq!(copy_symbol(&copy), Err(LibraryError::Exists("R".into())));
     let new = replace_symbol(&copy).unwrap();
-    assert_eq!(read_symbol(&new, "R").unwrap().pins[0].name, "IN");
+    assert_eq!(read_symbol(&new, "R").unwrap().item.pins[0].name, "IN");
     assert!(!new.contains("\"old\""));
     let (start, end) = library.split_once("(symbol \"R\"").unwrap();
     let end = end.split_once("(symbol \"Last\"").unwrap().1;
@@ -252,7 +255,7 @@ fn an_older_library_keeps_its_format() {
     let library = "(kicad_symbol_lib (version 20211014) (generator x)\n)\n";
     let new = put_extracted_symbol(Some(library), &taken, false).unwrap();
     assert!(new.text.starts_with("(kicad_symbol_lib (version 20211014)"));
-    assert_eq!(read_symbol(&new.text, "R").unwrap().pins[0].name, "IN");
+    assert_eq!(read_symbol(&new.text, "R").unwrap().item.pins[0].name, "IN");
     assert_eq!(new.diagnostics.len(), 1);
     assert_eq!(new.diagnostics[0].code, "kicad.lib.not-written");
     assert!(

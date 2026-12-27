@@ -250,7 +250,6 @@ pub(crate) fn board_ids(ids: ItemIds) -> BoardIds {
         tracks: ids.tracks,
         vias: ids.vias,
         stable: true,
-        ..BoardIds::default()
     };
     let mut seen: HashMap<String, usize> = HashMap::new();
     let lists = [&out.components, &out.tracks, &out.vias];
@@ -409,7 +408,7 @@ fn as_planned(
             drill,
             span,
             net: name,
-            finish: _,
+            ..
         } => {
             let via = vias.get(id).and_then(|i| w.vias.get(*i));
             via.is_some_and(|v| {

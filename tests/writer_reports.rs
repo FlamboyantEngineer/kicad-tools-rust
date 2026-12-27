@@ -411,7 +411,7 @@ fn a_pin_gets_pads_in_place() {
         }
     }
     let text = put_symbol(None, &symbol, false).unwrap().text;
-    let mut after = read_symbol(&text, "MOS").unwrap();
+    let mut after = read_symbol(&text, "MOS").unwrap().item;
     after.pins[0].pad_numbers = vec!["8".into(), "17".into()];
     let changed = update_symbol(&text, "MOS", &after).unwrap();
     assert_eq!(changed.diagnostics, []);
@@ -483,7 +483,7 @@ fn what_is_before_a_colon_is_told() {
 
     // A file that has such a name keeps it.
     let library = "(kicad_symbol_lib (version 20241209)\n\t(symbol \"A:B\" (property \"Value\" \"1\" (at 0 0 0)))\n)\n";
-    let mut own = read_symbol(library, "A:B").unwrap();
+    let mut own = read_symbol(library, "A:B").unwrap().item;
     assert_eq!(update_symbol(library, "A:B", &own).unwrap().text, library);
     own.value = "2".into();
     let changed = update_symbol(library, "A:B", &own).unwrap();
@@ -548,7 +548,7 @@ fn many_symbols_go_into_a_library_at_once() {
     assert_eq!(taken, Err(LibraryError::Exists("S18".into())));
     let more = put_symbols(Some(&done.text), &mixed, true).unwrap();
     assert_eq!(symbol_names(&more.text).unwrap().len(), 21);
-    assert_eq!(read_symbol(&more.text, "S18").unwrap().value, "new");
+    assert_eq!(read_symbol(&more.text, "S18").unwrap().item.value, "new");
     let twice = [symbols[0].clone(), symbols[0].clone()];
     assert_eq!(
         put_symbols(None, &twice, true),

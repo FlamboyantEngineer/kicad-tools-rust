@@ -311,7 +311,7 @@ fn design<'t>(text: &'t str, expected: &'static str) -> Result<Node<'t>, Library
 ///
 /// let sheet = std::fs::read_to_string("docs/samples/sensor-module.kicad_sch")?;
 /// let taken = extract_symbol(&sheet, Pick::Reference("U1"), &ExtractOptions::default())?;
-/// let symbol = read_symbol(&taken.text, &taken.name)?;
+/// let symbol = read_symbol(&taken.text, &taken.name)?.item;
 /// assert!(!symbol.pins.is_empty());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -514,7 +514,7 @@ fn with_fields(
     part: &Node<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<String, LibraryError> {
-    let mut after = read_symbol(text, name)?;
+    let mut after = read_symbol(text, name)?.item;
     for property in part.children("property") {
         let (Some(key), Some(value)) = (property.arg_str(0), property.arg_str(1)) else {
             continue;

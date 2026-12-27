@@ -592,7 +592,7 @@ mod tests {
         }
         let lands: Vec<_> = item
             .messages("pad_stack.copper_layers")
-            .map(|l| (l.enumeration("layer").to_owned(), l.int("size.x_nm")))
+            .map(|l| (l.enumeration("layer"), l.int("size.x_nm")))
             .collect();
         let land = |layer: &str, size| (layer.to_owned(), size);
         assert_eq!(

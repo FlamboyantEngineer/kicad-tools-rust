@@ -30,7 +30,7 @@
   derived from, and must not be of an older format: `LibraryError::MissingParent` and `Unsupported`; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
   repeats the name. Earlier symbols of the name, which the reader hides, go.
 
-- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from, and `read_symbol_with_report` also what the reader
+- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from, together with what the reader
   says about them, with the lines of the library. Adding and changing
   a symbol or footprint return `Changed`: the text of the file, the item as that text reads, and what it does not hold.
 - **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have, with `LibraryError::BadName`.

@@ -12,7 +12,7 @@
 //! | Take a symbol or a footprint out of a design | [`extract_symbol`] and [`put_extracted_symbol`], [`extract_footprint`] and [`FootprintFolder::put_text`] |
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
-//! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`read_symbol_with_report`], [`symbol_text`] |
+//! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`symbol_text`] |
 //! | Read the SPICE model of a symbol from its fields | [`simulation`] |
 //! | List a library in a project, or find its nickname | [`list_library`] |
 //! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
@@ -322,24 +322,6 @@ pub fn update_symbol(
     write::patch::symbol(text, name, after)
 }
 
-/// Reads the symbol `name` of the `.kicad_sym` library `text` as [`crate::read_symbol_library`] does, without
-/// the others. Only those it is derived from are read too.
-///
-/// # Errors
-/// When `text` is not a symbol library or has no such symbol.
-///
-/// # Examples
-///
-/// ```
-/// let text = std::fs::read_to_string("docs/samples/parts.kicad_sym")?;
-/// let symbol = kicad_tools::library::read_symbol(&text, "SENSOR-QFN16")?;
-/// assert_eq!(symbol.lib_id, "SENSOR-QFN16");
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn read_symbol(text: &str, name: &str) -> Result<SchSymbol, LibraryError> {
-    read_symbol_of(text, &read_root(text, "kicad_symbol_lib")?, name)
-}
-
 /// One item of a library, and what its reader said about it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -350,21 +332,22 @@ pub struct Read<T> {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// [`read_symbol`], with what [`crate::read_symbol_library`] says about that symbol and those it is derived
-/// from.
+/// Reads the symbol `name` of the `.kicad_sym` library `text` as [`crate::read_symbol_library`] does, without
+/// the others. Only those it is derived from are read too, and the diagnostics are about these.
 ///
 /// # Errors
-/// The same as [`read_symbol`].
+/// When `text` is not a symbol library or has no such symbol.
 ///
 /// # Examples
 ///
 /// ```
 /// let text = r#"(kicad_symbol_lib (symbol "A" (blob)) (symbol "B" (symbol "B_1_1" (blob))))"#;
-/// let read = kicad_tools::library::read_symbol_with_report(text, "B")?;
+/// let read = kicad_tools::library::read_symbol(text, "B")?;
+/// assert_eq!(read.item.lib_id, "B");
 /// assert_eq!(read.diagnostics[0].code, "kicad.sch.skipped");
 /// # Ok::<(), kicad_tools::library::LibraryError>(())
 /// ```
-pub fn read_symbol_with_report(text: &str, name: &str) -> Result<Read<SchSymbol>, LibraryError> {
+pub fn read_symbol(text: &str, name: &str) -> Result<Read<SchSymbol>, LibraryError> {
     read_symbol_report(text, &read_root(text, "kicad_symbol_lib")?, name)
 }
 
@@ -604,7 +587,7 @@ pub fn put_extracted_symbol(
     let (mut from, mut diagnostics) = (symbol.text.clone(), Vec::new());
     if let Some(into) = into.filter(|into| version(&source) > *into) {
         let empty = format!("(kicad_symbol_lib\n\t(version {into})\n)\n");
-        let read = read_symbol(&symbol.text, &symbol.name)?;
+        let read = read_symbol(&symbol.text, &symbol.name)?.item;
         let written = put_symbol(Some(&empty), &read, false)?;
         (from, diagnostics) = (written.text, written.diagnostics);
         let more = crate::extract::not_in_the_model(&symbol.text)?;
@@ -618,7 +601,7 @@ pub fn put_extracted_symbol(
     };
     let text = crate::links::copy_symbol(&copy, replace)?;
     Ok(Changed {
-        item: read_symbol(&text, &symbol.name)?,
+        item: read_symbol(&text, &symbol.name)?.item,
         text,
         diagnostics,
     })

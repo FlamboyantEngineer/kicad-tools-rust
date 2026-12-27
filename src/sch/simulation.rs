@@ -13,7 +13,7 @@ use ecad_model::schematic::{SchSymbol, SimModel, SimNode};
 /// ```
 /// let library = r#"(kicad_symbol_lib (symbol "Q" (property "Sim.Device" "NPN")
 ///     (property "Sim.Library" "q.lib") (property "Sim.Name" "BC847") (property "Sim.Pins" "1=C 2=B 3=E")))"#;
-/// let symbol = kicad_tools::library::read_symbol(library, "Q")?;
+/// let symbol = kicad_tools::library::read_symbol(library, "Q")?.item;
 /// let model = kicad_tools::library::simulation(&symbol).expect("a model");
 /// assert_eq!((model.name.as_str(), model.kind.as_str()), ("BC847", "NPN"));
 /// assert_eq!(model.nodes[2].pin.as_deref(), Some("3"));

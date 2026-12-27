@@ -31,7 +31,7 @@ fn one_symbol_is_what_the_whole_library_has() {
     for path in samples("kicad_sym") {
         let text = std::fs::read_to_string(&path).unwrap();
         for symbol in read_symbol_library("", &text).unwrap().symbols {
-            assert_eq!(read_symbol(&text, &symbol.lib_id).unwrap(), symbol);
+            assert_eq!(read_symbol(&text, &symbol.lib_id).unwrap().item, symbol);
             let mut after = symbol.clone();
             after.properties.insert("Added".into(), "yes".into());
             let changed = update_symbol(&text, &symbol.lib_id, &after).unwrap();
@@ -61,9 +61,9 @@ fn a_derived_symbol_brings_its_parents_and_the_last_definition_counts() {
         pin(2)
     );
     for symbol in read_symbol_library("", &text).unwrap().symbols {
-        assert_eq!(read_symbol(&text, &symbol.lib_id).unwrap(), symbol);
+        assert_eq!(read_symbol(&text, &symbol.lib_id).unwrap().item, symbol);
     }
-    assert_eq!(read_symbol(&text, "C").unwrap().pins[0].name, "P2");
+    assert_eq!(read_symbol(&text, "C").unwrap().item.pins[0].name, "P2");
     assert_eq!(
         read_symbol(&text, "D"),
         Err(LibraryError::Missing("D".into()))

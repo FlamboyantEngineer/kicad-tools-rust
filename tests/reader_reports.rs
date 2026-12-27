@@ -7,8 +7,7 @@ use ecad_model::board::ModelSource;
 use ecad_model::{Design, Diagnostic, Severity};
 use kicad_tools::library::{
     LibraryError, LibraryKind, LibraryPlace, SymbolCopy, TableRow, check_name, copy_symbol,
-    list_library, put_symbol, read_footprint_folder, read_symbol, read_symbol_with_report,
-    simulation, table_rows,
+    list_library, put_symbol, read_footprint_folder, read_symbol, simulation, table_rows,
 };
 use kicad_tools::pcb::hidden_layers;
 use kicad_tools::{
@@ -606,19 +605,15 @@ fn one_symbol_comes_with_its_own_diagnostics() {
         (symbol \"Child\" (extends \"Parent\"))\n\n\
         (symbol \"Parent\" (symbol \"Parent_1_1\"\n(blob)))\n)";
     let whole = read_symbol_library("", text).unwrap();
-    let read = read_symbol_with_report(text, "Child").unwrap();
+    let read = read_symbol(text, "Child").unwrap();
     assert_eq!(read.item, whole.symbols[1]);
-    assert_eq!(read.item, read_symbol(text, "Child").unwrap());
     let lines: Vec<_> = read
         .diagnostics
         .iter()
         .map(|d| (d.code.as_str(), d.line))
         .collect();
     assert_eq!(lines, [("kicad.sch.skipped", Some(6))]);
-    assert_eq!(
-        read_symbol_with_report(text, "Clean").unwrap().diagnostics,
-        []
-    );
+    assert_eq!(read_symbol(text, "Clean").unwrap().diagnostics, []);
 }
 
 /// KT-SYMBOL-5.1
@@ -648,7 +643,7 @@ fn a_model_for_simulation_is_read_from_its_fields() {
         ..SchSymbol::default()
     };
     let library = put_symbol(None, &symbol, false).unwrap().text;
-    let read = read_symbol(&library, "U").unwrap();
+    let read = read_symbol(&library, "U").unwrap().item;
     assert_eq!(read.simulation, None);
     let expected = SimModel {
         text: String::new(),

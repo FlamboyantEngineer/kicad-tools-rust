@@ -1310,7 +1310,9 @@ pub(crate) fn symbol(
     }
     let new = out.apply(text);
     let wanted = written(after, new_name).0;
-    let result = read_symbol(&new, new_name).map_err(|_| Unmatched("symbol".to_owned()))?;
+    let result = read_symbol(&new, new_name)
+        .map_err(|_| Unmatched("symbol".to_owned()))?
+        .item;
     if wanted == written(before, name).0 {
         let pins = |s: &SchSymbol| -> Vec<[Coord; 2]> {
             let pins = units(s).into_iter().flat_map(|(_, pins, _)| pins);
@@ -1322,7 +1324,7 @@ pub(crate) fn symbol(
     } else {
         check(&written(&result, new_name).0, &wanted, || {
             let alone = format!("(kicad_symbol_lib (version {version}) {wanted})");
-            Some(written(&read_symbol(&alone, new_name).ok()?, new_name).0)
+            Some(written(&read_symbol(&alone, new_name).ok()?.item, new_name).0)
         })?;
     }
     Ok(Changed {
