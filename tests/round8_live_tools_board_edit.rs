@@ -1702,6 +1702,29 @@ fn copper_does_not_lose_its_net_in_another_channel() {
     assert_eq!(kicad.count("Track"), 1);
 }
 
+/// KT-TOOLS-3.3: each copy is looked for among much other copper.
+#[test]
+fn copper_that_is_there_is_found_among_much() {
+    let row = |n: u32, at: f64| [[at, 10.0], [at, 10.0 + f64::from(n) / 1000.0]];
+    let mut copper = Vec::new();
+    for n in 1..=400 {
+        let [a, b] = row(n, 10.0);
+        copper.push(track(&format!("a{n}"), "CH1_A", a, b));
+        // Every other one is in the second channel already, from its other end.
+        if n % 2 == 0 {
+            let [a, b] = row(n, 110.0);
+            copper.push(track(&format!("b{n}"), "CH2_A", b, a));
+        }
+    }
+    for n in 0..4000 {
+        let x = 200.0 + f64::from(n) / 100.0;
+        copper.push(track(&format!("c{n}"), "GND", [x, 50.0], [x, 60.0]));
+    }
+    let kicad = channels(true, copper);
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(done["channels"][0]["copied"], 200);
+}
+
 /// KT-TOOLS-3.7
 #[test]
 fn a_refresh_keeps_the_fields() {

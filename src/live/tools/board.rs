@@ -1,6 +1,6 @@
 //! Tools that edit the open board.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value as Json, json};
 
@@ -1417,6 +1417,11 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         Vec::new()
     };
+    // What lies where, so that a copy is only compared with what has its ends.
+    let mut taken: HashMap<Spot, Vec<Message>> = HashMap::new();
+    for item in &copper {
+        taken.entry(spot(item)).or_default().push(item.clone());
+    }
     let move_locked = args.flag("move_locked")?.unwrap_or(false);
     let nets = |footprint: &Message| -> BTreeMap<String, String> {
         parts(footprint, "Pad")
@@ -1547,7 +1552,9 @@ fn repeat_layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             if is_zone {
                 copy.clear("filled_polygons").set("filled", false);
             }
-            if !copper.iter().chain(&copies).any(|c| same_place(c, &copy)) {
+            let there = taken.entry(spot(&copy)).or_default();
+            if !there.iter().any(|c| same_place(c, &copy)) {
+                there.push(copy.clone());
                 copies.push(copy);
                 count += 1;
             }
@@ -1600,16 +1607,30 @@ fn inside_area(item: &Message, area: [f64; 4]) -> bool {
     })
 }
 
-/// Whether two copper items or rule areas lie on each other.
-fn same_place(a: &Message, b: &Message) -> bool {
-    let of = |i: &Message, f: &str| i.has_field(f).then(|| i.message(f).map(point)).flatten();
-    let ends = |i: &Message| {
-        let mut ends = [of(i, "start").or(of(i, "position")), of(i, "end")];
-        ends.sort_unstable();
-        ends
+/// The kind of a copper item or rule area with its ends in either order; for a zone, a corner of it.
+type Spot = (String, [Option<[i64; 2]>; 2]);
+
+fn point_in(item: &Message, field: &str) -> Option<[i64; 2]> {
+    let there = item.has_field(field).then(|| item.message(field));
+    there.flatten().map(point)
+}
+
+fn spot(item: &Message) -> Spot {
+    let first = if item.kind() == "Zone" {
+        let mut corners = item.messages("outline.polygons.outline.nodes");
+        corners.find_map(|n| n.message("point")).map(point)
+    } else {
+        point_in(item, "start").or(point_in(item, "position"))
     };
+    let mut ends = [first, point_in(item, "end")];
+    ends.sort_unstable();
+    (item.kind().to_owned(), ends)
+}
+
+/// Whether two copper items or rule areas at one [`spot`] lie on each other.
+fn same_place(a: &Message, b: &Message) -> bool {
     // The halves of a ring have the same ends. A micrometre is for places that KiCad worked out again.
-    let bend = || match (of(a, "mid"), of(b, "mid")) {
+    let bend = || match (point_in(a, "mid"), point_in(b, "mid")) {
         (Some(a), Some(b)) => distance(a, b) < 1000.0,
         _ => true,
     };
@@ -1624,7 +1645,7 @@ fn same_place(a: &Message, b: &Message) -> bool {
             || a.message("outline") == b.message("outline")
                 && a.enumeration("type") == b.enumeration("type")
     };
-    a.kind() == b.kind() && layers(a) == layers(b) && ends(a) == ends(b) && bend() && zones()
+    layers(a) == layers(b) && bend() && zones()
 }
 
 fn update_from_schematic(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
