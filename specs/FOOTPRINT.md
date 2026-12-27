@@ -26,8 +26,9 @@
 - **2.6** `board_only`, `exclude_from_bom`, `exclude_from_pos_files` (KiCad 5 `virtual` is both) and `dnp` are kept. `Pad::function` is the
   `pinfunction` of a pad.
 - **2.7** The height is the KiCad 11 `height`, else the overall height of an extruded body.
-- **2.8** Not kept, and not reported: clearances, net ties, and the other settings listed in
+- **2.8** Not kept, and not reported: clearances, and the other settings listed in
   `FOOTPRINT_SETTINGS` (`src/pcb.rs`). Any other unknown item gives `kicad.pcb.skipped`.
+- **2.9** `net_tie_pad_groups` become `Component::net_ties`.
 
 ## KT-FOOTPRINT-3 Texts and drawings
 
