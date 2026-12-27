@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value as Json, json};
 
-use super::super::geometry::{self, Motion, point};
-use super::super::ops;
-use super::super::ops::items::{field_text, is_on, named, net_filter, net_of, parts, put_at};
+use super::super::geometry::{self, Motion};
+use super::super::ops::fillet::ends;
+use super::super::ops::items::{field_text, named, net_of, parts, put_at};
+use super::super::ops::{self, Corner, FilletOptions};
 use super::super::proto::Message;
-use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
-use super::board::{to_edit, wanted_nets};
+use super::super::{ApiError, LibraryType, item_id, nm, to_mm};
+use super::board::to_edit;
 use super::items::{layer_name, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
-    on_document, page, tried, update,
+    Args, Effect, Entry, Toolbox, at, done, edit_step, existing, invalid, load_libraries,
+    on_document, page, step_of, tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -38,14 +39,8 @@ pub(super) const TOOLS: &[Entry] = &[
             "limit": {"type": "integer", "description": "Default 100."}"#,
         required: &[],
         run: |kicad, args| {
-            let copper = Copper::read(&kicad.board()?, args)?;
-            let corners = copper.corners(true).into_iter();
-            page(
-                args,
-                "corners",
-                corners.map(|c| copper.describe(&c)).collect(),
-                100,
-            )
+            let corners = ops::sharp_corners(&kicad.board()?, &args.filter("nets")?)?;
+            page(args, "corners", corners.iter().map(corner).collect(), 100)
         },
     },
     Entry {
@@ -91,376 +86,34 @@ fn connectivity(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     page(args, "unconnected", open.collect(), 50)
 }
 
-/// Where two tracks meet.
-struct Corner {
-    at: [i64; 2],
-    tracks: [usize; 2],
-    /// Between the tracks: 180 is straight on.
-    angle: f64,
-}
-
-/// An arc as lines through points on it, with half its width.
-type Bow = (Vec<[f64; 2]>, f64);
-
-struct Copper {
-    tracks: Vec<Message>,
-    /// The ends of the tracks as they are after the corners rounded so far, and half their width.
-    lines: Vec<([[f64; 2]; 2], f64)>,
-    /// The numbers of the tracks by net and layer.
-    on: BTreeMap<(String, String), Vec<usize>>,
-    arcs: BTreeMap<(String, String), Vec<Bow>>,
-    /// Vias by net, with half their diameter.
-    through: BTreeMap<String, Vec<(Message, [f64; 2], f64)>>,
-    /// Net, layer and place of the ends of tracks and arcs. The number of a track or, for an arc,
-    /// none.
-    ends: BTreeMap<(String, String, [i64; 2]), Vec<Option<usize>>>,
-    vias: BTreeSet<[i64; 2]>,
-    /// The boxes of pads by net.
-    pads: Vec<(String, [f64; 4])>,
-}
-
-fn ends(track: &Message) -> [[i64; 2]; 2] {
-    ["start", "end"].map(|f| track.message(f).map(point).unwrap_or_default())
-}
-
-fn length([x, y]: [f64; 2]) -> f64 {
-    x.hypot(y)
-}
-
-/// The net and the layer of a track or an arc.
-fn side_of(track: &Message) -> (String, String) {
-    (net_of(track).to_owned(), track.enumeration("layer"))
-}
-
-fn exact(p: [i64; 2]) -> [f64; 2] {
-    p.map(|c| c as f64)
-}
-
-type Line = [[f64; 2]; 2];
-
-/// The distance of a point from a line.
-fn off([x, y]: [f64; 2], [a, b]: Line) -> f64 {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let size = dx * dx + dy * dy;
-    let part = if size > 0.0 {
-        (((x - a[0]) * dx + (y - a[1]) * dy) / size).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    length([x - a[0] - dx * part, y - a[1] - dy * part])
-}
-
-/// The distance between two lines.
-fn between([a, b]: Line, [c, d]: Line) -> f64 {
-    let turn = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
-        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-    };
-    if turn(a, b, c) * turn(a, b, d) < 0.0 && turn(c, d, a) * turn(c, d, b) < 0.0 {
-        return 0.0;
-    }
-    let ends = [
-        off(a, [c, d]),
-        off(b, [c, d]),
-        off(c, [a, b]),
-        off(d, [a, b]),
-    ];
-    ends.into_iter().fold(f64::MAX, f64::min)
-}
-
-/// The distance between a line and a box `[left, top, right, bottom]`.
-fn to_box(line: Line, [l, t, r, b]: [f64; 4]) -> f64 {
-    let [x, y] = line[0];
-    if (l..=r).contains(&x) && (t..=b).contains(&y) {
-        return 0.0;
-    }
-    let corners = [[l, t], [r, t], [r, b], [l, b]];
-    let sides = (0..4).map(|i| between(line, [corners[i], corners[(i + 1) % 4]]));
-    sides.fold(f64::MAX, f64::min)
-}
-
-/// Points on the arc from `start` through `mid` to `end`, close enough to measure distances from.
-fn along_arc(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
-    const PIECES: u32 = 64;
-    let from = |p: [f64; 2]| [p[0] - start[0], p[1] - start[1]];
-    let ([ax, ay], [bx, by]) = (from(mid), from(end));
-    let twice = 2.0 * (ax * by - ay * bx);
-    if twice.abs() < 1.0 {
-        return vec![start, mid, end];
-    }
-    let (a, b) = (ax * ax + ay * ay, bx * bx + by * by);
-    let center = [(by * a - ay * b) / twice, (ax * b - bx * a) / twice];
-    let radius = length(center);
-    let angle = |[x, y]: [f64; 2]| (y - center[1]).atan2(x - center[0]);
-    let first = angle([0.0, 0.0]);
-    let turn = |p| (angle(p) - first).rem_euclid(std::f64::consts::TAU);
-    let mut sweep = turn([bx, by]);
-    if turn([ax, ay]) > sweep {
-        sweep -= std::f64::consts::TAU;
-    }
-    let on = |i: u32| {
-        let (sin, cos) = (first + sweep * f64::from(i) / f64::from(PIECES)).sin_cos();
-        [
-            start[0] + center[0] + radius * cos,
-            start[1] + center[1] + radius * sin,
-        ]
-    };
-    let mut points: Vec<_> = (0..=PIECES).map(on).collect();
-    // Exactly, for what ends there.
-    points[0] = start;
-    points[PIECES as usize] = end;
-    points
-}
-
-impl Copper {
-    fn read(board: &Board, args: &Args) -> Result<Self, ApiError> {
-        let wanted = net_filter(&wanted_nets(board, args)?);
-        let items = board.items(&["KOT_PCB_TRACE", "KOT_PCB_ARC", "KOT_PCB_VIA"])?;
-        let mut out = Self {
-            tracks: Vec::new(),
-            lines: Vec::new(),
-            on: BTreeMap::new(),
-            arcs: BTreeMap::new(),
-            through: BTreeMap::new(),
-            ends: BTreeMap::new(),
-            vias: BTreeSet::new(),
-            pads: Vec::new(),
-        };
-        for item in items.into_iter().filter(|i| wanted(net_of(i))) {
-            if item.kind() == "Via" {
-                let at = item.message("position").map(point).unwrap_or_default();
-                let sizes = item.messages("pad_stack.copper_layers");
-                let size = sizes.map(|s| s.int("size.x_nm")).max().unwrap_or(0);
-                let half = size as f64 / 2.0;
-                let of_net = out.through.entry(net_of(&item).to_owned()).or_default();
-                of_net.push((item, exact(at), half));
-                out.vias.insert(at);
-                continue;
-            }
-            let number = (item.kind() == "Track").then_some(out.tracks.len());
-            for end in ends(&item) {
-                let key = (net_of(&item).to_owned(), item.enumeration("layer"), end);
-                out.ends.entry(key).or_default().push(number);
-            }
-            if let Some(number) = number {
-                let half = item.int("width.value_nm") as f64 / 2.0;
-                out.lines.push((ends(&item).map(exact), half));
-                out.on.entry(side_of(&item)).or_default().push(number);
-                out.tracks.push(item);
-            } else {
-                out.add_arc(&item);
-            }
-        }
-        let mut nets = BTreeMap::new();
-        for (_, footprint) in board.footprints()? {
-            for pad in parts(&footprint, "Pad") {
-                nets.insert(item_id(&pad).to_owned(), net_of(&pad).to_owned());
-            }
-        }
-        let ids: Vec<_> = nets.keys().map(String::as_str).collect();
-        if !ids.is_empty() {
-            let boxes = board.bounds(&ids, false)?.into_iter();
-            out.pads = boxes
-                .filter_map(|(id, b)| Some((nets.get(&id)?.clone(), b)))
-                .collect();
-        }
-        Ok(out)
-    }
-
-    fn add_arc(&mut self, arc: &Message) {
-        let [start, mid, end] =
-            ["start", "mid", "end"].map(|f| exact(arc.message(f).map(point).unwrap_or_default()));
-        let half = arc.int("width.value_nm") as f64 / 2.0;
-        let of_side = self.arcs.entry(side_of(arc)).or_default();
-        of_side.push((along_arc(start, mid, end), half));
-    }
-
-    /// Whether taking the piece `cut` off each of two tracks that meet leaves something of their net
-    /// that touches it without copper: an end, a crossing track, a via or a pad. `kept` is what stays of
-    /// them.
-    fn joined(&self, tracks: [usize; 2], cut: &[Line; 2], kept: &[Line; 2]) -> bool {
-        let first = &self.tracks[tracks[0]];
-        let (side, half) = (side_of(first), self.lines[tracks[0]].1);
-        // `far` is the distance to a line, `reach` how far the other's copper goes.
-        let loose = |far: &dyn Fn(Line) -> f64, reach: f64| {
-            let touches = cut.iter().any(|line| far(*line) < half + reach);
-            // Its own line or place has to be on copper that stays: that is what KiCad connects by.
-            touches && !kept.iter().any(|line| far(*line) <= half)
-        };
-        let lines = self.on.get(&side).into_iter().flatten();
-        let mut lines = lines.filter(|t| !tracks.contains(t));
-        let mut arcs = self.arcs.get(&side).into_iter().flatten();
-        let mut vias = self.through.get(&side.0).into_iter().flatten();
-        let mut pads = self.pads.iter().filter(|(net, _)| *net == side.0);
-        lines.any(|t| {
-            let ([a, b], reach) = self.lines[*t];
-            loose(&|line| between(line, [a, b]), reach)
-        }) || arcs.any(|(points, reach)| {
-            let far = |line| {
-                let pieces = points.windows(2).map(|p| between(line, [p[0], p[1]]));
-                pieces.fold(f64::MAX, f64::min)
-            };
-            loose(&far, *reach)
-        }) || vias.any(|(via, at, reach)| {
-            is_on(via, std::slice::from_ref(&side.1)) && loose(&|line| off(*at, line), *reach)
-        }) || pads.any(|(_, area)| loose(&|line| to_box(line, area.map(|mm| mm * 1e6)), 0.0))
-    }
-
-    fn away(&self, track: usize, from: [i64; 2]) -> [f64; 2] {
-        let [a, b] = ends(&self.tracks[track]);
-        let to = if a == from { b } else { a };
-        [(to[0] - from[0]) as f64, (to[1] - from[1]) as f64]
-    }
-
-    /// The bends between two tracks and no more, outside pads and vias.
-    fn corners(&self, sharp: bool) -> Vec<Corner> {
-        let mut out = Vec::new();
-        for ((net, _, at), here) in &self.ends {
-            let [Some(a), Some(b)] = here[..] else {
-                continue;
-            };
-            let (u, v) = (self.away(a, *at), self.away(b, *at));
-            let size = length(u) * length(v);
-            if a == b || size == 0.0 || self.vias.contains(at) || self.on_pad(net, *at) {
-                continue;
-            }
-            let angle = ((u[0] * v[0] + u[1] * v[1]) / size)
-                .clamp(-1.0, 1.0)
-                .acos()
-                .to_degrees();
-            if angle < 179.9 && (!sharp || angle < 90.1) {
-                out.push(Corner {
-                    at: *at,
-                    tracks: [a, b],
-                    angle,
-                });
-            }
-        }
-        out
-    }
-
-    fn on_pad(&self, net: &str, p: [i64; 2]) -> bool {
-        let [x, y] = p.map(to_mm);
-        self.pads
-            .iter()
-            .any(|(n, [l, t, r, b])| n == net && (*l..=*r).contains(&x) && (*t..=*b).contains(&y))
-    }
-
-    fn describe(&self, corner: &Corner) -> Json {
-        let track = &self.tracks[corner.tracks[0]];
-        json!({ "at": at(corner.at), "net": net_of(track), "layer": layer_name(&track.enumeration("layer")),
-            "angle": (corner.angle * 10.0).round() / 10.0, "tracks": corner.tracks.map(|t| item_id(&self.tracks[t])) })
-    }
+/// What the tools say about a corner.
+fn corner(corner: &Corner) -> Json {
+    json!({ "at": at(corner.at), "net": corner.net, "layer": layer_name(&corner.layer),
+        "angle": (corner.angle * 10.0).round() / 10.0, "tracks": corner.tracks })
 }
 
 fn fillet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let radius = args.size("radius")?.unwrap_or(0) as f64;
-    if radius < 1000.0 {
-        return Err(invalid("radius is a length in mm above 0"));
-    }
-    let ids = args.filter("ids")?;
-    if ids.is_empty() && args.filter("nets")?.is_empty() {
+    let options = FilletOptions {
+        radius: args.size("radius")?.unwrap_or(0),
+        nets: &args.filter("nets")?,
+        ids: &args.filter("ids")?,
+        right_angles_only: args.flag("right_angles_only")?.unwrap_or(false),
+    };
+    if options.ids.is_empty() && options.nets.is_empty() {
         return Err(invalid("give nets or ids"));
     }
-    let board = to_edit(kicad, args)?;
-    let mut copper = Copper::read(&board, args)?;
-    let known: BTreeSet<_> = copper.tracks.iter().map(item_id).collect();
-    if let Some(gone) = ids.iter().find(|i| !known.contains(**i)) {
-        return Err(invalid(format!("there is no track {gone} on these nets")));
-    }
-    let mut corners = copper.corners(args.flag("right_angles_only")?.unwrap_or(false));
-    let chosen = |c: &Corner| {
-        c.tracks
-            .iter()
-            .all(|t| ids.contains(&item_id(&copper.tracks[*t])))
-    };
-    corners.retain(|c| ids.is_empty() || chosen(c));
-    let (mut arcs, mut skipped, mut changed) = (Vec::new(), Vec::new(), BTreeSet::new());
-    for corner in &corners {
-        let [a, b] = corner.tracks;
-        let mut skip = |copper: &Copper, why: &str| {
-            let mut one = copper.describe(corner);
-            one["why"] = json!(why);
-            skipped.push(one);
-        };
-        let (first, second) = (&copper.tracks[a], &copper.tracks[b]);
-        if first.int("width.value_nm") != second.int("width.value_nm") {
-            skip(&copper, "the widths differ");
-            continue;
-        }
-        if [first, second]
-            .iter()
-            .any(|t| t.enumeration("locked") == "LS_LOCKED")
-        {
-            skip(&copper, "a track is locked");
-            continue;
-        }
-        let half = corner.angle.to_radians() / 2.0;
-        let cut = radius / half.tan();
-        let (u, v) = (copper.away(a, corner.at), copper.away(b, corner.at));
-        // `away` already has what other corners took.
-        if cut >= length(u) - 1000.0 || cut >= length(v) - 1000.0 {
-            skip(&copper, "too little track for the radius");
-            continue;
-        }
-        let [x, y] = corner.at.map(|c| c as f64);
-        let along = |d: [f64; 2], by: f64| {
-            let size = length(d);
-            [
-                (x + d[0] / size * by).round() as i64,
-                (y + d[1] / size * by).round() as i64,
-            ]
-        };
-        let (from, to) = (along(u, cut), along(v, cut));
-        let (corner_at, from_at, to_at) = (exact(corner.at), exact(from), exact(to));
-        let far = |d: [f64; 2]| [x + d[0], y + d[1]];
-        let cut_off = [[corner_at, from_at], [corner_at, to_at]];
-        if copper.joined([a, b], &cut_off, &[[from_at, far(u)], [to_at, far(v)]]) {
-            skip(&copper, "something else joins the track near the corner");
-            continue;
-        }
-        let (nu, nv) = (length(u), length(v));
-        let middle = [u[0] / nu + v[0] / nv, u[1] / nu + v[1] / nv];
-        let mid = along(middle, radius / half.sin() - radius);
-        let mut arc = Message::new("board.types.Arc");
-        for field in ["width", "layer", "net", "solder_mask"] {
-            if let Some(value) = first.message(field) {
-                arc.set(field, value.clone());
-            }
-        }
-        arc.set("layer", first.enumeration("layer").as_str());
-        for (field, [x, y]) in [("start", from), ("mid", mid), ("end", to)] {
-            arc.set(&format!("{field}.x_nm"), x)
-                .set(&format!("{field}.y_nm"), y);
-        }
-        for (track, [x, y]) in [(a, from), (b, to)] {
-            let end = if ends(&copper.tracks[track])[0] == corner.at {
-                "start"
-            } else {
-                "end"
-            };
-            let track_item = &mut copper.tracks[track];
-            track_item
-                .set(&format!("{end}.x_nm"), x)
-                .set(&format!("{end}.y_nm"), y);
-            let line = ends(track_item).map(exact);
-            copper.lines[track].0 = line;
-            changed.insert(track);
-        }
-        copper.add_arc(&arc);
-        arcs.push(arc);
-    }
-    if arcs.is_empty() {
-        return Ok(json!({ "applied": false, "arcs": 0, "skipped": skipped }));
-    }
-    let tracks: Vec<_> = changed
-        .into_iter()
-        .map(|t| copper.tracks[t].clone())
-        .collect();
-    edit_step(&board, args, "Round track corners", || {
-        created(&board, args, &arcs)?;
-        update(&board, args, tracks)?;
-        Ok(json!({ "arcs": arcs.len(), "skipped": skipped }))
-    })
+    let report = ops::fillet(&to_edit(kicad, args)?, &options, &step_of(args)?)?;
+    let skipped = report.skipped.iter().map(|s| {
+        let mut one = corner(&s.corner);
+        one["why"] = json!(s.why.to_string());
+        one["code"] = json!(s.why.code());
+        one
+    });
+    let skipped: Vec<_> = skipped.collect();
+    Ok(done(
+        report.applied,
+        json!({ "arcs": report.arcs.len(), "skipped": skipped }),
+    ))
 }
 
 fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {

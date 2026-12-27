@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use kicad_tools::live::ops::{self, FilletOptions, FilletReport, NotRounded, Step};
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
 use kicad_tools::live::{ApiError, BurstBoard, Client, Options, geometry, item_id, vector};
@@ -1563,6 +1564,7 @@ fn a_fillet_cuts_nothing_off() {
         );
         let why = done["skipped"][0]["why"].as_str().unwrap();
         assert!(why.contains("something else joins"), "{what}: {why}");
+        assert_eq!(done["skipped"][0]["code"], "joined", "{what}");
         assert!(kicad.world().items == before, "{what}");
     }
 }
@@ -1664,6 +1666,44 @@ fn a_connection_through_something_without_a_net_counts() {
     let kicad = KiCad::new(world);
     let done = kicad.run("check_connectivity", json!({}));
     assert_eq!(done["total"], 0, "{done}");
+}
+
+/// KT-OPS-2.2
+#[test]
+fn a_program_rounds_corners_and_learns_why_others_stay() {
+    let kicad = corner(vec![
+        track("a", "VCC", [1.0, 40.0], [2.0, 40.0]),
+        track("b", "VCC", [2.0, 40.0], [2.0, 50.0]),
+        track("c", "VCC", [1.0, 60.0], [9.0, 60.0]).with("width.value_nm", 300_000),
+        track("d", "VCC", [9.0, 60.0], [9.0, 70.0]),
+        track("e", "VCC", [1.0, 80.0], [9.0, 80.0]).with("locked", "LS_LOCKED"),
+        track("f", "VCC", [9.0, 80.0], [9.0, 90.0]),
+    ]);
+    let board = kicad.client.board().unwrap();
+    let options = FilletOptions {
+        radius: 2_000_000,
+        ..FilletOptions::default()
+    };
+    let look = Step {
+        dry_run: true,
+        ..Step::default()
+    };
+    let plan = ops::fillet(&board, &options, &look).unwrap();
+    assert!(!plan.applied && kicad.count("Arc") == 0);
+    let done = ops::fillet(&board, &options, &Step::default()).unwrap();
+    assert!(done.applied);
+    assert_eq!((done.arcs.len(), kicad.count("Arc")), (1, 1));
+    let why = |report: &FilletReport| -> Vec<_> {
+        let skipped = report.skipped.iter();
+        skipped.map(|s| (s.corner.at[1], s.why)).collect()
+    };
+    let expected = [
+        (40_000_000, NotRounded::TooShort),
+        (60_000_000, NotRounded::WidthsDiffer),
+        (80_000_000, NotRounded::Locked),
+    ];
+    assert_eq!((why(&plan), why(&done)), (expected.into(), expected.into()));
+    assert_eq!(done.skipped[0].corner.tracks, ["a", "b"]);
 }
 
 // ---- Channels ----
