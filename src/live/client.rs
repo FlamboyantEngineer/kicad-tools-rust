@@ -98,7 +98,7 @@ pub enum ApiError {
         reason: String,
     },
     /// A change failed, and KiCad did not confirm that it dropped the undo step
-    /// ([`Document::commit`]): what was changed until then may still be there, and later changes
+    /// (`Document::commit`): what was changed until then may still be there, and later changes
     /// may join it. Undo in KiCad, or load the file again.
     StepOpen {
         /// Why the change failed.
@@ -316,7 +316,7 @@ pub struct Version {
 }
 
 /// A connection to one running KiCad. Clones share it, and commands run one after the other. Clones
-/// also share the undo step [`Document::commit`] opens: only one of them can have one at a time.
+/// also share the undo step `Document::commit` opens: only one of them can have one at a time.
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 

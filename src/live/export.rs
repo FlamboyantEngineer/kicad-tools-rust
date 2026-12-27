@@ -7,7 +7,7 @@
 //!
 //! let kicad = Server::start(&find_cli().unwrap(), Some(Path::new("/work/board.kicad_pcb")))?;
 //! let board = kicad.client().board()?;
-//! board.refill_zones()?;
+//! board.refill_zones(&[])?;
 //! // The options are the job's; any of them can be another.
 //! let job = Kind::Position.job().with("side", "PS_FRONT");
 //! board.export_current(job, Path::new("/out/front.csv"))?;
@@ -309,6 +309,10 @@ fn with_sheets(
 /// A design in a temporary folder, open in a KiCad without a window that ends with this value.
 pub(super) struct Copy {
     _server: Server,
+    #[cfg_attr(
+        not(feature = "live-tools"),
+        expect(dead_code, reason = "it is kept to be removed at the end")
+    )]
     pub(super) folder: Scratch,
     pub(super) document: Document,
 }
@@ -338,6 +342,7 @@ impl Copy {
     }
 
     /// A board of its own with this text.
+    #[cfg(feature = "live-tools")]
     pub(super) fn board(client: Option<&Client>, text: &str) -> Result<Self, ApiError> {
         let folder = Scratch::new()?;
         let file = folder.0.join("copy.kicad_pcb");
