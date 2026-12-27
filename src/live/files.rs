@@ -9,8 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
-use super::super::ApiError;
-use super::{digest, invalid};
+use super::ApiError;
+use super::ops::invalid;
+
+/// A short text that differs when the bytes do.
+pub(super) fn digest(bytes: &[u8]) -> String {
+    let add = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+    format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
+}
 
 /// The folder in the project's folder that holds the backups, one folder each.
 pub(super) const BACKUPS: &str = "library-backups";

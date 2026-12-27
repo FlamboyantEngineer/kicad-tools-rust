@@ -14,6 +14,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kicad_tools::live::ops::{
+    self, Connections, CopyOptions, Direction, LabelKind, LayoutOptions, LayoutProblem,
+    LayoutProblemKind, NetMark, NetStyle, NewSheet, NewSymbol, PinName, PinNet, Step, WireEnd,
+};
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
 use kicad_tools::live::{Client, Options};
@@ -550,6 +554,137 @@ fn text(r: &Result<Json, kicad_tools::live::ApiError>) -> String {
 }
 fn root(children: Vec<Message>) -> Message {
     sheet("/r", "/", "p.kicad_sch", "1").with_all("children", children)
+}
+
+// ---- the same from a program
+
+/// KT-OPS-3.1 to 3.4
+#[test]
+fn a_program_edits_the_schematic_without_tools() {
+    let mut world = beside(part("U1", "u1", 50.8, 50.8), vec![]);
+    let resistor = part("R?", "lib", 0.0, 0.0);
+    world.lib.insert("Device:R".into(), resistor);
+    let (k, w) = kicad(world);
+    let schematic = k.schematic().unwrap();
+    let step = Step {
+        title: Some("Mine"),
+        dry_run: false,
+    };
+    let mm = |x: i64, y: i64| [x * 1_270_000, y * 1_270_000];
+
+    let mut resistor = NewSymbol::new("Device:R", mm(100, 40));
+    resistor.fields.push(("Value", "1k"));
+    resistor.connect.push(("1", "VCC"));
+    let done = ops::place_symbols(&schematic, &[resistor], &NetStyle::default(), &step).unwrap();
+    assert_eq!((done.applied, done.created), (true, 2));
+    assert_eq!(done.placed[0].reference, "R3");
+    let first = &done.placed[0].pins[0];
+    assert_eq!((&*first.number, first.away), ("1", Direction::Left));
+
+    let pin = |reference, pin| PinName { reference, pin };
+    let net = PinNet::Net {
+        name: "OUT",
+        mark: Some(NetMark::Label(LabelKind::Global)),
+    };
+    let connections = Connections {
+        pins: vec![(pin("R3", "2"), net)],
+        wires: vec![[WireEnd::Pin(pin("R1", "2")), WireEnd::At(mm(80, 60))]],
+        ..Connections::default()
+    };
+    let done = ops::connect_pins(&schematic, &connections, &step).unwrap();
+    let kinds: Vec<_> = done.created.iter().map(Message::kind).collect();
+    assert_eq!(kinds, ["GlobalLabel", "SchematicLine", "SchematicLine"]);
+
+    let new = |name, file| NewSheet {
+        name,
+        file,
+        at: mm(100, 100),
+    };
+    let look = Step {
+        dry_run: true,
+        ..step
+    };
+    let one = new("One", "one.kicad_sch");
+    let plan = ops::move_to_sheet(&schematic, &["U1"], &one, &look).unwrap();
+    assert!(!plan.applied && plan.sheet.is_none());
+    let moved = ops::move_to_sheet(&schematic, &["U1"], &one, &step).unwrap();
+    assert!(moved.applied && moved.not_compared.is_none());
+    assert_eq!(
+        (plan.items, &plan.sheet_pins),
+        (moved.items, &moved.sheet_pins)
+    );
+
+    let options = CopyOptions {
+        reference_offset: Some(100),
+        ..CopyOptions::default()
+    };
+    let two = new("Two", "two.kicad_sch");
+    let copied = ops::copy_sheet(&schematic, "One", &two, &options, &step).unwrap();
+    assert_eq!(copied.references["U1"], "U101");
+    assert_eq!(copied.items, moved.items);
+    let titles = |w: &W| -> Vec<_> {
+        let w = w.lock().unwrap();
+        let ends = w.log.iter().filter(|c| c.kind() == "EndCommit");
+        ends.map(|c| c.text("message").to_owned()).collect()
+    };
+    assert_eq!(titles(&w).iter().filter(|t| *t == "Mine").count(), 4);
+}
+
+// ---- check_schematic_layout
+
+/// KT-TOOLS-4.8, KT-OPS-3.6
+#[test]
+fn every_layout_problem_has_a_code() {
+    let world = || {
+        let boxed = |reference: &str, id: &str, at: [f64; 2]| {
+            let line = m("schematic.types.SchematicGraphicShape")
+                .with("shape.rectangle.top_left", v(-2.54, -2.54))
+                .with("shape.rectangle.bottom_right", v(2.54, 2.54));
+            let child = m("schematic.types.SchematicSymbolChild").with("item", line.pack());
+            let mut symbol = part(reference, id, at[0], at[1]);
+            symbol.push("definition.items", child);
+            symbol
+        };
+        let text = |id: &str, at: [f64; 2]| {
+            label("LocalLabel", id, "NET", at).with("text.attributes.size", v(1.27, 1.27))
+        };
+        let items = vec![
+            boxed("R1", "r1", [50.8, 50.8]),
+            boxed("R2", "r2", [52.07, 50.8]),
+            boxed("R3", "r3", [101.6, 50.8]),
+            wire("w", [91.44, 50.8], [111.76, 50.8]),
+            text("l1", [101.6, 49.53]),
+            text("l2", [152.4, 50.8]),
+            text("l3", [152.4, 50.8]),
+            text("l4", [177.9, 50.8]),
+        ];
+        one_sheet(items, vec![])
+    };
+    let expected = [
+        ("symbol-on-symbol", "symbols or sheets lie on each other"),
+        ("wire-through-symbol", "a wire goes through a symbol"),
+        ("label-on-symbol", "a label lies on a symbol or sheet"),
+        ("label-on-label", "labels lie on each other"),
+        ("off-grid", "off the grid"),
+    ];
+    let (k, _) = kicad(world());
+    let done = k.call("check_schematic_layout", &json!({})).unwrap();
+    let rows = done["problems"].as_array().unwrap();
+    let rows = rows
+        .iter()
+        .map(|p| (p["code"].as_str(), p["problem"].as_str()));
+    let rows: Vec<_> = rows.map(|(c, p)| (c.unwrap(), p.unwrap())).collect();
+    assert_eq!(rows, expected);
+
+    let schematic = k.schematic().unwrap();
+    let options = LayoutOptions {
+        grid: 100_000,
+        ..LayoutOptions::default()
+    };
+    let found = ops::layout_problems(&schematic, &options).unwrap();
+    let off = |p: &&LayoutProblem| p.kind == LayoutProblemKind::OffGrid;
+    assert_eq!(found.iter().filter(off).count(), 3);
+    assert_eq!(found[0].sheet, "/");
 }
 
 // ---- move_to_sheet

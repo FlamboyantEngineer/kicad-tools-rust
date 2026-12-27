@@ -71,7 +71,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity. One
   question goes along all nets at once, so their number does not add to the questions.
 - **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
-  locked tracks and where a track is too short, and says so. It also skips a corner when an end, a crossing track, an arc, a via or a pad
+  locked tracks and where a track is too short, and says so with a text and a code (KT-OPS-2.2). It also skips a corner when an end, a crossing track, an arc, a via or a pad
   of the net touches a piece that the arc replaces and not what stays of the tracks: it would lose its contact.
 - **3.6** `snap_to_grid` rounds each place by itself, from the board's grid origin.
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
@@ -106,7 +106,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   hierarchical label and a sheet pin, or a power symbol or global label when it had one. A local power symbol counts as a local label. A net
   without a name gets one from a pin, `U1_Q`, or `U1_Q_N` for a pin with a bar; when that is in use, one with the pin's number. It compares the pins that are connected
   before and after, and lists differences with a warning. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
-  through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates.
+  through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates. Each
+  problem has a code (KT-OPS-3.6).
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page
   numbers, and has KiCad read them again. It needs a saved schematic and loses the undo history. When KiCad does not show the new
   sheet, the old files are put back. The files are backed up and changed as in 7.6, and the reply names the backup. Refused before anything

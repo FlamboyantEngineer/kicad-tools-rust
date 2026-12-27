@@ -14,13 +14,13 @@ use crate::write::quote;
 
 use super::super::geometry::point;
 use super::super::ops::items::named;
+use super::super::ops::layout::extent;
+use super::super::ops::symbols::Placed;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, Server, find_cli, item_id, to_mm};
 use super::files::{Changes, plain};
 use super::items::{job, layers};
 use super::librarian::{Place, good_name, shown};
-use super::review::extent;
-use super::schematic::Placed;
 use super::{Args, Effect, Entry, Toolbox, invalid, library_id};
 
 pub(super) const TOOLS: &[Entry] = &[CAPTURE];

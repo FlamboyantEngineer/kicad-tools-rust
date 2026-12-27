@@ -30,6 +30,7 @@ mod checks;
 mod client;
 mod document;
 mod editor;
+mod files;
 pub mod geometry;
 mod libraries;
 pub mod ops;

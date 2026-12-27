@@ -19,7 +19,6 @@
 
 mod arguments;
 mod board;
-mod files;
 mod items;
 mod librarian;
 mod library;
@@ -38,9 +37,12 @@ use serde_json::{Map, Value as Json, json};
 pub use pictures::{Picture, PictureFormat};
 
 use super::client::renewed;
+use super::files::{self, digest};
 use super::ops::invalid;
 use super::ops::names::fits;
-use super::ops::step::{Step, library_id, load_libraries, nanometres, on_document, sheet, tried};
+use super::ops::step::{
+    Step, library_id, load_libraries, nanometres, on_document, sheet, tried, vector_nm,
+};
 use super::proto::Message;
 use super::{ApiError, Board, Client, Document, Options, Schematic, to_mm};
 
@@ -323,12 +325,6 @@ fn revision(document: &Document) -> Result<String, ApiError> {
     Ok(review::revision_of(&review::read_items(document)?))
 }
 
-/// A short text that differs when the bytes do.
-fn digest(bytes: &[u8]) -> String {
-    let add = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-    format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
-}
-
 /// Refuses when the document is not the one `expected_revision` names.
 fn expect_revision(document: &Document, args: &Args) -> Result<(), ApiError> {
     if let Some(expected) = args.text("expected_revision")? {
@@ -439,13 +435,6 @@ fn page(args: &Args, name: &str, rows: Vec<Json>, usual: usize) -> Result<Json, 
         out["next_offset"] = json!(next);
     }
     Ok(out)
-}
-
-/// A place or size in nanometres as KiCad's message.
-fn vector_nm([x, y]: [i64; 2]) -> Message {
-    Message::new("common.types.Vector2")
-        .with("x_nm", x)
-        .with("y_nm", y)
 }
 
 /// The arguments of a call, or one object in them.

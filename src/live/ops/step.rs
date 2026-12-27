@@ -137,6 +137,12 @@ pub(in crate::live) fn on_document(what: &str, place: [i64; 2]) -> Result<[i64; 
     Ok(place)
 }
 
+/// A place as an error shows it, in millimetres.
+pub(super) fn shown(place: [i64; 2]) -> String {
+    let [x, y] = place.map(to_mm);
+    format!("[{x:?},{y:?}]")
+}
+
 /// The sheet with this path of identifiers or of names, or this name.
 pub(in crate::live) fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet, ApiError> {
     let sheets = schematic.sheets()?;
@@ -160,4 +166,11 @@ pub(in crate::live) fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet,
             )))
         }
     }
+}
+
+/// A place or size in nanometres as KiCad's message.
+pub(in crate::live) fn vector_nm([x, y]: [i64; 2]) -> Message {
+    Message::new("common.types.Vector2")
+        .with("x_nm", x)
+        .with("y_nm", y)
 }
