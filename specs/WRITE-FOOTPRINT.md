@@ -38,8 +38,9 @@ what the file does not hold. `write::footprint` returns the text alone.
 - **4.1** Every pad shape has a form in KiCad: an octagon is a rounded rectangle with four chamfers, a chamfered pad likewise.
 - **4.2** A custom pad gets its anchor from its first polygon when that is the reader's anchor, else the largest circle that fits in
   the copper around the origin.
-- **4.3** A pad is refused with `WriteError::Pad` when its slot is not parallel to a side, when its free-form copper does not cover its
-  origin, or when that copper has a hole other than a concentric one in a circle.
+- **4.3** KiCad's slots are parallel to a side of their pad. A pad with a slot at another angle is written turned like the slot. Its hole
+  and copper stay where they are; copper other than a circle becomes free-form. A pad is refused with `WriteError::Pad` when its free-form
+  copper does not cover its origin, or when that copper has a hole other than a concentric one in a circle.
 - **4.4** A pad lists the copper layers its span holds, `*.Cu` when that is all of them, and none when it has no copper, also around a hole.
   A plated or unplated hole that does not go through the board is reported. Lands removed on single layers are written through the layer list. Other shapes on single layers are left out and reported, as
   is the pad-to-die delay. The die length is written.
@@ -48,6 +49,8 @@ what the file does not hold. `write::footprint` returns the text alone.
 - **4.6** The margins of a pad without copper are taken into its size, because the reader opens exactly the size of such a pad
   (KT-FOOTPRINT-4.7). When the mask and the paste differ they become a pad each; with a hole the paste gets the size of the mask, which is
   reported. An opening that its margin closes is left out.
+- **4.7** Holes and slots without a pad (`Board::holes`) are written as unplated pads of the size of the hole, open to the mask. Those that
+  are plated or do not go through the board are left out and reported.
 
 ## KT-WFOOT-5 Models
 
@@ -59,7 +62,7 @@ what the file does not hold. `write::footprint` returns the text alone.
 
 ## KT-WFOOT-6 Reports and errors
 
-- **6.1** Also reported: the component height, tracks, vias, zones and keep-out areas, and holes without a pad.
+- **6.1** Also reported: the component height, tracks, vias, zones and keep-out areas, and the holes of 4.7.
 - **6.2** Not reported, because the reader does not keep them: variables other than `${REFERENCE}`, embedded files that are not models,
   pad functions, and text boxes and dimensions as such (their lines and texts are written).
 - **6.3** A board without a component gives `WriteError::NoComponent`.

@@ -1,7 +1,7 @@
 //! Footprints read from files, written and read again stay the same.
 
 use ecad_model::board::{
-    Board, Component, Drill, Graphic, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape,
+    Board, Component, Drill, Graphic, Hole, Model3d, ModelSource, Pad, PadCopper, PadKind, PadShape,
 };
 use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Size, mm};
 use ecad_model::layer::{Layer, LayerSpan, Side};
@@ -179,8 +179,6 @@ fn pads_kicad_cannot_express_are_refused() {
         plated: true,
         ..Drill::default()
     };
-    slot.pads[0].drill = Some(drill(45.0));
-    assert!(refused(&slot).contains("slot"));
     for (rotation, back) in [(0.0, 0.0), (90.0, 90.0), (180.0, 0.0), (-90.0, 90.0)] {
         slot.pads[0].drill = Some(drill(rotation));
         assert_eq!(
@@ -189,6 +187,112 @@ fn pads_kicad_cannot_express_are_refused() {
             "{rotation}"
         );
     }
+}
+
+/// The box and the area of flattened copper or of a hole, which say where it is.
+fn place(rings: &[Contour]) -> ([Point; 2], f64) {
+    let mut bounds = rings[0].bbox();
+    rings[1..].iter().for_each(|r| bounds.union(&r.bbox()));
+    let area = rings.iter().map(|r| {
+        let p = r.flatten(1_000.0);
+        let next = p.iter().cycle().skip(1);
+        let twice: f64 = (p.iter().zip(next))
+            .map(|(a, b)| a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64)
+            .sum();
+        twice.abs() / 2e12
+    });
+    ([bounds.min, bounds.max], area.fold(0.0, f64::max))
+}
+
+fn same_place(a: &[Contour], b: &[Contour], what: &str) {
+    let (([lo, hi], area), ([lo2, hi2], area2)) = (place(a), place(b));
+    for d in [lo.x - lo2.x, lo.y - lo2.y, hi.x - hi2.x, hi.y - hi2.y] {
+        assert!(d.abs() < 10_000, "{what}: {d} nm apart");
+    }
+    // Arcs of free-form copper are chords of 10 degrees.
+    assert!(
+        (area / area2 - 1.0).abs() < 0.005,
+        "{what}: {area} {area2} mm2"
+    );
+}
+
+/// KT-WFOOT-4.3: KiCad's slots lie along a side of the pad, so the pad turns with the slot.
+#[test]
+fn a_slot_at_any_angle_keeps_its_place_and_its_copper() {
+    let shapes = [
+        PadShape::Circle,
+        PadShape::Rect,
+        PadShape::Oval,
+        PadShape::RoundRect {
+            corner_radius: mm(0.5),
+        },
+    ];
+    for shape in shapes {
+        for (rotation, slot_rotation) in [(0.0, 45.0), (20.0, 30.0), (90.0, -70.0)] {
+            let what = format!("{shape:?} at {rotation} with a slot at {slot_rotation}");
+            let width = if shape == PadShape::Circle { 4.0 } else { 5.0 };
+            let mut before = smd(shape.clone(), width, 4.0);
+            let pad = &mut before.pads[0];
+            pad.kind = PadKind::ThroughHole;
+            pad.copper = Some(LayerSpan::THROUGH);
+            pad.rotation = rotation;
+            pad.drill = Some(Drill {
+                diameter: mm(1.0),
+                slot_length: Some(mm(3.0)),
+                slot_rotation,
+                offset: Point::from_mm(0.2, -0.1),
+                plated: true,
+            });
+            let (text, lost) = write(&before);
+            assert!(lost.is_empty(), "{what}: {lost:?}");
+            let after = read(&text);
+            let rings = |b: &Board| {
+                let pad = &b.pads[0];
+                let copper = pad.copper_on(Layer::TOP_COPPER).expect("copper");
+                let copper = pad.placed_polygons(&copper, 0);
+                let copper: Vec<Contour> = copper.into_iter().map(|p| p.outline).collect();
+                let drill = pad.drill.as_ref().expect("a slot");
+                (copper, [drill.contour(pad.position, pad.rotation)])
+            };
+            let ((copper, slot), (copper2, slot2)) = (rings(&before), rings(&after));
+            same_place(&copper, &copper2, &what);
+            same_place(&slot, &slot2, &what);
+            assert_eq!(write(&after).0, text, "{what}: written again");
+        }
+    }
+}
+
+/// KT-WFOOT-4.7
+#[test]
+fn free_holes_and_slots_become_unplated_pads() {
+    let mut b = board();
+    let hole = |x: f64, slot_length, slot_rotation| Hole {
+        position: Point::from_mm(x, 1.0),
+        drill: Drill {
+            diameter: mm(1.0),
+            slot_length,
+            slot_rotation,
+            ..Drill::default()
+        },
+        ..Hole::default()
+    };
+    b.holes = vec![hole(-3.0, None, 0.0), hole(3.0, Some(mm(2.5)), 30.0)];
+    let (text, lost) = write(&b);
+    assert!(lost.is_empty(), "{lost:?}");
+    assert!(text.contains("np_thru_hole oval"), "{text}");
+    let pads = read(&text).pads;
+    assert_eq!(pads.len(), 2);
+    for (pad, hole) in pads.iter().zip(&b.holes) {
+        assert_eq!(pad.kind, PadKind::NonPlated);
+        let drill = pad.drill.expect("a hole");
+        assert_eq!(
+            drill.contour(pad.position, pad.rotation),
+            hole.drill.contour(hole.position, 0.0)
+        );
+        assert!(pad.copper_on(Layer::TOP_COPPER).is_none());
+    }
+    b.holes[0].drill.plated = true;
+    assert!(write(&b).1[0].starts_with("1 holes without a pad"));
 }
 
 #[test]
@@ -319,7 +423,7 @@ fn shapes_kicad_9_lacks_become_polygons() {
 fn what_is_left_out_is_reported() {
     let mut b = board();
     b.components[0].height = Some(mm(1.0));
-    b.holes.push(ecad_model::board::Hole::default());
+    b.holes.push(Hole::default());
     b.graphics.push(Graphic {
         clear: true,
         ..graphic(

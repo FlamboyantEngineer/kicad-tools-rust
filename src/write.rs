@@ -37,8 +37,8 @@ pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
 pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
 
 use ecad_model::board::{
-    Board, BoardText, Component, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadCopper,
-    PadKind, PadShape, TextRole,
+    Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
+    PadCopper, PadKind, PadShape, TextRole,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
@@ -414,6 +414,10 @@ pub(crate) fn footprint_as(
             write_pad(&mut o, p, board, form, &mut lost)?;
         }
     }
+    let holes: Vec<Pad> = board.holes.iter().filter_map(Hole::bare_pad).collect();
+    for p in &holes {
+        write_pad(&mut o, p, board, form, &mut lost)?;
+    }
     if !form.zero_margins() {
         let mask = |p: &Pad| p.mask != [false; 2] && p.mask_margin == Some(0);
         let paste = |p: &Pad| {
@@ -437,7 +441,10 @@ pub(crate) fn footprint_as(
         (board.tracks.len(), "tracks"),
         (board.vias.len(), "vias"),
         (board.zones.len(), "zones and keep-out areas"),
-        (board.holes.len(), "holes without a pad"),
+        (
+            board.holes.len() - holes.len(),
+            "holes without a pad that are plated or end inside the board",
+        ),
     ] {
         if count > 0 {
             lost.push(format!("{count} {what}"));
@@ -506,6 +513,9 @@ fn not_finite(board: &Board, comp: &Component) -> Option<String> {
     };
     if let Some(p) = board.pads.iter().find(pad) {
         return Some(format!("pad {:?}", p.number));
+    }
+    if (board.holes.iter()).any(|h| !h.drill.slot_rotation.is_finite()) {
+        return Some("a hole without a pad".to_owned());
     }
     let numbers = |m: &Model3d| {
         let [a, b, c] = m.rotation;
@@ -1018,19 +1028,74 @@ fn pad_layers(p: &Pad, board: &Board, lost: &mut Vec<String>) -> Vec<String> {
     layers
 }
 
-/// The size of a pad's hole: `d`, or `oval x y` for a slot along one of the pad's axes.
-fn hole_size(d: &ecad_model::board::Drill) -> Result<String, &'static str> {
-    let Some(length) = d.slot_length.filter(|&l| l > d.diameter) else {
-        return Ok(mm(d.diameter));
-    };
-    let along = |axis: f64| (normalize_degrees(d.slot_rotation - axis) + 1e-6) % 180.0 < 2e-6;
-    if along(0.0) {
-        Ok(format!("oval {} {}", mm(length), mm(d.diameter)))
-    } else if along(90.0) {
-        Ok(format!("oval {} {}", mm(d.diameter), mm(length)))
-    } else {
-        Err("its slot is not parallel to a side of the pad")
+/// Whether a slot lies along the axis of its pad at `axis` degrees.
+fn slot_along(d: &Drill, axis: f64) -> bool {
+    (normalize_degrees(d.slot_rotation - axis) + 1e-6) % 180.0 < 2e-6
+}
+
+/// The size of a pad's hole: `d`, or `oval x y` for a slot along one of the pad's axes, which
+/// [`along_slot`] sees to.
+fn hole_size(d: &Drill) -> String {
+    match d.slot_length.filter(|&l| l > d.diameter) {
+        None => mm(d.diameter),
+        Some(length) if slot_along(d, 90.0) => {
+            format!("oval {} {}", mm(d.diameter), mm(length))
+        }
+        Some(length) => format!("oval {} {}", mm(length), mm(d.diameter)),
     }
+}
+
+/// The same pad turned like its slot when that is not parallel to a side of the pad, which KiCad
+/// has no entry for. The copper stays where it is: a circle is one at every angle, and any other
+/// shape becomes a free-form one.
+fn along_slot(p: &Pad) -> Option<Pad> {
+    let drill = p.drill.as_ref()?;
+    drill.slot_length.filter(|&l| l > drill.diameter)?;
+    if slot_along(drill, 0.0) || slot_along(drill, 90.0) {
+        return None;
+    }
+    let angle = drill.slot_rotation;
+    let back = |q: Point| q.rotated(Point::ZERO, -angle);
+    let turned = Drill {
+        slot_rotation: 0.0,
+        offset: back(drill.offset),
+        ..*drill
+    };
+    let shape = if p.shape == PadShape::Circle {
+        PadShape::Circle
+    } else {
+        let upright = Pad {
+            position: Point::ZERO,
+            rotation: 0.0,
+            ..p.clone()
+        };
+        let copper = PadCopper {
+            shape: p.shape.clone(),
+            size: p.size,
+            offset: Point::ZERO,
+        };
+        let mut polygons = upright.placed_polygons(&copper, 0);
+        for polygon in &mut polygons {
+            for ring in std::iter::once(&mut polygon.outline).chain(&mut polygon.holes) {
+                *ring = ring.mapped(back, false);
+            }
+        }
+        PadShape::Custom { polygons }
+    };
+    let bare = [drill, &turned].map(|d| pcb::bare_land(Some(d)));
+    let mut layer_overrides = p.layer_overrides.clone();
+    for (_, copper) in &mut layer_overrides {
+        if *copper == bare[0] {
+            copper.clone_from(&bare[1]);
+        }
+    }
+    Some(Pad {
+        rotation: normalize_degrees(p.rotation + angle),
+        shape,
+        drill: Some(turned),
+        layer_overrides,
+        ..p.clone()
+    })
 }
 
 /// A pad without copper with its mask and paste margins taken into its size, because KiCad opens
@@ -1141,6 +1206,8 @@ fn write_pad(
     form: Form,
     lost: &mut Vec<String>,
 ) -> Result<(), WriteError> {
+    let turned = along_slot(p);
+    let p = turned.as_ref().unwrap_or(p);
     let fail = |why| WriteError::Pad {
         number: p.number.clone(),
         why,
@@ -1241,7 +1308,7 @@ fn write_pad(
         } else {
             format!(" (offset {} {})", mm(-d.offset.x), mm(d.offset.y))
         };
-        drill = format!(" (drill {}{offset})", hole_size(d).map_err(fail)?);
+        drill = format!(" (drill {}{offset})", hole_size(d));
     }
     let mut margins = String::new();
     if p.copper.is_some() {
@@ -1508,7 +1575,7 @@ mod tests {
                 width: 600_000,
                 height: 600_000,
             },
-            drill: Some(ecad_model::board::Drill {
+            drill: Some(Drill {
                 diameter: 300_000,
                 plated: true,
                 ..Default::default()
