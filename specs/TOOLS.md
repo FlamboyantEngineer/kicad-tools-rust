@@ -113,7 +113,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **4.8** `move_to_sheet` moves parts with the wires, labels and power symbols that connect nothing else. A net that goes on gets a
   hierarchical label and a sheet pin, or a power symbol or global label when it had one. A local power symbol counts as a local label. A net
   without a name gets one from a pin, `U1_Q`, or `U1_Q_N` for a pin with a bar; when that is in use, one with the pin's number. It compares the pins that are connected
-  before and after, and lists differences with a warning. `check_schematic_layout` lists symbols, sheets and labels on each other, wires
+  before and after, and lists differences with a warning. `check_schematic_layout` lists symbols, sheets and labels (local, global and hierarchical) on each other, wires
   through symbols, and what is off the grid. KiCad gives no sizes for texts; those are estimates. Each
   problem has a code (KT-OPS-3.6).
 - **4.9** `reuse_sheet` writes a second sheet with the same file into the saved files, gives everything below it new references and page

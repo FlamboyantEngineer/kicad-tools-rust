@@ -24,7 +24,7 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **2.2** Places and sizes are exact to the nanometre, and arcs are given by three points. A net has to be on the board. A place more than 2.1 m from the
   origin is an error.
 - **2.3** A new via that names no finish makes no choice of its own: it has the solder mask and filling of the board setup, which `kicad.edit.via-as-board-setup`
-  says where they are not those of a plain via, and the same land on all layers. One with a finish gets its mask, what closes its hole and its lands, in
+  says where they are not those of a plain via, and the same land on all layers. One with a finish, also a plain one, gets its mask, what closes its hole and its lands, in
   the form of the file's version and only where they differ from the board setup. A land no larger than the hole is one that is removed where nothing connects. How far the
   mask is open is up to the board. What the version has no form for (mask and lands of one via before KiCad 9, filling before KiCad 10)
   is not written, and `kicad.edit.via-finish-not-written` counts these vias. One that does not go through the whole board is `blind`.

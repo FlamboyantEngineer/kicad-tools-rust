@@ -687,6 +687,57 @@ fn every_layout_problem_has_a_code() {
     assert_eq!(found[0].sheet, "/");
 }
 
+/// KT-TOOLS-4.8, KT-OPS-3.6
+#[test]
+fn labels_of_every_kind_are_looked_over() {
+    use LayoutProblemKind::{LabelOnLabel, LabelOnSymbol, OffGrid};
+    let part = |id: &str, at: [f64; 2]| {
+        let line = m("schematic.types.SchematicGraphicShape")
+            .with("shape.rectangle.top_left", v(-2.54, -2.54))
+            .with("shape.rectangle.bottom_right", v(2.54, 2.54));
+        let child = m("schematic.types.SchematicSymbolChild").with("item", line.pack());
+        let mut symbol = part("R1", id, at[0], at[1]);
+        symbol.push("definition.items", child);
+        symbol
+    };
+    let size = |label: Message| label.with("text.attributes.size", v(1.27, 1.27));
+    for kind in ["LocalLabel", "GlobalLabel", "HierarchicalLabel"] {
+        let new = |id: &str, at| size(label(kind, id, "NET", at));
+        let items = vec![
+            part("r1", [50.8, 50.8]),
+            new("on-part", [50.8, 50.8]),
+            // On pins beside each other.
+            new("first", [101.6, 50.8]),
+            new("second", [101.6, 53.34]),
+            new("below", [152.4, 50.8]),
+            size(label("LocalLabel", "above", "OTHER", [152.4, 50.8])),
+            new("loose", [177.9, 50.8]),
+            // It goes away from the part at its right.
+            new("left", [45.72, 50.8]).with("spin_style", "SLSS_LEFT"),
+        ];
+        let (k, _) = kicad(one_sheet(items, vec![]));
+        let schematic = k.schematic().unwrap();
+        let mut found: Vec<_> = ops::layout_problems(&schematic, &LayoutOptions::default())
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let ids = p.items.iter().map(|i| i.text("id.value").to_owned());
+                let mut ids: Vec<_> = ids.collect();
+                ids.sort();
+                (p.kind.code(), ids.join(" "))
+            })
+            .collect();
+        found.sort();
+        let expected = [
+            (LabelOnLabel, "above below"),
+            (LabelOnSymbol, "on-part r1"),
+            (OffGrid, "loose"),
+        ];
+        let expected = expected.map(|(kind, ids)| (kind.code(), ids.to_owned()));
+        assert_eq!(found, expected, "{kind}");
+    }
+}
+
 // ---- move_to_sheet
 
 fn move_it(w: World, reference: &str) -> (Json, Vec<String>) {

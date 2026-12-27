@@ -33,7 +33,7 @@
 //! Files come from a [`LibraryFiles`]: [`Disk`], or a map of paths and bytes for a program without one, which takes
 //! the new files from [`ChangeSet::files`].
 //!
-//! [`compare_footprints`] and [`compare_placed_footprint`] tell whether footprints are the same.
+//! [`compare_footprints`] tells whether two footprint files are the same.
 
 #[cfg(not(target_family = "wasm"))]
 mod backup;
@@ -61,14 +61,15 @@ pub use backup::{Backup, Backups, RestoreOptions};
 #[cfg(all(feature = "live-tools", not(target_family = "wasm")))]
 pub(crate) use changes::digest;
 pub use changes::{ChangeKind, ChangeSet};
-pub use compare::{FootprintDifference, compare_footprints, compare_placed_footprint};
+pub use compare::{FootprintDifference, compare_footprints};
+pub use ecad_model::kicad::KicadPlaces;
 pub use error::LibraryProjectError;
 #[cfg(not(target_family = "wasm"))]
 pub use files::Disk;
 pub use files::{EntryKind, LibraryFiles};
 pub(crate) use files::{is_design, plain};
 pub use items::ItemMove;
-pub use tables::{KicadFolders, KicadPlaces, ResolvedRow};
+pub use tables::{KicadFolders, ResolvedRow};
 pub use uses::{LibraryUse, LibraryUses};
 
 use LibraryProjectError as Error;
@@ -137,7 +138,7 @@ impl<'f> LibraryWorkspace<'f> {
             }
         };
         let folder = real(&given);
-        places.settings = places.settings.map(|p| real(&p));
+        places.used_settings = places.used_settings.map(|p| real(&p));
         places.stock = places.stock.iter().map(|p| real(p)).collect();
         Self {
             files,

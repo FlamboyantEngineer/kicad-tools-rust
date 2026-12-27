@@ -93,12 +93,24 @@ pub(in crate::live) fn extent(item: &Message) -> Option<[f64; 4]> {
             let [w, h] = at("size");
             [x, y, x + w, y + h]
         }
-        _ => {
+        kind => {
             let [_, size] = at("text.attributes.size");
             let count = item.text("text.text").chars().count();
             let long = i64::try_from(count).unwrap_or(0) * size * 9 / 10;
+            let spin = item.enumeration("spin_style");
+            if kind != "LocalLabel" {
+                // A flag around the text, with the line in its middle. Two of them fit on pins 2.54 mm apart.
+                let (long, half) = (long + size, size * 3 / 4);
+                let area = match spin.as_str() {
+                    "SLSS_UP" => [x - half, y - long, x + half, y],
+                    "SLSS_LEFT" => [x - long, y - half, x, y + half],
+                    "SLSS_BOTTOM" => [x - half, y, x + half, y + long],
+                    _ => [x, y - half, x + long, y + half],
+                };
+                return Some(area.map(to_mm));
+            }
             // The text stands on the line, a little above it.
-            match item.enumeration("spin_style").as_str() {
+            match spin.as_str() {
                 "SLSS_UP" => [x - size, y - long, x, y],
                 "SLSS_LEFT" => [x - long, y - size, x, y],
                 "SLSS_BOTTOM" => [x - size, y, x, y + long],
@@ -125,7 +137,7 @@ fn crosses([x1, y1]: [f64; 2], [x2, y2]: [f64; 2], [l, t, r, b]: [f64; 4]) -> bo
     }
 }
 
-/// Looks over the drawing of the schematic. KiCad gives no sizes for texts; those are estimates.
+/// Looks over the drawing of the schematic: symbols, sheets, wires, and local, global and hierarchical labels. KiCad gives no sizes for texts; those are estimates.
 ///
 /// # Errors
 /// When there is no such sheet or the grid is not above 0, and as
@@ -145,7 +157,14 @@ pub fn layout_problems(
     let mut found = Vec::new();
     for page in &sheets {
         let on = schematic.on(page);
-        let kinds = ["symbol", "wire", "label", "sheet"];
+        let kinds = [
+            "symbol",
+            "wire",
+            "label",
+            "global_label",
+            "hierarchical_label",
+            "sheet",
+        ];
         let items = on.items(&types(&kinds, false)?)?;
         let mut note = |kind: LayoutProblemKind, which: &[&Message], at: [i64; 2]| {
             found.push(LayoutProblem {

@@ -1364,6 +1364,7 @@ impl<'d> BoardReader<'d> {
         while let Some(layer) = layers.next() {
             let last = layers.peek().is_none();
             self.board.zones.push(Zone {
+                settings: None,
                 id: uuid(n).map(str::to_owned),
                 layer,
                 net,

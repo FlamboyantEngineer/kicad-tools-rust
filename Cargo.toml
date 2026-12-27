@@ -1,6 +1,6 @@
 [package]
 name = "kicad-tools"
-description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model, and writes footprints and symbols"
+description = "Reads KiCad boards, schematics, footprints and symbols into the format-neutral ecad-model, writes footprints and symbols, and changes boards and schematics in place"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
@@ -28,6 +28,8 @@ serde_json = { version = "1", optional = true }
 i_overlay = { version = "9.3.0", default-features = false, optional = true }
 
 [dev-dependencies]
+# Compares a part taken off a board with its library.
+ecad-project = { path = "../pcb-viewer-rust/crates/ecad-project", version = "0.1.0", default-features = false }
 # Has the rule for the folders of 3D models. The tests give it the places that `install` finds.
 pcb-scene3d = { path = "../pcb-viewer-rust/crates/pcb-scene3d", version = "0.1.0", features = ["kicad"] }
 

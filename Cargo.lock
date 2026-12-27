@@ -50,6 +50,13 @@ name = "ecad-model"
 version = "0.1.0"
 
 [[package]]
+name = "ecad-project"
+version = "0.1.0"
+dependencies = [
+ "ecad-model",
+]
+
+[[package]]
 name = "i_float"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,6 +111,7 @@ dependencies = [
  "base64",
  "ecad-edit",
  "ecad-model",
+ "ecad-project",
  "i_overlay",
  "pcb-scene3d",
  "ruzstd",

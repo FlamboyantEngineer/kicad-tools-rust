@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::library::{ExtractOptions, LibraryError, Pick, extract_footprint};
-use crate::sexpr::{Node, parse, root_keyword, root_lists};
+use crate::library::LibraryError;
+use crate::sexpr::{Node, parse};
 use crate::write::quote;
 
 /// What of two footprints differs, by what it is about.
@@ -80,21 +80,11 @@ pub(super) fn write_plain(node: &Node, out: &mut String) {
     }
 }
 
-/// Whether it is a field, which a board can change and move.
-fn is_field(node: &Node) -> bool {
-    let old = |n: &Node| matches!(n.arg_str(0), Some("reference" | "value"));
-    node.is("property") || (node.is("fp_text") && old(node))
-}
-
 /// The content of a footprint by what it is about.
-fn content(
-    text: &str,
-    with_fields: bool,
-) -> Result<BTreeMap<&'static str, Vec<String>>, LibraryError> {
+fn content(text: &str) -> Result<BTreeMap<&'static str, Vec<String>>, LibraryError> {
     let root = parse(text)?;
     let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    let counts = |n: &&Node| !is_of_saving(n) && (with_fields || !is_field(n));
-    for node in root.lists().filter(counts) {
+    for node in root.lists().filter(|n| !is_of_saving(n)) {
         let about = match node.head().unwrap_or_default() {
             "pad" => "pads",
             "model" => "models",
@@ -116,6 +106,10 @@ fn content(
 /// Compares two `.kicad_mod` files. Ids, the program's version, the order of items and the spelling of numbers do
 /// not count, nor does the footprint's name.
 ///
+/// This is for two files of a library. Whether a part on a board is still what its library has is asked of the model,
+/// where a part of any format can be taken off its board: `Board::footprint_of` of `ecad-model`, then
+/// `compare_footprints` of `ecad-project`.
+///
 /// ```
 /// use kicad_tools::library_project::compare_footprints;
 ///
@@ -130,59 +124,16 @@ fn content(
 /// # Errors
 /// When one of them is not well-formed.
 pub fn compare_footprints(a: &str, b: &str) -> Result<FootprintDifference, LibraryError> {
-    Ok(difference(&content(a, true)?, &content(b, true)?))
-}
-
-fn difference(
-    a: &BTreeMap<&str, Vec<String>>,
-    b: &BTreeMap<&str, Vec<String>>,
-) -> FootprintDifference {
+    let (a, b) = (content(a)?, content(b)?);
     let differs = |part: &str| a.get(part) != b.get(part);
-    FootprintDifference {
+    Ok(FootprintDifference {
         drawing: differs("drawing"),
         models: differs("models"),
         pads: differs("pads"),
         settings: differs("settings"),
         texts: differs("texts"),
         zones: differs("zones"),
-    }
-}
-
-/// Compares a footprint on the `.kicad_pcb` board `text` with `library`, the `.kicad_mod` file it should come
-/// from: whether the one on the board still is what the library has. Its place, side, nets and fields belong to the
-/// board and do not count.
-///
-/// # Errors
-/// When a text is not what it should be, the board has no such footprint, or it cannot be taken out of the board.
-pub fn compare_placed_footprint(
-    text: &str,
-    footprint: Pick<'_>,
-    library: &str,
-) -> Result<FootprintDifference, LibraryError> {
-    // The library's goes on a board too, so that both lose the same.
-    let head = root_keyword(library);
-    if head != "footprint" && head != "module" {
-        return Err(LibraryError::WrongFile {
-            expected: "footprint",
-            found: head.to_owned(),
-        });
-    }
-    let version = |text: &str| -> Result<String, LibraryError> {
-        let lists = root_lists(text)?.lists.into_iter();
-        let mut version = lists.filter(|(_, n)| n.is("version"));
-        let version = version.next().and_then(|(range, _)| text.get(range));
-        Ok(version.unwrap_or_default().to_owned())
-    };
-    let board = format!("(kicad_pcb {}\n{library}\n)", version(library)?);
-    let options = ExtractOptions {
-        name: Some("compared"),
-        ..ExtractOptions::default()
-    };
-    let name = parse(library)?.arg_str(0).unwrap_or_default().to_owned();
-    let ours = extract_footprint(text, footprint, &options)?;
-    let theirs = extract_footprint(&board, Pick::Name(&name), &options)?;
-    let (ours, theirs) = (content(&ours.text, false)?, content(&theirs.text, false)?);
-    Ok(difference(&ours, &theirs))
+    })
 }
 
 #[cfg(test)]
