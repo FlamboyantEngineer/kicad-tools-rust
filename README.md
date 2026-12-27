@@ -41,14 +41,17 @@ reported.
 
 ## Install
 
-The library is not on crates.io. Check it out next to
-[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust), which holds `ecad-model`:
+The library is not on crates.io. Clone it next to
+[pcb-viewer-rust](https://github.com/FlamboyantEngineer/pcb-viewer-rust), which holds `ecad-model`, and build it:
 
-```text
-your-project/
-kicad-tools-rust/
-pcb-viewer-rust/
+```sh
+git clone https://github.com/FlamboyantEngineer/pcb-viewer-rust
+git clone https://github.com/FlamboyantEngineer/kicad-tools-rust
+cd kicad-tools-rust
+cargo build --locked
 ```
+
+In a project beside them:
 
 ```toml
 [dependencies]
@@ -222,38 +225,26 @@ loose wire ends, and `add_symbol` changes a library while KiCad is open.
 
 - [Specification](specs/README.md): formats, mapping, versions, limits and diagnostic codes.
 - [Changes](CHANGELOG.md): what a program has to change for a new version.
-- API: `python3 scripts/clean-build.py doc --locked --no-deps --all-features`, then open
-  `target/doc/kicad_tools/index.html`.
+- API: `cargo doc --locked --no-deps --all-features --open`.
 
 ## Build and test
 
-### Local development
-
-Run `python ../pcb-dev.py --help` from this checkout. With v2 installed beside
-the repositories, use the following commands (`python3` on Linux and WSL).
+With `pcb-viewer-rust` beside this checkout, plain Cargo is all it takes:
 
 ```sh
-python ../pcb-dev.py preview
-python ../pcb-dev.py kicad check ::: test --features live-tools
+cargo test --locked --features live-tools
+cargo clippy --locked --all-targets --features live-tools -- -D warnings
+cargo run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```
 
-The launcher checks disk space and locks the shared `../.pcb-cache` through the
-last stage. It reuses compatible Cargo outputs across invocations and supplies
-`--locked`. Launcher v2.2 makes both dev and test builds incremental with
-`debug = 0`. Use `python ../pcb-dev.py kicad --full-debug test` for breakpoints.
-Inspect storage with `python ../pcb-dev.py storage`.
-Release settings are unchanged. Only PCB Copilot maintains the
-shared cache. If the launcher is absent, explicitly choose the cold workflow
-below. Resolve safety errors before retrying.
-
-Run `test --test input_integrity --test write_roundtrip --test symbol_roundtrip`
+Run `cargo test --locked --test input_integrity --test write_roundtrip --test symbol_roundtrip`
 for project and library comparisons. Never modify installed libraries,
 `Documents/kicad-libs`, models, submodules or original project files. Keep prior
 `verify-devmerge-diff` snapshots and logs in `target/evidence`.
 
 Live project tests allocate separate temporary directories before copying
 samples or opening sockets. The test owns each copy through setup and teardown.
-Run `python ../pcb-dev.py kicad test --test input_integrity` to check interrupted
+Run `cargo test --locked --test input_integrity` to check interrupted
 writes and cleanup after setup fails without starting KiCad. An older project
 in the temporary directory is never reused or removed by name.
 
@@ -262,14 +253,14 @@ tests. Tests hold a shared file lock. The runner removes known outputs on
 success or failure and checks interrupted runs again on the next test.
 Busy, redirected, unmarked or unexpected files stay in place.
 
-### Cold verification and CI
+### Clean builds, as in CI
 
-You need Python 3.11 or newer. Builds go through a script that starts each one with a clean `target`.
+CI builds through a script that starts each build with a clean `target`. It needs Python 3.11 or newer.
 It is a launcher for the one in the `pcb-viewer-rust` checkout next to this folder.
 On Windows write `python` for `python3`.
 
 ```sh
-cargo fmt --all --check
+cargo fmt --check
 python3 scripts/clean-build.py clippy --locked --all-targets --features live-tools -- -D warnings ::: test --locked --features live-tools
 python3 scripts/clean-build.py run --locked --example summary -- docs/samples/sensor-module.kicad_pcb
 ```
@@ -277,7 +268,7 @@ python3 scripts/clean-build.py run --locked --example summary -- docs/samples/se
 - `:::` separates stages that share one clean `target`. A new command cleans again.
 - `--preview` before the command shows what would be cleaned and changes nothing.
 - `check`, `bench`, `build --release` and `check --target wasm32-unknown-unknown` work the same way.
-- Plain Cargo and most IDE tasks bypass the script. Set them to use it.
+- Plain Cargo and IDE tasks do not go through the script. Do not run them while it works.
 - The script cleans only this repository's `target`, never a sibling's, and ignores inherited output
   directories. If it stops, wait for other builds and look at the paths it names.
 
