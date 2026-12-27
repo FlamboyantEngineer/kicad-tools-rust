@@ -31,14 +31,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let [project] = rest {
         let project = Path::new(project);
         let file = to.file_name().ok_or("no file name")?.to_string_lossy();
-        let row = TableRow {
-            name: to
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            uri: format!("${{KIPRJMOD}}/{file}"),
-        };
+        let name = to.file_stem().unwrap_or_default().to_string_lossy();
+        let row = TableRow::new(name, format!("${{KIPRJMOD}}/{file}"));
         let table = project.join(kind.table_name());
         let old = table.exists().then(|| std::fs::read_to_string(&table));
         if let Some(new) = put_table_row(old.transpose()?.as_deref(), kind, &row)? {

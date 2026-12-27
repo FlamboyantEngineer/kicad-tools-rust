@@ -1011,14 +1011,8 @@ impl Tables<'_> {
     ) -> Result<(), LibraryError> {
         self.seen.insert(real(table));
         let rows = table_rows(text, self.kind)?;
-        let types: Vec<String> = root_lists(text)?
-            .lists
-            .iter()
-            .filter(|(_, n)| n.is("lib"))
-            .map(|(_, n)| n.value("type").unwrap_or_default().to_owned())
-            .collect();
-        for (row, kind) in rows.into_iter().zip(types) {
-            let is_table = kind.eq_ignore_ascii_case("table");
+        for row in rows {
+            let is_table = row.kind.eq_ignore_ascii_case("table");
             let mut all = self.out.iter().filter(|r| !r.is_table);
             if !is_table && all.any(|r| r.name == row.name) {
                 continue;
@@ -1332,10 +1326,7 @@ fn manage_library(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 folders.made = Some(path.clone());
             }
             let table = place.table((!global).then_some(place.folder.as_path()), kind);
-            let row = TableRow {
-                name: name.to_owned(),
-                uri: address(&path, global, &place.folder),
-            };
+            let row = TableRow::new(name, address(&path, global, &place.folder));
             let new = put_table_row(changes.text(&table)?.as_deref(), kind, &row);
             let new = new?;
             changes.write(
@@ -1361,12 +1352,11 @@ fn manage_library(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             })?;
             notes.extend(left);
             let text = changes.text(&old.table)?.unwrap_or_default();
-            let uri = table_rows(&text, kind)?.into_iter();
-            let uri = uri.filter(|r| r.name == name).map(|r| r.uri).next();
-            let row = TableRow {
-                name: new_name.to_owned(),
-                uri: uri.unwrap_or_default(),
-            };
+            let mut rows = table_rows(&text, kind)?.into_iter();
+            let mut row = rows
+                .find(|r| r.name == name)
+                .ok_or_else(|| LibraryError::Missing(name.to_owned()))?;
+            new_name.clone_into(&mut row.name);
             let table = change_table_row(&text, kind, name, Some(&row))?;
             changes.write(&old.table, table);
             out["files_with_uses"] = json!(count);
@@ -1497,10 +1487,11 @@ fn point_to(
                 continue;
             }
             let text = changes.text(&row.table)?.unwrap_or_default();
-            let after = TableRow {
-                name: row.name.clone(),
-                uri: address(to, row.global, project),
-            };
+            let mut rows = table_rows(&text, kind)?.into_iter();
+            let mut after = rows
+                .find(|r| r.name == row.name)
+                .ok_or_else(|| LibraryError::Missing(row.name.clone()))?;
+            after.uri = address(to, row.global, project);
             let new = change_table_row(&text, kind, &row.name, Some(&after))?;
             changes.write(&row.table, new);
         }
@@ -1602,10 +1593,7 @@ fn manage_items(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 continue;
             }
             let table = place.table(Some(project), kind);
-            let row = TableRow {
-                name: to.nickname.to_owned(),
-                uri: address(&to.library, false, project),
-            };
+            let row = TableRow::new(to.nickname, address(&to.library, false, project));
             let clash = context.rows.iter().any(|r| r.name == to.nickname);
             let text = changes.text(&table)?;
             let new = put_table_row(text.as_deref(), kind, &row)?;

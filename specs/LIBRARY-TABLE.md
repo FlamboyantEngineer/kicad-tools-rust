@@ -4,14 +4,15 @@
 
 - **1.1** `LibraryKind::Symbol` is the table `sym-lib-table` with the root `sym_lib_table`; `LibraryKind::Footprint` is `fp-lib-table` with
   `fp_lib_table`. Another root gives `LibraryError::WrongFile`.
-- **1.2** `table_rows` gives the name and URI of each `lib`, in file order. Variables such as `${KIPRJMOD}` stay as written. Type,
-  options, description and the disabled and hidden flags are not returned.
-- **1.3** `put_table_row` adds a row of type `KiCad` with empty options and description before the closing parenthesis. The rest of the
+- **1.2** `table_rows` gives each `lib`, in file order, with its type, options, description and the flags `disabled` and `hidden`. Variables
+  such as `${KIPRJMOD}` stay as written.
+- **1.3** `put_table_row` adds a row before the closing parenthesis. The rest of the
   table stays.
 - **1.4** A nickname that is listed gives `None`, also when its URI differs. Nothing is changed.
 - **1.5** Without a text a new table of version 7 is made.
 - **1.6** The functions work on text. Reading and writing the files, and the global table, is up to the caller.
-- **1.7** `change_table_row` gives a row another nickname or URI, or takes it out with its line. The rest of the table stays.
+- **1.7** `change_table_row` changes what differs in a row, such as its nickname, URI or the flag `disabled`, or takes it out with its line. The
+  rest of the row and of the table stays.
 
 ## KT-TABLE-2 Libraries
 
@@ -26,12 +27,13 @@
 - **2.5** Changes inside a symbol follow [WRITE-SYMBOL.md](WRITE-SYMBOL.md) (KT-WSYM-5), inside a footprint
   [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) (KT-WFOOT-7).
 - **2.6** `copy_symbol` puts a symbol into another library, or the same one under another name. The library has to have the symbol it is
-  derived from, and must not be of an older format; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
+  derived from, and must not be of an older format: `LibraryError::MissingParent` and `Unsupported`; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
   repeats the name. Earlier symbols of the name, which the reader hides, go.
 
-- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from. `update_symbol_item` and
+- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from, and `read_symbol_with_report` also what the reader
+  says about them, with the lines of the library. `update_symbol_item` and
   `update_footprint_item` also return the changed item as the new file reads.
-- **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have.
+- **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have, with `LibraryError::BadName`.
   `safe_name` puts `_` in their place.
 - **2.9** `symbol_text` gives the text of one symbol and of those it is derived from. It is the same as long as nobody changes them, whatever
   happens to the other symbols and whether the reader sees the change or not.
@@ -47,6 +49,7 @@
 
 - **4.1** `list_library` finds the row of a library by its place: with `${KIPRJMOD}` or `$(KIPRJMOD)`, another variable the caller knows, `/` or
   `\`, or a full path when the caller says where its folder is. A row that differs in letter case alone counts when none fits to the letter.
+  A disabled row, which KiCad does not load, counts when no other row has the library, and `Listed::disabled` says so.
 - **4.2** A library without a row gets one, under the name of its file, or that with `_2`, `_3` and so on when the nickname is taken. Rows with
   a variable that is not known are named in `unclear` when the library's path ends in what follows the variable: they may be the library.
 - **4.3** `library_uri` writes the place from the project's folder with `${KIPRJMOD}`, so that both can move together. A full path stays when it is more
