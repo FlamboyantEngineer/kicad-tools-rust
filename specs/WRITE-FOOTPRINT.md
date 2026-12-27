@@ -88,5 +88,6 @@ what the file does not hold. `write::footprint` returns the text alone.
   (the lines of text boxes and tables, for example), when a pad has no form in KiCad, and when the new text, read again, is not the
   footprint that was asked for. Values are compared to within 0.00001 mm.
   A pad the caller left alone has to read as before, so one of two pads at one place is not taken for the other.
+  Pads that differ in their ids alone count as the same.
 - **7.7** A change that `write::footprint_with_report` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
   is no error. Not reported: a changed `library` or `uid`. Tracks, zones and keep-out areas of the file stay as they are.

@@ -897,9 +897,13 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
 /// Fails unless the pads that `after` has from `before` are in `result` as they were. Two pads at
 /// one place can be written alike and differ in what this crate does not write.
 fn same_pads_stay(before: &Board, after: &Board, result: &Board) -> Result<(), LibraryError> {
-    let mut old: Vec<&Pad> = before.pads.iter().collect();
-    let mut new: Vec<&Pad> = result.pads.iter().collect();
-    for pad in &after.pads {
+    // Of two pads that are alike but for their ids, either may be the one that goes.
+    let pads = |b: &Board| -> Vec<Pad> {
+        let pads = b.pads.iter().cloned();
+        pads.map(|pad| Pad { id: None, ..pad }).collect()
+    };
+    let (mut old, mut new) = (pads(before), pads(result));
+    for pad in pads(after) {
         let Some(i) = old.iter().position(|p| *p == pad) else {
             continue;
         };
@@ -1606,6 +1610,19 @@ mod tests {
         d.footprints.into_iter().next().unwrap()
     }
 
+    /// KT-WFOOT-7.6
+    #[test]
+    fn one_of_two_pads_that_differ_in_their_ids_alone_can_go() {
+        let twin = FOOTPRINT.replace("\"2\" smd roundrect (at 1 ", "\"1\" smd roundrect (at -1 ");
+        let twin = twin.replace(" (thermal_bridge_angle 45)", "");
+        for gone in 0..2 {
+            let mut b = board(&twin);
+            b.pads.remove(gone);
+            let new = update_footprint(&twin, &b).unwrap();
+            assert_eq!(board(&new).pads.len(), 1);
+        }
+    }
+
     #[test]
     fn pads_change_in_place() {
         let mut b = board(FOOTPRINT);
@@ -1624,6 +1641,7 @@ mod tests {
             number: "3".into(),
             position: Point::from_mm(0.0, 0.95),
             shape: PadShape::Rect,
+            id: None,
             ..b.pads[1].clone()
         };
         b.pads.push(extra);
