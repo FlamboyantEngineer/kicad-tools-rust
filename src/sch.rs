@@ -3295,7 +3295,7 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
 );
 
 /// The `(version N)` of a file; [`LATEST`] when absent.
-fn file_version(root: &Node) -> u32 {
+pub(crate) fn file_version(root: &Node) -> u32 {
     root.number("version")
         .filter(|v| *v >= 0.0 && *v < f64::from(u32::MAX))
         .map_or(LATEST, |v| v as u32)
@@ -3360,7 +3360,7 @@ fn sch_text(n: &Node, content: &str, version: u32) -> Text {
 const FIRST_NEW_OVERBARS: u32 = 20_210_606;
 
 /// `text` with the overbars of a file older than [`FIRST_NEW_OVERBARS`] in the later notation.
-fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
+pub(crate) fn new_overbars(text: &str, version: u32) -> std::borrow::Cow<'_, str> {
     if version < FIRST_NEW_OVERBARS && text.contains('~') {
         common::convert_overbars(text).into()
     } else {

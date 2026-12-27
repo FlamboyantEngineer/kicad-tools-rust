@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_edit::{Access, Applied, ApplyError, BoardIds, Change, NetRule, Rules, Snapshot, Target};
+use ecad_edit::{Access, Applied, ApplyError, Change, NetRule, Rules, Snapshot, Target};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::proto::Message;
 use super::{ApiError, Board, Severity, geometry, item_id, to_mm};
+use crate::edit::{any_gone, board_ids, downwards};
 
 /// The board open in KiCad as a [`Target`] for bursts of changes: each becomes one undo step. For a
 /// file that is not open, use the board of a [`Server`](super::Server) and
@@ -91,23 +92,11 @@ fn via(
     span: LayerSpan,
     net: Option<&str>,
 ) -> Result<Message, ApiError> {
-    // KiCad drills from the first to the last copper layer.
-    let depth = |layer: Layer| match layer {
-        Layer::TOP_COPPER => 0,
-        Layer::Copper(n) => usize::from(n),
-        _ => usize::MAX,
-    };
     if span.from == span.to {
         return Err(invalid("a via needs two copper layers".to_owned()));
     }
-    let span = if depth(span.from) <= depth(span.to) {
-        span
-    } else {
-        LayerSpan {
-            from: span.to,
-            to: span.from,
-        }
-    };
+    // KiCad drills from the first to the last copper layer.
+    let span = downwards(span);
     let (from, to) = (layer_code(span.from)?, layer_code(span.to)?);
     let outer = |l: Layer| l == Layer::TOP_COPPER || l == Layer::BOTTOM_COPPER;
     let kind = match (outer(span.from), outer(span.to)) {
@@ -357,14 +346,7 @@ impl Target for BurstBoard {
         let (design, ids) = read.map_err(|e| invalid(e.to_string()))?;
         let mut board = design.board.unwrap_or_default();
         let rules = self.rules(&mut board)?;
-        let ids = BoardIds {
-            components: ids.components,
-            tracks: ids.tracks,
-            vias: ids.vias,
-            stable: true,
-            ..BoardIds::default()
-        };
-        Ok(Snapshot::new(board, ids, rules))
+        Ok(Snapshot::new(board, board_ids(ids), rules))
     }
 
     /// The changes that KiCad has no form for: a footprint that would not stay whole, or copper that is no
@@ -406,20 +388,7 @@ impl Target for BurstBoard {
         changes: &[Change],
     ) -> Result<Applied, ApplyError<ApiError>> {
         let now = self.read()?;
-        // An item that someone locked has no id any more, and the content does not say so.
-        let gone = |change: &Change| {
-            let (was, is, id) = match change {
-                Change::RemoveTrack { id } => (&expected.ids.tracks, &now.ids.tracks, id),
-                Change::RemoveVia { id } => (&expected.ids.vias, &now.ids.vias, id),
-                Change::MoveComponent { id, .. } => {
-                    (&expected.ids.components, &now.ids.components, id)
-                }
-                _ => return false,
-            };
-            let has = |ids: &[Option<String>]| ids.iter().any(|i| i.as_ref() == Some(id));
-            has(was) && !has(is)
-        };
-        if now.content() != expected.content() || changes.iter().any(gone) {
+        if now.content() != expected.content() || any_gone(changes, expected, &now) {
             return Err(ApplyError::Changed);
         }
         let commands = self.commands(expected, changes)?;

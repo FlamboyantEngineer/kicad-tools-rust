@@ -612,7 +612,7 @@ fn a_model_for_simulation_is_read_from_its_fields() {
         simulation: Some(model.clone()),
         ..SchSymbol::default()
     };
-    let library = put_symbol(None, &symbol, false).unwrap();
+    let library = put_symbol(None, &symbol, false).unwrap().text;
     let read = read_symbol(&library, "U").unwrap();
     assert_eq!(read.simulation, None);
     let expected = SimModel {

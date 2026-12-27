@@ -95,7 +95,7 @@
   every unknown item of the board or of a footprint.
 - **7.2** An item on an unknown layer, or without one, is dropped with `kicad.pcb.unknown-layer`. The same code names
   every unknown layer of a pad or zone, which keeps its other layers, and that of a footprint, which goes to the top.
-- **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and plot settings other
+- **7.3** Groups, teardrop settings, thermal reliefs, design rules other than KT-PROJECT-4 and KT-PROJECT-8, and plot settings other
   than `viasonmask` are ignored without a diagnostic.
 
 ## KT-BOARD-8 Dimensions

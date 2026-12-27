@@ -71,7 +71,7 @@
   `A.NetName == '…'` or `A.inDiffPair('…')`. A rule without a condition, or with a blank one, has every net. Any other
   condition gives a rule without nets; its text stays in `scope`.
 - **4.3** A file that cannot be read or is not well-formed gives no rules and the warning `kicad.project.invalid-rules-file`. After a `)` too many the rules
-  before it count, with the same warning. Other constraints are ignored.
+  before it count, with the same warning. Other constraints are ignored here; see KT-PROJECT-8.3.
 - **4.4** A later rule overrides an earlier one. `priority` counts the rules from the end of the file, the last is 1: of the
   rules of one kind that have a net, the one with the lowest number applies. The nets stay in every rule.
 - **4.5** `skew` with `within_diff_pairs` compares the two nets of each pair: it gives one rule for each pair among the nets of the
@@ -109,3 +109,19 @@
   the colours off. Up to KiCad 8 `visible_items` holds numbers, which are ignored. `read_project` does not read that file.
 - **7.3** `pcb::curved_ratsnest` says whether the text of a `pcbnew.json` asks for curved lines, and
   `install::Environment::curved_ratsnest` whether that of the newest KiCad version with such a choice does.
+
+## KT-PROJECT-8 Clearances and sizes
+
+`design_rules` gives `ecad_model::rules::Rules` from the texts of the `.kicad_pro`, the `.kicad_pcb` and the `.kicad_dru`, each of which may be
+missing.
+
+- **8.1** Net classes come from `net_settings.classes` with `clearance`, `track_width`, `via_diameter` and `via_drill`, and what a class
+  leaves out is as in `Default`. When the project has no classes, those of a KiCad 5 board count (`net_class`, with the minimums of its `setup`).
+- **8.2** No size is below the minimums of `board.design_settings.rules`: `min_clearance`, `min_track_width`, `min_via_diameter`,
+  `min_through_hole_diameter`. `min_copper_edge_clearance` and `min_hole_to_hole` give the two distances of the board.
+- **8.3** Of the custom rules, `clearance`, `track_width`, `via_diameter` and `hole_size` apply when they are for all nets, for one class
+  (`A.NetClass == '…'`, `A.hasNetclass('…')`) or for all tracks or vias (`A.Type == '…'`); `edge_clearance` and `hole_to_hole` when they have no condition.
+  They go before the class, a later rule before an earlier one, and `opt` before `min` and `max`. Rules with `severity ignore` are left out. All other
+  constraints, those of a rule with a `layer` among them, are counted in one `kicad.project.unsupported` with their kinds; `length` and `skew` are read as in KT-PROJECT-4.
+- **8.4** Without a class that has sizes the result has the values of `Rules::default()` and `kicad.project.no-net-classes`. A
+  project or rules file that cannot be read gives the same warning as when a project is read.

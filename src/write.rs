@@ -34,6 +34,8 @@ use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
 pub(crate) use lost::{Kind, Losses};
+#[cfg(feature = "edit")]
+pub(crate) use symbol::hidden_field;
 pub(crate) use symbol::{NEWEST, NewSymbol, base_name, not_finite as symbol_not_finite};
 pub use symbol::{SYMBOL_VERSION, symbol};
 pub(crate) use unmodelled::Unmodelled;
@@ -134,7 +136,7 @@ pub(crate) fn decimal(v: f64, places: usize) -> String {
     }
 }
 
-fn xy(p: Point) -> String {
+pub(crate) fn xy(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(-p.y))
 }
 

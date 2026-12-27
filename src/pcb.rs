@@ -177,8 +177,8 @@ pub(crate) struct Project<'p> {
 /// KiCad's identifiers of a board's items that are not locked, each list beside the one of the same name in [`Board`].
 #[derive(Debug, Default)]
 #[cfg_attr(
-    not(feature = "live"),
-    allow(dead_code, reason = "read by the live board only")
+    not(feature = "edit"),
+    allow(dead_code, reason = "read for changes only")
 )]
 pub(crate) struct ItemIds {
     pub(crate) components: Vec<Option<String>>,
@@ -220,7 +220,7 @@ fn in_locked_groups(root: &Node) -> HashSet<String> {
     out
 }
 
-fn item_is_locked(n: &Node) -> bool {
+pub(crate) fn item_is_locked(n: &Node) -> bool {
     n.flag("locked") || n.has_atom("locked")
 }
 
@@ -550,14 +550,14 @@ fn added_points(node: &Node, points: usize) -> usize {
 /// The first file version whose vias can be filled, capped, plugged or covered.
 const VIA_PROTECTION_VERSION: u64 = 20_250_228;
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
-const FIRST_NEW_OVERBARS: u64 = 20_210_606;
+pub(crate) const FIRST_NEW_OVERBARS: u64 = 20_210_606;
 
 /// What a `module` or `footprint` file without a version is read as: KiCad 5, the last to write
 /// footprint files without one.
 const UNVERSIONED_FOOTPRINT: u64 = 20_171_130;
 
 /// The first file version that stores footprint zones in the footprint's own frame.
-const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
+pub(crate) const FIRST_FP_AFFINE_TRANSFORM: u64 = 20_260_616;
 
 /// KiCad's default graphic line width, 0.1 mm.
 const DEFAULT_LINE_WIDTH: Coord = 100_000;
@@ -595,7 +595,7 @@ struct UnusedLayers {
 
 /// What a footprint can hold besides things to draw. The reader takes some of these from the
 /// footprint itself; the others have no place in the model and change nothing that is drawn.
-const FOOTPRINT_SETTINGS: &[&str] = &[
+pub(crate) const FOOTPRINT_SETTINGS: &[&str] = &[
     "allow_missing_courtyard",
     "allow_soldermask_bridges",
     "at",
@@ -3212,7 +3212,7 @@ fn hole_land(drill: &Drill) -> PadCopper {
 
 /// KiCad 10.99 saves placement in a transform. An explicit legacy at still takes precedence.
 /// Children use this same origin and rotation, while 3D offsets remain local to the component.
-fn footprint_placement(node: &Node) -> Placement {
+pub(crate) fn footprint_placement(node: &Node) -> Placement {
     if let Some(transform) = node.child("transform")
         && node.child("at").is_none()
     {
@@ -3247,7 +3247,7 @@ fn footprint_placement(node: &Node) -> Placement {
 /// canonical name (`F.Cu`, `B.Cu`, `In{n}.Cu`) is that layer wherever it stands. KiCad 5 let users
 /// rename copper layers and wrote the new name everywhere; such entries take the layers still free
 /// by their place in the table: the first is the top, the last the bottom, the others go inwards.
-fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
+pub(crate) fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo>) {
     let entries: Vec<&Node> = root
         .child("layers")
         .map(|l| l.lists().collect())
@@ -3352,7 +3352,7 @@ fn upright(degrees: f64) -> f64 {
 }
 
 /// The `(version …)` of a file, or `u64::MAX` (newest) when it has none.
-fn file_version(root: &Node) -> u64 {
+pub(crate) fn file_version(root: &Node) -> u64 {
     root.value("version")
         .and_then(|v| v.parse().ok())
         .unwrap_or(u64::MAX)

@@ -877,8 +877,7 @@ impl Place {
                 }
                 continue;
             }
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let mut locks = vec![path.with_file_name(format!("~{name}.lck"))];
+            let mut locks = vec![crate::files::lock_file(path)];
             if !path.starts_with(&self.folder) {
                 // Another KiCad has the whole project open.
                 let folder = path.parent().into_iter().flat_map(Path::read_dir).flatten();

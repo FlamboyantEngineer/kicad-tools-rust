@@ -3,7 +3,7 @@
 ## KT-LIMIT-1 Errors
 
 - **1.1** Reading fails with `Error::Syntax` (not well-formed), `Error::NotKicad` (another document) or `Error::Io` (a file could not be
-  read). Writing fails with `WriteError`, changing a library with `LibraryError`, and a running KiCad with `IpcError`.
+  read). Writing fails with `WriteError`, changing a library with `LibraryError`, a board or sheet with `EditError`, and a running KiCad with `IpcError`.
 - **1.2** Everything else is read as far as possible and reported in `Design::diagnostics`.
 - **1.3** The crate forbids `unsafe` code. Input of any shape must give a result or an error, never a panic.
 - **1.4** `Error` and `LibraryError` give the error behind them as `source()`, and can get new variants.
@@ -24,6 +24,9 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `kicad.pcb.copper-layers-changed` | info | Copper layers were added or removed, so custom rules, plot settings and zones need a look |
+| `kicad.edit.shared-part` | info | Changed fields belong to several parts: their sheet is used more than once |
+| `kicad.edit.values-in-root-sheet` | warning | The root sheet of a KiCad 6 schematic has values that go before the changed ones |
+| `kicad.edit.zones-not-filled` | warning | A board changed and its zones have the fills from before |
 | `kicad.pcb.embedded-model` | warning | A 3D model stored in the file is missing, damaged or over a limit |
 | `kicad.pcb.invalid-number` | warning | A number that is missing, malformed or past the limit; 0, a default or the limit is used |
 | `kicad.pcb.open-outline` | warning | `Edge.Cuts` does not close |
@@ -34,6 +37,7 @@
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unknown-value` | warning | A pad of an unknown kind, read as surface mount |
+| `kicad.pcb.unreadable` | warning | `design_rules` found no net classes in the project and cannot parse the board |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
 | `kicad.lib.copper-not-written` | warning | Copper, a hole, a net or the pads of a pin are not in the written item |
 | `kicad.lib.dimension-changed` | info | A dimension of a footprint at a skew angle measures between two points now |
@@ -55,8 +59,9 @@
 | `kicad.project.invalid-text` | warning | A file read from bytes is not all UTF-8; what is not was replaced |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
+| `kicad.project.no-net-classes` | warning | `design_rules` found no net class with sizes and gives the usual ones |
 | `kicad.project.no-schematic` | info | The project has no schematic |
-| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, limits of custom rules that cannot be read or kept, or a setting out of range |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, limits of custom rules that cannot be read or kept, custom rules that `design_rules` does not use, or a setting out of range |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
 | `kicad.sch.instance-limit` | error | The hierarchy is too large to read or expand |
@@ -113,6 +118,8 @@
 ## KT-LIMIT-4 Not supported
 
 - **4.1** Files before KiCad 5 in the S-expression format are read as far as they fit; legacy `.sch`, `.lib` and `.dcm` files are not read.
-- **4.2** Boards, schematics and projects are not written.
+- **4.2** New boards, schematics and projects are not written. Files that exist are changed in place: tracks, arcs, vias and
+  the places of footprints ([EDIT.md](EDIT.md)), the stack-up (KT-BOARD-10), and fields of placed symbols. All else on a board or a sheet cannot be
+  changed without KiCad.
 - **4.3** Design rule and electrical rule checks, zone filling and netlists are not done here.
 - **4.4** Worksheets (`.kicad_wks`) are not read.

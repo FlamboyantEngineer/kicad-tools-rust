@@ -428,7 +428,7 @@ fn schematic_tools() {
 #[test]
 #[ignore = "needs KiCad 11"]
 fn burst() {
-    use ecad_edit::{ApplyError, Change, Options, Target, run};
+    use ecad_edit::{ApplyError, Change, Options, Target, ToolCheck, run};
     use ecad_model::geometry::{Point, Shape};
     use kicad_tools::live::BurstBoard;
 
@@ -498,7 +498,7 @@ fn burst() {
     live.refill_zones(&[]).unwrap();
 
     let options = Options {
-        undo_on_errors: false,
+        tool_check: ToolCheck::Report,
         ..Options::default()
     };
     // The nudged part is on the net of the track, so that net is planned again.

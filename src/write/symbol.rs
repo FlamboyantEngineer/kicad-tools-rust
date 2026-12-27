@@ -948,6 +948,28 @@ impl Writer<'_> {
     }
 }
 
+/// A hidden field of a symbol on a sheet of `version`. `at` has its two coordinates as the file spells them, and
+/// `id` is the number that a field has before KiCad 7.
+#[cfg(feature = "edit")]
+pub(crate) fn hidden_field(version: u32, id: usize, key: &str, value: &str, at: &str) -> String {
+    let id = if version < KICAD_7 {
+        format!(" (id {id})")
+    } else {
+        String::new()
+    };
+    let hide = flag("hide", version < EFFECTS_FLAGS);
+    let (beside, inside) = if version >= FIELD_FLAGS {
+        (hide.as_str(), "")
+    } else {
+        ("", hide.as_str())
+    };
+    format!(
+        "(property {} {}{id} (at {at} 0){beside} (effects (font (size 1.27 1.27)){inside}))",
+        quote(key),
+        quote(value)
+    )
+}
+
 fn xy(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(p.y))
 }

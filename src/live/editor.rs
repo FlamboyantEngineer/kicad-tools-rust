@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::client::{deadline, is_over};
 use super::{ApiError, Client, Document, Options};
+use crate::files::lock_file;
 use crate::install::{Environment, Program, cli_version, reap, start};
 use crate::paths::without_prefix;
 
@@ -198,7 +199,7 @@ fn open_among(
     if let Some(document) = find(&clients, editor, &file)? {
         return connected(&document, options, false);
     }
-    if lock_of(&file).try_exists().map_err(|e| failed(&e))? {
+    if lock_file(&file).try_exists().map_err(|e| failed(&e))? {
         return Err(OpenError::Locked);
     }
     let program = program(editor, &options.environment)?;
@@ -266,12 +267,6 @@ fn program(editor: Editor, environment: &Environment) -> Result<PathBuf, OpenErr
         }
     }
     Ok(program)
-}
-
-/// The file KiCad makes beside a design that it has open.
-fn lock_of(file: &Path) -> PathBuf {
-    let name = file.file_name().unwrap_or_default().to_string_lossy();
-    file.with_file_name(format!("~{name}.lck"))
 }
 
 fn real(file: &Path) -> Result<PathBuf, OpenError> {
