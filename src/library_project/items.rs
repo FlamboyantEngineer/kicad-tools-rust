@@ -183,7 +183,7 @@ impl<'f> LibraryWorkspace<'f> {
         let count = self.follow_items(kind, &steps, &uses, &mut changes, &mut notes)?;
         notes.not_searched(uses.missed);
         let mut edit = self.ready(changes, options)?;
-        edit.notes.splice(0..0, notes.list());
+        edit.diagnostics.splice(0..0, notes.list());
         edit.files_with_uses = Some(count);
         Ok(edit)
     }

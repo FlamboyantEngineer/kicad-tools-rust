@@ -100,7 +100,7 @@ pub struct LibraryEdit<'f> {
     /// The place of a new row as its table has it.
     pub address: Option<String>,
     /// What the user should know: what keeps an old name, and what was not searched.
-    pub notes: Vec<Diagnostic>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// A project with the libraries it knows, and other projects that share them.
@@ -271,7 +271,7 @@ impl<'f> LibraryWorkspace<'f> {
         if !is_full(&self.folder) {
             return Err(Error::NoProject);
         }
-        let (changes, notes) = changes.without_links()?;
+        let (changes, diagnostics) = changes.without_links()?;
         for folder in changes.all_folders() {
             self.allowed(folder, options)?;
         }
@@ -297,7 +297,7 @@ impl<'f> LibraryWorkspace<'f> {
             changes,
             files_with_uses: None,
             address: None,
-            notes,
+            diagnostics,
         })
     }
 
@@ -341,7 +341,7 @@ impl<'f> LibraryWorkspace<'f> {
             }
         }
         let mut edit = self.ready(changes, options)?;
-        edit.notes.splice(0..0, notes.list());
+        edit.diagnostics.splice(0..0, notes.list());
         Ok(edit)
     }
 

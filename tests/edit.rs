@@ -4,8 +4,9 @@ mod fixture;
 
 use std::fs;
 
-use ecad_edit::{Change, Options, Snapshot, Target, run};
+use ecad_edit::{Change, Options, Snapshot, Target, ViaFinish, copper, run};
 use ecad_model::Board;
+use ecad_model::board::ViaMask;
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 use ecad_model::layer::{Layer, LayerSpan};
 use fixture::Fixture;
@@ -306,6 +307,123 @@ fn copper_is_added_and_removed_in_every_version() {
     }
 }
 
+/// A board of four layers with this in its setup and a via with these members.
+fn finished(version: u32, setup: &str, via: &str) -> String {
+    let bottom = if version >= 20_241_006 { 2 } else { 31 };
+    let inner = if version >= 20_241_006 {
+        [4, 6]
+    } else {
+        [1, 2]
+    };
+    format!(
+        r#"(kicad_pcb (version {version}) (generator "pcbnew")
+	(layers (0 "F.Cu" signal) ({} "In1.Cu" signal) ({} "In2.Cu" signal) ({bottom} "B.Cu" signal))
+	(setup (pad_to_mask_clearance 0.05) {setup})
+	(net 0 "") (net 1 "GND")
+	(via (at 4 2) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") {via} (net 1) (uuid "00000000-0000-4000-8000-000000000001"))
+)
+"#,
+        inner[0], inner[1]
+    )
+}
+
+/// What sets the vias of a board apart from plain ones.
+fn finishes(board: &Board) -> Vec<Option<ViaFinish>> {
+    board.vias.iter().map(ViaFinish::of).collect()
+}
+
+/// Takes the via away and puts one like it in its place, as taking back its removal does.
+fn put_back(text: &str) -> (Snapshot, Changed) {
+    let board = read(text);
+    let mut changes = vec![Change::RemoveVia {
+        id: board.ids.vias[0].clone().unwrap(),
+    }];
+    changes.extend(copper(&board.board, &[], &board.board.vias));
+    let changed = change(text, &board, &changes);
+    (board, changed)
+}
+
+/// KT-EDIT-2.3
+#[test]
+fn a_via_that_comes_back_keeps_its_mask_filling_and_lands() {
+    let lands = "(padstack (mode front_inner_back) (layer \"Inner\" (size 0.6)) (layer \"B.Cu\" (size 0.9)))";
+    let closed = "(tenting (front no) (back yes)) (capping yes) (covering (front yes) (back no)) \
+                  (plugging (front no) (back yes)) (filling yes)";
+    let opened =
+        "(tenting (front yes) (back no)) (capping no) (covering (front no) (back no)) (filling no)";
+    let board_setup = "(tenting (front no) (back no)) (capping yes) (covering (front yes) (back yes)) \
+                       (plugging (front yes) (back yes)) (filling yes)";
+    for version in [20_250_228, 20_260_206] {
+        for setup in ["", board_setup] {
+            for via in [
+                closed,
+                opened,
+                lands,
+                "(remove_unused_layers yes) (keep_end_layers yes)",
+            ] {
+                let text = finished(version, setup, via);
+                let (board, changed) = put_back(&text);
+                assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+                let written = read(&changed.text);
+                assert_eq!(
+                    finishes(&written.board),
+                    finishes(&board.board),
+                    "{version} {setup} {via}\n{}",
+                    changed.text
+                );
+            }
+        }
+    }
+    let lands = "(tenting front) (padstack (mode custom) (layer \"In1.Cu\" (size 0.6)))";
+    let (board, changed) = put_back(&finished(20_241_229, "(tenting none)", lands));
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert_eq!(finishes(&read(&changed.text).board), finishes(&board.board));
+}
+
+/// KT-EDIT-2.3, KT-LIMIT-2.2
+#[test]
+fn a_finish_that_the_file_has_no_place_for_is_told() {
+    let told = |changed: &Changed| -> Vec<_> {
+        let told = changed.diagnostics.iter();
+        told.map(|d| (d.code.to_string(), d.count, d.at)).collect()
+    };
+    let at = Point::from_mm(6.0, -6.0);
+    // KiCad 8 has no filled vias and no mask for one via alone.
+    let text = finished(20_240_108, "", "");
+    let mut filled = ViaFinish::default();
+    filled.protection.filled = true;
+    let mut new = via((6.0, -6.0), Some("GND"));
+    if let Change::AddVia { finish, .. } = &mut new {
+        *finish = Some(filled);
+    }
+    let changed = change(&text, &read(&text), &[new]);
+    assert_eq!(
+        told(&changed),
+        [(
+            "kicad.edit.via-finish-not-written".to_owned(),
+            Some(1),
+            Some(at)
+        )]
+    );
+
+    // A plain via is as the board setup has it.
+    let text = finished(20_260_206, "(tenting (front no) (back no))", "");
+    let changed = change(&text, &read(&text), &[via((6.0, -6.0), Some("GND"))]);
+    assert_eq!(
+        told(&changed),
+        [(
+            "kicad.edit.via-as-board-setup".to_owned(),
+            Some(1),
+            Some(at)
+        )]
+    );
+    assert!(
+        !read(&changed.text).board.vias[1]
+            .mask
+            .contains(&ViaMask::Covered)
+    );
+}
+
 /// KT-EDIT-1.1, KT-EDIT-3.1, KT-EDIT-3.2, KT-EDIT-3.3
 #[test]
 fn a_footprint_moves_with_all_that_is_in_it_in_every_version() {
@@ -488,7 +606,11 @@ fn a_burst_on_disk_has_the_rules_of_the_project_and_one_backup() {
         let report = run(&mut file, &base, changes.clone(), &options, quiet).unwrap();
         assert_eq!(report.applied, changes);
         assert_eq!(report.changed_after, []);
-        assert!(report.notes[0].starts_with("Zones are filled as before"));
+        assert!(
+            report.diagnostics[0]
+                .message
+                .starts_with("Zones are filled as before")
+        );
     }
     let backup = path.with_extension("kicad_pcb.bak");
     assert_eq!(file.backup(), Some(backup.clone()));

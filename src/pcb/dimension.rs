@@ -6,7 +6,7 @@ use ecad_model::geometry::{Contour, Coord, Point, Polygon, Shape, Stroke, Text};
 use ecad_model::layer::Layer;
 use ecad_model::lettering::{TextBox, stroke_width};
 
-use super::{BoardReader, DEFAULT_LINE_WIDTH, SKIPPED};
+use super::{BoardReader, DEFAULT_LINE_WIDTH, SKIPPED, uuid};
 use crate::common::{self, Placement};
 use crate::sexpr::Node;
 
@@ -382,9 +382,11 @@ impl BoardReader<'_> {
         layer: Layer,
         width: Coord,
         component: Option<ComponentId>,
+        id: Option<&str>,
     ) {
         for shape in shapes {
             self.board.graphics.push(Graphic {
+                id: id.map(str::to_owned),
                 layer,
                 shape,
                 stroke: Stroke {
@@ -432,7 +434,7 @@ impl BoardReader<'_> {
                 })
             })
             .collect();
-            self.push_lines(shapes, layer, width, component);
+            self.push_lines(shapes, layer, width, component, uuid(n));
             return;
         }
         let Some(lines) = dimension_lines(n, text.as_ref()) else {
@@ -442,7 +444,7 @@ impl BoardReader<'_> {
         let width =
             common::board_mm(num(n.child("style"), "thickness").unwrap_or(DEFAULT_THICKNESS))
                 .max(0);
-        self.push_lines(lines, layer, width, component);
+        self.push_lines(lines, layer, width, component, uuid(n));
     }
 
     /// A layer-alignment target: a cross (`plus`) or a turned cross (`x`) and a circle, sized
@@ -477,7 +479,7 @@ impl BoardReader<'_> {
                 radius: radius.round() as Coord,
             },
         ];
-        self.push_lines(shapes, layer, width, None);
+        self.push_lines(shapes, layer, width, None, uuid(n));
     }
 
     /// A table: each cell as a text box, then the outer border, the header line and the row
@@ -566,7 +568,7 @@ impl BoardReader<'_> {
                 corner_radius: 0,
             });
         }
-        self.push_lines(separators, layer, separator, component);
-        self.push_lines(borders, layer, border, component);
+        self.push_lines(separators, layer, separator, component, uuid(n));
+        self.push_lines(borders, layer, border, component, uuid(n));
     }
 }

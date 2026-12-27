@@ -279,6 +279,58 @@ fn libraries_are_found_where_they_really_are() {
     assert!(matches!(remove, Err(Error::CameWithKicad(_))));
 }
 
+/// KT-LIBPROJ-2.1
+#[test]
+fn a_changed_row_keeps_what_else_it_says() {
+    let mut files = files();
+    let row = |name: &str| {
+        format!(
+            "(lib (name \"{name}\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/fp.pretty\")(options \"a=b\")(descr \"Ours\")(hidden))"
+        )
+    };
+    let table = format!("(fp_lib_table\n  {}\n)\n", row("fp"));
+    files.insert("/w/p/fp-lib-table".into(), table.into_bytes());
+    let project = LibraryWorkspace::new(&files, "/w/p", KicadPlaces::default());
+    let edit = project.rename_library(FOOTPRINT, "fp", "team", EditOptions::default());
+    let changes = edit.unwrap().changes;
+    let table = changes
+        .files()
+        .find(|(path, _)| path.ends_with("fp-lib-table"));
+    let table = text(table.unwrap().1);
+    assert!(table.contains(&row("team")), "{table}");
+}
+
+/// KT-LIBPROJ-4.1
+#[test]
+fn a_disabled_row_hides_no_other_of_its_name() {
+    let row = |place: &str, more: &str| {
+        format!("(fp_lib_table (lib (name \"fp\")(type \"KiCad\")(uri \"{place}\"){more}))")
+    };
+    let mut files = files();
+    let folders = KicadFolders {
+        version: 9,
+        settings: "/cfg".into(),
+        ..KicadFolders::default()
+    };
+    let places = KicadPlaces::of(&folders, None, []);
+    for (more, found) in [("", "/w/p/fp.pretty"), ("(disabled)", "/global/g.pretty")] {
+        let own = row("${KIPRJMOD}/fp.pretty", more);
+        files.insert("/w/p/fp-lib-table".into(), own.into_bytes());
+        files.insert(
+            "/cfg/fp-lib-table".into(),
+            row("/global/g.pretty", "").into_bytes(),
+        );
+        files.insert(
+            "/global/g.pretty/G.kicad_mod".into(),
+            print("G").into_bytes(),
+        );
+        let project = LibraryWorkspace::new(&files, "/w/p", places.clone());
+        let rows = project.rows(Some(Path::new("/w/p")), FOOTPRINT).unwrap();
+        let places: Vec<_> = rows.iter().map(|r| r.path.as_deref()).collect();
+        assert_eq!(places, [Some(Path::new(found))]);
+    }
+}
+
 /// KT-LIBPROJ-5.1
 #[test]
 fn a_placed_footprint_is_compared_with_the_librarys() {

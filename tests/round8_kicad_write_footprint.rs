@@ -41,6 +41,7 @@ fn board() -> Board {
 
 fn silk(shape: Shape) -> Graphic {
     Graphic {
+        id: None,
         layer: Layer::Silkscreen(Side::Top),
         shape,
         stroke: Stroke {

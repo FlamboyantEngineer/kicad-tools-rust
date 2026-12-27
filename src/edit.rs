@@ -21,26 +21,26 @@
 //!
 //! Zones are not filled again: only KiCad can do that. For what is open in KiCad, and for its own checks, use `live`.
 
-#[cfg(not(target_family = "wasm"))]
-mod backup;
-mod change;
-mod editor;
+pub(crate) mod editor;
 mod fields;
 #[cfg(not(target_family = "wasm"))]
 mod file;
 mod footprint;
+pub(crate) mod via;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+#[cfg(not(target_family = "wasm"))]
+use ecad_edit::file::ReplaceError;
 use ecad_edit::{BoardIds, Change, ChangeError, ItemId, Snapshot};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 use ecad_model::{Board, Diagnostic};
 
+pub use ecad_edit::fields::{FieldChange, FieldConflict, FieldsChanged};
 #[cfg(not(target_family = "wasm"))]
-pub use backup::Keep;
-pub use change::{FieldChange, FieldConflict, FieldsChanged};
+pub use ecad_edit::file::Keep;
 pub use fields::change_fields;
 #[cfg(not(target_family = "wasm"))]
 pub use file::{BoardFile, change_fields_in_file};
@@ -169,6 +169,20 @@ impl From<ChangeError> for EditError {
 impl From<StackupError> for EditError {
     fn from(e: StackupError) -> Self {
         Self::Stackup(e)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<ReplaceError> for EditError {
+    fn from(e: ReplaceError) -> Self {
+        match e {
+            ReplaceError::Changed(path) => Self::Changed(path),
+            ReplaceError::ReadOnly(path) => Self::ReadOnly(path),
+            ReplaceError::Open { lock } => Self::Open { lock },
+            ReplaceError::Busy { staging } => Self::Busy { staging },
+            ReplaceError::Io { path, error } => Self::Io(path, error),
+            e => Self::Io(PathBuf::new(), std::io::Error::other(e)),
+        }
     }
 }
 
@@ -320,9 +334,11 @@ pub fn change_board(
     board: &Snapshot,
     changes: &[Change],
 ) -> Result<Changed, EditError> {
-    let changed = Editor::new(text)?.change(board, changes)?;
+    let mut changed = Editor::new(text)?.change(board, changes)?;
     let (written, _) = read("", &changed.text, None, None)?;
     as_planned(board, changes, &written, &changed.added)?;
+    let told = via::differences(changes, &written, &changed.added);
+    changed.diagnostics.extend(told);
     Ok(changed)
 }
 

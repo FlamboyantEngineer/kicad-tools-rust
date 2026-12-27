@@ -548,7 +548,7 @@ fn added_points(node: &Node, points: usize) -> usize {
 }
 
 /// The first file version whose vias can be filled, capped, plugged or covered.
-const VIA_PROTECTION_VERSION: u64 = 20_250_228;
+pub(crate) const VIA_PROTECTION_VERSION: u64 = 20_250_228;
 /// The first file version that writes overbars as `~{text}` instead of `~text~`.
 pub(crate) const FIRST_NEW_OVERBARS: u64 = 20_210_606;
 
@@ -668,6 +668,42 @@ struct BoardVars {
     stored: BTreeMap<String, String>,
 }
 
+/// What the board setup says of vias that make no choice of their own.
+#[derive(Clone, Copy)]
+pub(crate) struct ViaDefaults {
+    /// Whether the solder mask covers them on top and below.
+    pub(crate) tented: [bool; 2],
+    pub(crate) protection: ViaProtection,
+}
+
+impl ViaDefaults {
+    pub(crate) fn of(setup: Option<&Node>) -> Self {
+        let mut out = Self {
+            tented: [true; 2],
+            protection: ViaProtection::default(),
+        };
+        let Some(setup) = setup else { return out };
+        // A side the board setting leaves out is not tented.
+        // Files older than the `tenting` token keep the choice in the plot settings.
+        if setup.child("tenting").is_some() {
+            out.tented = sides(setup, "tenting").map(|t| t.unwrap_or(false));
+        } else if let Some(on_mask) = setup
+            .child("pcbplotparams")
+            .and_then(|p| p.value("viasonmask"))
+        {
+            let tent = !matches!(on_mask, "true" | "yes");
+            out.tented = [tent; 2];
+        }
+        out.protection = ViaProtection {
+            filled: yes(setup, "filling").unwrap_or(false),
+            capped: yes(setup, "capping").unwrap_or(false),
+            plugged: sides(setup, "plugging").map(|s| s.unwrap_or(false)),
+            covered: sides(setup, "covering").map(|s| s.unwrap_or(false)),
+        };
+        out
+    }
+}
+
 struct BoardReader<'d> {
     board: Board,
     ids: ItemIds,
@@ -684,9 +720,7 @@ struct BoardReader<'d> {
     /// The via drills of the file's `net_class` items by class name (KiCad 5 and older).
     class_drills: HashMap<String, ClassDrills>,
     edge_shapes: Vec<Shape>,
-    default_tented: [bool; 2],
-    /// What closes the vias that make no choice of their own.
-    default_protection: ViaProtection,
+    vias: ViaDefaults,
     pad_margins: PadMargins,
     /// The file format version (`YYYYMMDD`); `u64::MAX` when the file has none.
     version: u64,
@@ -727,8 +761,7 @@ impl<'d> BoardReader<'d> {
             raw_nets: HashMap::new(),
             class_drills: HashMap::new(),
             edge_shapes: Vec::new(),
-            default_tented: [true; 2],
-            default_protection: ViaProtection::default(),
+            vias: ViaDefaults::of(None),
             pad_margins: PadMargins::default(),
             version,
             board_mask_margin: None,
@@ -745,23 +778,7 @@ impl<'d> BoardReader<'d> {
     }
 
     fn read_setup(&mut self, setup: &Node) {
-        // A side the board setting leaves out is not tented.
-        // Files older than the `tenting` token keep the choice in the plot settings.
-        if setup.child("tenting").is_some() {
-            self.default_tented = sides(setup, "tenting").map(|t| t.unwrap_or(false));
-        } else if let Some(on_mask) = setup
-            .child("pcbplotparams")
-            .and_then(|p| p.value("viasonmask"))
-        {
-            let tent = !matches!(on_mask, "true" | "yes");
-            self.default_tented = [tent; 2];
-        }
-        self.default_protection = ViaProtection {
-            filled: yes(setup, "filling").unwrap_or(false),
-            capped: yes(setup, "capping").unwrap_or(false),
-            plugged: sides(setup, "plugging").map(|s| s.unwrap_or(false)),
-            covered: sides(setup, "covering").map(|s| s.unwrap_or(false)),
-        };
+        self.vias = ViaDefaults::of(Some(setup));
         self.pad_margins = PadMargins {
             mask: common::length(setup, "pad_to_mask_clearance"),
             paste: common::length(setup, "pad_to_paste_clearance"),
@@ -1061,6 +1078,7 @@ impl<'d> BoardReader<'d> {
         let net = self.net(n);
         if let Some((side, margin)) = self.item_mask(n, layer, width) {
             self.board.graphics.push(Graphic {
+                id: uuid(n).map(str::to_owned),
                 layer: Layer::SolderMask(side),
                 shape: shape.clone(),
                 stroke: Stroke {
@@ -1076,6 +1094,7 @@ impl<'d> BoardReader<'d> {
         }
         self.ids.tracks.push(item_id(n));
         self.board.tracks.push(Track {
+            id: uuid(n).map(str::to_owned),
             layer,
             width,
             shape,
@@ -1117,7 +1136,7 @@ impl<'d> BoardReader<'d> {
         if self.version < VIA_PROTECTION_VERSION {
             return ViaProtection::default();
         }
-        let board = self.default_protection;
+        let board = self.vias.protection;
         let own = |name, default: [bool; 2]| {
             let [front, back] = sides(n, name);
             [front.unwrap_or(default[0]), back.unwrap_or(default[1])]
@@ -1186,6 +1205,8 @@ impl<'d> BoardReader<'d> {
             }
         }
         let mut via = Via {
+            id: uuid(n).map(str::to_owned),
+            component: None,
             position,
             diameter,
             drill,
@@ -1199,8 +1220,8 @@ impl<'d> BoardReader<'d> {
         // the board's mask expansion, which never shrinks it below nothing.
         let [front, back] = sides(n, "tenting");
         let tented = [
-            front.unwrap_or(self.default_tented[0]),
-            back.unwrap_or(self.default_tented[1]),
+            front.unwrap_or(self.vias.tented[0]),
+            back.unwrap_or(self.vias.tented[1]),
         ];
         for side in [Side::Top, Side::Bottom] {
             let outer = match side {
@@ -1343,6 +1364,7 @@ impl<'d> BoardReader<'d> {
         while let Some(layer) = layers.next() {
             let last = layers.peek().is_none();
             self.board.zones.push(Zone {
+                id: uuid(n).map(str::to_owned),
                 layer,
                 net,
                 outline: if last {
@@ -1429,6 +1451,7 @@ impl<'d> BoardReader<'d> {
             self.budget.shapes -= used;
             for (start, end) in lines.unwrap_or_default() {
                 self.board.graphics.push(Graphic {
+                    id: uuid(n).map(str::to_owned),
                     layer,
                     shape: Shape::Line { start, end },
                     stroke: Stroke {
@@ -1445,6 +1468,7 @@ impl<'d> BoardReader<'d> {
             }
         }
         let graphic = Graphic {
+            id: uuid(n).map(str::to_owned),
             clear: false,
             keepout: None,
             layer,
@@ -1512,6 +1536,7 @@ impl<'d> BoardReader<'d> {
         self.expand_vars(n, &mut text.text, layer, component);
         text.rotation = normalize_degrees(text.rotation);
         self.board.texts.push(BoardText {
+            id: uuid(n).map(str::to_owned),
             layer,
             text,
             role,
@@ -1624,6 +1649,7 @@ impl<'d> BoardReader<'d> {
             };
             if border && stroke.width > 0 && cell.is_none() {
                 self.board.graphics.push(Graphic {
+                    id: uuid(n).map(str::to_owned),
                     layer,
                     shape: Shape::Polygon(Polygon::simple(Contour::from_points(&corners))),
                     stroke,
@@ -1638,6 +1664,7 @@ impl<'d> BoardReader<'d> {
         self.expand_vars(n, &mut text.text, layer, component);
         let angle = text.rotation;
         self.board.texts.push(BoardText {
+            id: uuid(n).map(str::to_owned),
             layer,
             text,
             role: TextRole::Plain,
@@ -1745,6 +1772,8 @@ impl<'d> BoardReader<'d> {
                     // KiCad 5's `virtual` excluded the part from the BOM and position files.
                     component.exclude_from_bom |=
                         c.has_atom("exclude_from_bom") || c.has_atom("virtual");
+                    component.exclude_from_position |=
+                        c.has_atom("exclude_from_pos_files") || c.has_atom("virtual");
                     component.do_not_populate |= c.has_atom("dnp");
                 }
                 // The file's offset and rotation are stored as written, for both sides: the
@@ -1769,6 +1798,7 @@ impl<'d> BoardReader<'d> {
             component.height = Some(h);
         }
         component.exclude_from_bom |= n.flag("exclude_from_bom");
+        component.exclude_from_position |= n.flag("exclude_from_pos_files");
         component.do_not_populate |= n.flag("dnp");
         self.ids.components.push(item_id(n));
         self.board.components.push(component);
@@ -2040,6 +2070,10 @@ impl<'d> BoardReader<'d> {
         let mut pad = Pad {
             id: uuid(n).map(str::to_owned),
             component: Some(component),
+            function: n
+                .value("pinfunction")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
             number,
             kind,
             position,
@@ -3316,6 +3350,7 @@ pub(crate) fn layer_table(root: &Node, version: u64) -> (LayerMap, Vec<LayerInfo
             layer,
             name: user.map_or_else(|| name.to_owned(), ToString::to_string),
             color: None,
+            function: None,
         });
     }
     (map, infos)

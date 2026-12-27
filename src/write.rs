@@ -67,7 +67,7 @@ const EMBEDDED_FILES: u32 = FOOTPRINT_VERSION;
 pub enum WriteError {
     /// The board holds no component.
     NoComponent,
-    /// The board holds this many components, and a footprint is one.
+    /// The board holds this many components, and a footprint is one: take it with [`Board::footprint_of`].
     SeveralComponents(usize),
     /// Footprints are not written in a version as old as this.
     Version(u32),
@@ -433,6 +433,7 @@ pub(crate) fn footprint_as(
         (th, "through_hole"),
         (!th && !smd_numbers.is_empty(), "smd"),
         (comp.board_only, "board_only"),
+        (comp.exclude_from_position, "exclude_from_pos_files"),
         (comp.exclude_from_bom, "exclude_from_bom"),
         (comp.do_not_populate, "dnp"),
     ]
@@ -577,6 +578,7 @@ fn field_places(board: &Board) -> (Point, Point) {
 /// A track as the copper line that a footprint has instead.
 fn drawn_track(t: &Track) -> Graphic {
     Graphic {
+        id: t.id.clone(),
         layer: t.layer,
         shape: t.shape.clone(),
         stroke: Stroke {
@@ -729,6 +731,7 @@ fn not_finite(board: &Board, comp: &Component) -> Option<String> {
 /// Where a field without a text of its own goes: at the origin in KiCad's default size.
 fn unplaced(layer: Layer, visible: bool) -> BoardText {
     BoardText {
+        id: None,
         layer,
         text: Text {
             text: String::new(),

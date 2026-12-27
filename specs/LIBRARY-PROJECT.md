@@ -15,7 +15,7 @@ nested tables holds here too.
 ## KT-LIBPROJ-2 Edits
 
 - **2.1** Libraries are created, added, renamed, moved, pointed elsewhere, removed and deleted; items are copied, moved and deleted. Uses,
-  and the tables of the other projects, follow as in KT-TOOLS-7.3. A row keeps its options, description and marks. `notes` are diagnostics with a code: `kicad.lib.not-searched`,
+  and the tables of the other projects, follow as in KT-TOOLS-7.3. A row keeps its options, description and marks. `LibraryEdit::diagnostics` are: `kicad.lib.not-searched`,
   `kicad.lib.old-name-kept`, `kicad.lib.hides-global`, `kicad.lib.other-projects` and `kicad.lib.link-removed`.
 - **2.2** A refusal is a `LibraryProjectError` with the files, names and uses it is about. The rules are those of KT-TOOLS-7.4; `EditOptions`
   allows the global table, files far from the project, and taking away what is used.

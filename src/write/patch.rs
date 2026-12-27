@@ -162,7 +162,13 @@ fn unread(head: &str, atom: &Node<'_>, more: bool, leaf: bool) -> bool {
     match head {
         "attr" => !matches!(
             text,
-            "smd" | "through_hole" | "virtual" | "board_only" | "exclude_from_bom" | "dnp"
+            "smd"
+                | "through_hole"
+                | "virtual"
+                | "board_only"
+                | "exclude_from_pos_files"
+                | "exclude_from_bom"
+                | "dnp"
         ),
         // A pad can also be on drawing layers.
         "layers" => ![".Cu", ".Mask", ".Paste"].iter().any(|k| text.ends_with(k)),
@@ -1702,12 +1708,12 @@ mod tests {
 
     #[test]
     fn settings_the_reader_does_not_know_survive_a_change_beside_them() {
-        let text = footprint_with("(attr smd)", "(attr smd exclude_from_pos_files)");
+        let text = footprint_with("(attr smd)", "(attr smd allow_missing_courtyard)");
         let mut b = board(&text);
         b.components[0].do_not_populate = true;
         let new = update_footprint(&text, &b).unwrap().text;
         assert!(
-            new.contains("(attr smd dnp exclude_from_pos_files)"),
+            new.contains("(attr smd dnp allow_missing_courtyard)"),
             "{new}"
         );
         for p in &mut b.pads {
@@ -1715,7 +1721,7 @@ mod tests {
         }
         b.components[0].do_not_populate = false;
         let new = update_footprint(&text, &b).unwrap().text;
-        assert!(new.contains("(attr exclude_from_pos_files)"), "{new}");
+        assert!(new.contains("(attr allow_missing_courtyard)"), "{new}");
 
         // Pads on a drawing layer, and with words of older versions.
         let text = footprint_with(

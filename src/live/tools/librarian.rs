@@ -296,7 +296,7 @@ impl Place {
         mut out: Json,
     ) -> Result<Json, ApiError> {
         let mut notes = out["notes"].take().as_array().cloned().unwrap_or_default();
-        notes.extend(edit.notes.into_iter().map(|n| json!(n.message)));
+        notes.extend(edit.diagnostics.into_iter().map(|n| json!(n.message)));
         let changes = edit.changes;
         let open = self.touched(&changes)?;
         out["files"] = summary(&changes);

@@ -120,6 +120,7 @@ pcb-viewer-rust.
 
 - **10.1** A burst is one undo step. It adds tracks, arcs and vias, deletes, and moves footprints, in this order. Zones are
   filled again afterwards. A via between a layer and itself is an error.
+  A new via has its own mask, what closes its hole and its lands, or without a finish those of the board setup.
 - **10.2** Afterwards KiCad has what the plan says, and what the user changed meanwhile.
 - **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net. A class
   below the minimums of the board setup gets those. Custom rules are not read. What is locked, itself or by its group,

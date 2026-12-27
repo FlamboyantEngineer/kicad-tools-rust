@@ -19,6 +19,8 @@
 - **1.5** Mask and silkscreen colors come from the stack-up, the top one first. Colors are `#RRGGBB`,
   `#RRGGBBAA` or one of the names in KT-BOARD-9; other names give no color. `copper_finish` becomes the finish.
 - **1.6** `dielectric_constraints`, `edge_connector` and `edge_plating` become the build options of the board.
+- **1.7** Tracks, vias, zones, drawings and texts have the `uuid` or `tstamp` of their item as `id`, also a locked one. All that one item
+  draws, such as the lines of a dimension or a zone on several layers, has the same.
 
 ## KT-BOARD-2 Nets
 

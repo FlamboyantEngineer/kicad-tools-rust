@@ -170,6 +170,7 @@ fn a_part_without_texts_gets_its_reference_and_value_beside_it() {
     assert_eq!(place(&back, TextRole::Value).y, mm(-2.5));
     // The courtyard counts too.
     board.graphics.push(Graphic {
+        id: None,
         layer: Layer::Courtyard(Side::Top),
         shape: Shape::Rect {
             min: Point::from_mm(-4.0, -4.0),
@@ -219,6 +220,7 @@ fn each_kind_of_loss_has_its_code() {
     board.pads[0].mask_margin = Some(0);
     board.holes = vec![Hole::default(); 2];
     let ghost = Graphic {
+        id: None,
         clear: true,
         layer: Layer::Silkscreen(Side::Top),
         shape: Shape::Circle {

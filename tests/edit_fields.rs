@@ -27,6 +27,10 @@ fn change(text: &str, changes: &[FieldChange]) -> FieldsChanged {
     change_fields(text, changes).unwrap()
 }
 
+fn text_of(changed: &FieldsChanged) -> String {
+    String::from_utf8(changed.bytes.clone()).unwrap()
+}
+
 /// The property of the symbols with this designator, as the reader gives it.
 fn values(text: &str, designator: &str, field: &str) -> Vec<Option<String>> {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -104,19 +108,26 @@ fn all_units_of_a_part_get_the_text_in_every_version() {
             assert_eq!(result.added, [1]);
             let twice = |v: &str| vec![Some(v.to_owned()); 2];
             assert_eq!(
-                values(&result.text, "U1", "Value"),
+                values(&text_of(&result), "U1", "Value"),
                 twice("NEW \"1\""),
                 "{version}"
             );
-            assert_eq!(values(&result.text, "U1", "MPN"), twice("P-1"), "{version}");
-            let touched = ["OLD", "NEW", "MPN"];
-            assert_eq!(without(&result.text, &touched), without(&text, &touched));
             assert_eq!(
-                result.text.matches('\n').count() == result.text.matches("\r\n").count(),
+                values(&text_of(&result), "U1", "MPN"),
+                twice("P-1"),
+                "{version}"
+            );
+            let touched = ["OLD", "NEW", "MPN"];
+            assert_eq!(
+                without(&text_of(&result), &touched),
+                without(&text, &touched)
+            );
+            assert_eq!(
+                text_of(&result).matches('\n').count() == text_of(&result).matches("\r\n").count(),
                 text.contains('\r')
             );
             // Fields have numbers before KiCad 7.
-            let numbered = result.text.matches("\"P-1\" (id 2)").count();
+            let numbered = text_of(&result).matches("\"P-1\" (id 2)").count();
             assert_eq!(numbered, if version < 20_220_914 { 2 } else { 0 });
             let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
             if version >= 20_221_018 {
@@ -136,7 +147,7 @@ fn values_in_the_root_sheet_of_kicad_6_change_too() {
     let result = change(&root, &[set("R9", "Value", "2k"), set("R9", "MPN", "P")]);
     assert_eq!(result.changed, [0]);
     assert_eq!(result.conflicts, [(1, FieldConflict::NoPart)]);
-    assert_eq!(result.text, root.replace("\"1k\"", "\"2k\""));
+    assert_eq!(text_of(&result), root.replace("\"1k\"", "\"2k\""));
 
     let start = root.find("\t(symbol_instances").unwrap();
     let child = format!("{})\n", &root[..start]);
@@ -167,7 +178,8 @@ fn a_change_that_does_not_fit_stays_out_and_the_others_are_made() {
         was("", set("C2", "MPN", "P-2")),
     ];
     let result = change(&text, &changes);
-    assert_eq!((result.changed, result.already), (vec![0, 1, 6], vec![3]));
+    assert_eq!(result.changed, [0, 1, 6]);
+    assert_eq!(result.already, [3]);
     let now = Some("1u".to_owned());
     assert_eq!(
         result.conflicts,
@@ -178,17 +190,20 @@ fn a_change_that_does_not_fit_stays_out_and_the_others_are_made() {
         ]
     );
     assert_eq!(
-        values(&result.text, "C1", "Value"),
+        values(&text_of(&result), "C1", "Value"),
         [Some("4u7".to_owned())]
     );
-    assert_eq!(values(&result.text, "C2", "MPN"), [Some("P-2".to_owned())]);
+    assert_eq!(
+        values(&text_of(&result), "C2", "MPN"),
+        [Some("P-2".to_owned())]
+    );
 
     let clash = sheet(20_250_114).replacen("(unit 2)", "(unit 1)", 1);
     let result = change(&clash, &[set("U1", "Value", "X"), set("s2", "Value", "Y")]);
     let ids = ["s1", "s2"].map(str::to_owned).to_vec();
     assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
     assert_eq!(result.changed, [1]);
-    assert_eq!(result.text.matches("\"Y\"").count(), 1);
+    assert_eq!(text_of(&result).matches("\"Y\"").count(), 1);
 
     for bad in ["two\nlines", "a{slash}b"] {
         match change_fields(&text, &[set("C1", "Value", bad)]) {

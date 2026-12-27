@@ -143,7 +143,7 @@ let mut file = BoardFile::new("main.kicad_pcb");
 let read = file.read()?;
 // `changes` are tracks, vias and moves of parts, such as an autorouter plans on `read.board`.
 let report = run(&mut file, &read, changes, &Options::default(), |_, _| Vec::new())?;
-println!("{} changes, {:?}", report.applied.len(), report.notes);
+println!("{} changes, {:?}", report.applied.len(), report.diagnostics);
 
 let value = FieldChange {
     part: "R1".into(),

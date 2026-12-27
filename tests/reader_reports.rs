@@ -320,6 +320,41 @@ fn parts_and_pads_have_ids_of_their_own() {
     assert_eq!(ids, [Some("own-1-p"), Some("own-2-p")]);
 }
 
+/// KT-FOOTPRINT-2.3, KT-FOOTPRINT-2.6, KT-BOARD-1.7
+#[test]
+fn drawn_items_and_copper_have_ids_and_pads_their_function() {
+    let text = r#"(kicad_pcb (version 20241229)
+      (footprint "R" (layer "F.Cu") (uuid "part")
+        (fp_text user "T" (at 0 0) (layer "F.SilkS") (uuid "text"))
+        (fp_line (start 0 0) (end 1 0) (layer "F.SilkS") (uuid "line"))
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (pinfunction "SDA") (uuid "pad"))
+        (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu") (pinfunction "")))
+      (gr_circle (center 5 5) (end 6 5) (layer "F.Fab") (uuid "circle"))
+      (segment (start 1 1) (end 2 1) (width 0.2) (layer "F.Cu") (uuid "track"))
+      (via (at 4 2) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (uuid "via"))
+      (via locked (at 5 2) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (tstamp old))
+      (zone (layer "F.Cu") (uuid "zone") (polygon (pts (xy 0 0) (xy 9 0) (xy 9 9)))))"#;
+    let board = read_board("b.kicad_pcb", text).unwrap().board.unwrap();
+    let ids = |ids: Vec<&Option<String>>| -> Vec<String> {
+        ids.into_iter()
+            .map(|id| id.clone().unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(
+        ids(board.graphics.iter().map(|g| &g.id).collect()),
+        ["line", "circle"]
+    );
+    assert_eq!(ids(board.texts.iter().map(|t| &t.id).collect()), ["text"]);
+    assert_eq!(ids(board.tracks.iter().map(|t| &t.id).collect()), ["track"]);
+    assert_eq!(
+        ids(board.vias.iter().map(|v| &v.id).collect()),
+        ["via", "old"]
+    );
+    assert_eq!(ids(board.zones.iter().map(|z| &z.id).collect()), ["zone"]);
+    let functions: Vec<_> = board.pads.iter().map(|p| p.function.as_deref()).collect();
+    assert_eq!(functions, [Some("SDA"), None]);
+}
+
 /// KT-PROJECT-2.3, KT-PROJECT-2.5, KT-PROJECT-7.2
 #[test]
 fn net_names_with_escapes_find_their_settings() {

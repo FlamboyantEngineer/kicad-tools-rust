@@ -25,7 +25,7 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   matching text, else hidden on the fabrication layer. `ki_*` properties have no place.
 - **2.2** `FootprintOptions::tags` replaces the component's `tags`.
 - **2.3** The attribute is `through_hole` when a plated pad has a number no surface pad has, else `smd` when there is a surface
-  pad with copper. `board_only`, `exclude_from_bom` and `dnp` follow.
+  pad with copper. `board_only`, `exclude_from_pos_files`, `exclude_from_bom` and `dnp` follow.
 - **2.4** A free text equal to the designator is written as `${REFERENCE}`. So a caller that gives the component another designator has to
   change such a text too.
 
@@ -86,7 +86,7 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   the same text. A library header around the one footprint, and comments before it, stay. New lines end like the first line of the file.
 - **7.2** Pads are matched by number, then by place; drawings and other items by order. A changed item keeps its UUID, thermal
   settings and entries this library does not know. A new corner of a polygon keeps its place in the outline.
-- **7.3** Kept beside a change: words of `attr` the reader does not take (such as `exclude_from_pos_files`), drawing layers of a pad,
+- **7.3** Kept beside a change: words of `attr` the reader does not take (such as `allow_missing_courtyard`), drawing layers of a pad,
   `locked` and `unlocked`, and embedded files that are not 3D models. A new embedded file goes into the table the file has.
 - **7.4** A changed or removed property takes its text along. A changed `description` or `datasheet` also changes the field it was read
   from. Reference and value of KiCad 7 and older (`fp_text reference`) are changed there. A text that shows the designator or the value through a variable keeps the variable and follows

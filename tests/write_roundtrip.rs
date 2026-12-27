@@ -371,6 +371,7 @@ fn a_filled_in_description_field_goes_before_the_library_text() {
 
 fn graphic(layer: Layer, shape: Shape) -> Graphic {
     Graphic {
+        id: None,
         layer,
         shape,
         stroke: ecad_model::geometry::Stroke::default(),

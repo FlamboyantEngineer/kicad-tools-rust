@@ -4,12 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ecad_edit::file::{Keep, backup_of};
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 use ecad_model::Diagnostic;
 use ecad_model::stackup::Stackup;
 
-use super::backup::{Keep, backup, replace};
 use super::editor::Editor;
+use super::via::differences;
 use super::{EditError, FieldChange, FieldsChanged, any_gone, as_planned, change_fields, read};
 use crate::pcb::{StackupChanged, change_stackup};
 
@@ -53,6 +54,11 @@ impl std::fmt::Debug for Known {
     }
 }
 
+fn replace(path: &Path, old: &[u8], new: &[u8], keep: Keep) -> Result<Option<PathBuf>, EditError> {
+    let lock = |path: &Path| Some(crate::files::lock_file(path));
+    Ok(ecad_edit::file::replace(path, old, new, keep, lock)?)
+}
+
 /// The text of a file. What is not UTF-8 would be lost when it is written again.
 fn text_of(path: &Path) -> Result<String, EditError> {
     let bytes = fs::read(path).map_err(|e| EditError::Io(path.to_owned(), e))?;
@@ -94,8 +100,8 @@ impl BoardFile {
     /// [`Keep::Nothing`]. This looks at the files on disk.
     pub fn backup(&self) -> Option<PathBuf> {
         match self.keep {
-            Keep::Beside => Some(backup(&self.path)),
-            Keep::Nothing => None,
+            Keep::Beside => Some(backup_of(&self.path)),
+            _ => None,
         }
     }
 
@@ -158,7 +164,8 @@ impl BoardFile {
     }
 
     fn write(&mut self, now: &Known, mut new: Known) -> Result<(), EditError> {
-        replace(&self.path, &now.texts.board, &new.texts.board, self.keep)?;
+        let (old, text) = (now.texts.board.as_bytes(), new.texts.board.as_bytes());
+        replace(&self.path, old, text, self.keep)?;
         new.written = true;
         self.known = Some(Arc::new(new));
         Ok(())
@@ -184,7 +191,7 @@ pub fn change_fields_in_file(
             return Ok(result);
         }
         tries += 1;
-        match replace(path, &text, &result.text, keep) {
+        match replace(path, text.as_bytes(), &result.bytes, keep) {
             Ok(backup) => {
                 result.backup = backup;
                 return Ok(result);
@@ -221,20 +228,22 @@ impl Target for BoardFile {
         if !same || any_gone(changes, expected, &now.snapshot) {
             return Err(ApplyError::Changed);
         }
-        let changed = Editor::new(&now.texts.board)?.change(&now.snapshot, changes)?;
+        let mut changed = Editor::new(&now.texts.board)?.change(&now.snapshot, changes)?;
         let written = self.parse(Texts {
             board: changed.text,
             ..now.texts.clone()
         })?;
         as_planned(&now.snapshot, changes, &written.snapshot, &changed.added)?;
+        let told = differences(changes, &written.snapshot, &changed.added);
+        changed.diagnostics.extend(told);
         match self.write(&now, written) {
             Err(EditError::Changed(_)) => return Err(ApplyError::Changed),
             done => done?,
         }
-        let notes = changed.diagnostics.iter().chain(&now.diagnostics);
+        changed.diagnostics.extend(now.diagnostics.iter().cloned());
         Ok(Applied {
             added: changed.added,
-            notes: notes.map(|d| d.message.clone()).collect(),
+            diagnostics: changed.diagnostics,
         })
     }
 

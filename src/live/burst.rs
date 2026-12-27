@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Access, Applied, ApplyError, Change, NetRule, Rules, Snapshot, Target};
-use ecad_model::Severity;
 use ecad_model::geometry::{Point, Shape};
-use ecad_model::layer::{Layer, LayerSpan};
+use ecad_model::layer::Layer;
+use ecad_model::{Diagnostic, Severity};
 
 use super::proto::Message;
 use super::{ApiError, Board, geometry, item_id, to_mm};
+use crate::edit::editor::NOT_FILLED;
+use crate::edit::via::NewVia;
 use crate::edit::{any_gone, board_ids, downwards};
 
 /// The board open in KiCad as a [`Target`] for bursts of changes: each becomes one undo step. For a
@@ -88,16 +90,19 @@ fn track(layer: Layer, width: i64, shape: &Shape, net: Option<&str>) -> Result<M
 
 fn via(
     at: Point,
-    diameter: i64,
-    drill: i64,
-    span: LayerSpan,
+    via: NewVia<'_>,
+    copper: impl IntoIterator<Item = Layer>,
     net: Option<&str>,
 ) -> Result<Message, ApiError> {
+    let NewVia {
+        diameter,
+        drill,
+        span,
+        finish,
+    } = via;
     if span.from == span.to {
         return Err(invalid("a via needs two copper layers".to_owned()));
     }
-    // KiCad drills from the first to the last copper layer.
-    let span = downwards(span);
     let (from, to) = (layer_code(span.from)?, layer_code(span.to)?);
     let outer = |l: Layer| l == Layer::TOP_COPPER || l == Layer::BOTTOM_COPPER;
     let kind = match (outer(span.from), outer(span.to)) {
@@ -110,19 +115,63 @@ fn via(
             .with("x_nm", d)
             .with("y_nm", d)
     };
-    let land = Message::new("board.types.PadStackLayer")
-        .with("layer", "BL_F_Cu")
-        .with("shape", "PSS_CIRCLE")
-        .with("size", size(diameter));
+    let land = |layer: &str, diameter: i64| {
+        Message::new("board.types.PadStackLayer")
+            .with("layer", layer)
+            .with("shape", "PSS_CIRCLE")
+            .with("size", size(diameter))
+    };
+    let lands = via.lands(copper);
     let mut item = Message::new("board.types.Via")
         .with("position", place(at))
         .with("type", kind)
-        .with("pad_stack.type", "PST_NORMAL")
+        .with(
+            "pad_stack.type",
+            if lands.sizes.is_empty() {
+                "PST_NORMAL"
+            } else {
+                "PST_CUSTOM"
+            },
+        )
         .with("pad_stack.drill.diameter", size(drill))
         .with("pad_stack.drill.shape", "DS_CIRCLE")
         .with("pad_stack.drill.start_layer", from.as_str())
         .with("pad_stack.drill.end_layer", to.as_str());
-    item.push("pad_stack.copper_layers", land);
+    item.push("pad_stack.copper_layers", land("BL_F_Cu", diameter));
+    for (layer, diameter) in lands.sizes {
+        item.push(
+            "pad_stack.copper_layers",
+            land(&layer_code(layer)?, diameter),
+        );
+    }
+    if let Some(ends_stay) = lands.unused_go {
+        let mode = if ends_stay {
+            "ULR_REMOVE_EXCEPT_START_AND_END"
+        } else {
+            "ULR_REMOVE"
+        };
+        item.set("pad_stack.unconnected_layer_removal", mode);
+    }
+    if let Some(finish) = finish {
+        let own = finish.protection;
+        let of = |on: bool, yes: &'static str, no: &'static str| if on { yes } else { no };
+        let drill = "pad_stack.drill";
+        let capped = of(own.capped, "VDCM_CAPPED", "VDCM_UNCAPPED");
+        item.set(&format!("{drill}.capped"), capped);
+        let filled = of(own.filled, "VDFM_FILLED", "VDFM_UNFILLED");
+        item.set(&format!("{drill}.filled"), filled);
+        for (side, name) in ["front", "back"].into_iter().enumerate() {
+            let outer = format!("pad_stack.{name}_outer_layers");
+            if let Some(tented) = via.tented()[side] {
+                let mask = of(tented, "SMM_MASKED", "SMM_UNMASKED");
+                item.set(&format!("{outer}.solder_mask_mode"), mask);
+            }
+            let plugged = of(own.plugged[side], "VPM_PLUGGED", "VPM_UNPLUGGED");
+            item.set(&format!("{outer}.plugging_mode"), plugged);
+            let covered = of(own.covered[side], "VCM_COVERED", "VCM_UNCOVERED");
+            item.set(&format!("{outer}.covering_mode"), covered);
+        }
+    }
     item.push("pad_stack.layers", from);
     item.push("pad_stack.layers", to);
     if let Some(net) = net {
@@ -211,8 +260,9 @@ impl BurstBoard {
             update: Vec::new(),
         };
         let mut moves = Vec::new();
+        let copper = expected.board.copper_layers();
         for change in changes {
-            match step(change)? {
+            match step(change, &copper)? {
                 Step::Create(item) => out.create.push(item),
                 Step::Delete(id) => out.delete.push(id.to_owned()),
                 Step::Move {
@@ -253,7 +303,7 @@ enum Step<'c> {
 }
 
 /// The step for a change. An error names the copper it is about.
-fn step(change: &Change) -> Result<Step<'_>, ApiError> {
+fn step<'c>(change: &'c Change, copper: &[Layer]) -> Result<Step<'c>, ApiError> {
     let about = |what: &str, net: Option<&str>, at: Option<Point>, e: &ApiError| {
         let net = net.map(|n| format!(" of {n}")).unwrap_or_default();
         let at = at.map(|p| format!(" at ({}, {})", to_mm(p.x), to_mm(-p.y)));
@@ -276,9 +326,16 @@ fn step(change: &Change) -> Result<Step<'_>, ApiError> {
             drill,
             span,
             net,
-            finish: _,
+            finish,
         } => {
-            let item = via(*position, *diameter, *drill, *span, net.as_deref());
+            let new = NewVia {
+                diameter: *diameter,
+                drill: *drill,
+                // KiCad drills from the first to the last copper layer.
+                span: downwards(*span),
+                finish: finish.as_ref(),
+            };
+            let item = via(*position, new, copper.iter().copied(), net.as_deref());
             Step::Create(item.map_err(|e| about("via", net.as_deref(), Some(*position), &e))?)
         }
         Change::RemoveTrack { id } | Change::RemoveVia { id } => Step::Delete(id),
@@ -354,7 +411,8 @@ impl Target for BurstBoard {
     /// track or via. Each reason names the part or the net. A part that is gone by now is not told here: a
     /// merge finds that.
     fn unsupported(&mut self, board: &Snapshot, changes: &[Change]) -> Vec<(usize, String)> {
-        let steps: Vec<_> = changes.iter().map(step).collect();
+        let copper = board.board.copper_layers();
+        let steps: Vec<_> = changes.iter().map(|c| step(c, &copper)).collect();
         let moves = steps.iter().filter_map(|s| match s {
             Ok(Step::Move { id, .. }) => Some(*id),
             _ => None,
@@ -400,16 +458,17 @@ impl Target for BurstBoard {
             board.update(&commands.update)?;
             Ok(added)
         })?;
-        let mut notes = Vec::new();
+        let mut diagnostics = Vec::new();
         // The burst is there already, so this is no failure of it.
         if expected.board.zones.iter().any(|z| z.keepout.is_none())
             && let Err(e) = self.0.refill_zones(&[])
         {
-            notes.push(format!("the zones could not be filled again: {e}"));
+            let message = format!("the zones could not be filled again: {e}");
+            diagnostics.push(Diagnostic::warning(NOT_FILLED, message));
         }
         Ok(Applied {
             added: added.iter().map(|i| item_id(i).to_owned()).collect(),
-            notes,
+            diagnostics,
         })
     }
 
@@ -433,7 +492,18 @@ impl Target for BurstBoard {
 
 #[cfg(test)]
 mod tests {
+    use ecad_model::layer::LayerSpan;
+
     use super::*;
+
+    fn plain(span: LayerSpan) -> NewVia<'static> {
+        NewVia {
+            diameter: 600_000,
+            drill: 300_000,
+            span: downwards(span),
+            finish: None,
+        }
+    }
 
     /// KT-LIVE-10.1
     #[test]
@@ -455,20 +525,20 @@ mod tests {
             from: Layer::TOP_COPPER,
             to: Layer::Copper(1),
         };
-        let item = via(Point::ZERO, 600_000, 300_000, span, None).unwrap();
+        let item = via(Point::ZERO, plain(span), [], None).unwrap();
         assert_eq!(item.enumeration("type"), "VT_BLIND");
         let backwards = LayerSpan {
             from: Layer::BOTTOM_COPPER,
             to: Layer::TOP_COPPER,
         };
-        let item = via(Point::ZERO, 600_000, 300_000, backwards, None).unwrap();
+        let item = via(Point::ZERO, plain(backwards), [], None).unwrap();
         assert_eq!(item.enumeration("type"), "VT_THROUGH");
         assert_eq!(item.enumeration("pad_stack.drill.start_layer"), "BL_F_Cu");
         let none = LayerSpan {
             from: Layer::TOP_COPPER,
             to: Layer::TOP_COPPER,
         };
-        assert!(via(Point::ZERO, 600_000, 300_000, none, None).is_err());
+        assert!(via(Point::ZERO, plain(none), [], None).is_err());
         assert!(
             track(
                 Layer::SolderPaste(ecad_model::layer::Side::Top),
@@ -478,5 +548,64 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// KT-LIVE-10.1
+    #[test]
+    fn a_new_via_carries_its_finish() {
+        use ecad_edit::ViaFinish;
+        use ecad_model::board::{ViaMask, ViaProtection};
+        let finish = ViaFinish {
+            mask: [ViaMask::Covered, ViaMask::Open { diameter: 700_000 }],
+            protection: ViaProtection {
+                filled: true,
+                plugged: [true, false],
+                ..ViaProtection::default()
+            },
+            layer_diameters: vec![(Layer::Copper(1), 500_000), (Layer::Copper(2), 0)],
+        };
+        let new = NewVia {
+            finish: Some(&finish),
+            ..plain(LayerSpan::THROUGH)
+        };
+        let copper = [
+            Layer::TOP_COPPER,
+            Layer::Copper(1),
+            Layer::Copper(2),
+            Layer::BOTTOM_COPPER,
+        ];
+        let item = via(Point::ZERO, new, copper, None).unwrap();
+        for (field, value) in [
+            ("front_outer_layers.solder_mask_mode", "SMM_MASKED"),
+            ("back_outer_layers.solder_mask_mode", "SMM_UNMASKED"),
+            ("front_outer_layers.plugging_mode", "VPM_PLUGGED"),
+            ("back_outer_layers.covering_mode", "VCM_UNCOVERED"),
+            ("drill.filled", "VDFM_FILLED"),
+            ("drill.capped", "VDCM_UNCAPPED"),
+            ("type", "PST_CUSTOM"),
+            (
+                "unconnected_layer_removal",
+                "ULR_REMOVE_EXCEPT_START_AND_END",
+            ),
+        ] {
+            assert_eq!(item.enumeration(&format!("pad_stack.{field}")), value);
+        }
+        let lands: Vec<_> = item
+            .messages("pad_stack.copper_layers")
+            .map(|l| (l.enumeration("layer").to_owned(), l.int("size.x_nm")))
+            .collect();
+        let land = |layer: &str, size| (layer.to_owned(), size);
+        assert_eq!(
+            lands,
+            [
+                land("BL_F_Cu", 600_000),
+                land("BL_In1_Cu", 500_000),
+                land("BL_In2_Cu", 600_000),
+                land("BL_B_Cu", 600_000),
+            ]
+        );
+        // One without a finish is as the board setup has it.
+        let item = via(Point::ZERO, plain(LayerSpan::THROUGH), copper, None).unwrap();
+        assert!(item.message("pad_stack.front_outer_layers").is_none());
     }
 }

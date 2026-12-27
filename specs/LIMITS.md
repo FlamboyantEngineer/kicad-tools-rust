@@ -26,6 +26,8 @@
 | `kicad.pcb.copper-layers-changed` | info | Copper layers were added or removed, so custom rules, plot settings and zones need a look |
 | `kicad.edit.shared-part` | info | Changed fields belong to several parts: their sheet is used more than once |
 | `kicad.edit.values-in-root-sheet` | warning | The root sheet of a KiCad 6 schematic has values that go before the changed ones |
+| `kicad.edit.via-as-board-setup` | info | New vias without a finish have the mask or filling that the board setup gives them |
+| `kicad.edit.via-finish-not-written` | warning | New vias have another mask, filling or size of lands than planned |
 | `kicad.edit.zones-not-filled` | warning | A board changed and its zones have the fills from before |
 | `kicad.pcb.embedded-model` | warning | A 3D model stored in the file is missing, damaged or over a limit |
 | `kicad.pcb.invalid-number` | warning | A number that is missing, malformed or past the limit; 0, a default or the limit is used |

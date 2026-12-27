@@ -10,16 +10,17 @@ use ecad_model::geometry::{Coord, Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::footprint;
+use super::via::NewVia;
 use super::{Changed, EditError, downwards};
 use crate::Error;
 use crate::common::{self, LayerMap};
-use crate::pcb::{FIRST_NEW_OVERBARS, file_version, item_is_locked, layer_table};
+use crate::pcb::{FIRST_NEW_OVERBARS, ViaDefaults, file_version, item_is_locked, layer_table};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after, with_line};
 use crate::write::{mm, quote, xy};
 
 /// Diagnostic code for zones whose fills are those from before the change.
-const NOT_FILLED: &str = "kicad.edit.zones-not-filled";
+pub(crate) const NOT_FILLED: &str = "kicad.edit.zones-not-filled";
 
 /// The first file version with `uuid` in place of `tstamp`.
 const UUIDS: u64 = 20_231_212;
@@ -185,17 +186,15 @@ impl<'t> Editor<'t> {
         ))
     }
 
-    /// The text of a via, without its id. The mask covers it when the board setup says so.
-    fn via(
-        &self,
-        at: Point,
-        diameter: Coord,
-        drill: Coord,
-        span: LayerSpan,
-        net: Option<&str>,
-    ) -> Result<String, String> {
+    /// The text of a via, without its id.
+    fn via(&self, at: Point, via: NewVia<'_>, net: Option<&str>) -> Result<String, String> {
         in_range(&[at])?;
-        let span = downwards(span);
+        let NewVia {
+            diameter,
+            drill,
+            span,
+            ..
+        } = via;
         // Every version reads a buried via that is called blind.
         let kind = if span == LayerSpan::THROUGH {
             ""
@@ -203,14 +202,20 @@ impl<'t> Editor<'t> {
             " blind"
         };
         Ok(format!(
-            "(via{kind} (at {}) (size {}) (drill {}) (layers {} {}){}",
+            "(via{kind} (at {}) (size {}) (drill {}) (layers {} {}){}{}",
             xy(at),
             mm(diameter),
             mm(drill),
             self.layer(span.from)?,
             self.layer(span.to)?,
+            via.members(self.version, self.via_defaults(), &self.layers),
             self.net(net)?
         ))
+    }
+
+    fn via_defaults(&self) -> ViaDefaults {
+        let setup = self.root.lists.iter().find(|(_, n)| n.is("setup"));
+        ViaDefaults::of(setup.map(|(_, setup)| setup))
     }
 
     /// What a change does, or why it cannot be made. The reason names the item.
@@ -247,9 +252,15 @@ impl<'t> Editor<'t> {
                 drill,
                 span,
                 net,
-                finish: _,
+                finish,
             } => {
-                let via = self.via(*position, *diameter, *drill, *span, net.as_deref());
+                let via = NewVia {
+                    diameter: *diameter,
+                    drill: *drill,
+                    span: downwards(*span),
+                    finish: finish.as_ref(),
+                };
+                let via = self.via(*position, via, net.as_deref());
                 via.map(Step::Add)
                     .map_err(|e| about("via", net.as_deref(), Some(*position), &e))
             }

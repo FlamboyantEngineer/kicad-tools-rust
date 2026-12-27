@@ -1100,7 +1100,7 @@ fn footprint_metadata_links_flags_and_canonical_properties() {
     .unwrap();
     let board = design.board.as_ref().unwrap();
     let logo = &board.components[0];
-    assert!(logo.board_only);
+    assert!(logo.board_only && logo.exclude_from_position && !logo.exclude_from_bom);
     assert_eq!(logo.uid.as_deref(), Some("symbol-uuid"));
     assert!((logo.rotation - 270.0).abs() < 1e-9);
     assert!((board.pads[0].rotation - 270.0).abs() < 1e-9);
@@ -1111,7 +1111,7 @@ fn footprint_metadata_links_flags_and_canonical_properties() {
     assert_eq!(logo.properties["description"], "A logo");
     assert!(logo.models.is_empty(), "{:?}", logo.models);
     let fid = &board.components[1];
-    assert!(fid.exclude_from_bom && !fid.board_only);
+    assert!(fid.exclude_from_bom && fid.exclude_from_position && !fid.board_only);
     assert_eq!(fid.uid.as_deref(), Some("5C8E3F8A"));
     let r = &board.components[2];
     assert_eq!(r.uid.as_deref(), Some("own"));

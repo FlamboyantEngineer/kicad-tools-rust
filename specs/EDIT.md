@@ -23,8 +23,11 @@ The tests read the changed text with this crate. A check with KiCad itself is st
   their ids in the order of the changes. The same changes of the same text give the same ids.
 - **2.2** Places and sizes are exact to the nanometre, and arcs are given by three points. A net has to be on the board. A place more than 2.1 m from the
   origin is an error.
-- **2.3** A new via has no choice of its own about the solder mask, so it has that of the board setup, and the same land on all layers. One that does not go
-  through the whole board is `blind`.
+- **2.3** A new via that names no finish makes no choice of its own: it has the solder mask and filling of the board setup, which `kicad.edit.via-as-board-setup`
+  says where they are not those of a plain via, and the same land on all layers. One with a finish gets its mask, what closes its hole and its lands, in
+  the form of the file's version and only where they differ from the board setup. A land no larger than the hole is one that is removed where nothing connects. How far the
+  mask is open is up to the board. What the version has no form for (mask and lands of one via before KiCad 9, filling before KiCad 10)
+  is not written, and `kicad.edit.via-finish-not-written` counts these vias. One that does not go through the whole board is `blind`.
 - **2.4** A removed item also leaves its group or tuning pattern.
 - **2.5** A group goes with its last member.
 
@@ -40,7 +43,7 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 ## KT-EDIT-4 Files
 
 - **4.1** `BoardFile` is a file as an `ecad_edit::Target`. Its rules are those of KT-PROJECT-8 from the `.kicad_pro` and `.kicad_dru` of the same name beside it, and what of
-  them is not used is in the notes of a burst.
+  them is not used is in the diagnostics of a burst.
 - **4.2** Nothing is written when KiCad's lock file (`~<name>.lck`, `files::lock_file`) is beside the file, when the file is read-only, or when it is no longer the one that was
   read: the burst is then planned again, and `change_fields_in_file` makes its changes in the new file.
 - **4.3** The new file takes the place of the old one in one step, after its data is on the disk. The version of the user stays beside it as

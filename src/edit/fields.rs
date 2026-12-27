@@ -398,15 +398,7 @@ pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChange
     if !bad.is_empty() {
         return Err(EditError::Refused(bad));
     }
-    let mut out = FieldsChanged {
-        text: String::new(),
-        changed: Vec::new(),
-        added: Vec::new(),
-        already: Vec::new(),
-        conflicts: Vec::new(),
-        diagnostics: Vec::new(),
-        backup: None,
-    };
+    let mut out = FieldsChanged::default();
     for (i, change) in changes.iter().enumerate() {
         match sheet.change(change) {
             Ok(Some(added)) => {
@@ -418,10 +410,10 @@ pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChange
         }
     }
     if out.changed.is_empty() {
-        text.clone_into(&mut out.text);
+        out.bytes = text.as_bytes().to_vec();
         return Ok(out);
     }
-    out.text = sheet.finish()?;
+    out.bytes = sheet.finish()?.into_bytes();
     out.diagnostics = sheet.diagnostics();
     Ok(out)
 }
