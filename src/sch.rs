@@ -3124,7 +3124,7 @@ const MAX_STACKED_PINS: usize = 4096;
 /// Past it a stacked pin stays one pin with its number as written, and further unit bodies
 /// are left out. In a symbol library every body and field counts, and past it a symbol is read
 /// without its body.
-const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+pub(crate) const MAX_EXPANDED_ITEMS: usize = 1 << 19;
 /// Most body items (points of drawings, pins and pads, texts) that the placed symbols of a
 /// schematic may have together, all its sheets counted. Several times what large real designs draw, and
 /// a few hundred megabytes.

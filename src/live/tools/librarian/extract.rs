@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use ecad_model::Diagnostic;
 use serde_json::{Value as Json, json};
 
 use crate::library::{
@@ -90,7 +91,7 @@ fn add(
     path: &Path,
     item: &Extracted,
     replace: bool,
-) -> Result<Vec<String>, ApiError> {
+) -> Result<Vec<Diagnostic>, ApiError> {
     let mut left_out = Vec::new();
     let failed = |e: LibraryError| invalid(format!("{}: {e}", item.name));
     match kind {
@@ -102,7 +103,7 @@ fn add(
             let into = into.ok_or_else(|| invalid(format!("{} is missing", path.display())))?;
             let new = put_extracted_symbol(Some(&into), item, replace).map_err(failed)?;
             changes.write(path, new.text);
-            left_out = new.left_out;
+            left_out = new.diagnostics;
         }
         LibraryKind::Footprint => {
             let there = path.read_dir().into_iter().flatten().flatten();
@@ -155,6 +156,7 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             keep_fields: args.flag("keep_fields")?.unwrap_or(false),
             project: project.as_deref().filter(|p| !p.is_empty()),
             root_sheet: texts.first().map(String::as_str),
+            ..ExtractOptions::default()
         };
         let taken = find(kind, &texts, pick, &options)?;
         let id = format!("{library}:{}", taken.name);
@@ -164,10 +166,12 @@ fn extract(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let path = place.library(kind, library, &changes)?;
         for lost in add(kind, &mut changes, &path, &taken, replace)? {
             notes.push(format!(
-                "{id}: the library is of an older format and does not hold: {lost}"
+                "{id}: the library is of an older format. {}",
+                lost.message
             ));
         }
-        notes.extend(taken.notes.iter().map(|n| format!("{id}: {n}")));
+        let told = taken.diagnostics.iter();
+        notes.extend(told.map(|d| format!("{id}: {}", d.message)));
         rows.push(json!({ "id": id, "reference": taken.reference }));
     }
     let out = json!({ "items": rows, "notes": notes });

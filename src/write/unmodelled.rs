@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use ecad_model::geometry::Point;
 use ecad_model::schematic::{Pin, SchSymbol};
 
-use super::base_name;
+use super::{Kind, Losses};
 use crate::common;
 use crate::sch::{expand_stacked_pin_number, property_parts, sub_symbol_unit};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
@@ -21,6 +21,8 @@ pub(crate) struct Unmodelled<'t> {
     pub pins: Vec<OldPin<'t>>,
     /// Items by unit and body style; zero stands for every one.
     pub bodies: BTreeMap<(u32, u32), Vec<&'t str>>,
+    /// What cannot stay with the new symbol.
+    pub lost: Losses,
 }
 
 /// A field of the replaced symbol.
@@ -113,7 +115,7 @@ fn pin_numbers(pin: &Node) -> Vec<String> {
 }
 
 /// The last symbol named `name`, which is the one that counts.
-pub(crate) fn find<'r, 't>(
+fn find<'r, 't>(
     root: &'r RootLists<'t>,
     name: &str,
 ) -> Option<&'r (std::ops::Range<usize>, Node<'t>)> {
@@ -169,17 +171,16 @@ impl<'t> Unmodelled<'t> {
     }
 
     /// Collects what `text`, a library with the lists `root`, holds for the symbol that
-    /// `symbol` replaces, itself or through the symbols it is derived from. What cannot stay
-    /// with the new symbol goes to `lost`.
+    /// `symbol` replaces, itself or through the symbols it is derived from. `name` is that of both.
     pub fn of(
         text: &'t str,
         root: &RootLists<'t>,
         symbol: &SchSymbol,
-        lost: &mut Vec<String>,
+        name: &str,
     ) -> Result<Self, ParseError> {
         let mut kept = Self::default();
         let mut seen = HashSet::new();
-        let mut name = base_name(symbol);
+        let mut name = name;
         while seen.insert(name.to_owned())
             && let Some((range, node)) = find(root, name)
         {
@@ -190,7 +191,7 @@ impl<'t> Unmodelled<'t> {
                 name = parent;
                 continue;
             }
-            kept.add_items(items, symbol, lost)?;
+            kept.add_items(items, symbol)?;
             break;
         }
         Ok(kept)
@@ -269,19 +270,10 @@ impl<'t> Unmodelled<'t> {
     }
 
     /// Sorts out the body: the model holds the first body style, and texts of one unit only.
-    fn add_items(
-        &mut self,
-        items: Vec<Item<'t>>,
-        symbol: &SchSymbol,
-        lost: &mut Vec<String>,
-    ) -> Result<(), ParseError> {
+    fn add_items(&mut self, items: Vec<Item<'t>>, symbol: &SchSymbol) -> Result<(), ParseError> {
         let main = symbol.unit.max(1);
         let others: BTreeSet<u32> = symbol.other_units.iter().map(|u| u.unit).collect();
-        let mut note = |what: String| {
-            if !lost.contains(&what) {
-                lost.push(what);
-            }
-        };
+        let lost = &mut self.lost;
 
         // Another body style has pins of its own. It fits only a symbol with the same pins.
         let pins = symbol
@@ -298,9 +290,11 @@ impl<'t> Unmodelled<'t> {
                 .collect();
             let fits = own == numbers;
             if !fits {
-                note(format!(
-                    "body style {style}, which has other pins than the new symbol"
-                ));
+                lost.about(
+                    Kind::Other,
+                    "body style {}, which has other pins than the new symbol",
+                    &style.to_string(),
+                );
                 self.lists.retain(|(head, _)| head != "body_styles");
             }
             fits
@@ -323,9 +317,11 @@ impl<'t> Unmodelled<'t> {
             let body = is_drawn(head);
             if unit != 0 && unit != main && !others.contains(&unit) {
                 if own || !body || head.starts_with("text") {
-                    note(format!(
-                        "what unit {unit} held beyond its pins and drawings"
-                    ));
+                    lost.about(
+                        Kind::Other,
+                        "what unit {} held beyond its pins and drawings",
+                        &unit.to_string(),
+                    );
                 }
                 continue;
             }
@@ -370,18 +366,18 @@ impl<'t> Unmodelled<'t> {
             }
             for part in node.lists().filter_map(Node::head) {
                 if !DRAWING_PARTS.contains(&part) {
-                    note(format!("the `{part}` of a {head}"));
+                    lost.about(Kind::Other, "the `{}` of a drawing or text", part);
                 }
             }
             if node
                 .child("effects")
                 .is_some_and(|e| e.child("href").is_some())
             {
-                note(format!("the link of a {head}"));
+                lost.add(Kind::Other, "the link of a text");
             }
             let fill = node.child("fill").and_then(|f| f.value("type"));
             if fill.is_some_and(|f| f.ends_with("hatch")) {
-                note(format!("the hatching of a {head}"));
+                lost.add(Kind::Look, "the hatching of a drawing");
             }
         }
         Ok(())

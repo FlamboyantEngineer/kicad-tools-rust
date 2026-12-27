@@ -8,23 +8,24 @@
 //! [`symbol`] writes a library symbol as [`crate::read_symbol_library`] reads it;
 //! [`crate::library`] puts it into a library.
 //!
-//! The functions ending in `_with_report` return a [`Written`], which also lists what was given and
-//! has no form in the file.
+//! Both return a [`Written`], which also tells as diagnostics what was given and has no form in the
+//! file. Their codes and severities are in `specs/LIMITS.md`.
 //!
 //! ```
-//! use kicad_tools::write::{FootprintOptions, footprint_with_report};
+//! use kicad_tools::write::{FootprintOptions, footprint};
 //!
 //! let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
 //! let part = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
 //! let board = &part.footprints[0];
-//! let file = footprint_with_report(board, &FootprintOptions::default())?;
-//! assert!(file.left_out.is_empty());
+//! let file = footprint(board, &FootprintOptions::default())?;
+//! assert!(file.diagnostics.is_empty());
 //! let again = kicad_tools::read_footprint(path, &file.text)?.footprints.remove(0);
 //! assert_eq!(again.pads, board.pads);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod embed;
+mod lost;
 pub(crate) mod patch;
 mod symbol;
 mod unmodelled;
@@ -32,31 +33,42 @@ mod unmodelled;
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
-pub(crate) use symbol::{NEWEST, base_name, not_finite as symbol_not_finite, symbol_keeping};
-pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
-pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
+pub(crate) use lost::{Kind, Losses};
+pub(crate) use symbol::{NEWEST, NewSymbol, base_name, not_finite as symbol_not_finite};
+pub use symbol::{SYMBOL_VERSION, symbol};
+pub(crate) use unmodelled::Unmodelled;
 
+use ecad_model::Diagnostic;
 use ecad_model::board::{
     Board, BoardText, Component, Drill, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad,
-    PadCopper, PadKind, PadShape, TextRole,
+    PadCopper, PadKind, PadShape, TextRole, Track, Via, ViaMask,
 };
 use ecad_model::geometry::{
-    Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size, Stroke,
-    Text, TextStyle, VAlign, normalize_degrees,
+    BBox, Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size,
+    Stroke, Text, TextStyle, VAlign, normalize_degrees,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::embedded::{ANALYSIS, EMBEDDED, PLACEMENT, analysis_name};
 use crate::pcb;
 
-/// The file format version written: KiCad 9.
+/// The file format version written unless [`FootprintOptions::version`] says another: KiCad 9.
 pub const FOOTPRINT_VERSION: u32 = 20_241_229;
+/// The oldest file format version that can be written: KiCad 8.
+pub const OLDEST_FOOTPRINT_VERSION: u32 = 20_240_108;
+/// From this version on a footprint can hold files.
+const EMBEDDED_FILES: u32 = FOOTPRINT_VERSION;
 
 /// Why a footprint could not be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WriteError {
     /// The board holds no component.
     NoComponent,
+    /// The board holds this many components, and a footprint is one.
+    SeveralComponents(usize),
+    /// Footprints are not written in a version as old as this.
+    Version(u32),
     /// KiCad has no form for a pad, and any other form would change its hole or copper.
     Pad {
         /// The pad's number.
@@ -74,6 +86,16 @@ impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             WriteError::NoComponent => f.write_str("the board holds no component to write"),
+            WriteError::SeveralComponents(count) => {
+                write!(
+                    f,
+                    "the board holds {count} components, and a footprint is one"
+                )
+            }
+            WriteError::Version(version) => write!(
+                f,
+                "footprints are written for version {OLDEST_FOOTPRINT_VERSION} (KiCad 8) and later, not for {version}"
+            ),
             WriteError::Pad { number, why } => {
                 write!(f, "pad \"{number}\" cannot be written for KiCad: {why}")
             }
@@ -132,41 +154,56 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 /// Options of [`footprint`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FootprintOptions {
     /// Keywords written to `(tags …)`; the component's `tags` property when empty.
     pub tags: Vec<String>,
     /// Paths written for the component's 3D models whose source is not a path (embedded or
-    /// generated), in order; models without one are left out.
+    /// generated), in order; models without one are left out. Embedded ones take a path only
+    /// when they are not stored in the file.
     pub model_paths: Vec<String>,
     /// Stores the data of embedded 3D models inside the footprint file, so it needs no model
-    /// file beside it. Takes precedence over `model_paths` for those models.
+    /// file beside it. On by default. Files before KiCad 9 cannot hold any.
     ///
     /// The models for analysis are stored in the file with or without this, since KiCad has no
     /// other place for a model it does not show.
     pub embed_models: bool,
+    /// The file format version, [`FOOTPRINT_VERSION`] by default. A KiCad older than the version
+    /// does not open the file. [`OLDEST_FOOTPRINT_VERSION`] is the least.
+    pub version: u32,
+    /// The name of the program that the file states as its author.
+    pub generator: String,
+    /// The version of that program.
+    pub generator_version: String,
+}
+
+impl Default for FootprintOptions {
+    fn default() -> Self {
+        Self {
+            tags: Vec::new(),
+            model_paths: Vec::new(),
+            embed_models: true,
+            version: FOOTPRINT_VERSION,
+            generator: "kicad-tools".to_owned(),
+            generator_version: "0.1".to_owned(),
+        }
+    }
 }
 
 /// A written footprint or symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
-    /// The text: a `.kicad_mod` file, a symbol of a library, or the library.
+    /// The text: a `.kicad_mod` file, or a symbol of a library.
     pub text: String,
-    /// What was given and the text does not hold, one line for each item.
-    pub left_out: Vec<String>,
+    /// What was given and the text does not hold.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Writes the first component of `board` as a `.kicad_mod` footprint. Use
-/// [`footprint_with_report`] to learn what the file does not hold.
+/// Writes the component of `board` as a `.kicad_mod` footprint.
 ///
-/// # Errors
-/// When the board has no component, a pad has a hole or copper that KiCad cannot express, or an
-/// angle, scale or ratio is not finite.
-pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, WriteError> {
-    footprint_with_report(board, options).map(|w| w.text)
-}
-
-/// [`footprint`], with a list of what was left out of the file.
+/// Tracks become copper lines, and vias through the board become pads with the number of the pad
+/// they are in. A designator that is empty and has no text becomes `REF**`, and such a value the name of the
+/// footprint. A field without a text goes above or below the pads and the courtyard.
 ///
 /// Curves of polygons and ellipses are written as short straight edges. What
 /// [`crate::read_footprint`] itself does not keep (the spelling of text variables other than
@@ -178,16 +215,21 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<String, Wr
 /// too; [`crate::library::update_footprint`] does it alone.
 ///
 /// # Errors
-/// The same as [`footprint`].
-pub fn footprint_with_report(
-    board: &Board,
-    options: &FootprintOptions,
-) -> Result<Written, WriteError> {
+/// When the board does not have one component, a pad has a hole or copper that KiCad cannot express,
+/// an angle, scale or ratio is not finite, or the version is too old.
+pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<Written, WriteError> {
+    if options.version < OLDEST_FOOTPRINT_VERSION {
+        return Err(WriteError::Version(options.version));
+    }
     let form = Form {
-        version: FOOTPRINT_VERSION,
+        version: options.version,
         in_place: false,
     };
-    footprint_as(board, options, form)
+    let (text, lost) = footprint_as(board, options, form)?;
+    Ok(Written {
+        text,
+        diagnostics: lost.into_diagnostics(),
+    })
 }
 
 /// How a footprint is written.
@@ -210,35 +252,45 @@ impl Form {
     }
 }
 
-/// [`footprint_with_report`] in the given form.
+/// [`footprint`] in the given form.
 pub(crate) fn footprint_as(
     board: &Board,
     options: &FootprintOptions,
     form: Form,
-) -> Result<Written, WriteError> {
-    let comp = board.components.first().ok_or(WriteError::NoComponent)?;
+) -> Result<(String, Losses), WriteError> {
+    let comp = match board.components.as_slice() {
+        [] => return Err(WriteError::NoComponent),
+        [one] => one,
+        more => return Err(WriteError::SeveralComponents(more.len())),
+    };
     if let Some(what) = not_finite(board, comp) {
         return Err(WriteError::NotFinite(what));
     }
     let mut o = String::new();
-    let mut lost = Vec::new();
+    let mut lost = Losses::default();
     if comp.position != Point::ZERO || normalize_degrees(comp.rotation) != 0.0 {
-        lost.push(
+        lost.add(
+            Kind::Other,
             "the place of the component, which is not at the origin (its items stay where they \
-             are)"
-                .to_owned(),
+             are)",
         );
     }
     if comp.side == Side::Bottom {
-        lost.push(
+        lost.add(
+            Kind::Other,
             "that the component is a top part of its library (its items stay on the bottom side, \
-             mirrored)"
-                .to_owned(),
+             mirrored)",
         );
     }
-    let _ = writeln!(o, "(footprint {}", quote(&footprint_name(comp, &mut lost)));
-    let _ = writeln!(o, "\t(version {FOOTPRINT_VERSION})");
-    o.push_str("\t(generator \"kicad-tools\")\n\t(generator_version \"0.1\")\n");
+    let name = footprint_name(comp, &mut lost);
+    let _ = writeln!(
+        o,
+        "(footprint {}\n\t(version {})\n\t(generator {})\n\t(generator_version {})",
+        quote(&name),
+        options.version,
+        quote(&options.generator),
+        quote(&options.generator_version)
+    );
     let _ = writeln!(
         o,
         "\t(layer {})",
@@ -262,33 +314,47 @@ pub(crate) fn footprint_as(
     // The `height` token came with KiCad 10, and KiCad 9 refuses a file with a token it does
     // not know.
     if comp.height.is_some() {
-        lost.push("the component height".to_owned());
+        lost.add(Kind::Height, "the component height");
     }
     let mut used = vec![false; board.texts.len()];
+    let (above, below) = field_places(board);
     // Fields: Reference and Value from their texts, the rest hidden on the fab layer.
-    for (key, role, value, default_layer) in [
+    for (key, role, value, instead, default_layer, place) in [
         (
             "Reference",
             TextRole::Designator,
             &comp.designator,
+            "REF**",
             Layer::Silkscreen(Side::Top),
+            above,
         ),
         (
             "Value",
             TextRole::Value,
             &comp.value,
+            name.as_str(),
             Layer::Fabrication(Side::Top),
+            below,
         ),
     ] {
         let of = |owner| {
             let mut texts = board.texts.iter();
             texts.position(|t| t.role == role && t.component == owner)
         };
-        let default = unplaced(default_layer, true);
-        let text = of(Some(0)).or_else(|| of(None)).map_or(&default, |i| {
+        let mut default = unplaced(default_layer, true);
+        let mut value = value.as_str();
+        if !form.in_place {
+            default.text.position = place;
+        }
+        let text = if let Some(i) = of(Some(0)).or_else(|| of(None)) {
             used[i] = true;
             &board.texts[i]
-        });
+        } else {
+            if !form.in_place && value.is_empty() {
+                value = instead;
+            }
+            &default
+        };
         write_property(&mut o, key, value, text, form, &mut lost);
     }
     // Other properties: one that the reader turned into a text (it had a place and a layer)
@@ -381,6 +447,9 @@ pub(crate) fn footprint_as(
     {
         write_graphic(&mut o, g, &mut lost);
     }
+    for t in &board.tracks {
+        write_graphic(&mut o, &drawn_track(t), &mut lost);
+    }
     for (_, t) in board.texts.iter().enumerate().filter(|(i, _)| !used[*i]) {
         let own = t.component.is_none_or(|c| c == 0);
         let text = match t.role {
@@ -418,6 +487,13 @@ pub(crate) fn footprint_as(
     for p in &holes {
         write_pad(&mut o, p, board, form, &mut lost)?;
     }
+    let mut buried = 0;
+    for via in &board.vias {
+        match via_pad(via, board, &mut lost) {
+            Some(pad) => write_pad(&mut o, &pad, board, form, &mut lost)?,
+            None => buried += 1,
+        }
+    }
     if !form.zero_margins() {
         let mask = |p: &Pad| p.mask != [false; 2] && p.mask_margin == Some(0);
         let paste = |p: &Pad| {
@@ -428,43 +504,163 @@ pub(crate) fn footprint_as(
             let pads = board.pads.iter().filter(|p| p.copper.is_some());
             pads.filter(|p| zero(p)).count()
         };
-        for (count, what) in [(count(&mask), "mask"), (count(&paste), "paste")] {
-            if count > 0 {
-                lost.push(format!(
-                    "that the solder {what} margin of {count} pads is zero whatever the board says"
-                ));
-            }
-        }
+        lost.count(
+            Kind::ZeroMargin,
+            "that the solder mask margin of {} pads is zero whatever the board says",
+            count(&mask),
+        );
+        lost.count(
+            Kind::ZeroMargin,
+            "that the solder paste margin of {} pads is zero whatever the board says",
+            count(&paste),
+        );
     }
-    write_models(&mut o, comp, options, &mut lost)?;
-    for (count, what) in [
-        (board.tracks.len(), "tracks"),
-        (board.vias.len(), "vias"),
-        (board.zones.len(), "zones and keep-out areas"),
+    write_models(&mut o, comp, options, form, &mut lost)?;
+    for (count, pattern) in [
+        (buried, "{} vias that do not go through the board"),
+        (board.zones.len(), "{} zones and keep-out areas"),
         (
             board.holes.len() - holes.len(),
-            "holes without a pad that are plated or end inside the board",
+            "{} holes without a pad that are plated or end inside the board",
         ),
     ] {
-        if count > 0 {
-            lost.push(format!("{count} {what}"));
-        }
+        lost.count(Kind::Copper, pattern, count);
     }
     o.push_str(")\n");
-    Ok(Written {
-        text: o,
-        left_out: lost,
+    Ok((o, lost))
+}
+
+/// The middle of a text above and of one below the pads, holes and courtyard; the drawings count
+/// where there is nothing of these.
+fn field_places(board: &Board) -> (Point, Point) {
+    /// From the edge to the middle of a text of 1 mm.
+    const AWAY: Coord = 1_000_000;
+    let mut around = BBox::EMPTY;
+    for pad in &board.pads {
+        for polygon in pad.placed_polygons(&pad.surface_geometry(Side::Top), 0) {
+            around.union(&polygon.outline.bbox());
+        }
+    }
+    let round = board
+        .vias
+        .iter()
+        .map(|v| (v.position, v.diameter.max(v.drill)));
+    let holes = board.holes.iter();
+    let round = round.chain(holes.map(|h| {
+        let length = h.drill.slot_length.unwrap_or(0);
+        (h.position, h.drill.diameter.max(length))
+    }));
+    for (at, size) in round {
+        around.include_circle(at, size / 2);
+    }
+    let yards = |g: &&Graphic| matches!(g.layer, Layer::Courtyard(_));
+    for g in board.graphics.iter().filter(yards) {
+        around.union(&g.shape.bbox());
+    }
+    if around.is_empty() {
+        for g in &board.graphics {
+            around.union(&g.shape.bbox());
+        }
+    }
+    if around.is_empty() {
+        return (Point::new(0, AWAY), Point::new(0, -AWAY));
+    }
+    let x = around.center().x;
+    (
+        Point::new(x, around.max.y.saturating_add(AWAY)),
+        Point::new(x, around.min.y.saturating_sub(AWAY)),
+    )
+}
+
+/// A track as the copper line that a footprint has instead.
+fn drawn_track(t: &Track) -> Graphic {
+    Graphic {
+        layer: t.layer,
+        shape: t.shape.clone(),
+        stroke: Stroke {
+            width: t.width,
+            ..Stroke::default()
+        },
+        filled: false,
+        component: Some(0),
+        net: None,
+        clear: false,
+        keepout: None,
+    }
+}
+
+/// The pad that a footprint has for a via, with the number of the copper it is in. `None` for one
+/// that does not go through the board, since the hole of a pad always does.
+fn via_pad(via: &Via, board: &Board, lost: &mut Losses) -> Option<Pad> {
+    if !(via.span.contains(Layer::TOP_COPPER) && via.span.contains(Layer::BOTTOM_COPPER)) {
+        return None;
+    }
+    let inside = |ring: &Contour| pcb::point_in_ring(&contour_points(ring), via.position);
+    let holds = |p: &&Pad| {
+        let sides = [Layer::TOP_COPPER, Layer::BOTTOM_COPPER].into_iter();
+        let copper = sides.filter_map(|layer| p.copper_on(layer));
+        let mut polygons = copper.flat_map(|c| p.placed_polygons(&c, 0));
+        polygons.any(|p| inside(&p.outline) && !p.holes.iter().any(inside))
+    };
+    let around = board
+        .pads
+        .iter()
+        .filter(|p| !p.number.is_empty())
+        .find(holds);
+    if !via.protection.is_none() {
+        lost.add(Kind::Other, "what fills or covers a via");
+    }
+    let open = via.mask.map(|mask| match mask {
+        ViaMask::Open { diameter } => Some((diameter - via.diameter) / 2),
+        ViaMask::Covered => None,
+    });
+    if let [Some(top), Some(bottom)] = open
+        && top != bottom
+    {
+        lost.add(
+            Kind::Other,
+            "the size of the lower mask opening of a via, which is not that of the upper one",
+        );
+    }
+    Some(Pad {
+        component: Some(0),
+        number: around.map_or_else(String::new, |p| p.number.clone()),
+        kind: PadKind::ThroughHole,
+        position: via.position,
+        shape: PadShape::Circle,
+        size: Size::new(via.diameter, via.diameter),
+        copper: Some(LayerSpan::THROUGH),
+        mask: open.map(|o| o.is_some()),
+        mask_margin: open.into_iter().flatten().next(),
+        drill: Some(Drill {
+            diameter: via.drill,
+            plated: true,
+            ..Drill::default()
+        }),
+        layer_overrides: via
+            .layer_diameters
+            .iter()
+            .map(|&(layer, diameter)| {
+                let copper = PadCopper {
+                    shape: PadShape::Circle,
+                    size: Size::new(diameter, diameter),
+                    offset: Point::ZERO,
+                };
+                (layer, copper)
+            })
+            .collect(),
+        ..Pad::default()
     })
 }
 
 /// The name of the footprint in its library. A colon ends the name of a library in KiCad.
-fn footprint_name(comp: &Component, lost: &mut Vec<String>) -> String {
+fn footprint_name(comp: &Component, lost: &mut Losses) -> String {
     let name = &comp.footprint;
     let library = comp.library.as_ref();
     let own = library.and_then(|l| name.strip_prefix(l.as_str())?.strip_prefix(':'));
     let name = own.unwrap_or(name);
     if name.contains(':') {
-        lost.push(format!("the colon in the name {name:?}"));
+        lost.about(Kind::Name, "the colon in the name {:?}", name);
     }
     name.replace(':', "_")
 }
@@ -559,7 +755,7 @@ fn write_property(
     value: &str,
     t: &BoardText,
     form: Form,
-    lost: &mut Vec<String>,
+    lost: &mut Losses,
 ) {
     let _ = writeln!(
         o,
@@ -571,7 +767,7 @@ fn write_property(
 }
 
 /// The place, layer and style of a text: `(at …) (layer …) (hide yes) (effects …)`.
-fn placed(t: &BoardText, form: Form, lost: &mut Vec<String>) -> String {
+fn placed(t: &BoardText, form: Form, lost: &mut Losses) -> String {
     let rotation = normalize_degrees(t.text.rotation);
     // KiCad turns a text upright unless it is `unlocked`.
     let unlocked = rotation > 90.0 && rotation <= 270.0;
@@ -580,10 +776,10 @@ fn placed(t: &BoardText, form: Form, lost: &mut Vec<String>) -> String {
         ..t.text.style.clone()
     };
     if style.color.take().is_some() {
-        lost.push(format!("the color of the text {:?}", t.text.text));
+        lost.about(Kind::Look, "the color of the text {:?}", &t.text.text);
     }
     if t.frame.is_some() {
-        lost.push(format!("the frame of the text {:?}", t.text.text));
+        lost.about(Kind::Look, "the frame of the text {:?}", &t.text.text);
     }
     format!(
         "(at {} {}){} (layer {}{}){} {}",
@@ -701,21 +897,25 @@ fn pts(points: &[Point]) -> String {
     format!("(pts {})", list.join(" "))
 }
 
-fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
+fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Losses) {
     let name = layer_name(g.layer);
     if g.clear {
-        lost.push(format!("a shape that erases others on {name}"));
+        lost.on_layer(Kind::Other, "a shape that erases others on {}", &name);
         return;
     }
     if g.keepout.is_some() {
         if matches!(g.layer, Layer::Copper(_)) {
-            lost.push(format!("a keep-out shape on {name}"));
+            lost.on_layer(Kind::Copper, "a keep-out shape on {}", &name);
             return;
         }
-        lost.push(format!("the restrictions of a keep-out shape on {name}"));
+        lost.on_layer(
+            Kind::Other,
+            "the restrictions of a keep-out shape on {}",
+            &name,
+        );
     }
     if g.stroke.has_endings() {
-        lost.push(format!("the line endings of a shape on {name}"));
+        lost.on_layer(Kind::Look, "the line endings of a shape on {}", &name);
     }
     let layer = quote(&name);
     let stroke = stroke(&g.stroke, g.stroke.width.max(0));
@@ -795,7 +995,7 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Vec<String>) {
                 } => contour_points(&Contour::rounded_rect(*min, *max, *corner_radius)),
                 Shape::Polygon(poly) => {
                     if !poly.holes.is_empty() {
-                        lost.push(format!("the holes of a polygon on {name}"));
+                        lost.on_layer(Kind::Other, "the holes of a polygon on {}", &name);
                     }
                     contour_points(&poly.outline)
                 }
@@ -964,7 +1164,7 @@ fn reach(poly: &Polygon) -> Coord {
 }
 
 /// The copper layers of a pad with copper from one layer of `span` to the other.
-fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Vec<String>) -> Vec<String> {
+fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Losses) -> Vec<String> {
     let through = matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated);
     if !through && span.from == span.to {
         return vec![layer_name(span.from)];
@@ -982,10 +1182,11 @@ fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Vec<String>
         }
         all.retain(|l| span.contains(*l));
         if p.drill.is_some() {
-            lost.push(format!(
+            lost.about(
+                Kind::Copper,
                 "that the hole of pad {:?} does not go through the board",
-                p.number
-            ));
+                &p.number,
+            );
         }
     }
     let bare = pcb::bare_land(p.drill.as_ref());
@@ -993,10 +1194,11 @@ fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Vec<String>
     let count = all.len();
     all.retain(|l| !is_bare(l));
     if all.is_empty() && p.drill.is_some() {
-        lost.push(format!(
+        lost.about(
+            Kind::Copper,
             "the copper of pad {:?}, which is only as wide as its hole",
-            p.number
-        ));
+            &p.number,
+        );
     }
     if whole && count > 0 && all.len() == count {
         vec!["*.Cu".to_owned()]
@@ -1006,7 +1208,7 @@ fn copper_layers(p: &Pad, span: LayerSpan, board: &Board, lost: &mut Vec<String>
 }
 
 /// The layers of a pad, as KiCad names them.
-fn pad_layers(p: &Pad, board: &Board, lost: &mut Vec<String>) -> Vec<String> {
+fn pad_layers(p: &Pad, board: &Board, lost: &mut Losses) -> Vec<String> {
     let through = matches!(p.kind, PadKind::ThroughHole | PadKind::NonPlated);
     let mut layers = p
         .copper
@@ -1100,7 +1302,7 @@ fn along_slot(p: &Pad) -> Option<Pad> {
 
 /// A pad without copper with its mask and paste margins taken into its size, because KiCad opens
 /// exactly the size of such a pad. Where the mask and the paste differ they are a pad each.
-fn apertures(p: &Pad, lost: &mut Vec<String>) -> Vec<Pad> {
+fn apertures(p: &Pad, lost: &mut Losses) -> Vec<Pad> {
     let copper = PadCopper {
         shape: p.shape.clone(),
         size: p.size,
@@ -1121,7 +1323,7 @@ fn apertures(p: &Pad, lost: &mut Vec<String>) -> Vec<Pad> {
         opening(any(p.mask), (mask, mask)).transpose(),
         opening(any(p.paste), paste).transpose(),
     ) else {
-        lost.push(format!("the margins of pad {:?}", p.number));
+        lost.about(Kind::Other, "the margins of pad {:?}", &p.number);
         return vec![p.clone()];
     };
     let (mask, paste) = (mask.flatten(), paste.flatten());
@@ -1136,7 +1338,7 @@ fn apertures(p: &Pad, lost: &mut Vec<String>) -> Vec<Pad> {
         (Some(mask), Some(paste)) if mask == paste => vec![of(mask, true, true)],
         // Two pads would be two holes.
         (Some(mask), Some(_)) if p.drill.is_some() => {
-            lost.push(format!("the paste margin of pad {:?}", p.number));
+            lost.about(Kind::Other, "the paste margin of pad {:?}", &p.number);
             vec![of(mask, true, true)]
         }
         (Some(mask), Some(paste)) => vec![of(mask, true, false), of(paste, false, true)],
@@ -1146,10 +1348,11 @@ fn apertures(p: &Pad, lost: &mut Vec<String>) -> Vec<Pad> {
             vec![of((p.shape.clone(), p.size), false, false)]
         }
         (None, None) => {
-            lost.push(format!(
+            lost.about(
+                Kind::Other,
                 "pad {:?}, whose margins leave no opening",
-                p.number
-            ));
+                &p.number,
+            );
             Vec::new()
         }
     }
@@ -1204,7 +1407,7 @@ fn write_pad(
     p: &Pad,
     board: &Board,
     form: Form,
-    lost: &mut Vec<String>,
+    lost: &mut Losses,
 ) -> Result<(), WriteError> {
     let turned = along_slot(p);
     let p = turned.as_ref().unwrap_or(p);
@@ -1284,10 +1487,11 @@ fn write_pad(
     };
     let bare = pcb::bare_land(p.drill.as_ref());
     if p.layer_overrides.iter().any(|(_, c)| *c != bare) {
-        lost.push(format!(
+        lost.about(
+            Kind::Copper,
             "the shapes pad {:?} has on single layers",
-            p.number
-        ));
+            &p.number,
+        );
     }
     let layers: Vec<String> = pad_layers(p, board, lost)
         .iter()
@@ -1328,7 +1532,7 @@ fn write_pad(
             let _ = write!(margins, " (die_length {})", mm(die.length));
         }
         if die.delay_ps.is_some() {
-            lost.push(format!("the pad-to-die delay of pad {:?}", p.number));
+            lost.about(Kind::Other, "the pad-to-die delay of pad {:?}", &p.number);
         }
     }
     let _ = writeln!(
@@ -1348,8 +1552,11 @@ fn write_models(
     o: &mut String,
     comp: &Component,
     options: &FootprintOptions,
-    lost: &mut Vec<String>,
+    form: Form,
+    lost: &mut Losses,
 ) -> Result<(), WriteError> {
+    let holds_files = form.in_place || form.version >= EMBEDDED_FILES;
+    let embed_models = options.embed_models && holds_files;
     let mut paths = options.model_paths.iter();
     let mut embedded: Vec<(String, &[u8])> = Vec::new();
     for m in &comp.models {
@@ -1357,13 +1564,17 @@ fn write_models(
             // The reader leaves this path when it has not decoded the data, so there is
             // nothing to store under the name.
             ModelSource::Path { path } if path.starts_with(EMBEDDED) => {
-                lost.push(format!("the 3D model {path} (its data was not read)"));
+                lost.about(Kind::Model, "the 3D model {} (its data was not read)", path);
                 continue;
             }
             ModelSource::Path { path } => Some(path.clone()),
-            ModelSource::Embedded { name, data } if options.embed_models => {
+            ModelSource::Embedded { name, data } if embed_models => {
                 if data.is_empty() {
-                    lost.push(format!("the embedded 3D model {name} (it holds no data)"));
+                    lost.about(
+                        Kind::Model,
+                        "the embedded 3D model {} (it holds no data)",
+                        name,
+                    );
                     continue;
                 }
                 let name = with_extension(name, m.format, data);
@@ -1375,10 +1586,12 @@ fn write_models(
             _ => paths.next().cloned(),
         };
         let Some(path) = path else {
-            lost.push(match &m.source {
-                ModelSource::Embedded { name, .. } => format!("the embedded 3D model {name}"),
-                _ => "a generated 3D body".to_owned(),
-            });
+            match &m.source {
+                ModelSource::Embedded { name, .. } => {
+                    lost.about(Kind::Model, "the embedded 3D model {}", name);
+                }
+                _ => lost.add(Kind::Model, "a generated 3D body"),
+            }
             continue;
         };
         let mut look = String::new();
@@ -1407,16 +1620,22 @@ fn write_models(
         let (name, data) = match &m.source {
             ModelSource::Embedded { name, data } if !data.is_empty() => (name, data),
             ModelSource::Embedded { name: path, .. } | ModelSource::Path { path } => {
-                lost.push(format!(
-                    "the 3D model for analysis {path} (it holds no data)"
-                ));
+                lost.about(
+                    Kind::Model,
+                    "the 3D model for analysis {} (it holds no data)",
+                    path,
+                );
                 continue;
             }
             ModelSource::Extruded { .. } => {
-                lost.push("a generated 3D body for analysis".to_owned());
+                lost.add(Kind::Model, "a generated 3D body for analysis");
                 continue;
             }
         };
+        if !holds_files {
+            lost.about(Kind::Model, "the 3D model for analysis {}", name);
+            continue;
+        }
         // KiCad has no place for a model that it does not show, so the name tells it.
         let mut name = with_extension(name, m.format, data);
         if analysis_name(&name).is_none() {
@@ -1428,9 +1647,11 @@ fn write_models(
             .first()
             .is_some_and(|first| place_of(first) != place_of(m))
         {
-            lost.push(format!(
-                "the place of {name}, which is not that of the first model for analysis"
-            ));
+            lost.about(
+                Kind::Model,
+                "the place of {}, which is not that of the first model for analysis",
+                &name,
+            );
         }
         embed_as(&mut embedded, &name, data);
     }
@@ -1524,7 +1745,7 @@ mod tests {
             embed_models: true,
             ..FootprintOptions::default()
         };
-        let text = footprint(&b, &options).unwrap();
+        let text = footprint(&b, &options).unwrap().text;
         assert!(text.contains("(model \"kicad-embed://TEST.step\""));
         let d = crate::read_footprint("t.kicad_mod", &text).unwrap();
         let ModelSource::Embedded { name, data: read } =
@@ -1583,7 +1804,7 @@ mod tests {
             mask: [true, true],
             ..Pad::default()
         });
-        let text = footprint(&b, &FootprintOptions::default()).unwrap();
+        let text = footprint(&b, &FootprintOptions::default()).unwrap().text;
         assert!(!text.contains("(height"), "KiCad 9 refuses the token");
         let d = crate::read_footprint("t.kicad_mod", &text).unwrap();
         let fp = &d.footprints[0];

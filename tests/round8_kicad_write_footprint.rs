@@ -8,7 +8,7 @@ use ecad_model::geometry::{BBox, Contour, Coord, Point, Polygon, Shape, Size, St
 use ecad_model::layer::{Layer, LayerSpan, Side};
 use kicad_tools::library::{LibraryError, update_footprint};
 use kicad_tools::read_footprint;
-use kicad_tools::write::{FootprintOptions, WriteError, Written, footprint_with_report};
+use kicad_tools::write::{FootprintOptions, WriteError, Written, footprint};
 
 const EFFECTS: &str = "(effects (font (size 1 1) (thickness 0.15)))";
 
@@ -22,7 +22,7 @@ fn try_write(board: &Board) -> Result<Written, WriteError> {
         embed_models: true,
         ..FootprintOptions::default()
     };
-    footprint_with_report(board, &options)
+    footprint(board, &options)
 }
 
 fn write(board: &Board) -> Written {
@@ -89,7 +89,7 @@ fn an_arc_that_closes_is_a_circle() {
         let mut b = board();
         b.graphics.push(silk(arc(sweep)));
         let w = write(&b);
-        assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+        assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
         assert_eq!(w.text.contains("fp_circle"), sweep.abs() >= 360.0);
         assert_full_circle(&read(&w.text), &sweep.to_string());
 
@@ -99,7 +99,7 @@ fn an_arc_that_closes_is_a_circle() {
         );
         let mut b = read(&half);
         b.graphics[0].shape = arc(sweep);
-        let new = update_footprint(&half, &b).unwrap();
+        let new = update_footprint(&half, &b).unwrap().text;
         assert_full_circle(&read(&new), &format!("{sweep} in place"));
     }
     // One of KiCad 5, given back and moved.
@@ -107,10 +107,10 @@ fn an_arc_that_closes_is_a_circle() {
     let mut b = read(old);
     let w = write(&b);
     assert_eq!(w.text.matches("(fp_circle").count(), 1, "{}", w.text);
-    assert_eq!(update_footprint(old, &b).unwrap(), old);
+    assert_eq!(update_footprint(old, &b).unwrap().text, old);
     b.graphics.truncate(1);
     b.graphics[0].layer = Layer::Fabrication(Side::Top);
-    let new = update_footprint(old, &b).unwrap();
+    let new = update_footprint(old, &b).unwrap().text;
     assert!(new.contains("5A") && !new.contains("fp_arc"), "{new}");
     assert_full_circle(&read(&new), "moved to another layer");
 }
@@ -130,7 +130,7 @@ fn a_hole_without_copper_gets_none() {
             ));
             let b = read(&text);
             let w = write(&b);
-            assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+            assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
             assert_eq!(read(&w.text).pads, b.pads, "{kind} {layers} {size}");
         }
     }
@@ -160,7 +160,7 @@ fn a_hole_that_ends_inside_the_board_lists_its_layers() {
         "{}",
         w.text
     );
-    assert_eq!(w.left_out.len(), 1, "{:?}", w.left_out);
+    assert_eq!(w.diagnostics.len(), 1, "{:?}", w.diagnostics);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn the_right_one_of_two_pads_at_one_place_goes() {
             for i in 0..2 {
                 let mut after = old.clone();
                 after.pads.remove(i);
-                let new = update_footprint(&text, &after).unwrap();
+                let new = update_footprint(&text, &after).unwrap().text;
                 assert_eq!(read(&new).pads, after.pads, "{a} | {b} without {i}");
             }
         }
@@ -196,7 +196,7 @@ fn the_right_one_of_two_pads_at_one_place_goes() {
     let mut after = read(&text);
     after.pads.remove(0);
     match update_footprint(&text, &after) {
-        Ok(new) => assert_eq!(read(&new).pads, after.pads),
+        Ok(new) => assert_eq!(read(&new.text).pads, after.pads),
         Err(e) => assert!(matches!(e, LibraryError::Unsupported(_)), "{e}"),
     }
 }
@@ -210,7 +210,7 @@ fn a_change_of_a_pad_that_has_no_form_is_an_error() {
     let mut b = old.clone();
     b.pads[0].number = "3".into();
     assert_eq!(
-        read(&update_footprint(&text, &b).unwrap()).pads[0].number,
+        read(&update_footprint(&text, &b).unwrap().text).pads[0].number,
         "3"
     );
     let mut b = old.clone();
@@ -239,7 +239,7 @@ fn one_table_holds_all_embedded_files() {
     let text = file(&table);
     let mut b = read(&text);
     b.components[0].models.push(model("a.step", 1));
-    let one = update_footprint(&text, &b).unwrap();
+    let one = update_footprint(&text, &b).unwrap().text;
     assert_eq!(one.matches("(embedded_files").count(), 1, "{one}");
 
     // Also in a file that has two tables already, with the model in either.
@@ -263,14 +263,14 @@ fn one_table_holds_all_embedded_files() {
         let mut b = read(&text);
         assert_eq!(b.components[0].models.len(), 1, "{text}");
         b.components[0].models.push(model("b.step", 2));
-        let two = update_footprint(&text, &b).unwrap();
+        let two = update_footprint(&text, &b).unwrap().text;
         assert_eq!(two.matches("(embedded_files").count(), tables, "{two}");
         assert_eq!(read(&two).components[0].models, b.components[0].models);
         b.components[0].models[0] = model("a.step", 3);
-        let three = update_footprint(&two, &b).unwrap();
+        let three = update_footprint(&two, &b).unwrap().text;
         assert_eq!(read(&three).components[0].models, b.components[0].models);
         b.components[0].models.clear();
-        let none = update_footprint(&three, &b).unwrap();
+        let none = update_footprint(&three, &b).unwrap().text;
         assert!(none.contains(font) && !none.contains(".step"), "{none}");
     }
 }
@@ -306,7 +306,11 @@ fn an_embedded_model_reads_back() {
     }
     let w = write(&with("empty.step", ModelFormat::Step, &[]));
     assert!(!w.text.contains("embed"), "{}", w.text);
-    assert!(w.left_out[0].contains("empty.step"), "{:?}", w.left_out);
+    assert!(
+        w.diagnostics[0].message.contains("empty.step"),
+        "{:?}",
+        w.diagnostics
+    );
 }
 
 #[test]
@@ -321,7 +325,7 @@ fn texts_that_name_the_part_follow_it() {
     let text = file(&items);
     let mut b = read(&text);
     b.components[0].designator = "U1".into();
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert_eq!(
         new,
         text.replace("\"Reference\" \"REF**\"", "\"Reference\" \"U1\"")
@@ -330,7 +334,7 @@ fn texts_that_name_the_part_follow_it() {
     // The caller moves one of them and gives another a text of its own.
     b.texts[2].text.position.x = mm(1.0);
     b.texts[3].text.text = "mine".into();
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert!(
         new.contains("(fp_text user \"${REFERENCE}\" (at 1 2 0)"),
         "{new}"
@@ -360,7 +364,7 @@ fn every_designator_and_value_text_is_written() {
         text(TextRole::Value, 4.0, Some(0)),
     ];
     let w = write(&b);
-    assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+    assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
     let mut back: Vec<(String, Coord)> = read(&w.text)
         .texts
         .into_iter()
@@ -388,7 +392,9 @@ fn a_text_becomes_bold_in_every_version() {
         new.text.text = "C".into();
         new.text.position.y = mm(2.0);
         b.texts.push(new);
-        let new = update_footprint(&text, &b).unwrap_or_else(|e| panic!("{version}: {e}"));
+        let new = update_footprint(&text, &b)
+            .unwrap_or_else(|e| panic!("{version}: {e}"))
+            .text;
         let back = read(&new);
         for (a, b) in back.texts.iter().zip(&b.texts) {
             assert_eq!(a.text.text, b.text.text);
@@ -448,17 +454,17 @@ fn a_description_adds_no_field() {
     let mut b = read(&text);
     let properties = &mut b.components[0].properties;
     properties.insert("description".into(), "new".into());
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert_eq!(new, text.replace("old", "new"));
     // The data sheet has no other place than its field.
     let properties = &mut b.components[0].properties;
     properties.insert("datasheet".into(), "d.pdf".into());
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert_eq!(read(&new).components[0].properties["datasheet"], "d.pdf");
     // One that is asked for by its name is added.
     let properties = &mut b.components[0].properties;
     properties.insert("Description".into(), "new".into());
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert!(new.contains("(property \"Description\" \"new\""), "{new}");
 }
 
@@ -480,7 +486,7 @@ fn changed_files_keep_their_line_ends() {
         format: ModelFormat::Step,
         ..Model3d::from_path("")
     });
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert_eq!(
         new.matches('\n').count(),
         new.matches("\r\n").count(),
@@ -512,17 +518,17 @@ fn a_margin_of_zero_is_reported() {
     let mut b = board();
     b.pads = vec![land(Some(0), Some(0)); 3];
     let w = write(&b);
-    assert_eq!(w.left_out.len(), 2, "{:?}", w.left_out);
-    assert!(w.left_out[0].contains("mask") && w.left_out[0].contains('3'));
+    assert_eq!(w.diagnostics.len(), 2, "{:?}", w.diagnostics);
+    assert!(w.diagnostics[0].message.contains("mask") && w.diagnostics[0].message.contains('3'));
     b.pads = vec![land(None, Some(-1000)), land(Some(1000), None)];
-    let lost = write(&b).left_out;
+    let lost = write(&b).diagnostics;
     assert!(lost.is_empty(), "{lost:?}");
     // A file of this version tells it from the board's setting, one of KiCad 7 does not.
     b.pads = vec![land(Some(mm(0.1)), None)];
     let text = write(&b).text;
     let mut b = read(&text);
     b.pads[0].mask_margin = Some(0);
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert_eq!(read(&new).pads, b.pads);
     let old = text.replace("20241229", "20221018");
     assert!(update_footprint(&old, &b).is_err());
@@ -545,14 +551,17 @@ fn a_placed_part_is_reported() {
             side,
             ..b.components[0].clone()
         };
-        let lost = write(&b).left_out;
+        let lost = write(&b).diagnostics;
         assert_eq!(lost.len(), lines, "{lost:?}");
     }
     let flipped = base.replace("F.Cu", "B.Cu");
     let mut b = read(&flipped);
-    assert_eq!(update_footprint(&flipped, &b).unwrap(), flipped);
+    assert_eq!(update_footprint(&flipped, &b).unwrap().text, flipped);
     b.pads[0].size.width = mm(2.0);
-    assert_eq!(read(&update_footprint(&flipped, &b).unwrap()).pads, b.pads);
+    assert_eq!(
+        read(&update_footprint(&flipped, &b).unwrap().text).pads,
+        b.pads
+    );
 }
 
 /// The areas of the mask and paste openings on top.
@@ -609,7 +618,7 @@ fn openings_without_copper_keep_their_size() {
                 ..land(mask, paste)
             });
             let w = write(&b);
-            assert!(w.left_out.is_empty(), "{:?}", w.left_out);
+            assert!(w.diagnostics.is_empty(), "{:?}", w.diagnostics);
             assert!(!w.text.contains("_margin"), "{}", w.text);
             let (a, c) = (openings(&b), openings(&read(&w.text)));
             for (a, c) in a.into_iter().zip(c) {
@@ -626,7 +635,7 @@ fn openings_without_copper_keep_their_size() {
     });
     let w = write(&b);
     assert_eq!(read(&w.text).pads, []);
-    assert_eq!(w.left_out.len(), 1);
+    assert_eq!(w.diagnostics.len(), 1);
 }
 
 #[test]
@@ -637,7 +646,7 @@ fn a_colon_is_not_part_of_a_name() {
         b.components[0].library = library.map(Into::into);
         let w = write(&b);
         let name = read(&w.text).components.remove(0).footprint;
-        (name, w.left_out.len())
+        (name, w.diagnostics.len())
     };
     assert_eq!(named("SOT:23", None), ("SOT_23".into(), 1));
     assert_eq!(named("Device:", None), ("Device_".into(), 1));
@@ -687,7 +696,7 @@ fn drawings_are_added_and_removed_in_place() {
             ..silk(rect(0))
         },
     ]);
-    let new = update_footprint(&text, &b).unwrap();
+    let new = update_footprint(&text, &b).unwrap().text;
     assert!(new.contains("\"kept\"") && new.contains("\"pad\""), "{new}");
     let mut after = read(&new);
     assert_eq!(after.graphics.len(), 9, "{new}");
@@ -704,8 +713,8 @@ fn drawings_are_added_and_removed_in_place() {
     let mut fewer = after.clone();
     fewer.graphics.remove(4);
     fewer.graphics.remove(2);
-    let less = update_footprint(&new, &fewer).unwrap();
+    let less = update_footprint(&new, &fewer).unwrap().text;
     assert_eq!(read(&less).graphics, fewer.graphics, "{less}");
     after.graphics.truncate(1);
-    assert_eq!(update_footprint(&new, &after).unwrap(), text);
+    assert_eq!(update_footprint(&new, &after).unwrap().text, text);
 }

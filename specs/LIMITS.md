@@ -14,14 +14,31 @@
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `kicad.pcb.copper-layers-changed` | info | Copper layers were added or removed, so custom rules, plot settings and zones need a look |
 | `kicad.pcb.embedded-model` | warning | A 3D model stored in the file is missing, damaged or over a limit |
 | `kicad.pcb.open-outline` | warning | `Edge.Cuts` does not close |
 | `kicad.pcb.skipped` | info | Items the reader does not know or the model cannot hold |
+| `kicad.pcb.stackup-changed` | info or warning | A stack-up is stored in another way than it was given, or has something to look at |
+| `kicad.pcb.stackup-not-written` | warning | A figure of a stack-up that KiCad, or the version of the file, has no place for |
 | `kicad.pcb.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
+| `kicad.lib.copper-not-written` | warning | Copper, a hole, a net or the pads of a pin are not in the written item |
+| `kicad.lib.dimension-changed` | info | A dimension of a footprint at a skew angle measures between two points now |
+| `kicad.lib.embedded-file-missing` | warning | An item that was taken out names a file that the design does not hold |
+| `kicad.lib.fields-not-extracted` | info | Fields of the placed part are not in the footprint that was taken out |
+| `kicad.lib.height-not-written` | info | The component height is not in the written item |
+| `kicad.lib.image-not-extracted` | warning | A reference image on the bottom was left out |
+| `kicad.lib.look-not-written` | info | A color, a font, line endings or the like are not in the written item |
+| `kicad.lib.model-not-written` | warning | A 3D model, or the place of one, is not in the written item |
+| `kicad.lib.name-changed` | warning | A part of the name is not in the written item |
+| `kicad.lib.not-written` | warning | Something else is not in the written item |
+| `kicad.lib.pin-number-changed` | info | A pin has the number of its pad |
+| `kicad.lib.placeholder-replaced` | info | A reference or value that stands for none was replaced |
+| `kicad.lib.project-model` | info | A 3D model of a footprint that was taken out is a file of the project |
 | `kicad.lib.unreadable-footprint` | error | A file of a footprint folder could not be read and is left out |
+| `kicad.lib.zero-margin-not-written` | info | A margin of zero, which overrides that of the board, is not in the written item |
 | `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
 | `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
 | `kicad.project.invalid-text` | warning | A file read from bytes is not all UTF-8; what is not was replaced |
@@ -42,6 +59,9 @@
 | `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be read or parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
 
+- **2.2** The writers report with the same type. What changes how an item connects or is made is a warning, and what only changes its looks
+  is an info. A diagnostic is a whole sentence. The same thing lost more than once is one diagnostic with a `count`; `items` names the pin, pad, text or field.
+
 ## KT-LIMIT-3 Limits
 
 | Limit | Value | Beyond it |
@@ -56,6 +76,7 @@
 | Work of expanding the texts of one document | 512 MiB written, 64 bytes counted for a variable (`MAX_EXPANSION_WORK`) | Further texts stay as written, `kicad.pcb.unsupported` or `kicad.sch.unsupported` |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
 | Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
+| Pins that are written for the pads of the pins of one symbol | 524,288 (`MAX_EXPANDED_ITEMS`) | Pins keep their own numbers, `kicad.lib.copper-not-written` |
 | Fields of the derived symbols of a library, inherited ones included | 524,288 (`MAX_EXPANDED_ITEMS`) | Further derived symbols keep their own fields only, `kicad.sch.unsupported` |
 | Bodies of placed symbols, all sheets of a schematic | 2,097,152 points, pins, pads and texts (`MAX_PLACED_ITEMS`) | Further symbols have fields only, `kicad.sch.unsupported` |
 | Embedded file | 32 MiB, 128 MiB in all | Model path stays, `kicad.pcb.embedded-model` |

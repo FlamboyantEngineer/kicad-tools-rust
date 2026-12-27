@@ -2,10 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kicad_tools::library::{
-    LibraryError, read_symbol, update_footprint, update_footprint_item, update_symbol,
-    update_symbol_item,
-};
+use kicad_tools::library::{LibraryError, read_symbol, update_footprint, update_symbol};
 use kicad_tools::{read_footprint, read_symbol_library};
 
 /// The sample files with this ending.
@@ -37,11 +34,7 @@ fn one_symbol_is_what_the_whole_library_has() {
             assert_eq!(read_symbol(&text, &symbol.lib_id).unwrap(), symbol);
             let mut after = symbol.clone();
             after.properties.insert("Added".into(), "yes".into());
-            let changed = update_symbol_item(&text, &symbol.lib_id, &after).unwrap();
-            assert_eq!(
-                update_symbol(&text, &symbol.lib_id, &after).unwrap(),
-                changed.text
-            );
+            let changed = update_symbol(&text, &symbol.lib_id, &after).unwrap();
             let all = read_symbol_library("", &changed.text).unwrap().symbols;
             let whole = all.into_iter().find(|s| s.lib_id == symbol.lib_id);
             assert_eq!(whole.unwrap(), changed.item);
@@ -98,8 +91,7 @@ fn a_changed_footprint_is_what_its_file_has() {
         if after.pads.iter().any(|p| p.drill.is_some()) {
             after.pads.clone_from(&board.pads);
         }
-        let changed = update_footprint_item(&text, &after).unwrap();
-        assert_eq!(update_footprint(&text, &after).unwrap(), changed.text);
+        let changed = update_footprint(&text, &after).unwrap();
         let whole = read_footprint("", &changed.text).unwrap().footprints.pop();
         assert_eq!(whole.unwrap(), changed.item);
         assert_eq!(changed.item.components[0].footprint, "Renamed");

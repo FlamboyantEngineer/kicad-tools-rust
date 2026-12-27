@@ -10,7 +10,7 @@ use crate::files::{FileKind, file_name, stem};
 use crate::sexpr::root_lists;
 use crate::write::{self, FootprintOptions};
 
-use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint_item};
+use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint};
 
 /// Reads the footprints of a `.pretty` folder as one library. `files` gives the path and content of each
 /// file, in the order wanted; those that are no `.kicad_mod` are passed over.
@@ -147,6 +147,7 @@ pub struct FootprintFolder {
 
 /// What a change does to the files of a [`FootprintFolder`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct FolderChange {
     /// The files to write and, with `None`, to delete, in the order to do it in: so that no footprint is
     /// gone when the second step fails, except where a name changes in case alone, which is one file on some
@@ -154,8 +155,8 @@ pub struct FolderChange {
     pub files: Vec<(String, Option<String>)>,
     /// The footprint as the new file reads. `None` when it was removed.
     pub footprint: Option<Board>,
-    /// What the file does not hold of what was given, one line for each.
-    pub left_out: Vec<String>,
+    /// What the file does not hold of what was given. The codes are in `specs/LIMITS.md`.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl FootprintFolder {
@@ -180,7 +181,7 @@ impl FootprintFolder {
         found.map(String::as_str)
     }
 
-    /// Adds the first component of `board`, or with `replace` puts it in the place of the footprint of its
+    /// Adds the component of `board`, or with `replace` puts it in the place of the footprint of its
     /// name.
     ///
     /// # Errors
@@ -197,14 +198,14 @@ impl FootprintFolder {
         if old.is_some() && !replace {
             return Err(LibraryError::Exists(name.to_owned()));
         }
-        let written = write::footprint_with_report(board, options)
+        let written = write::footprint(board, options)
             .map_err(|e| LibraryError::Unsupported(e.to_string()))?;
         let read = crate::read_footprint("", &written.text);
         let footprint = read.ok().and_then(|mut design| design.footprints.pop());
         Ok(FolderChange {
             files: moved(old, name, written.text),
             footprint,
-            left_out: written.left_out,
+            diagnostics: written.diagnostics,
         })
     }
 
@@ -226,7 +227,7 @@ impl FootprintFolder {
         Ok(FolderChange {
             files: moved(old, name, text.to_owned()),
             footprint: Some(board),
-            left_out: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 
@@ -249,11 +250,11 @@ impl FootprintFolder {
         if new.is_some_and(|new| new != old) {
             return Err(LibraryError::Exists(new_name.to_owned()));
         }
-        let changed = update_footprint_item(text, after)?;
+        let changed = update_footprint(text, after)?;
         Ok(FolderChange {
             files: moved(Some(old), new_name, changed.text),
             footprint: Some(changed.item),
-            left_out: Vec::new(),
+            diagnostics: changed.diagnostics,
         })
     }
 
@@ -267,7 +268,7 @@ impl FootprintFolder {
         Ok(FolderChange {
             files: vec![(file.to_owned(), None)],
             footprint: None,
-            left_out: Vec::new(),
+            diagnostics: Vec::new(),
         })
     }
 }
@@ -365,7 +366,7 @@ mod tests {
                 .unwrap()
                 .footprints
                 .remove(0);
-            let model = write::footprint_with_report(
+            let model = write::footprint(
                 &Board {
                     components: vec![Component {
                         models: vec![Model3d {

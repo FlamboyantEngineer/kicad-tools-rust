@@ -29,8 +29,8 @@
   derived from, and must not be of an older format; a library without a version counts as the newest, as for the reader. `rename_symbol` and `rename_footprint` change the name, and the Value field when it
   repeats the name. Earlier symbols of the name, which the reader hides, go.
 
-- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from. `update_symbol_item` and
-  `update_footprint_item` also return the changed item as the new file reads.
+- **2.7** `read_symbol` gives one symbol as the whole library would, reading only it and those it is derived from. Adding and changing
+  a symbol or footprint return `Changed`: the text of the file, the item as that text reads, and what it does not hold.
 - **2.8** `check_name` refuses a blank name, and one with a control character or one of `/ \ : * ? " < > |`, which a file name cannot have.
   `safe_name` puts `_` in their place.
 - **2.9** `symbol_text` gives the text of one symbol and of those it is derived from. It is the same as long as nobody changes them, whatever
@@ -74,13 +74,17 @@
   placed part come along; the reference stays the prefix.
 - **6.3** The new library states the newest version of the symbol library format that is not after that of the sheet. `replace_symbol` puts
   it in the place of a symbol of its name, and leaves the rest of the library. `put_extracted_symbol` does either, and keeps the format of
-  an older library: the symbol is written in it by [WRITE-SYMBOL.md](WRITE-SYMBOL.md), and `left_out` names what does not fit, such as
+  an older library: the symbol is written in it by [WRITE-SYMBOL.md](WRITE-SYMBOL.md), and `diagnostics` tell what does not fit, such as
   embedded files, further body styles and alternate pin functions.
 - **6.4** `extract_footprint` gives a footprint at the origin and not turned, with its pads, texts, dimensions and zones. Zones are moved
   where the board has them in its own frame, before version 20260616. The reference becomes `REF**` and the value the name. Nets, ids,
-  sheets, the lock and "do not populate" go. The other fields go too and are named in `notes`, unless `keep_fields` is set.
+  sheets, the lock and "do not populate" go. The other fields go too and are named in `diagnostics`, unless `keep_fields` is set.
 - **6.5** One on the bottom is turned over from top to bottom, as KiCad does, with its layers, inner ones too; 3D models stay. A
   reference image is left out with a note. A table, or a pad with a shape for each layer, is `Unsupported` there.
-- **6.6** Files that the item names and the design holds, such as 3D models, come along. `notes` names those that the design does not hold,
+- **6.6** Files that the item names and the design holds, such as 3D models, come along. `diagnostics` name those that the design does not hold,
   and 3D models that are named from the project's folder. The root sheet has the files of all sheets: give it as `root_sheet`.
 - **6.7** `FootprintFolder::put_text` tells which files a footprint's text changes in a `.pretty` folder.
+- **6.8** `SheetParts` and `BoardParts` read a design once to take many items out of it. Each item is the one the functions above give.
+- **6.9** The new file names `ExtractOptions::generator` as the program that wrote it, else this crate.
+- **6.10** A dimension that measures along an axis of the board becomes one between two points when the footprint was at an angle other
+  than a quarter turn. Its value and the place of its line stay, and a diagnostic tells.
