@@ -208,6 +208,28 @@ impl FootprintFolder {
         })
     }
 
+    /// Adds the footprint in the `.kicad_mod` file `text` as it is written, or with `replace` puts it in the
+    /// place of the footprint of its name.
+    ///
+    /// # Errors
+    /// When `text` is not one footprint, or its name is taken and `replace` is not set, is empty or cannot be a
+    /// file name.
+    pub fn put_text(&self, text: &str, replace: bool) -> Result<FolderChange, LibraryError> {
+        let read = crate::read_footprint("", text);
+        let mut read = read.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
+        let board = read.footprints.pop().ok_or(LibraryError::NoName)?;
+        let name = name_of(&board)?;
+        let old = self.file_of(name);
+        if old.is_some() && !replace {
+            return Err(LibraryError::Exists(name.to_owned()));
+        }
+        Ok(FolderChange {
+            files: moved(old, name, text.to_owned()),
+            footprint: Some(board),
+            left_out: Vec::new(),
+        })
+    }
+
     /// Changes the footprint `name`, whose file holds `text`, into `after`, as
     /// [`update_footprint`](super::update_footprint) does. One with a new name moves to the file of that name.
     ///

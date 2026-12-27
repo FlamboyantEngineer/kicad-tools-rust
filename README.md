@@ -117,6 +117,9 @@ copy of what the reader gives, and only what differs is written into the file.
 `library::remove_symbol` takes a symbol out. `library::list_library` finds or adds a library in a project's table, and
 `library::FootprintFolder` tells which files of a `.pretty` folder a change writes.
 
+`library::extract_symbol` and `library::extract_footprint` take a part out of a `.kicad_sch` or `.kicad_pcb` file as a
+library item, also when the library it came from is lost.
+
 `pcb::change_stackup` gives a board file another stack-up: materials, thicknesses, finish, and added or removed copper layers.
 It changes the text in place. Refill the zones in KiCad after a change of copper layers.
 

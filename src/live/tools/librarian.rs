@@ -19,6 +19,8 @@ use super::super::{ApiError, Client, Document, LibraryScope, LibraryType, Schema
 use super::files::{BACKUPS, Changes, backups, plain, restore};
 use super::{Args, Effect, Entry, Toolbox, fits, invalid, is_board, library_id, page};
 
+pub(super) mod extract;
+
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
         name: "find_library_uses",
@@ -72,7 +74,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "restore_library_backup",
-        description: "Bring back the files that manage_library, manage_library_items or reuse_sheet changed. Without backup, lists the backups. A restore is backed up too.",
+        description: "Bring back the files that manage_library, manage_library_items, extract_library_items or reuse_sheet changed. Without backup, lists the backups. A restore is backed up too.",
         effect: Effect::Writes,
         properties: r#"
             "backup": {"type": "string", "description": "The backup such a tool gave."},

@@ -10,7 +10,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 | Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `add_zones`, `refill_zones`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
 | Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb` |
 | Settings | `get_settings`, `update_settings`, `update_net_classes` |
-| Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint`, `find_library_uses`, `manage_library`, `manage_library_items`, `restore_library_backup`, `compare_footprints` |
+| Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint`, `find_library_uses`, `manage_library`, `manage_library_items`, `extract_library_items`, `restore_library_backup`, `compare_footprints` |
 | Pictures and models | `capture_image`, `measure_3d_models` |
 
 ## KT-TOOLS-1 The tools
@@ -175,6 +175,10 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
   hides a global one of its name. A restore needs no `scope`.
 - **7.14** Links stay links: the file one leads to is changed, and its place has to be allowed (7.4). To delete a library that is a link to
   a file takes away the link alone.
+- **7.15** `extract_library_items` takes symbols out of the open schematic, from all its sheets, or footprints out of the open board, into a
+  library of the table (KT-TABLE-6). They are as they are in KiCad, with unsaved changes. The design does not change and keeps its links.
+  A taken name is refused without `replace`, and so are two items that would get the same id, a library that is a folder with a file
+  for each symbol, and what 7.4 says of places and files.
 
 ## KT-TOOLS-8 Pictures and 3D models
 

@@ -669,6 +669,18 @@ fn library_tools() {
         "{checks}"
     );
 
+    // Items of the open designs go into libraries, and KiCad reads them there.
+    let taken = json!({"kind": "footprint", "items": [{"reference": "U1", "to": "parts:Taken"}]});
+    run("extract_library_items", taken);
+    let taken = json!({"kind": "symbol", "items": [{"reference": "U1", "to": "parts:Taken"}]});
+    run("extract_library_items", taken);
+    for (kind, id) in [("footprint", "parts:Taken"), ("symbol", "parts:Taken")] {
+        let item = run("get_library_item", json!({"kind": kind, "id": id}));
+        assert!(item.to_string().contains("Taken"), "{item}");
+    }
+    let taken = at("parts.pretty/Taken.kicad_mod");
+    std::fs::remove_file(taken).unwrap();
+
     // What is used stays, and a design with unsaved changes is left alone.
     let delete = json!({"action": "delete", "kind": "symbol", "library": "basics"});
     assert!(kicad.call("manage_library", &delete).is_err());
