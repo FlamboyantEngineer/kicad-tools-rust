@@ -92,6 +92,19 @@ fn rows_of_teeth_are_found_in_every_direction() {
 
 /// KT-LIVE-10.7
 #[test]
+fn a_pattern_cannot_extend_across_a_bend_at_either_end() {
+    let mut corners = vec![[-2_000_000, -2_000_000]];
+    corners.extend(drawn(0, 1, 2_000_000, 0));
+    corners.push([3_280_000, 2_000_000]);
+    let found = rows(&lines(&corners, 0));
+    let [row] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    assert!(row.more.iter().all(|&length| length < 1.0), "{row:?}");
+}
+
+/// KT-LIVE-10.7
+#[test]
 fn what_is_no_row_of_teeth_stays() {
     let bump = [
         [0, 0],
@@ -125,15 +138,39 @@ fn what_is_no_row_of_teeth_stays() {
 fn an_arc_is_measured_along_its_curve() {
     let at = |x, y| vector(Point::new(x, y));
     let arc = Message::new("board.types.Arc")
+        .with("net.name", "CLK")
         .with("start", at(1_000_000, 0))
         .with("mid", at(707_107, 707_107))
         .with("end", at(0, 1_000_000));
     let track = Message::new("board.types.Track")
+        .with("net.name", "CLK")
         .with("start", at(0, 0))
         .with("end", at(3_000_000, 4_000_000));
-    let length = copper(&[arc, track]);
+    let length = copper(&[arc, track])["CLK"];
     assert!(
         (length - 5e6 - std::f64::consts::FRAC_PI_2 * 1e6).abs() < 10.0,
         "{length}"
     );
+}
+
+/// KT-LIVE-10.7
+#[test]
+fn opposite_length_errors_in_a_pair_do_not_cancel() {
+    let track = |net: &str, length: i64| {
+        Message::new("board.types.Track")
+            .with("net.name", net)
+            .with("start", vector(Point::new(0, 0)))
+            .with("end", vector(Point::new(length, 0)))
+    };
+    let before = [track("D_P", 5_000_000), track("D_N", 6_000_000)];
+    let wanted = copper(&before);
+    let changed = |delta: i64| {
+        [
+            track("D_N", 6_000_000 - delta),
+            track("D_P", 5_000_000 + delta),
+        ]
+    };
+    assert!(same_lengths(&wanted, &changed(20_000)));
+    assert!(!same_lengths(&wanted, &changed(20_001)));
+    assert!(!same_lengths(&wanted, &[track("D_P", 11_000_000)]));
 }

@@ -159,8 +159,9 @@ fn rows_of(points: &[Point], tracks: &[usize]) -> Vec<Row> {
                 return None;
             };
             let [far, aside] = place(along, first[0], at);
-            let length = far - place(along, first[0], before)[0];
-            (aside.abs() <= ROUNDING && length > 0.0).then_some(length)
+            let [near, offset] = place(along, first[0], before);
+            (aside.abs() <= ROUNDING && offset.abs() <= ROUNDING && far > near)
+                .then_some(far - near)
         };
         let (mut end, mut teeth, mut highest) = (start + 7, 1, height.abs());
         // The next tooth begins where this one ends, or after a straight track.
@@ -206,8 +207,8 @@ fn point(item: &Message, field: &str) -> Option<Point> {
     Some(Point::new(x, y))
 }
 
-/// The length of the copper of tracks and arcs, in nanometres.
-fn copper(items: &[Message]) -> f64 {
+/// The length of the copper of tracks and arcs on each net, in nanometres.
+fn copper(items: &[Message]) -> BTreeMap<&str, f64> {
     let length = |item: &Message| {
         let (start, end) = (point(item, "start")?, point(item, "end")?);
         let mid = (item.kind() == "Arc").then(|| point(item, "mid"));
@@ -219,7 +220,24 @@ fn copper(items: &[Message]) -> f64 {
             None => start.distance(end),
         })
     };
-    items.iter().filter_map(length).sum()
+    let mut lengths = BTreeMap::new();
+    for item in items {
+        if let Some(len) = length(item) {
+            *lengths.entry(item.text("net.name")).or_default() += len;
+        }
+    }
+    lengths
+}
+
+/// The two nets share a tuning target, but a gain on one cannot offset a loss on the other.
+fn same_lengths(wanted: &BTreeMap<&str, f64>, now: &[Message]) -> bool {
+    let current = copper(now);
+    current.len() == wanted.len()
+        && wanted.iter().all(|(net, length)| {
+            current
+                .get(net)
+                .is_some_and(|actual| (actual - length).abs() <= SAME_LENGTH)
+        })
 }
 
 /// A net, or the two of a pair, with its teeth.
@@ -421,8 +439,15 @@ impl BurstBoard {
             board.create(&group.straight)
         })?;
         let rows = group.rows.first().map_or(0, Vec::len);
-        let each = nets.len() as f64;
-        let gain = (wanted - copper(&board.items_by_net(&nets, &TRACKS)?)) / each;
+        let base = copper(&board.items_by_net(&nets, &TRACKS)?)
+            .values()
+            .sum::<f64>();
+        let gain = (wanted.values().sum::<f64>() - base) / nets.len() as f64;
+        let tuned = || {
+            board
+                .items_by_net(&nets, &TRACKS)
+                .map(|now| same_lengths(&wanted, &now))
+        };
         let refused = || Kept::Because("KiCad did not make the teeth".to_owned());
         let mut target = 0;
         let mut made: Vec<Message> = Vec::new();
@@ -437,7 +462,7 @@ impl BurstBoard {
                 pattern = self.aim(pattern, target)?.ok_or_else(refused)?;
             }
             made.push(pattern);
-            if self.missing(&nets, wanted)? <= SAME_LENGTH * each {
+            if tuned()? {
                 break;
             }
         }
@@ -447,16 +472,10 @@ impl BurstBoard {
                 self.aim(pattern, target)?;
             }
         }
-        if self.missing(&nets, wanted)? > SAME_LENGTH * each {
+        if !tuned()? {
             return Err(refused());
         }
         Ok(())
-    }
-
-    /// How far the copper of nets is from this length.
-    fn missing(&self, nets: &[&str], wanted: f64) -> Result<f64, ApiError> {
-        let now = self.board().items_by_net(nets, &TRACKS)?;
-        Ok((copper(&now) - wanted).abs())
     }
 
     /// Makes a pattern again with this length.

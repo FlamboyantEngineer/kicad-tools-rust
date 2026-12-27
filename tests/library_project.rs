@@ -166,6 +166,15 @@ fn given_texts_are_enough() {
     assert!(matches!(made, Err(Error::NoGlobalTable)));
 }
 
+/// KT-LIBPROJ-1.2
+#[test]
+fn relative_projects_cannot_be_edited() {
+    let files = files();
+    let project = LibraryWorkspace::new(&files, "w/p", KicadPlaces::default());
+    let edit = project.ready(project.changes(), EditOptions::default());
+    assert!(matches!(edit, Err(Error::NoProject)));
+}
+
 /// KT-LIBPROJ-2.2
 #[test]
 fn a_refusal_says_what_it_is_about() {
@@ -247,13 +256,7 @@ fn libraries_are_found_where_they_really_are() {
     let rows: Vec<_> = rows
         .iter()
         .filter(|r| !r.is_table)
-        .map(|r| {
-            (
-                &*r.row.name,
-                r.path.as_ref().and_then(|p| p.to_str()),
-                r.global,
-            )
-        })
+        .map(|r| (&*r.row.name, r.path.as_deref(), r.global))
         .collect();
     assert_eq!(
         rows,
@@ -264,10 +267,12 @@ fn libraries_are_found_where_they_really_are() {
             ("Stock", Some("/usr/share/kicad/footprints/S.pretty"), true),
             ("own", Some("/own/o.pretty"), true),
         ]
+        .map(|(name, path, global)| (name, path.map(Path::new), global))
     );
     let global = project.rows(None, FOOTPRINT).unwrap();
     let gone = global.iter().find(|r| r.row.name == "gone").unwrap();
-    assert_eq!(gone.problem.as_deref(), Some("/none is missing"));
+    let problem = gone.problem.as_deref().unwrap().replace('\\', "/");
+    assert_eq!(problem, "/none is missing");
     // KiCad's own libraries stay as they are.
     let options = EditOptions {
         global: true,

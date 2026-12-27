@@ -9,6 +9,8 @@ nested tables holds here too.
 - **1.1** `LibraryWorkspace` stands for a project by its folder, further projects, and the places of one KiCad. An edit gives the
   changes and writes nothing.
 - **1.2** Files come from a `LibraryFiles`: `Disk`, or a map of full paths and bytes. With a map, `ChangeSet::files` gives the new files.
+  Paths rooted at `/` are full paths in a map on every platform. On disk, project folders, settings and library addresses after expansion
+  must be absolute on the host system, including a drive or share on Windows.
 - **1.3** Designs that the calling program has open are given with `with_open_design`, with the text of unsaved changes. A lock on them is no
   obstacle, and their uses count as they are open.
 
@@ -24,7 +26,9 @@ nested tables holds here too.
 
 - **3.1** `ChangeSet::apply` writes all files or none, as in KT-TOOLS-7.6. `LibraryWorkspace::ready` checks changes that the caller made.
 - **3.2** `Backups` keeps the old files in the folder that the caller chooses, or none are kept. Files of the project are named from its folder.
-  A restore gives changes to apply as any others, under the rules of KT-TOOLS-7.7.
+  Both the folder as given and its resolved path count, including a Windows short name and its long form. A restore checks
+  both the path in the backup and where links lead, and gives changes to apply under the rules of KT-TOOLS-7.7.
+  Backup and restore refuse paths where removing `..` would lead to a different directory through a link.
 
 ## KT-LIBPROJ-4 Places
 

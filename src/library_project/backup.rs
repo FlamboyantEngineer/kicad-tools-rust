@@ -19,10 +19,33 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     Disk.read(path).map_err(|e| Error::io(path, e))
 }
 
+/// Removing `..` after a link can change which project a backup belongs to.
+/// Compare the directories before looking at a file, which may itself be a link.
+fn backup_path(path: &Path) -> Result<PathBuf, Error> {
+    if let Some(up) = path
+        .ancestors()
+        .find(|p| p.components().next_back() == Some(Component::ParentDir))
+        && Disk.real(up) != Disk.real(&plain(up))
+    {
+        let why = format!("{} changes place when removing ..", path.display());
+        return Err(Error::BadBackup(why));
+    }
+    Ok(plain(path))
+}
+
+/// A workspace resolves its root, but callers may use a link or a Windows short name.
+/// Strip only a project prefix so a link outside the project pointing in cannot pass for a local file.
+fn project_name<'p>(path: &'p Path, project: &Path, real: &Path) -> Option<&'p Path> {
+    path.strip_prefix(project)
+        .or_else(|_| path.strip_prefix(real))
+        .ok()
+}
+
 /// Whether a file is in the project's folder, by its path and where links lead.
 pub(crate) fn inside(project: &Path, path: &Path) -> bool {
     let (project, path) = (plain(project), plain(path));
-    path.starts_with(&project) && Disk.real(&path).starts_with(Disk.real(&project))
+    let real = Disk.real(&project);
+    project_name(&path, &project, &real).is_some() && Disk.real(&path).starts_with(real)
 }
 
 /// Where the old files of changes are kept: a folder with one folder for each backup.
@@ -107,6 +130,7 @@ impl Backups {
         name: &str,
         options: RestoreOptions,
     ) -> Result<ChangeSet<'static>, Error> {
+        let project = backup_path(&self.project)?;
         if !self.list().iter().any(|b| b.name == name) {
             return Err(Error::NoBackup(name.to_owned()));
         }
@@ -123,7 +147,7 @@ impl Backups {
             })
         };
         for file in list(&about, "files") {
-            let (path, within) = self.place(file)?;
+            let (path, within) = Self::place(&project, file)?;
             allowed(&path, within)?;
             let now = changes.bytes(&path)?;
             if !options.force && now.as_deref().map(digest).as_deref() != text(file, "after") {
@@ -143,7 +167,7 @@ impl Backups {
             changes.write(&path, old.ok_or(Error::Missing(from))?);
         }
         for folder in list(&about, "folders") {
-            let (path, within) = self.place(folder)?;
+            let (path, within) = Self::place(&project, folder)?;
             allowed(&path, within)?;
             if is_true(folder, "made") {
                 changes.remove_folder(&path);
@@ -155,13 +179,13 @@ impl Backups {
     }
 
     /// Where a file of a backup belongs, and whether that is certainly in this project's folder.
-    fn place(&self, file: &Json) -> Result<(PathBuf, bool), Error> {
+    fn place(project: &Path, file: &Json) -> Result<(PathBuf, bool), Error> {
         let given = text(file, "path").unwrap_or_default();
         let path = Path::new(given);
         if path.is_absolute() {
             // Backups made before names were relative have the project's own files like this too.
-            let path = plain(path);
-            let known = inside(&self.project, &path);
+            let path = backup_path(path)?;
+            let known = inside(project, &path);
             return Ok((path, known));
         }
         let normal = path.components().all(|c| matches!(c, Component::Normal(_)));
@@ -169,13 +193,14 @@ impl Backups {
             let why = format!("the backup names no file with {given:?}");
             return Err(Error::BadBackup(why));
         }
-        let path = plain(&self.project).join(path);
-        let known = inside(&self.project, &path);
+        let path = project.join(path);
+        let known = inside(project, &path);
         Ok((path, known))
     }
 
     /// Copies the old files into a new folder and lists them there. Returns its name.
     fn keep(&self, changes: &ChangeSet<'_>, title: &str, before: &[Old]) -> Result<String, Error> {
+        let project = backup_path(&self.project)?;
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
         let seconds = since.map_or(0, |d| d.as_secs());
         fs::create_dir_all(&self.folder).map_err(|e| Error::io(&self.folder, e))?;
@@ -188,7 +213,7 @@ impl Backups {
                 Err(e) => Some(Err(Error::io(folder, e))),
             })
             .expect("the numbers do not end")?;
-        match self.fill(changes, &backup, title, seconds, before) {
+        match Self::fill(&project, changes, &backup, title, seconds, before) {
             Ok(()) => Ok(name),
             Err(e) => {
                 let _ = fs::remove_dir_all(&backup);
@@ -198,19 +223,19 @@ impl Backups {
     }
 
     fn fill(
-        &self,
+        project: &Path,
         changes: &ChangeSet<'_>,
         backup: &Path,
         title: &str,
         seconds: u64,
         before: &[Old],
     ) -> Result<(), Error> {
-        let project = plain(&self.project);
+        let real = Disk.real(project);
         let named = |path: &Path| {
-            let path = plain(path);
-            let (path, outside) = match path.strip_prefix(&project) {
-                Ok(within) => (within, false),
-                Err(_) => (&*path, true),
+            let path = backup_path(path)?;
+            let (path, outside) = match project_name(&path, project, &real) {
+                Some(within) => (within, false),
+                None => (&*path, true),
             };
             let name = path.to_str();
             let name = name.ok_or_else(|| Error::NameNotUtf8(path.to_owned()))?;
@@ -556,6 +581,78 @@ mod tests {
         apply(back, &at("moved"), "back").unwrap();
         assert_eq!(text("moved/a"), "old");
         assert!(!at("first").exists());
+    }
+
+    /// KT-LIBPROJ-3.2, KT-TOOLS-7.7
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_project_alias_keeps_backup_names_relative() {
+        let folder = Folder::new("alias");
+        let project = folder.0.join("project");
+        fs::create_dir(&project).unwrap();
+        let real = Disk.real(&project);
+        #[cfg(windows)]
+        let alias = project.canonicalize().unwrap();
+        #[cfg(unix)]
+        let alias = {
+            let alias = folder.0.join("alias");
+            std::os::unix::fs::symlink(&project, &alias).unwrap();
+            alias
+        };
+        assert_ne!(alias, real);
+        let file = real.join("new/sub");
+        let mut changes = ChangeSet::new(&Disk);
+        changes.write(&file, "new");
+        let id = apply(changes, &alias, "add").unwrap();
+        let manifest = about(&kept(&alias).folder.join(&id)).unwrap();
+        for (key, expected) in [("files", "new/sub"), ("folders", "new")] {
+            let entry = &list(&manifest, key)[0];
+            assert_eq!(Path::new(text(entry, "path").unwrap()), Path::new(expected));
+            assert!(!is_true(entry, "outside"));
+        }
+        // An absolute entry made under the real name is local too.
+        assert!(inside(&alias, &file));
+        #[cfg(unix)]
+        {
+            let other = folder.0.join("other");
+            std::os::unix::fs::symlink(&project, &other).unwrap();
+            assert!(!inside(&alias, &other.join("new/sub")));
+            std::os::unix::fs::symlink(&folder.0, real.join("out")).unwrap();
+            assert!(!inside(&alias, &real.join("out/away")));
+        }
+        let back = restore(&alias, &id, false, false).unwrap();
+        back.apply("back", None).unwrap();
+        assert!(!real.join("new").exists());
+    }
+
+    /// KT-LIBPROJ-3.2, KT-TOOLS-7.7
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_after_a_link_cannot_switch_projects() {
+        let folder = Folder::new("parent-link");
+        let at = |name: &str| folder.0.join(name);
+        fs::create_dir_all(at("a/board")).unwrap();
+        fs::create_dir_all(at("b/sub")).unwrap();
+        fs::create_dir(at("b/board")).unwrap();
+        std::os::unix::fs::symlink(at("b/sub"), at("a/link")).unwrap();
+        let ambiguous = at("a/link/../board");
+        let ordinary = at("b/sub/../board");
+        fs::write(at("a/board/table"), "new").unwrap();
+        let mut changes = ChangeSet::new(&Disk);
+        changes.write(&at("b/board/table"), "new");
+        let id = apply(changes, &ordinary, "add").unwrap();
+        assert!(restore(&ordinary, &id, false, false).is_ok());
+        for force in [false, true] {
+            let result = restore(&ambiguous, &id, force, false);
+            assert!(matches!(result, Err(Error::BadBackup(_))));
+        }
+        let mut changes = ChangeSet::new(&Disk);
+        changes.write(&ambiguous.join("table"), "changed");
+        let result = apply(changes, &ordinary, "edit");
+        assert!(matches!(result, Err(Error::BadBackup(_))));
+        for name in ["a/board/table", "b/board/table"] {
+            assert_eq!(fs::read(at(name)).unwrap(), b"new");
+        }
     }
 
     /// KT-TOOLS-7.7

@@ -9,7 +9,7 @@ use crate::json::Json;
 use crate::library::{LibraryError, LibraryKind, TableRow, library_uri, table_rows};
 
 use super::changes::ChangeSet;
-use super::files::{EntryKind, is_full, plain};
+use super::files::{EntryKind, plain};
 use super::{LibraryProjectError as Error, LibraryWorkspace};
 
 /// How deep tables may name other tables. KiCad's list of its own libraries is one deep.
@@ -79,9 +79,14 @@ impl KicadFolders {
         variables.extend(own.filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))));
         variables.extend(environment);
         let stock = [&self.symbols, &self.footprints, &self.templates];
+        // Only the workspace knows whether a root without a drive names a place.
         KicadPlaces {
-            used_settings: Some(self.settings.clone()).filter(|p| is_full(p)),
-            stock: stock.into_iter().filter(|p| is_full(p)).cloned().collect(),
+            used_settings: Some(self.settings.clone()).filter(|p| p.has_root()),
+            stock: stock
+                .into_iter()
+                .filter(|p| p.has_root())
+                .cloned()
+                .collect(),
             variables,
             ..KicadPlaces::default()
         }
@@ -260,7 +265,7 @@ impl<'f> LibraryWorkspace<'f> {
             out: Vec::new(),
         };
         let own = project
-            .filter(|p| is_full(p))
+            .filter(|p| self.files.is_full(p))
             .map(|p| p.join(kind.table_name()));
         for (table, global) in own
             .map(|t| (t, false))
@@ -304,7 +309,7 @@ impl<'f> LibraryWorkspace<'f> {
     /// The place a table's address names.
     fn expand(&self, uri: &str, project: Option<&Path>) -> Option<PathBuf> {
         let path = PathBuf::from(self.fill(uri, project)?);
-        is_full(&path).then(|| self.path(path))
+        self.files.is_full(&path).then(|| self.path(path))
     }
 
     /// `path` as a table writes it, so that the project can move with its libraries.
@@ -338,9 +343,14 @@ impl<'f> LibraryWorkspace<'f> {
 
     /// A path from the project's folder, which the caller may name by a link.
     pub fn path(&self, path: impl AsRef<Path>) -> PathBuf {
-        let path = plain(&self.folder.join(path));
+        let path = path.as_ref();
+        let path = if self.files.is_full(path) {
+            plain(path)
+        } else {
+            plain(&self.folder.join(path))
+        };
         match path.strip_prefix(&self.given) {
-            Ok(inside) if is_full(&self.given) => plain(&self.folder.join(inside)),
+            Ok(inside) if self.files.is_full(&self.given) => plain(&self.folder.join(inside)),
             _ => path,
         }
     }
@@ -349,6 +359,33 @@ impl<'f> LibraryWorkspace<'f> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KT-LIBPROJ-1.2
+    #[cfg(windows)]
+    #[test]
+    fn a_root_without_a_drive_belongs_to_the_map_only() {
+        use crate::library_project::{Disk, EditOptions};
+
+        let folders = KicadFolders {
+            settings: "/cfg".into(),
+            ..KicadFolders::default()
+        };
+        let places = folders.places(None, []);
+        let disk = LibraryWorkspace::new(&Disk, "/w/p", places.clone());
+        let edit = disk.ready(disk.changes(), EditOptions::default());
+        assert!(matches!(edit, Err(Error::NoProject)));
+        assert_eq!(disk.global_table(LibraryKind::Footprint), None);
+        assert_eq!(disk.expand("/parts.pretty", None), None);
+
+        let files = BTreeMap::new();
+        let map = LibraryWorkspace::new(&files, "C:/design", places);
+        assert_eq!(
+            map.global_table(LibraryKind::Footprint),
+            Some(PathBuf::from("/cfg/fp-lib-table"))
+        );
+        assert_eq!(map.path("/w/p"), Path::new("/w/p"));
+        assert_eq!(map.path("w/p"), Path::new("C:/design/w/p"));
+    }
 
     #[test]
     fn a_table_address_moves_with_the_project() {
