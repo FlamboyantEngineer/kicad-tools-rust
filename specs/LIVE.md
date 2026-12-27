@@ -121,3 +121,12 @@ pcb-viewer-rust.
   that ends at once, and one that never names the file, are two errors. The editor is left running.
 - **11.4** On Windows a KiCad that starts beside another gets a pipe of its own only when a file `api.sock` is there. One is made for that
   time and goes with it; a file that is there already stays.
+
+## KT-LIVE-12 Project editor lifecycle
+
+- **12.1** The GUI window plan targets the schematic, board, symbol or footprint editor of
+  one identified project. Opening an existing window and closing an absent one do nothing.
+  A reopen saves a present editor before closing it. The host verifies each step and stops
+  on the first failure.
+- **12.2** A whole-project close saves all its open editors before closing any. A reopen
+  starts the manager before restoring exactly the editors that were present.
