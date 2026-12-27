@@ -165,10 +165,16 @@ fn pads_kicad_cannot_express_are_refused() {
     };
     let beside = polygon(&[(1.0, 1.0), (2.0, 1.0), (2.0, 2.0)]);
     let custom = |p: Polygon| smd(PadShape::Custom { polygons: vec![p] }, 2.0, 2.0);
-    assert!(refused(&custom(beside.clone())).contains("origin"));
-    let mut holed = polygon(&[(-3.0, -3.0), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)]);
-    holed.holes.push(beside.outline);
-    assert!(refused(&custom(holed)).contains("hole"));
+    // Around a hole the origin cannot move onto the copper.
+    let mut drilled = custom(beside);
+    drilled.pads[0].kind = PadKind::ThroughHole;
+    drilled.pads[0].copper = Some(LayerSpan::THROUGH);
+    drilled.pads[0].drill = Some(Drill {
+        diameter: mm(0.5),
+        plated: true,
+        ..Drill::default()
+    });
+    assert!(refused(&drilled).contains("origin"));
 
     let mut slot = smd(PadShape::Circle, 4.0, 4.0);
     slot.pads[0].kind = PadKind::ThroughHole;

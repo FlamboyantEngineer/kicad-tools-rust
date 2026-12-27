@@ -44,6 +44,9 @@ connection and islands of each copper zone.
 | `TableRow { name, uri }` | `TableRow::new(name, uri)`; it also has the options, the description and `disabled` |
 | `LibraryError::Unsupported` for a bad name or a missing parent | `BadName`, `MissingParent` |
 
+Copper with a net is written as pads of that net, since KiCad gives lines and shapes of a footprint no net. A footprint
+also keeps its net ties (`Component::net_ties`), the holes in its copper and filled shapes, and the cut-outs of the board.
+
 Models are embedded in a written footprint unless `FootprintOptions::embed_models` is `false`. A new footprint without texts shows `REF**` and its
 name beside the part.
 

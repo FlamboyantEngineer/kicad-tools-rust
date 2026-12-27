@@ -24,6 +24,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod copper;
 mod embed;
 mod lost;
 pub(crate) mod patch;
@@ -203,8 +204,9 @@ pub struct Written {
 
 /// Writes the component of `board` as a `.kicad_mod` footprint.
 ///
-/// Tracks become copper lines, and vias through the board become pads with the number of the pad
-/// they are in. A designator that is empty and has no text becomes `REF**`, and such a value the name of the
+/// Tracks and copper drawings with the net of a numbered pad become free-form pads with its number, other
+/// tracks copper lines. Vias through the board become pads with the number of their net's pad or of the
+/// pad they are in. A designator that is empty and has no text becomes `REF**`, and such a value the name of the
 /// footprint. A field without a text goes above or below the pads and the courtyard.
 ///
 /// Curves of polygons and ellipses are written as short straight edges. What
@@ -443,16 +445,17 @@ pub(crate) fn footprint_as(
     if !attr.is_empty() {
         let _ = writeln!(o, "\t(attr {})", attr.join(" "));
     }
-    for g in board
-        .graphics
-        .iter()
-        .filter(|g| g.component == Some(0) || g.component.is_none())
-    {
+    write_net_ties(&mut o, comp);
+    let copper = if form.in_place {
+        // The file is read again and compared, and copper that became pads is not what was asked for.
+        copper::Copper::drawn(board)
+    } else {
+        copper::sort(board)
+    };
+    for g in &copper.drawings {
         write_graphic(&mut o, g, &mut lost);
     }
-    for t in &board.tracks {
-        write_graphic(&mut o, &drawn_track(t), &mut lost);
-    }
+    write_edges(&mut o, board, &mut lost);
     for (_, t) in board.texts.iter().enumerate().filter(|(i, _)| !used[*i]) {
         let own = t.component.is_none_or(|c| c == 0);
         let text = match t.role {
@@ -486,6 +489,7 @@ pub(crate) fn footprint_as(
             write_pad(&mut o, p, board, form, &mut lost)?;
         }
     }
+    o.push_str(&copper.pads);
     let holes: Vec<Pad> = board.holes.iter().filter_map(Hole::bare_pad).collect();
     for p in &holes {
         write_pad(&mut o, p, board, form, &mut lost)?;
@@ -520,6 +524,10 @@ pub(crate) fn footprint_as(
     }
     write_models(&mut o, comp, options, form, &mut lost)?;
     for (count, pattern) in [
+        (
+            copper.without_net,
+            "the net of {} tracks and drawings on copper",
+        ),
         (buried, "{} vias that do not go through the board"),
         (board.zones.len(), "{} zones and keep-out areas"),
         (
@@ -575,6 +583,68 @@ fn field_places(board: &Board) -> (Point, Point) {
     )
 }
 
+/// Which pads the footprint's copper joins although each has a net of its own.
+fn write_net_ties(o: &mut String, comp: &Component) {
+    let groups = comp.net_ties.iter().filter(|group| !group.is_empty());
+    let groups: Vec<String> = groups
+        .map(|group| {
+            // KiCad separates the numbers by commas.
+            let numbers: Vec<String> = group.iter().map(|n| n.replace(',', "\\,")).collect();
+            quote(&numbers.join(","))
+        })
+        .collect();
+    if !groups.is_empty() {
+        let _ = writeln!(o, "\t(net_tie_pad_groups {})", groups.join(" "));
+    }
+}
+
+/// Draws the outlines and cut-outs of the board on its edge layer. A footprint that was read has the
+/// drawings they were made of, and these are written instead.
+fn write_edges(o: &mut String, board: &Board, lost: &mut Losses) {
+    /// The pen of KiCad's own board edges.
+    const PEN: Coord = 50_000;
+    if board
+        .graphics
+        .iter()
+        .any(|g| g.layer == Layer::BoardOutline)
+    {
+        return;
+    }
+    let mut draw = |shape: Shape| {
+        let stroke = Stroke {
+            width: PEN,
+            ..Stroke::default()
+        };
+        write_graphic(o, &Graphic::new(Layer::BoardOutline, shape, stroke), lost);
+    };
+    for contour in board.outlines.iter().chain(&board.cutouts) {
+        if let Some((center, radius)) = as_circle(contour) {
+            draw(Shape::Circle { center, radius });
+            continue;
+        }
+        let mut start = contour.start;
+        for segment in &contour.segments {
+            let end = segment.end();
+            draw(match segment {
+                PathSegment::Line { .. } => Shape::Line { start, end },
+                PathSegment::Arc { center, sweep, .. } => Shape::Arc {
+                    center: *center,
+                    radius: center.distance(start).round() as Coord,
+                    start_angle: start.angle_from(*center),
+                    sweep: *sweep,
+                },
+            });
+            start = end;
+        }
+        if start != contour.start {
+            draw(Shape::Line {
+                start,
+                end: contour.start,
+            });
+        }
+    }
+}
+
 /// A track as the copper line that a footprint has instead.
 fn drawn_track(t: &Track) -> Graphic {
     Graphic {
@@ -628,7 +698,10 @@ fn via_pad(via: &Via, board: &Board, lost: &mut Losses) -> Option<Pad> {
     }
     Some(Pad {
         component: Some(0),
-        number: around.map_or_else(String::new, |p| p.number.clone()),
+        number: copper::number_of(board, via.net)
+            .or(around.map(|p| p.number.as_str()))
+            .unwrap_or_default()
+            .to_owned(),
         kind: PadKind::ThroughHole,
         position: via.position,
         shape: PadShape::Circle,
@@ -998,9 +1071,14 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Losses) {
                     max,
                     corner_radius,
                 } => contour_points(&Contour::rounded_rect(*min, *max, *corner_radius)),
+                Shape::Polygon(poly) if g.filled => copper::without_holes(poly),
                 Shape::Polygon(poly) => {
-                    if !poly.holes.is_empty() {
-                        lost.on_layer(Kind::Other, "the holes of a polygon on {}", &name);
+                    for hole in &poly.holes {
+                        let _ = writeln!(
+                            o,
+                            "\t(fp_poly {} {stroke} (fill no) (layer {layer}))",
+                            pts(&contour_points(hole))
+                        );
                     }
                     contour_points(&poly.outline)
                 }
@@ -1114,14 +1192,13 @@ fn custom_pad(size: Size, polygons: &[Polygon]) -> Result<CustomPad, &'static st
                 let middle = inner + (outer - inner) / 2;
                 circle_primitive(&mut primitives, center, middle, outer - inner, "no");
             }
-            (_, []) => {
+            _ => {
                 let _ = write!(
                     primitives,
                     " (gr_poly {} (width 0) (fill yes))",
-                    pts(&contour_points(&poly.outline))
+                    pts(&copper::without_holes(poly))
                 );
             }
-            _ => return Err("its free-form copper has a hole"),
         }
     }
     Ok(CustomPad {
@@ -1305,6 +1382,30 @@ fn along_slot(p: &Pad) -> Option<Pad> {
     })
 }
 
+/// A free-form pad without a hole whose origin is not on its copper, which KiCad has no form for, with
+/// its origin moved onto the copper. The copper stays where it is.
+fn on_copper(p: &Pad) -> Option<Pad> {
+    let PadShape::Custom { polygons } = &p.shape else {
+        return None;
+    };
+    if p.drill.is_some() || custom_pad(p.size, polygons).is_ok() {
+        return None;
+    }
+    let inner = polygons.iter().filter_map(copper::inner_point);
+    let (to, _) = inner.max_by_key(|(_, reach)| *reach)?;
+    let mut polygons = polygons.clone();
+    for polygon in &mut polygons {
+        for ring in std::iter::once(&mut polygon.outline).chain(&mut polygon.holes) {
+            ring.translate(Point::ZERO - to);
+        }
+    }
+    Some(Pad {
+        position: p.position + to.rotated(Point::ZERO, p.rotation),
+        shape: PadShape::Custom { polygons },
+        ..p.clone()
+    })
+}
+
 /// A pad without copper with its mask and paste margins taken into its size, because KiCad opens
 /// exactly the size of such a pad. Where the mask and the paste differ they are a pad each.
 fn apertures(p: &Pad, lost: &mut Losses) -> Vec<Pad> {
@@ -1414,7 +1515,7 @@ fn write_pad(
     form: Form,
     lost: &mut Losses,
 ) -> Result<(), WriteError> {
-    let turned = along_slot(p);
+    let turned = along_slot(p).or_else(|| on_copper(p));
     let p = turned.as_ref().unwrap_or(p);
     let fail = |why| WriteError::Pad {
         number: p.number.clone(),

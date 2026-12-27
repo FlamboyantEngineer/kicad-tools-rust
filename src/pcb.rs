@@ -648,6 +648,23 @@ pub(crate) const FOOTPRINT_SETTINGS: &[&str] = &[
     "zone_connect",
 ];
 
+/// The groups of pads that the copper of a footprint joins: texts with the pad numbers between commas.
+fn net_ties(footprint: &Node) -> Vec<Vec<String>> {
+    let groups = footprint.child("net_tie_pad_groups").into_iter();
+    let groups = groups.flat_map(|list| list.items().iter().skip(1));
+    let groups = groups.filter_map(Node::as_str);
+    let numbers = |group: &str| {
+        // A comma in a number has a backslash before it.
+        let marked = group.replace("\\,", "\0");
+        let numbers = marked.split(',').map(str::trim).filter(|n| !n.is_empty());
+        numbers.map(|n| n.replace('\0', ",")).collect()
+    };
+    groups
+        .map(numbers)
+        .filter(|group: &Vec<String>| !group.is_empty())
+        .collect()
+}
+
 /// The via drills of a KiCad 5 net class, for vias that leave their own out.
 #[derive(Clone, Copy, Default)]
 struct ClassDrills {
@@ -1859,6 +1876,7 @@ impl<'d> BoardReader<'d> {
             self.pad.clear();
         }
         self.footprint = None;
+        self.board.components[id].net_ties = net_ties(n);
         ratsnest::read_jumpers(&mut self.board, n, id);
     }
 

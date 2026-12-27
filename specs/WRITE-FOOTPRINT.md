@@ -28,15 +28,22 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   pad with copper. `board_only`, `exclude_from_pos_files`, `exclude_from_bom` and `dnp` follow.
 - **2.4** A free text equal to the designator is written as `${REFERENCE}`. So a caller that gives the component another designator has to
   change such a text too.
+- **2.5** `Component::net_ties` becomes `net_tie_pad_groups`. A comma in a pad number gets a backslash, as KiCad reads it.
 
 ## KT-WFOOT-3 Drawings
 
 - **3.1** Lines, arcs, circles, plain rectangles and curves are written as such. Polylines become lines. Rounded rectangles, polygons
   and ellipses become polygons with straight edges; arcs take steps of at most 10 degrees. An arc of 360 degrees or more is written as an
   unfilled circle, and one of more than 359 degrees as two arcs.
-- **3.2** Left out and reported: holes of polygons, line endings, text colors and frames, erasing shapes, and keep-out shapes on
+- **3.2** A filled polygon with holes is one outline with a cut without width to each hole, the form in which KiCad stores such areas.
+  An unfilled one is an outline for each. Left out and reported: line endings, text colors and frames, erasing shapes, and keep-out shapes on
   copper. On other layers a keep-out shape is written and only its restrictions are reported.
-- **3.3** Tracks are written as lines, arcs and curves on their layer, with their width. They read back as drawings.
+- **3.3** KiCad gives no net to drawings of a footprint. Tracks and copper drawings with the net of a numbered pad are therefore written as
+  free-form pads with the number of the first such pad: one for each piece that hangs together on a layer. Lines, arcs and curves stay
+  such. They read back as pads. Other tracks are written as drawings with their width; when they or a copper drawing had a net, that is
+  reported. Ellipses always stay drawings.
+- **3.4** `Board::outlines` and `Board::cutouts` are drawn on `Edge.Cuts`, unless the board has drawings on that layer: `read_footprint`
+  gives both.
 
 ## KT-WFOOT-4 Pads
 
@@ -44,8 +51,9 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 - **4.2** A custom pad gets its anchor from its first polygon when that is the reader's anchor, else the largest circle that fits in
   the copper around the origin.
 - **4.3** KiCad's slots are parallel to a side of their pad. A pad with a slot at another angle is written turned like the slot. Its hole
-  and copper stay where they are; copper other than a circle becomes free-form. A pad is refused with `WriteError::Pad` when its free-form
-  copper does not cover its origin, or when that copper has a hole other than a concentric one in a circle.
+  and copper stay where they are; copper other than a circle becomes free-form. A free-form pad without a hole whose copper does not
+  cover its origin gets its origin moved onto the copper, which stays where it is. With a drilled hole it is refused with
+  `WriteError::Pad`. Holes in free-form copper are written as in 3.2.
 - **4.4** A pad lists the copper layers its span holds, `*.Cu` when that is all of them, and none when it has no copper, also around a hole.
   A plated or unplated hole that does not go through the board is reported. Lands removed on single layers are written through the layer list. Other shapes on single layers are left out and reported, as
   is the pad-to-die delay. The die length is written.
@@ -56,7 +64,7 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   reported. An opening that its margin closes is left out.
 - **4.7** Holes and slots without a pad (`Board::holes`) are written as unplated pads of the size of the hole, open to the mask. Those that
   are plated or do not go through the board are left out and reported.
-- **4.8** A via through the board is written as a plated round pad. It has the number of the first pad whose copper on an outer layer it is in, else
+- **4.8** A via through the board is written as a plated round pad. It has the number of the first pad on its net, else of the first pad whose copper on an outer layer it is in, else
   none, so that thermal vias are on the net of their pad. Diameters on single layers and the openings in the mask are kept. What fills or
   covers it is reported. A via that ends inside the board is left out and reported.
 
@@ -101,4 +109,4 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   Pads that differ in their ids alone count as the same.
 - **7.7** A change that `write::footprint` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
   is no error. Not reported: a changed `library` or `uid`. Zones and keep-out areas of the file stay as they are.
-- **7.8** Added tracks and vias are written as in 3.3 and 4.8. No fields are added or moved as 2.1 does it.
+- **7.8** Added tracks are written as drawings, also those with a net, and vias as in 4.8. No fields are added or moved as 2.1 does it.
