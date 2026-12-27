@@ -3,7 +3,7 @@
 use serde_json::{Value as Json, json};
 
 use super::super::proto::Message;
-use super::super::{ApiError, LibraryScope, LibraryType};
+use super::super::{ApiError, Client, LibraryScope, LibraryType};
 use super::items::row;
 use super::{Args, Effect, Entry, Toolbox, fits, invalid, library_id, load_libraries, page};
 
@@ -94,36 +94,39 @@ fn scope(args: &Args) -> Result<LibraryScope, ApiError> {
 
 /// Asks each instance until one has the command and the library: the board editor knows footprints,
 /// the schematic editor symbols.
-fn on_any<T>(
-    kicad: &Toolbox,
-    ask: impl Fn(&super::super::Client) -> Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    let mut failed = None;
+fn on_any<T>(kicad: &Toolbox, ask: impl Fn(&Client) -> Result<T, ApiError>) -> Result<T, ApiError> {
+    let mut failed = Vec::new();
     for client in &kicad.clients {
         match ask(client) {
             Ok(done) => return Ok(done),
-            Err(e) => failed = Some(e),
+            Err(e) => failed.push(e),
         }
     }
-    Err(failed.unwrap_or_else(|| ApiError::NotRunning("nothing is open".into())))
+    Err(reason(failed))
 }
 
 /// Asks every instance. One of them has to have the command and the library.
-fn on_all(
-    kicad: &Toolbox,
-    ask: impl Fn(&super::super::Client) -> Result<(), ApiError>,
-) -> Result<(), ApiError> {
-    let (mut done, mut failed) = (false, None);
-    for client in &kicad.clients {
-        match ask(client) {
-            Ok(()) => done = true,
-            Err(e) => failed = Some(e),
-        }
-    }
-    if done {
+fn on_all(kicad: &Toolbox, ask: impl Fn(&Client) -> Result<(), ApiError>) -> Result<(), ApiError> {
+    let answers: Vec<_> = kicad.clients.iter().map(ask).collect();
+    if answers.iter().any(Result::is_ok) {
         return Ok(());
     }
-    Err(failed.unwrap_or_else(|| ApiError::NotRunning("nothing is open".into())))
+    Err(reason(
+        answers.into_iter().filter_map(Result::err).collect(),
+    ))
+}
+
+/// The error to tell when every instance failed: the first of one that has the command, else the last.
+fn reason(mut failed: Vec<ApiError>) -> ApiError {
+    let told = failed
+        .iter()
+        .position(|e| !e.is_unsupported() && !e.is_not_open());
+    match told {
+        Some(told) => failed.swap_remove(told),
+        None => failed
+            .pop()
+            .unwrap_or_else(|| ApiError::NotRunning("nothing is open".into())),
+    }
 }
 
 fn list(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -227,4 +230,47 @@ fn get(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         "power": item.enumeration("type") == "SST_GLOBAL_POWER",
         "pins": pins.collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::super::fake::{Answer, kicad, version};
+    use super::*;
+
+    /// KT-TOOLS-1.5
+    #[test]
+    fn the_reason_of_the_kicad_that_has_the_command_is_told() {
+        let one = |status: &'static str| {
+            kicad(move |c| match c.kind() {
+                "GetVersion" => version(11),
+                "GetOpenDocuments" => Answer::Reply(
+                    "AS_OK",
+                    Message::new("common.commands.GetOpenDocumentsResponse"),
+                ),
+                _ => Answer::Reply(status, Message::new("google.protobuf.Empty")),
+            })
+        };
+        let (board, _seen, _file) = one("AS_BAD_REQUEST");
+        let (schematic, _seen, _other) = one("AS_UNHANDLED");
+        let (board, schematic) = (board.unwrap(), schematic.unwrap());
+        for clients in [[&board, &schematic], [&schematic, &board]] {
+            let both = Toolbox::new(clients.map(Client::clone).into());
+            for (tool, args) in [
+                (
+                    "get_library_item",
+                    json!({"kind": "footprint", "id": "a:b"}),
+                ),
+                (
+                    "reload_libraries",
+                    json!({"kind": "footprint", "scope": "global", "libraries": ["a"]}),
+                ),
+            ] {
+                let error = both.call(tool, &args).unwrap_err();
+                assert!(
+                    matches!(&error, ApiError::Refused { status, .. } if status == "AS_BAD_REQUEST"),
+                    "{tool}: {error:?}"
+                );
+            }
+        }
+    }
 }

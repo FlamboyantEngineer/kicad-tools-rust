@@ -27,6 +27,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **1.5** `Toolbox` holds every KiCad that answers. A tool takes the board or schematic that is open; where both are, `document` says
   which. Several open boards, and a KiCad that is busy or gives no answer, are an error: the tool never takes the other document
   instead. A KiCad that was closed is left out. Library tools ask each until one has the libraries. `reload_libraries` asks all.
+  When none of them did it, the error is that of a KiCad that has the command.
 - **1.6** Long lists come in parts, with `total` and `next_offset`.
 - **1.7** A list that limits what a tool takes (`ids`, `nets`, `kinds`, `layers`, `targets`, ...) is an error when it is empty: it fits nothing, and
   is never taken for all. A net name or an id that is not there is an error; a pattern that fits nothing is not. An argument for the other

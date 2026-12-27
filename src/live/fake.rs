@@ -45,6 +45,7 @@ fn serve(
         let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
         let command = request.message("message").and_then(Message::unpack);
         let command = command.unwrap();
+        // A test that no longer listens is over.
         let _ = log.send(command.clone());
         let given = request.text("header.kicad_token");
         let answer = if given.is_empty() || given == token {
@@ -71,6 +72,7 @@ fn serve(
         stream.write_all(&out).unwrap();
         if quits {
             drop(stream);
+            // As above.
             let _ = log.send(Message::new("google.protobuf.Empty"));
             return;
         }
