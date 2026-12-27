@@ -2281,7 +2281,7 @@ fn a_copper_zone_has_the_fill_settings_that_its_file_states() {
             (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.6) {islands})"#
         ))
     };
-    assert_eq!(zone("", ""), [Some(full.clone()), Some(full.clone())]);
+    assert_eq!(zone("", ""), [Some(full.clone()), Some(full)]);
     for (word, pads) in [
         ("yes", Some(PadJoin::Solid)),
         ("no", Some(PadJoin::Apart)),
