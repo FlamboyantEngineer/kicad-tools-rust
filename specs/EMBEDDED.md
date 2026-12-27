@@ -22,8 +22,8 @@
 - **2.1** With `FootprintOptions::embed_models`, the data of embedded models is written into the footprint as one
   Zstandard frame that states its size, in base64 lines of 76 characters.
 - **2.2** The checksum is MurmurHash3 (x64, 128 bits, seed `0xABBA2345`) in upper-case hexadecimal.
-- **2.3** STEP text is filled up with line ends to a multiple of 16 bytes, because KiCad 9 and later versions hash an
-  incomplete last block differently.
+- **2.3** STEP and VRML text is filled up with line ends to a multiple of 16 bytes, because KiCad 9 and later versions hash
+  an incomplete last block differently, and KiCad drops a file whose checksum is not its own.
 - **2.4** Two models of one name with different data get different names (`name_2.step`).
 - **2.5** Data that cannot be compressed gives `WriteError::Model`.
 - **2.6** A name without the extension of the model's format gets it, and a model without data is not stored but reported.

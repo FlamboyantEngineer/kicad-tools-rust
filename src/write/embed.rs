@@ -43,13 +43,15 @@ pub(super) fn write_models(o: &mut String, models: &[(String, &[u8])]) -> Result
     Ok(())
 }
 
-/// STEP text filled up with line ends to whole 16-byte blocks. KiCad 9 and later versions hash
-/// an incomplete last block differently; with whole blocks they agree on the checksum.
+/// STEP or VRML text filled up with line ends to whole 16-byte blocks. KiCad 9 and later versions
+/// hash an incomplete last block differently, and KiCad drops a file whose checksum is not its own;
+/// with whole blocks they agree.
 fn padded<'a>(name: &str, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-    let step = std::path::Path::new(name)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"));
-    if !step || data.len().is_multiple_of(16) {
+    let end = std::path::Path::new(name).extension();
+    let is = |format: &str| end.is_some_and(|e| e.eq_ignore_ascii_case(format));
+    // A compressed VRML file is no text.
+    let text = is("step") || is("stp") || is("wrl") && data.starts_with(b"#VRML");
+    if !text || data.len().is_multiple_of(16) {
         return data.into();
     }
     let mut out = data.to_vec();
@@ -162,11 +164,17 @@ mod tests {
     }
 
     #[test]
-    fn step_text_fills_whole_blocks() {
+    fn model_text_fills_whole_blocks() {
         assert_eq!(
             padded("a.step", b"END;").as_ref(),
             b"END;\n\n\n\n\n\n\n\n\n\n\n\n"
         );
-        assert_eq!(padded("a.wrl", b"END;").as_ref(), b"END;");
+        assert_eq!(
+            padded("a.WRL", b"#VRML V2.0 utf8\n}").as_ref(),
+            b"#VRML V2.0 utf8\n}\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+        );
+        for (name, data) in [("a.wrl", &[0x1f, 0x8b, 8][..]), ("a.stl", b"solid")] {
+            assert_eq!(padded(name, data).as_ref(), data);
+        }
     }
 }
