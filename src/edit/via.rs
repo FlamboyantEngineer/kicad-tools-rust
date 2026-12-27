@@ -28,7 +28,7 @@ pub(crate) struct NewVia<'a> {
     pub(crate) drill: Coord,
     /// From the top down.
     pub(crate) span: LayerSpan,
-    /// `None` for one that follows the board setup.
+    /// `None` for one that follows the board setup. A plain via that has to be plain is `Some`.
     pub(crate) finish: Option<&'a ViaFinish>,
 }
 

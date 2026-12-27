@@ -6,7 +6,7 @@ use std::fs;
 
 use ecad_edit::{Change, Options, Snapshot, Target, ViaFinish, copper, run};
 use ecad_model::Board;
-use ecad_model::board::ViaMask;
+use ecad_model::board::{Via, ViaMask};
 use ecad_model::geometry::{Point, Shape, normalize_degrees};
 use ecad_model::layer::{Layer, LayerSpan};
 use fixture::Fixture;
@@ -328,8 +328,16 @@ fn finished(version: u32, setup: &str, via: &str) -> String {
 }
 
 /// What sets the vias of a board apart from plain ones.
-fn finishes(board: &Board) -> Vec<Option<ViaFinish>> {
-    board.vias.iter().map(ViaFinish::of).collect()
+fn finishes(board: &Board) -> Vec<ViaFinish> {
+    board.vias.iter().map(finish_of).collect()
+}
+
+fn finish_of(via: &Via) -> ViaFinish {
+    ViaFinish {
+        mask: via.mask,
+        protection: via.protection,
+        layer_diameters: via.layer_diameters.clone(),
+    }
 }
 
 /// Takes the via away and puts one like it in its place, as taking back its removal does.
@@ -338,7 +346,15 @@ fn put_back(text: &str) -> (Snapshot, Changed) {
     let mut changes = vec![Change::RemoveVia {
         id: board.ids.vias[0].clone().unwrap(),
     }];
-    changes.extend(copper(&board.board, &[], &board.board.vias));
+    let new = copper(&board.board, &[], &board.board.vias);
+    changes.extend(
+        std::iter::zip(new, finishes(&board.board)).map(|(mut change, as_it_was)| {
+            if let Change::AddVia { finish, .. } = &mut change {
+                *finish = Some(as_it_was);
+            }
+            change
+        }),
+    );
     let changed = change(text, &board, &changes);
     (board, changed)
 }
@@ -349,6 +365,8 @@ fn a_via_that_comes_back_keeps_its_mask_filling_and_lands() {
     let lands = "(padstack (mode front_inner_back) (layer \"Inner\" (size 0.6)) (layer \"B.Cu\" (size 0.9)))";
     let closed = "(tenting (front no) (back yes)) (capping yes) (covering (front yes) (back no)) \
                   (plugging (front no) (back yes)) (filling yes)";
+    let plain = "(tenting (front yes) (back yes)) (capping no) (covering (front no) (back no)) \
+                 (plugging (front no) (back no)) (filling no)";
     let opened =
         "(tenting (front yes) (back no)) (capping no) (covering (front no) (back no)) (filling no)";
     let board_setup = "(tenting (front no) (back no)) (capping yes) (covering (front yes) (back yes)) \
@@ -358,6 +376,7 @@ fn a_via_that_comes_back_keeps_its_mask_filling_and_lands() {
             for via in [
                 closed,
                 opened,
+                plain,
                 lands,
                 "(remove_unused_layers yes) (keep_end_layers yes)",
             ] {
@@ -376,6 +395,15 @@ fn a_via_that_comes_back_keeps_its_mask_filling_and_lands() {
     }
     let lands = "(tenting front) (padstack (mode custom) (layer \"In1.Cu\" (size 0.6)))";
     let (board, changed) = put_back(&finished(20_241_229, "(tenting none)", lands));
+    assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
+    assert_eq!(finishes(&read(&changed.text).board), finishes(&board.board));
+    // KiCad 9 leaves all vias of this board open but the one that covers itself.
+    let (board, changed) = put_back(&finished(
+        20_241_229,
+        "(tenting none)",
+        "(tenting front back)",
+    ));
+    assert_eq!(finishes(&board.board), [ViaFinish::default()]);
     assert!(changed.diagnostics.is_empty(), "{:?}", changed.diagnostics);
     assert_eq!(finishes(&read(&changed.text).board), finishes(&board.board));
 }
@@ -406,7 +434,7 @@ fn a_finish_that_the_file_has_no_place_for_is_told() {
         )]
     );
 
-    // A plain via is as the board setup has it.
+    // A via without a finish is as the board setup has it.
     let text = finished(20_260_206, "(tenting (front no) (back no))", "");
     let changed = change(&text, &read(&text), &[via((6.0, -6.0), Some("GND"))]);
     assert_eq!(

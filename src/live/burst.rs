@@ -604,6 +604,20 @@ mod tests {
                 land("BL_B_Cu", 600_000),
             ]
         );
+        // A plain one that says so is covered and open, whatever the board setup has.
+        let planned = NewVia {
+            finish: Some(&ViaFinish::default()),
+            ..plain(LayerSpan::THROUGH)
+        };
+        let item = via(Point::ZERO, planned, copper, None).unwrap();
+        for (field, value) in [
+            ("front_outer_layers.solder_mask_mode", "SMM_MASKED"),
+            ("back_outer_layers.solder_mask_mode", "SMM_MASKED"),
+            ("front_outer_layers.plugging_mode", "VPM_UNPLUGGED"),
+            ("drill.filled", "VDFM_UNFILLED"),
+        ] {
+            assert_eq!(item.enumeration(&format!("pad_stack.{field}")), value);
+        }
         // One without a finish is as the board setup has it.
         let item = via(Point::ZERO, plain(LayerSpan::THROUGH), copper, None).unwrap();
         assert!(item.message("pad_stack.front_outer_layers").is_none());
