@@ -119,10 +119,14 @@ impl Drop for Place {
 
 /// Makes a folder that other users cannot read.
 fn private_folder(folder: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(folder)
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(folder)
+    }
+    // The temporary folder of Windows is the user's own.
+    #[cfg(not(unix))]
+    std::fs::create_dir(folder)
 }
 
 /// The last lines a program writes, read on a thread of its own so that the program never waits for a reader.
