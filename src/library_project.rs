@@ -73,7 +73,7 @@ pub use tables::{KicadFolders, ResolvedRow};
 pub use uses::{LibraryUse, LibraryUses};
 
 use LibraryProjectError as Error;
-use files::{ends_with, is_full};
+use files::ends_with;
 use uses::Notes;
 
 /// How many folders deep further projects are looked for.
@@ -130,16 +130,10 @@ impl<'f> LibraryWorkspace<'f> {
         mut places: KicadPlaces,
     ) -> Self {
         let given = plain(project.as_ref());
-        let real = |p: &Path| {
-            if is_full(p) {
-                files.real(&plain(p))
-            } else {
-                p.to_owned()
-            }
-        };
-        let folder = real(&given);
-        places.used_settings = places.used_settings.map(|p| real(&p));
-        places.stock = places.stock.iter().map(|p| real(p)).collect();
+        let real = |p: &Path| files.is_full(p).then(|| files.real(&plain(p)));
+        let folder = real(&given).unwrap_or_else(|| given.clone());
+        places.used_settings = places.used_settings.as_deref().and_then(real);
+        places.stock = places.stock.iter().filter_map(|p| real(p)).collect();
         Self {
             files,
             places,
@@ -269,7 +263,7 @@ impl<'f> LibraryWorkspace<'f> {
         changes: ChangeSet<'f>,
         options: EditOptions,
     ) -> Result<LibraryEdit<'f>, Error> {
-        if !is_full(&self.folder) {
+        if !self.files.is_full(&self.folder) {
             return Err(Error::NoProject);
         }
         let (changes, diagnostics) = changes.without_links()?;

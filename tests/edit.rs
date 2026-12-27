@@ -774,4 +774,5 @@ fn a_link_to_a_board_stays_a_link() {
         open,
         Err(ecad_edit::ApplyError::Failed(EditError::Open { .. }))
     ));
+    fs::remove_file(&link).unwrap();
 }

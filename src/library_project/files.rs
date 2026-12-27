@@ -19,7 +19,8 @@ pub enum EntryKind {
 }
 
 /// The files of projects and libraries, by their full paths. [`Disk`] has those of this computer; a map of
-/// paths and bytes is one too, for a program that holds them in memory, as on the web:
+/// paths and bytes is one too, for a program that holds them in memory, as on the web. In a map, paths
+/// can start at `/` even on Windows, where a full path on disk needs a drive or share.
 ///
 /// ```
 /// use std::collections::BTreeMap;
@@ -38,6 +39,11 @@ pub enum EntryKind {
 /// # Ok::<(), kicad_tools::library_project::LibraryProjectError>(())
 /// ```
 pub trait LibraryFiles: std::fmt::Debug {
+    /// Whether this path names a place independently of the current folder or drive.
+    fn is_full(&self, path: &Path) -> bool {
+        path.is_absolute() || (cfg!(target_family = "wasm") && path.has_root())
+    }
+
     /// The bytes of a file, `None` when there is none.
     ///
     /// # Errors
@@ -151,6 +157,10 @@ fn below<'m>(
 }
 
 impl LibraryFiles for BTreeMap<PathBuf, Vec<u8>> {
+    fn is_full(&self, path: &Path) -> bool {
+        path.has_root()
+    }
+
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         Ok(self.get(path).cloned())
     }
@@ -201,11 +211,6 @@ pub(crate) fn plain(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether a path starts at the root of a file system. The standard library knows no such paths on the web.
-pub(crate) fn is_full(path: &Path) -> bool {
-    path.is_absolute() || (cfg!(target_family = "wasm") && path.has_root())
-}
-
 /// Whether a path has this ending, in the letters given.
 pub(crate) fn ends_with(path: &Path, ending: &str) -> bool {
     path.extension().is_some_and(|e| e == ending)
@@ -233,14 +238,8 @@ mod tests {
             .map(|p| (PathBuf::from(p), Vec::new()))
             .into();
         let list = files.list(Path::new("/p")).unwrap();
-        let list: Vec<_> = list
-            .iter()
-            .map(|(p, k)| (p.to_str().unwrap(), *k))
-            .collect();
-        assert_eq!(
-            list,
-            [("/p/a", File), ("/p/l.pretty", Folder), ("/p/z", File)]
-        );
+        let expected = [("/p/a", File), ("/p/l.pretty", Folder), ("/p/z", File)];
+        assert_eq!(list, expected.map(|(p, k)| (PathBuf::from(p), k)));
         assert_eq!(files.kind(Path::new("/p/l.pretty")), Some(Folder));
         assert_eq!(files.kind(Path::new("/p/l")), None);
         assert!(files.list(Path::new("/r")).is_err());
