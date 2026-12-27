@@ -76,4 +76,5 @@ New: `live::ops`, typed functions for what the tools do; `live::tools::Session`;
 ### Types that can grow
 
 `Error`, `WriteError`, `LibraryError`, `IpcError` and `ApiError` are `#[non_exhaustive]`: a `match` needs a `_` arm. `library::{Listed,
-Changed, FolderChange, Extracted, TableRow}` and `pcb::StackupChanged` are too, and are not made with a literal.
+Changed, FolderChange, Extracted, TableRow}` and `pcb::StackupChanged` are too, and are not made with a literal. `Extracted::new` takes a
+name and a text that a program kept.
