@@ -213,7 +213,8 @@ println!("{} errors", board.check()?.errors());
 ```
 
 For many changes that take a while to plan, such as an autorouted board, `live::BurstBoard` merges them with what
-the user did in KiCad meanwhile and applies them as one undo step, with `ecad-edit` of pcb-viewer-rust.
+the user did in KiCad meanwhile and applies them as one undo step, with `ecad-edit` of pcb-viewer-rust. Its `use_tuning_patterns` turns the meanders of an
+autorouter into KiCad's own tuning patterns.
 
 [examples/](examples) has three programs: `summary` prints what a file holds, `connectivity` finds
 loose wire ends, and `add_symbol` changes a library while KiCad is open.
