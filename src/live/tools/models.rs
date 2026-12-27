@@ -396,7 +396,7 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let regions: Vec<_> = regions.collect();
         let size = [0, 1, 2].map(|k| round(high[k] - low[k]));
         let mut row = json!({
-            "file": listed[model].text("filename"),
+            "file": stage.model_name(listed[model].text("filename")),
             "size": size,
             "area": [low[0], low[1], high[0], high[1]],
             "lowest": low[2],
@@ -407,7 +407,10 @@ fn measure(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         rows.push(row);
     }
-    let missing: Vec<_> = left.iter().map(|i| listed[*i].text("filename")).collect();
+    let missing: Vec<_> = left
+        .iter()
+        .map(|i| stage.model_name(listed[*i].text("filename")))
+        .collect();
     let mut out =
         json!({ "footprint": name, "side": if back { "back" } else { "front" }, "models": rows });
     if !missing.is_empty() {

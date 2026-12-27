@@ -7,12 +7,13 @@ use std::path::PathBuf;
 
 use serde_json::{Value as Json, json};
 
+use crate::library_project::{ChangeSet, Disk};
 use crate::write::patch::line_end;
 
 use super::super::geometry::point;
 use super::super::proto::Message;
 use super::super::{ApiError, Schematic, item_id, vector};
-use super::files::{Changes, inside, restore};
+use super::files::{apply, inside, restore};
 use super::items::{field_text, row};
 use super::schematic::{
     Connector, MAX_OFFSET, Pin, Placed, SheetFiles, integer, label, pins_of, place_of, reference,
@@ -735,8 +736,8 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .unwrap_or(placed.sheets.len() as u32)
         .saturating_add(1);
     let own_page = page;
-    let mut changes = Changes::default();
-    let read = |changes: &Changes, path: &PathBuf| {
+    let mut changes = ChangeSet::new(&Disk);
+    let read = |changes: &ChangeSet<'_>, path: &PathBuf| {
         let text = changes.text(path)?;
         text.ok_or_else(|| invalid(format!("{} is missing: save the schematic", path.display())))
     };
@@ -797,7 +798,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if dry_run {
         return Ok(json!({ "applied": false, "references": references, "files": names }));
     }
-    let backup = changes.apply(&folder, &format!("reuse sheet {}", source.names))?;
+    let backup = apply(changes, &folder, &format!("reuse sheet {}", source.names))?;
     let read_again = schematic.revert().and_then(|()| {
         let there = Schematic::new(schematic)
             .sheets()?
@@ -809,7 +810,7 @@ fn reuse_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     });
     if let Err(e) = read_again {
         let back = restore(&folder, &backup, true, false)
-            .and_then(|old| old.apply(&folder, &format!("restore {backup}")));
+            .and_then(|old| apply(old, &folder, &format!("restore {backup}")));
         // The error that led here is the one to report.
         let _ = schematic.revert();
         return Err(match back {

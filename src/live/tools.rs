@@ -37,6 +37,8 @@ use serde_json::{Map, Value as Json, json};
 
 pub use pictures::{Picture, PictureFormat};
 
+use crate::library_project::digest;
+
 use super::client::renewed;
 use super::proto::Message;
 use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
@@ -322,12 +324,6 @@ fn is_board(document: &Document) -> bool {
 /// settings, so that a refill or a changed page does not get in the way of an edit.
 fn revision(document: &Document) -> Result<String, ApiError> {
     Ok(review::revision_of(&review::read_items(document)?))
-}
-
-/// A short text that differs when the bytes do.
-fn digest(bytes: &[u8]) -> String {
-    let add = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
-    format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325, add))
 }
 
 /// Refuses when the document is not the one `expected_revision` names.
