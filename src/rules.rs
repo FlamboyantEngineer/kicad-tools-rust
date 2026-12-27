@@ -426,8 +426,8 @@ mod tests {
         let mut board = Board::default();
         for (n, c) in [("/CLK", Some("HS")), ("/D+", None), ("/D-", None)] {
             board.nets.push(Net {
-                name: n.into(),
                 class: c.map(str::to_owned),
+                ..Net::new(n)
             });
         }
         board.diff_pairs = ecad_model::length::infer_diff_pairs(&board);
@@ -455,8 +455,8 @@ mod tests {
     fn dru_conditions_match_complete_predicates_and_allow_punctuation_in_net_names() {
         let mut board = Board::default();
         board.nets.push(Net {
-            name: "/BUS!A".into(),
             class: Some("High speed".into()),
+            ..Net::new("/BUS!A")
         });
         let rules = read_dru(
             r#"
