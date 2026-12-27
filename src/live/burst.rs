@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_edit::{Access, Applied, ApplyError, BoardIds, Change, NetRule, Rules, Snapshot, Target};
+use ecad_model::Severity;
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 
 use super::proto::Message;
-use super::{ApiError, Board, Severity, geometry, item_id, to_mm};
+use super::{ApiError, Board, geometry, item_id, to_mm};
 
 /// The board open in KiCad as a [`Target`] for bursts of changes: each becomes one undo step. For a
 /// file that is not open, use the board of a [`Server`](super::Server) and
@@ -448,6 +449,7 @@ impl Target for BurstBoard {
         let found = self.0.check()?.findings;
         let errors = found
             .into_iter()
+            .map(|f| f.diagnostic)
             .filter(|f| f.severity == Severity::Error && BREAKS.contains(&f.code.as_str()));
         // KiCad's texts hold distances that change with every fill.
         let errors = errors.map(|f| {

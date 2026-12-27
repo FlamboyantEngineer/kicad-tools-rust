@@ -92,6 +92,8 @@ candidate running without a window.
 
 - **6.1** `check` runs KiCad's own rule check on the open document. Findings the user excluded are counted, not listed.
 - **6.2** The check uses the zones as they are filled. `refill_zones` fills them and returns when it is done.
+- **6.3** A finding is a `Diagnostic` of the model with KiCad's code and ids. Its place is a point of the model, nanometres with Y up,
+  so that it is where the readers put the same item.
 
 ## KT-LIVE-7 Project settings
 

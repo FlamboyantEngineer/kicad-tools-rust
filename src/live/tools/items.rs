@@ -718,7 +718,7 @@ fn select(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    use super::super::Severity;
+    use ecad_model::Severity;
     let document = kicad.document(args)?;
     let (check, sheets) = if is_board(&document) {
         (Board::new(document).check()?, Vec::new())
@@ -733,22 +733,23 @@ fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     };
     let mut counts = serde_json::Map::new();
     for f in &check.findings {
-        let count = counts.entry(f.code.clone()).or_insert(json!(0));
+        let count = counts.entry(f.diagnostic.code.clone()).or_insert(json!(0));
         *count = json!(count.as_u64().unwrap_or(0) + 1);
     }
     let (severity, codes) = (args.text("severity")?, args.filter("codes")?);
     let findings: Vec<_> = check
         .findings
         .iter()
-        .filter(|f| severity.is_none_or(|s| s == name(f.severity)))
-        .filter(|f| codes.is_empty() || codes.contains(&f.code.as_str()))
+        .filter(|f| severity.is_none_or(|s| s == name(f.diagnostic.severity)))
+        .filter(|f| codes.is_empty() || codes.contains(&f.diagnostic.code.as_str()))
         .map(|f| {
+            let about = &f.diagnostic;
             let mut out = json!({
-                "code": f.code,
-                "severity": name(f.severity),
-                "message": f.message,
-                "at": f.at,
-                "items": f.items,
+                "code": about.code,
+                "severity": name(about.severity),
+                "message": about.message,
+                "at": about.at.map(|p| at([p.x, p.y.saturating_neg()])),
+                "items": about.items,
             });
             if !f.sheet.is_empty() {
                 let sheet = sheets.iter().find(|s| s.path == f.sheet);
@@ -877,4 +878,48 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         reply?
     };
     Ok(reply.to_json())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::super::fake::{Answer, kicad, version};
+    use super::*;
+
+    /// KT-TOOLS-1.4
+    #[test]
+    fn a_finding_is_where_kicads_editor_shows_it() {
+        let (client, _seen, _file) = kicad(|c| {
+            let reply = match c.kind() {
+                "GetVersion" => return version(11),
+                "GetOpenDocuments" => {
+                    let board =
+                        Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
+                    let open = c.enumeration("type") == "DOCTYPE_PCB";
+                    Message::new("common.commands.GetOpenDocumentsResponse")
+                        .with_all("documents", open.then_some(board))
+                }
+                "StartDrcTask" => {
+                    Message::new("common.tasks.StartTaskResponse").with("token.value", "t")
+                }
+                "GetTaskStatus" => {
+                    Message::new("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED")
+                }
+                _ => {
+                    let found = json!({"violations": [{"errorType": "DRCET_CLEARANCE", "severity": "RS_ERROR",
+                        "description": "Too near", "position": {"xNm": "10000000", "yNm": "20500000"},
+                        "items": [{"value": "a"}, {"value": "b"}]}]});
+                    Message::from_json("board.tasks.DrcTaskResult", &found).unwrap()
+                }
+            };
+            Answer::Reply("AS_OK", reply)
+        });
+        let kicad = Toolbox::new(vec![client.unwrap()]);
+        let found = kicad.call("run_design_checks", &json!({})).unwrap();
+        assert_eq!(
+            found["findings"],
+            json!([{"code": "clearance", "severity": "error", "message": "Too near",
+                "at": [10.0, 20.5], "items": ["a", "b"]}])
+        );
+        assert_eq!(found["counts"], json!({"clearance": 1}));
+    }
 }

@@ -72,7 +72,7 @@ pub use libraries::{LibraryScope, LibraryType};
 pub use {
     board::{Board, ImportOptions, ImportReport},
     burst::BurstBoard,
-    checks::{Check, Diagnostic, Severity},
+    checks::{Check, Finding},
     document::{Document, JobReport, id, item_id, nm, to_mm, vector},
     editor::{
         Editor, OpenError, OpenOptions, Opened, find as find_in_editors, open as open_in_editor,
