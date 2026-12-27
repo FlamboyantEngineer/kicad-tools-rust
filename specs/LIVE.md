@@ -102,7 +102,9 @@ candidate running without a window.
 - **8.1** `export` runs any job message (`board.jobs.*`, `schematic.jobs.*`) on the open document and returns the files KiCad names.
 - **8.2** A job that fails is an error with KiCad's text; one with warnings returns them.
 - **8.3** Without a window, 11.0.0-rc1 exports a board or schematic as it was when it was opened, without later changes, saved or not.
-  With a window it exports what is open. The tools work around this (KT-TOOLS-5.3).
+  With a window it exports what is open. `export_current` gives the design as it is now in both cases (KT-TOOLS-5.3).
+- **8.4** `export::Kind` names KiCad's exports and gives a job for each with options that make a usable file: a render has light, a
+  drawing has layers, a bill of materials has columns. Every option can be changed in the job.
 
 ## KT-LIVE-9 Tests
 

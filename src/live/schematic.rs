@@ -273,7 +273,7 @@ fn sheet_file(project: &Path, folder: &Path, name: &str) -> PathBuf {
 }
 
 /// A path without `.` and `..`, as far as it can be told without the disk.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for part in path.components() {

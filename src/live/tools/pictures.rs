@@ -1,25 +1,21 @@
 //! A tool that shows parts of the design as pictures. Single footprints go on a small board of their
 //! own, which a KiCad without a window opens.
 
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
 use crate::library::LibraryKind;
-use crate::sch::sheet_names;
 use crate::sexpr::{Node, parse, root_lists};
 use crate::write::quote;
 
+use super::super::export::{Copy, Kind, Scratch, with_folder};
 use super::super::geometry::point;
 use super::super::proto::Message;
-use super::super::{
-    ApiError, Board, Document, DocumentKind, Schematic, Server, find_cli, item_id, to_mm,
-};
+use super::super::{ApiError, Board, Document, DocumentKind, Schematic, item_id, to_mm};
 use super::board::named;
-use super::files::{Changes, plain};
-use super::items::{job, layers};
+use super::files::Changes;
+use super::items::layers;
 use super::librarian::{Place, good_name, shown};
 use super::review::extent;
 use super::schematic::Placed;
@@ -124,80 +120,8 @@ impl Shot {
     }
 }
 
-/// A folder that is gone with this value, unless it is kept.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Result<Self, ApiError> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        loop {
-            let count = COUNT.fetch_add(1, Ordering::Relaxed);
-            let name = format!("kicad-tools-{}-{count}", std::process::id());
-            let folder = std::env::temp_dir().join(name);
-            match std::fs::create_dir(&folder) {
-                Ok(()) => return Ok(Self(folder)),
-                // An earlier program with the same number left a picture there.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(io(&folder)(e)),
-            }
-        }
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 pub(super) fn io(path: &Path) -> impl Fn(std::io::Error) -> ApiError + '_ {
     move |e| ApiError::io(path, &e)
-}
-
-/// `text` with the project's folder in place of its variable.
-fn with_folder(text: &str, project: &Path) -> String {
-    let project = project.to_string_lossy().replace('\\', "/");
-    let project = quote(project.trim_end_matches('/'));
-    text.replace("${KIPRJMOD}", &project[1..project.len() - 1])
-}
-
-/// `path` as it is named from `folder`. Both are named from the same place.
-fn from_folder(path: &Path, folder: &Path) -> PathBuf {
-    let shared = path.components().zip(folder.components());
-    let shared = shared.take_while(|(a, b)| a == b).count();
-    let up = folder
-        .components()
-        .skip(shared)
-        .map(|_| Component::ParentDir);
-    up.chain(path.components().skip(shared)).collect()
-}
-
-/// The text of a sheet for a copy of the design. A sheet below it that is in the copy is named from the
-/// folder of `file`: by the project's folder it would be the saved one.
-fn with_sheets(
-    text: &str,
-    file: &Path,
-    project: &Path,
-    files: &BTreeMap<PathBuf, String>,
-) -> String {
-    let folder = file.parent().unwrap_or(Path::new(""));
-    let mut out = text.to_owned();
-    // From the last to the first, so that the places before stay.
-    for (range, name) in sheet_names(text).unwrap_or_default().into_iter().rev() {
-        let name = name.replace('\\', "/");
-        let inside = name
-            .strip_prefix("${KIPRJMOD}")
-            .map(|n| n.trim_start_matches('/'));
-        let inside = inside.or_else(|| Path::new(&name).strip_prefix(project).ok()?.to_str());
-        let Some(inside) = inside.map(|i| plain(Path::new(i))) else {
-            continue;
-        };
-        if files.contains_key(&inside) {
-            let name = from_folder(&inside, folder);
-            out.replace_range(range, &quote(&name.to_string_lossy().replace('\\', "/")));
-        }
-    }
-    out
 }
 
 /// `footprint` with the whole path of each 3D model that it names from the project's folder.
@@ -219,109 +143,6 @@ fn with_models(footprint: &str, project: &Path) -> Result<String, ApiError> {
         }
     }
     Ok(out)
-}
-
-/// A design in a temporary folder, open in a KiCad without a window that ends with this value.
-pub(super) struct Copy {
-    _server: Server,
-    folder: Scratch,
-    pub(super) document: Document,
-}
-
-impl Copy {
-    /// Opens `file`, which is in `folder`.
-    fn open(kicad: &Toolbox, folder: Scratch, file: &Path) -> Result<Self, ApiError> {
-        let given = kicad.clients.first();
-        let given = given.and_then(|c| c.program("kicad-cli").ok());
-        let cli = given.filter(|p| p.is_file()).or_else(find_cli);
-        let cli = cli.ok_or_else(|| {
-            invalid("this needs the program kicad-cli of KiCad 11, which was not found")
-        })?;
-        let server = Server::start(&cli, Some(file))?;
-        let board = file.extension().is_some_and(|e| e == "kicad_pcb");
-        let document = if board {
-            (*server.client().board()?).clone()
-        } else {
-            (*server.client().schematic()?).clone()
-        };
-        Ok(Self {
-            _server: server,
-            folder,
-            document,
-        })
-    }
-
-    fn board(kicad: &Toolbox, text: &str) -> Result<Self, ApiError> {
-        let folder = Scratch::new()?;
-        let file = folder.0.join("copy.kicad_pcb");
-        std::fs::write(&file, text).map_err(io(&file))?;
-        let project = file.with_extension("kicad_pro");
-        std::fs::write(&project, "{}\n").map_err(io(&project))?;
-        Self::open(kicad, folder, &file)
-    }
-
-    /// A copy of an open design to export from, when it needs one: without a window, KiCad
-    /// 11.0.0-rc1 exports the design as it was when it was opened.
-    pub(super) fn to_export(
-        kicad: &Toolbox,
-        document: &Document,
-    ) -> Result<Option<Self>, ApiError> {
-        // Only an editor has a selection.
-        if !document.selection(&[]).is_err_and(|e| e.is_unsupported()) {
-            return Ok(None);
-        }
-        let (project, name) = (document.folder(), document.project_name());
-        let mut files = BTreeMap::new();
-        let main = if super::is_board(document) {
-            let main = PathBuf::from(format!("{name}.kicad_pcb"));
-            files.insert(main.clone(), document.to_text()?);
-            main
-        } else {
-            files = Schematic::new(document).files()?;
-            PathBuf::from(format!("{name}.kicad_sch"))
-        };
-        for entry in project.read_dir().into_iter().flatten().flatten() {
-            let file = PathBuf::from(entry.file_name());
-            let ending = file.extension().and_then(|e| e.to_str());
-            let table = ["sym-lib-table", "fp-lib-table"].map(Path::new);
-            if ending == Some("kicad_wks")
-                || file == Path::new(&format!("{name}.kicad_pro"))
-                || table.contains(&file.as_path())
-            {
-                let from = entry.path();
-                files.insert(file, std::fs::read_to_string(&from).map_err(io(&from))?);
-            }
-        }
-        let folder = Scratch::new()?;
-        let at = folder.0.join(inner_folder(files.keys()));
-        for (name, text) in &files {
-            if name.is_absolute() {
-                // KiCad finds such a sheet where it is, as it was saved.
-                if document.is_modified()? == Some(false) {
-                    continue;
-                }
-                return Err(invalid(format!(
-                    "{} is a sheet outside the project: save the schematic first",
-                    name.display()
-                )));
-            }
-            let file = at.join(name);
-            let parent = file.parent().unwrap_or(&at);
-            std::fs::create_dir_all(parent).map_err(io(parent))?;
-            let text = with_sheets(text, name, &project, &files);
-            std::fs::write(&file, with_folder(&text, &project)).map_err(io(&file))?;
-        }
-        Self::open(kicad, folder, &at.join(main)).map(Some)
-    }
-}
-
-/// A folder deep enough that files named with `..` from it stay in the one it is in.
-fn inner_folder<'a>(files: impl Iterator<Item = &'a PathBuf>) -> PathBuf {
-    let up = |f: &PathBuf| {
-        let parts = f.components();
-        parts.filter(|c| *c == Component::ParentDir).count()
-    };
-    "p/".repeat(files.map(up).max().unwrap_or(0)).into()
 }
 
 /// One footprint on a board of its own, open in a KiCad without a window.
@@ -523,7 +344,7 @@ impl Stage {
 
     /// `None` when KiCad finds no footprint on the board.
     fn open(kicad: &Toolbox, text: String, reach: f64) -> Result<Option<Self>, ApiError> {
-        let copy = Copy::board(kicad, &text)?;
+        let copy = Copy::board(kicad.clients.first(), &text)?;
         let board = Board::new(copy.document.clone());
         let footprint = board.footprints()?.pop();
         Ok(footprint.map(|(_, footprint)| Self {
@@ -671,7 +492,7 @@ pub(super) fn take(kicad: &Toolbox, args: &Args) -> Result<Shot, ApiError> {
     };
     let copy = match &stage {
         Some(_) => None,
-        None => Copy::to_export(kicad, &board)?,
+        None => Copy::to_export(&board)?,
     };
     let source = copy.as_ref().map_or(&*board, |c| &c.document);
     if in_3d {
@@ -776,8 +597,9 @@ pub(super) fn picture(
     file: &Path,
 ) -> Result<Vec<PathBuf>, ApiError> {
     let bad = |e: super::super::proto::ProtoError| invalid(e.to_string());
-    let (name, preset, _) = job(kind).ok_or_else(|| invalid("no such export"))?;
-    let mut job = Message::from_json(name, &preset).map_err(bad)?;
+    let mut job = Kind::from_name(kind)
+        .ok_or_else(|| invalid("no such export"))?
+        .job();
     job.merge_json(options).map_err(bad)?;
     Ok(document.export(job, file)?.files)
 }
@@ -860,7 +682,7 @@ fn sheet(
             sheet.names
         )));
     }
-    let copy = Copy::to_export(kicad, &schematic)?;
+    let copy = Copy::to_export(&schematic)?;
     let source = copy.as_ref().map_or(&*schematic, |c| &c.document);
     let folder = Scratch::new()?;
     let options = if sheets.len() == 1 {
@@ -994,57 +816,5 @@ mod tests {
             let found = reach(&parse(&text).unwrap());
             assert!((found - far).abs() < 1e-9, "{item}: {found}, not {far}");
         }
-    }
-
-    /// KT-TOOLS-5.3
-    #[test]
-    fn a_copy_names_its_own_sheets() {
-        let files = ["a.kicad_sch", "sub/b.kicad_sch", "../c.kicad_sch"];
-        let files = files.map(|f| (PathBuf::from(f), String::new())).into();
-        let named = |name: &str, by: &str| {
-            let text = format!(
-                "(kicad_sch (sheet (at 1 1) (property \"Sheetfile\" \"{name}\" (at 0 0 0))))"
-            );
-            let text = with_sheets(&text, Path::new(by), Path::new("/work/p"), &files);
-            sheet_names(&text).unwrap().remove(0).1
-        };
-        assert_eq!(
-            named("${KIPRJMOD}/sub/b.kicad_sch", "a.kicad_sch"),
-            "sub/b.kicad_sch"
-        );
-        assert_eq!(
-            named("/work/p/sub/b.kicad_sch", "sub/x.kicad_sch"),
-            "b.kicad_sch"
-        );
-        assert_eq!(
-            named("${KIPRJMOD}/../c.kicad_sch", "sub/x.kicad_sch"),
-            "../../c.kicad_sch"
-        );
-        for same in [
-            "sub/b.kicad_sch",
-            "/far/b.kicad_sch",
-            "${KIPRJMOD}/none.kicad_sch",
-        ] {
-            assert_eq!(named(same, "a.kicad_sch"), same);
-        }
-    }
-
-    #[test]
-    fn a_copy_lies_deep_enough_for_the_files_above_it() {
-        let of = |files: &[&str]| {
-            let files: Vec<_> = files.iter().map(PathBuf::from).collect();
-            inner_folder(files.iter())
-        };
-        assert_eq!(of(&["a.kicad_sch", "sub/b.kicad_sch"]), Path::new(""));
-        assert_eq!(of(&["a", "../b", "../../c/d"]), Path::new("p/p"));
-    }
-
-    #[test]
-    fn the_project_folder_fills_its_variable() {
-        let text = with_folder(
-            "(model \"${KIPRJMOD}/a.step\")",
-            Path::new("C:\\my \"x\"\\"),
-        );
-        assert_eq!(text, "(model \"C:/my \\\"x\\\"/a.step\")");
     }
 }

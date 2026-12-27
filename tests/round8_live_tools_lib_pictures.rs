@@ -447,3 +447,31 @@ fn a_footprint_picture_says_what_is_wrong() {
         );
     }
 }
+
+/// KT-LIVE-8.3, KT-TOOLS-5.3
+#[test]
+fn an_export_without_a_window_has_the_changes() {
+    use kicad_tools::live::export::Kind;
+    for window in [false, true] {
+        let c = with_cli(&format!("current-{window}"));
+        let live = board("(property \"State\" \"UNSAVED\")");
+        c.put("a.kicad_pcb", board("(property \"State\" \"SAVED\")"));
+        {
+            let mut w = c.world.lock().unwrap();
+            w.board = Some(live);
+            w.window = window;
+        }
+        let board = c.kicad.board().unwrap();
+        let output = c.root.join("out.svg");
+        let made = board.export_current(Kind::BoardSvg.job(), &output);
+        if window {
+            // The open KiCad is asked itself, and this stand-in for it has no exports.
+            assert!(made.unwrap_err().is_unsupported());
+            continue;
+        }
+        assert_eq!(made.unwrap().files, std::slice::from_ref(&output));
+        assert!(output.is_file());
+        let copy = std::fs::read_to_string(c.root.join("seen/a.kicad_pcb")).unwrap();
+        assert!(copy.contains("UNSAVED"));
+    }
+}

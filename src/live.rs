@@ -43,6 +43,8 @@ mod client;
 mod document;
 #[cfg(feature = "live")]
 mod editor;
+#[cfg(feature = "live")]
+pub mod export;
 #[cfg(all(test, unix))]
 #[cfg_attr(
     not(feature = "live-tools"),

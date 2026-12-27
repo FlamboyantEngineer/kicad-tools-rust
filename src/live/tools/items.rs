@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
+use super::super::export::Kind;
 use super::super::proto::Message;
-use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
+use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry, item_id};
 use super::board::wanted_nets;
-use super::pictures::Copy;
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
     page, revision, sheet,
@@ -767,100 +767,12 @@ pub(super) fn project_path(document: &Document, given: &str) -> Result<PathBuf, 
     Ok(document.folder().join(given))
 }
 
-/// The message, its preset options as JSON, and whether it writes a folder.
-pub(super) fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
-    let picture = json!({ "plotSettings": { "scale": 1.0, "drillMarks": "PDM_SMALL" },
-        "pageMode": "BJPM_ALL_LAYERS_ONE_PAGE" });
-    let model = |format: &str| {
-        json!({ "format": format, "overwrite": true, "includeUnspecified": true,
-            "exportBoardBody": true, "exportComponents": true, "substituteModels": true,
-            "boardOutlinesChainingEpsilon": 0.01 })
-    };
-    // KiCad uses its message for places here too; the numbers are shares from 0 to 1. Without them
-    // the picture is black.
-    let light = |share: f64| json!({ "xNm": share, "yNm": share, "zNm": share });
-    let pages = json!({ "plotSettings": { "plotAll": true, "plotDrawingSheet": true } });
-    Some(match kind {
-        "gerbers" => (
-            "board.jobs.RunBoardJobExportGerbers",
-            json!({ "useBoardPlotParams": true, "createGerberJobFile": true,
-                "includeNetlistAttributes": true, "useX2Format": true, "precision": "GP_6" }),
-            true,
-        ),
-        "drill" => (
-            "board.jobs.RunBoardJobExportDrill",
-            json!({ "format": "DF_EXCELLON", "units": "U_MM", "origin": "DO_ABSOLUTE",
-                "zerosFormat": "DZF_DECIMAL" }),
-            true,
-        ),
-        "position" => (
-            "board.jobs.RunBoardJobExportPosition",
-            json!({ "side": "PS_BOTH", "units": "U_MM", "format": "PF_CSV", "singleFile": true }),
-            false,
-        ),
-        "ipc2581" => (
-            "board.jobs.RunBoardJobExportIpc2581",
-            json!({ "units": "U_MM", "version": "IPC2581V_C", "precision": 6 }),
-            false,
-        ),
-        "odb" => (
-            "board.jobs.RunBoardJobExportODB",
-            json!({ "units": "U_MM", "precision": 2, "compression": "ODBC_ZIP" }),
-            false,
-        ),
-        "ipcd356" => ("board.jobs.RunBoardJobExportIpcD356", json!({}), false),
-        "step" => ("board.jobs.RunBoardJobExport3D", model("B3D_STEP"), false),
-        "glb" => ("board.jobs.RunBoardJobExport3D", model("B3D_GLB"), false),
-        "stats" => (
-            "board.jobs.RunBoardJobExportStats",
-            json!({ "format": "SOF_JSON", "units": "U_MM" }),
-            false,
-        ),
-        "pcb_pdf" => ("board.jobs.RunBoardJobExportPdf", picture, false),
-        "pcb_svg" => ("board.jobs.RunBoardJobExportSvg", picture, false),
-        "render" => (
-            "board.jobs.RunBoardJobExportRender",
-            json!({ "format": "RF_PNG", "quality": "RQ_BASIC", "side": "RS_TOP", "width": 1600,
-                "height": 900, "zoom": 1.0, "appearancePreset": "follow_plot_settings", "antiAlias": true,
-                "lightTopIntensity": light(0.3), "lightBottomIntensity": light(0.1),
-                "lightSideIntensity": light(0.2), "lightCameraIntensity": light(0.2),
-                "lightSideElevation": 60 }),
-            false,
-        ),
-        "schematic_pdf" => ("schematic.jobs.RunSchematicJobExportPdf", pages, false),
-        "schematic_svg" => ("schematic.jobs.RunSchematicJobExportSvg", pages, true),
-        "bom" => (
-            "schematic.jobs.RunSchematicJobExportBOM",
-            json!({ "groupSymbols": true,
-                "format": { "fieldDelimiter": ",", "stringDelimiter": "\"", "refDelimiter": "," },
-                "fields": { "sortField": "Reference", "sortDirection": "BSD_ASCENDING", "fields": [
-                    { "name": "Reference", "label": "Reference" },
-                    { "name": "Value", "label": "Value", "groupBy": true },
-                    { "name": "Footprint", "label": "Footprint", "groupBy": true },
-                    { "name": "${QUANTITY}", "label": "Qty" },
-                    { "name": "${DNP}", "label": "DNP", "groupBy": true },
-                ] } }),
-            false,
-        ),
-        "netlist" => (
-            "schematic.jobs.RunSchematicJobExportNetlist",
-            json!({ "format": "SNF_KICAD_SEXPR" }),
-            false,
-        ),
-        "spice" => (
-            "schematic.jobs.RunSchematicJobExportNetlist",
-            json!({ "format": "SNF_SPICE" }),
-            false,
-        ),
-        _ => return None,
-    })
-}
-
 fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let kind = args.needs_text("kind")?;
-    let (name, preset, folder) =
-        job(kind).ok_or_else(|| invalid(format!("there is no export {kind}")))?;
-    let document: Document = if name.starts_with("board.") {
+    let kind =
+        Kind::from_name(kind).ok_or_else(|| invalid(format!("there is no export {kind}")))?;
+    let folder = kind.is_folder();
+    let document: Document = if kind.document() == DocumentKind::Board {
         (*kicad.board()?).clone()
     } else {
         (*kicad.schematic()?).clone()
@@ -884,15 +796,10 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         made.map_err(|e| ApiError::io(parent, &e))?;
     }
     let bad = |e: super::super::proto::ProtoError| invalid(e.to_string());
-    let mut job = Message::from_json(name, &preset).map_err(bad)?;
+    let mut job = kind.job();
     if job.has_field("plot_settings.layers") {
         let board = Board::new(document.clone());
-        let mut layers = layers(&board, &args.filter("layers")?)?;
-        if layers.is_empty() && kind != "gerbers" {
-            layers = ["BL_F_Cu", "BL_F_SilkS", "BL_Edge_Cuts"]
-                .map(String::from)
-                .into();
-        }
+        let layers = layers(&board, &args.filter("layers")?)?;
         if !layers.is_empty() {
             job = job.with_all("plot_settings.layers", layers);
         }
@@ -901,9 +808,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         job.merge_json(&Json::Object(options.0.clone()))
             .map_err(bad)?;
     }
-    let copy = Copy::to_export(kicad, &document)?;
-    let source = copy.as_ref().map_or(&document, |c| &c.document);
-    let done = source.export(job, &output)?;
+    let done = document.export_current(job, &output)?;
     let mut out = json!({ "files": done.files });
     if !done.warning.is_empty() {
         out["warning"] = json!(done.warning);

@@ -805,9 +805,12 @@ impl Document {
 
     // ---- Exports ----
 
-    /// Runs one of KiCad's exports on the document with its unsaved changes. `job` is a command such as
-    /// `board.jobs.RunBoardJobExportGerbers` or `schematic.jobs.RunSchematicJobExportPdf` with its
-    /// options; `output` is the file or folder.
+    /// Has this KiCad run an export. `job` is a command such as `board.jobs.RunBoardJobExportGerbers` or
+    /// `schematic.jobs.RunSchematicJobExportPdf` with its options; [`export::Kind::job`](super::export::Kind::job) gives
+    /// ones that work. `output` is the file or folder.
+    ///
+    /// A KiCad with a window exports what is open. One without a window, such as a [`Server`](super::Server), exports the design
+    /// as it was when it was opened: use [`Document::export_current`] unless nothing has changed since.
     ///
     /// # Errors
     /// When KiCad reports an error, or as [`Client::call`].
