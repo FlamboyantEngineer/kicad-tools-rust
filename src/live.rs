@@ -37,6 +37,7 @@ pub mod proto;
 mod schematic;
 mod server;
 pub mod tools;
+pub mod windows;
 
 pub use board::{Board, ImportOptions, ImportReport};
 pub use burst::BurstBoard;
