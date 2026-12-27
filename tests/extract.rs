@@ -1,17 +1,25 @@
 //! Symbols and footprints taken out of sheets and boards (KT-TABLE-6).
 
+use ecad_model::geometry::Shape;
 use kicad_tools::library::{
-    ExtractOptions, Extracted, FootprintFolder, LibraryError, Pick, SymbolCopy, copy_symbol,
-    extract_footprint, extract_symbol, put_extracted_symbol, read_symbol, replace_symbol,
+    BoardParts, ExtractOptions, Extracted, FootprintFolder, LibraryError, Pick, SheetParts,
+    SymbolCopy, copy_symbol, extract_footprint, extract_symbol, put_extracted_symbol, read_symbol,
+    replace_symbol,
 };
-use kicad_tools::read_footprint;
+use kicad_tools::{read_board, read_footprint};
 
 const PLAIN: ExtractOptions<'_> = ExtractOptions {
     name: None,
     keep_fields: false,
     project: None,
     root_sheet: None,
+    generator: None,
 };
+
+fn messages(taken: &Extracted) -> String {
+    let messages = taken.diagnostics.iter().map(|d| d.message.as_str());
+    messages.collect::<Vec<_>>().join("\n")
+}
 
 fn board(version: u32, more: &str) -> String {
     format!(
@@ -245,13 +253,19 @@ fn an_older_library_keeps_its_format() {
     let new = put_extracted_symbol(Some(library), &taken, false).unwrap();
     assert!(new.text.starts_with("(kicad_symbol_lib (version 20211014)"));
     assert_eq!(read_symbol(&new.text, "R").unwrap().pins[0].name, "IN");
-    assert_eq!(new.left_out, ["alternate functions of pins"]);
+    assert_eq!(new.diagnostics.len(), 1);
+    assert_eq!(new.diagnostics[0].code, "kicad.lib.not-written");
+    assert!(
+        new.diagnostics[0]
+            .message
+            .contains("alternate functions of pins")
+    );
     let again = put_extracted_symbol(Some(&new.text), &taken, false);
     assert_eq!(again, Err(LibraryError::Exists("R".into())));
     let again = put_extracted_symbol(Some(&new.text), &taken, true).unwrap();
     assert_eq!(again.text, new.text);
     let whole = put_extracted_symbol(None, &taken, false).unwrap();
-    assert!(whole.text.contains("SDA") && whole.left_out.is_empty());
+    assert!(whole.text.contains("SDA") && whole.diagnostics.is_empty());
 }
 
 /// KT-TABLE-6.4: at the origin, not turned, without what belongs to the board.
@@ -300,9 +314,9 @@ fn a_turned_footprint_comes_home() {
         assert!(!taken.text.contains(gone), "{gone} in {}", taken.text);
     }
     assert!(
-        taken.notes.iter().any(|n| n.contains("MPN")),
+        taken.diagnostics.iter().any(|d| d.items == ["MPN"]),
         "{:?}",
-        taken.notes
+        taken.diagnostics
     );
     let read = read_footprint("SOT.kicad_mod", &taken.text).unwrap();
     let pads = &read.footprints[0].pads;
@@ -400,7 +414,7 @@ fn embedded_files_come_along() {
     let taken = footprint(&text, "M1");
     assert_has(&taken.text, &["(data |AAAA|)", "(checksum \"1\")"]);
     assert!(!taken.text.contains("other.step"));
-    let notes = taken.notes.join("\n");
+    let notes = messages(&taken);
     assert!(
         notes.contains("lost.step") && notes.contains("own.step"),
         "{notes}"
@@ -427,10 +441,10 @@ fn a_symbol_takes_files_from_the_root_sheet() {
         };
         extract_symbol(&text, Pick::Reference("R1"), &options).unwrap()
     };
-    assert!(taken(None).notes.join("\n").contains("r.pdf"));
+    assert!(messages(&taken(None)).contains("r.pdf"));
     let whole = taken(Some(root.as_str()));
     assert_has(&whole.text, &["(data |CCCC|)"]);
-    assert_eq!(whole.notes, [""; 0]);
+    assert_eq!(whole.diagnostics, []);
 }
 
 /// KT-TABLE-6.7
@@ -459,4 +473,99 @@ fn an_extracted_footprint_goes_into_a_folder() {
         change.files,
         [("A.kicad_mod".to_owned(), Some(by_name.text))]
     );
+}
+
+/// KT-TABLE-6.8
+#[test]
+fn a_design_read_once_gives_the_same_parts() {
+    let text = std::fs::read_to_string("docs/samples/sensor-module.kicad_pcb").unwrap();
+    let design = read_board("", &text).unwrap().board.unwrap();
+    let parts = BoardParts::new(&text).unwrap();
+    assert!(design.components.len() > 3);
+    for component in &design.components {
+        let pick = Pick::Reference(&component.designator);
+        assert_eq!(
+            parts.extract(pick, &PLAIN),
+            extract_footprint(&text, pick, &PLAIN)
+        );
+    }
+    let text = sheet(
+        &(kept("Lib:R", "R", "IN") + &kept("Lib:C", "C", "A")),
+        &(placed("Lib:R", "R1", "") + &placed("Lib:C", "C1", "")),
+    );
+    let parts = SheetParts::new(&text).unwrap();
+    for pick in [Pick::Reference("R1"), Pick::Name("C"), Pick::Name("X")] {
+        assert_eq!(
+            parts.extract(pick, &PLAIN),
+            extract_symbol(&text, pick, &PLAIN)
+        );
+    }
+    assert!(BoardParts::new(&text).is_err());
+}
+
+/// KT-TABLE-6.9
+#[test]
+fn an_extracted_item_names_the_program_that_took_it() {
+    let options = ExtractOptions {
+        generator: Some("part server"),
+        ..PLAIN
+    };
+    let text = board(20_241_229, r#"(footprint "Lib:A" (layer "F.Cu") (at 5 5))"#);
+    let taken = extract_footprint(&text, Pick::Name("A"), &options).unwrap();
+    assert_has(&taken.text, &[r#"(generator "part server")"#]);
+    let text = sheet(&kept("Lib:R", "R", "IN"), "");
+    let taken = extract_symbol(&text, Pick::Name("R"), &options).unwrap();
+    assert_has(&taken.text, &[r#"(generator "part server")"#]);
+}
+
+/// The longest line of a drawing: its two ends, mm.
+fn bar<'a>(shapes: impl Iterator<Item = &'a Shape>, about: f64) -> [[f64; 2]; 2] {
+    let mm = |p: ecad_model::geometry::Point| [p.x as f64 / 1e6, p.y as f64 / 1e6];
+    let mut lines = shapes.filter_map(|s| match s {
+        Shape::Line { start, end } => Some([mm(*start), mm(*end)]),
+        _ => None,
+    });
+    let long = |l: &[[f64; 2]; 2]| (l[0][0] - l[1][0]).hypot(l[0][1] - l[1][1]);
+    let mut found = lines.find(|l| (long(l) - about).abs() < 1e-4).unwrap();
+    found.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    found
+}
+
+/// KT-TABLE-6.10
+#[test]
+fn a_dimension_of_a_turned_part_keeps_its_value() {
+    for (orientation, height) in [(0, 5), (0, -5), (1, 5), (1, -5)] {
+        for side in ["F", "B"] {
+            let text = board(
+                20_241_229,
+                &format!(
+                    r#"(footprint "Lib:A" (layer "{side}.Cu") (at 20 20 37)
+                     (dimension (type orthogonal) (layer "{side}.Fab")
+                       (pts (xy 20 20) (xy 23 23)) (height {height}) (orientation {orientation})
+                       (style (thickness 0.1) (arrow_length 0.5) (extension_height 0.2) (extension_offset 0))))"#
+                ),
+            );
+            let taken = extract_footprint(&text, Pick::Name("A"), &PLAIN).unwrap();
+            let codes: Vec<_> = taken.diagnostics.iter().map(|d| d.code.as_str()).collect();
+            assert_eq!(codes, ["kicad.lib.dimension-changed"]);
+            let footprint = read_footprint("A.kicad_mod", &taken.text).unwrap();
+            let shapes = &footprint.footprints[0].graphics;
+            let now = bar(shapes.iter().map(|g| &g.shape), 3.0);
+            // Where the board has the bar, seen from the part. A part at the bottom is turned over.
+            let design = read_board("b.kicad_pcb", &text).unwrap().board.unwrap();
+            let (sin, cos) = (-37.0_f64).to_radians().sin_cos();
+            let mut was = bar(design.graphics.iter().map(|g| &g.shape), 3.0).map(|[x, y]| {
+                let (x, y) = (x - 20.0, y + 20.0);
+                let turned = [x * cos - y * sin, x * sin + y * cos];
+                [turned[0], if side == "B" { -turned[1] } else { turned[1] }]
+            });
+            was.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+            for (a, b) in now.iter().flatten().zip(was.iter().flatten()) {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "{side} {orientation} {height}: {now:?} {was:?}"
+                );
+            }
+        }
+    }
 }

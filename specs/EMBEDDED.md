@@ -20,7 +20,7 @@
 
 ## KT-EMBED-2 Writing
 
-- **2.1** With `FootprintOptions::embed_models`, the data of embedded models is written into the footprint as one
+- **2.1** Unless `FootprintOptions::embed_models` is off, the data of embedded models is written into the footprint as one
   Zstandard frame that states its size, in base64 lines of 76 characters.
 - **2.2** The checksum is MurmurHash3 (x64, 128 bits, seed `0xABBA2345`) in upper-case hexadecimal.
 - **2.3** STEP and VRML text is filled up with line ends to a multiple of 16 bytes, because KiCad 9 and later versions hash

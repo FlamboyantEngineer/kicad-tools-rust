@@ -1,7 +1,7 @@
 //! Writes library symbols.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use ecad_model::geometry::{Contour, Coord, Fill, LineEndingStyle, Point, Shape, TextStyle};
@@ -12,11 +12,11 @@ use ecad_model::schematic::{
 
 use super::unmodelled::OldPin;
 use super::{
-    Unmodelled, Written, arc_parts, color, contour_points, effects, flag, is_finite, mm, num,
-    on_circle, quote, stroke,
+    Kind, Losses, Unmodelled, Written, arc_parts, color, contour_points, effects, flag, is_finite,
+    mm, num, on_circle, quote, stroke,
 };
 use crate::common;
-use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE};
+use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE, MAX_EXPANDED_ITEMS};
 
 /// The symbol library version written: KiCad 9.
 pub const SYMBOL_VERSION: u32 = 20_241_209;
@@ -54,87 +54,280 @@ const TEXT_SIZE: Coord = 1_270_000;
 /// KiCad's unit of length in schematics.
 const UNIT: Coord = 100;
 
-/// The name of a library symbol, without the `library:` before it.
+/// The name of a library symbol, without the `library:` before it. A library's name ends at the first
+/// colon, as in KiCad's own ids.
 pub(crate) fn base_name(symbol: &SchSymbol) -> &str {
     let id = symbol.lib_id.as_str();
-    id.rsplit_once(':').map_or(id, |(_, name)| name)
+    id.split_once(':').map_or(id, |(_, name)| name)
 }
 
 /// Writes `symbol` with all its units as one `(symbol …)` entry of a `.kicad_sym` library, in
-/// the spelling of library format `version` (see [`SYMBOL_VERSION`]). Use [`symbol_with_report`]
-/// to learn what the text does not hold.
+/// the spelling of library format `version` (see [`SYMBOL_VERSION`]), and tells what the text does
+/// not hold: what KiCad has no form for, or not yet in `version`.
 ///
 /// The symbol is as [`crate::read_symbol_library`] reads it: at the origin, unrotated, its name
-/// in `lib_id` (a `library:` prefix is dropped). Fields keep their place; properties without a
-/// field are written hidden, except the reference and the value.
+/// in `lib_id`. What is before the first colon there is taken for the name of a library, dropped and
+/// told. A colon of the name itself is `{colon}`, as KiCad writes it. Fields keep their place;
+/// properties without a field are written hidden, except the reference and the value.
+///
+/// A pin with several [`Pin::pad_numbers`] is written as one pin for each pad at the same place, of
+/// which only the first shows its texts. A number that is none of the pads goes into the field
+/// `Pin numbers`. The question marks after a reference are left out, and `*` as a reference or value
+/// means that there is none.
 ///
 /// A simulation model becomes the `Sim.*` fields. The caller saves its text as the file they
 /// name, relative to the project. It is not embedded in the symbol: KiCad 9 to 11 find a file
 /// inside a symbol in the model dialog, but not when they simulate.
-pub fn symbol(symbol: &SchSymbol, version: u32) -> String {
-    symbol_with_report(symbol, version).text
-}
-
-/// [`symbol`], with a list of what was left out: what KiCad has no form for, or not yet in
-/// `version`.
 ///
 /// Stacked pins are written one by one, and shapes the version lacks as short straight edges.
-/// An angle that is not a finite number is written as zero and listed. A pin text of size zero has
-/// no size of its own and gets KiCad's default.
-/// What [`crate::read_symbol_library`] itself does not keep is not listed: alternate pin
+/// An angle that is not a finite number is written as zero and told. A pin text of size zero has
+/// no size of its own and gets KiCad's default, unless the pin shows neither text.
+/// What [`crate::read_symbol_library`] itself does not keep is not told: alternate pin
 /// functions, body styles after the first, texts of units after the first, private items, pin
 /// maps and embedded files. [`crate::library::put_symbol`] keeps those of a symbol it replaces.
-pub fn symbol_with_report(symbol: &SchSymbol, version: u32) -> Written {
-    symbol_keeping(symbol, version, &Unmodelled::default(), Vec::new())
+pub fn symbol(symbol: &SchSymbol, version: u32) -> Written {
+    let (text, lost) = NewSymbol::of(symbol, base_name(symbol)).write(version, None);
+    Written {
+        text,
+        diagnostics: lost.into_diagnostics(),
+    }
+}
+
+/// A symbol as a library is to have it: with a pin for each pad, and no placeholders.
+pub(crate) struct NewSymbol<'n> {
+    pub symbol: SchSymbol,
+    name: &'n str,
+    lost: Losses,
+    /// Whether pins were numbered by their pads.
+    by_pad: bool,
+}
+
+impl<'n> NewSymbol<'n> {
+    /// `symbol` under the name `name`, which is its `lib_id` or the end of that.
+    pub fn of(symbol: &SchSymbol, name: &'n str) -> Self {
+        let mut lost = Losses::default();
+        name_in(symbol, name, &mut lost);
+        let mut symbol = symbol.clone();
+        match symbol.designator.trim_end_matches('?') {
+            "" | "*" if !symbol.designator.is_empty() => {
+                lost.about(
+                    Kind::Placeholder,
+                    "the reference {:?}, which stands for none",
+                    &symbol.designator,
+                );
+                symbol.designator = "U".to_owned();
+            }
+            bare => symbol.designator = bare.to_owned(),
+        }
+        if symbol.value == "*" {
+            lost.add(Kind::Placeholder, "the value \"*\", which stands for none");
+            name.clone_into(&mut symbol.value);
+        }
+        let by_pad = number_by_pads(&mut symbol, &mut lost);
+        Self {
+            symbol,
+            name,
+            lost,
+            by_pad,
+        }
+    }
+
+    /// The text, and what it does not hold. The symbol takes the place of one that held `kept`.
+    pub fn write(self, version: u32, kept: Option<Unmodelled<'_>>) -> (String, Losses) {
+        let Self {
+            symbol,
+            name,
+            mut lost,
+            by_pad,
+        } = self;
+        let mut kept = kept.unwrap_or_default();
+        lost.append(std::mem::take(&mut kept.lost));
+        // Their pins are named by the numbers from before.
+        let maps = |head: &str| matches!(head, "pin_maps" | "associated_footprints");
+        if by_pad && kept.lists.iter().any(|(head, _)| maps(head)) {
+            kept.lists.retain(|(head, _)| !maps(head));
+            lost.add(
+                Kind::Other,
+                "the pin maps from before, since the pins have the numbers of the pads",
+            );
+        }
+        let (text, more) = entry(&symbol, name, version, &kept);
+        lost.append(more);
+        (text, lost)
+    }
+}
+
+/// Tells what of the id of `symbol` is not in `name`.
+pub(crate) fn name_in(symbol: &SchSymbol, name: &str, lost: &mut Losses) {
+    let library = symbol.lib_id.strip_suffix(name);
+    let library = library.and_then(|l| l.strip_suffix(':'));
+    if let Some(library) = library.filter(|l| !l.is_empty()) {
+        lost.about(
+            Kind::Name,
+            "{:?} from before the colon of the name, which ends the name of a library",
+            library,
+        );
+    }
+}
+
+/// The field for the numbers of pins that are none of their pads.
+const PIN_NUMBERS: &str = "Pin numbers";
+
+/// Gives `symbol` one pin for each pad of a pin, with the number of the pad, at the place of the pin. KiCad
+/// connects pins at one place, and the pads by their numbers. Returns whether there was anything to do.
+pub(super) fn number_by_pads(symbol: &mut SchSymbol, lost: &mut Losses) -> bool {
+    let units = std::iter::once(&symbol.pins).chain(symbol.other_units.iter().map(|u| &u.pins));
+    let mapped = |p: &&Pin| p.pad_numbers() != std::slice::from_ref(&p.number);
+    let pads: usize = units
+        .flatten()
+        .map(|p| if mapped(&p) { p.pad_numbers.len() } else { 1 })
+        .sum();
+    // Too many stay as they are, which the writer of each pin tells.
+    if pads > MAX_EXPANDED_ITEMS {
+        return false;
+    }
+    let mut any = false;
+    let mut renamed: Vec<(String, Vec<String>)> = Vec::new();
+    let units = std::iter::once(&mut symbol.pins);
+    for pins in units.chain(symbol.other_units.iter_mut().map(|u| &mut u.pins)) {
+        if !pins.iter().any(|p| mapped(&p)) {
+            continue;
+        }
+        any = true;
+        let mut out = Vec::with_capacity(pins.len());
+        for mut pin in std::mem::take(pins) {
+            if !mapped(&&pin) {
+                out.push(pin);
+                continue;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut pads = std::mem::take(&mut pin.pad_numbers);
+            pads.retain(|pad| seen.insert(pad.clone()));
+            if let Some(own) = pads.iter().position(|pad| *pad == pin.number) {
+                // It keeps the number that it shows.
+                pads[..=own].rotate_right(1);
+            } else if !renamed.iter().any(|(number, _)| *number == pin.number) {
+                renamed.push((pin.number.clone(), pads.clone()));
+            }
+            let mut pads = pads.into_iter();
+            pin.number = pads.next().unwrap_or_default();
+            pin.stack = None;
+            let further = Pin {
+                show_name: false,
+                show_number: false,
+                name_size: 0,
+                number_size: 0,
+                hidden_net: None,
+                color: None,
+                // Two outputs that are connected are an error in KiCad's check.
+                electrical: match pin.electrical {
+                    PinElectrical::Output | PinElectrical::PowerOut => PinElectrical::Passive,
+                    other => other,
+                },
+                ..pin.clone()
+            };
+            out.push(pin);
+            out.extend(pads.map(|number| Pin {
+                number,
+                ..further.clone()
+            }));
+        }
+        *pins = out;
+    }
+    if renamed.is_empty() {
+        return any;
+    }
+    let first: HashMap<&str, &str> = renamed
+        .iter()
+        .filter_map(|(number, pads)| Some((number.as_str(), pads.first()?.as_str())))
+        .collect();
+    for pin in symbol
+        .simulation
+        .iter_mut()
+        .flat_map(|m| &mut m.nodes)
+        .filter_map(|n| n.pin.as_mut())
+    {
+        if let Some(pad) = first.get(pin.as_str()) {
+            (*pad).clone_into(pin);
+        }
+    }
+    if symbol.simulation.is_none()
+        && symbol
+            .properties
+            .get("Sim.Pins")
+            .is_some_and(|pins| !pins.is_empty())
+    {
+        lost.add(
+            Kind::Other,
+            "the pins that Sim.Pins names, since they have the numbers of the pads",
+        );
+    }
+    for (number, _) in &renamed {
+        lost.about(
+            Kind::PinNumber,
+            "the number of pin {}, which is that of its pad there",
+            number,
+        );
+    }
+    let numbers = renamed
+        .iter()
+        .map(|(number, pads)| format!("{number}={}", pads.join(",")));
+    let numbers = numbers.collect::<Vec<_>>().join(" ");
+    let field = symbol.properties.entry(PIN_NUMBERS.to_owned());
+    field.or_insert(numbers);
+    any
 }
 
 /// The parts of a symbol with an angle that is not finite.
-pub(crate) fn not_finite(symbol: &SchSymbol) -> Vec<String> {
-    let mut found = Vec::new();
+pub(crate) fn not_finite(symbol: &SchSymbol) -> Losses {
+    let mut found = Losses::default();
     let texts = symbol.fields.iter().map(|f| (&f.name, &f.text));
     let boxes = symbol.text_boxes.iter().map(|b| (&b.text.text, &b.text));
     for (name, text) in texts.chain(boxes) {
         if !text.rotation.is_finite() {
             let name = if name.is_empty() { &text.text } else { name };
-            found.push(format!(
-                "the angle of the text {name:?}, which is no number"
-            ));
+            found.about(
+                Kind::Other,
+                "the angle of the text {:?}, which is no number",
+                name,
+            );
         }
     }
     let units = symbol.other_units.iter().map(|u| (&u.pins, &u.graphics));
     for (pins, graphics) in std::iter::once((&symbol.pins, &symbol.graphics)).chain(units) {
         for p in pins.iter().filter(|p| !p.direction.is_finite()) {
-            let number = &p.number;
-            found.push(format!("the direction of pin {number}, which is no number"));
+            found.about(
+                Kind::Other,
+                "the direction of pin {}, which is no number",
+                &p.number,
+            );
         }
         if !graphics.iter().all(|g| is_finite(&g.shape)) {
-            found.push("the angle of a drawing, which is no number".to_owned());
+            found.add(Kind::Other, "the angle of a drawing, which is no number");
         }
     }
     found
 }
 
-/// [`symbol_with_report`] for a symbol that takes the place of one that held `kept`; `lost` is
-/// what is already known to be left out.
-pub(crate) fn symbol_keeping(
+/// The entry of `symbol` as it is, under the name `name`, in the place of one that held `kept`, and what
+/// the text does not hold.
+pub(super) fn entry(
     symbol: &SchSymbol,
+    name: &str,
     version: u32,
-    kept: &Unmodelled,
-    lost: Vec<String>,
-) -> Written {
-    let name = base_name(symbol);
+    kept: &Unmodelled<'_>,
+) -> (String, Losses) {
     let mut w = Writer {
         version,
         kept,
-        lost,
+        lost: not_finite(symbol),
         o: String::new(),
     };
-    w.lost.extend(not_finite(symbol));
     if name.is_empty() {
-        w.lost.push("the name, which is empty".to_owned());
+        w.lost.add(Kind::Name, "the name, which is empty");
     }
     if !symbol.images.is_empty() {
-        w.lost.push(format!("{} images", symbol.images.len()));
+        w.lost.count(Kind::Other, "{} images", symbol.images.len());
     }
     let _ = writeln!(w.o, "\t(symbol {}", quote(name));
     let has = |head: &str| kept.lists.iter().any(|(h, _)| h == head);
@@ -212,10 +405,11 @@ pub(crate) fn symbol_keeping(
     }
     let lost_pins = kept.pins.iter().zip(&used);
     for (old, _) in lost_pins.filter(|(old, used)| !**used && !old.lists.is_empty()) {
-        w.lost.push(format!(
+        w.lost.about(
+            Kind::Other,
             "the alternate functions or settings of pin {}",
-            old.numbers.join(", ")
-        ));
+            &old.numbers.join(", "),
+        );
     }
     for (&key, items) in &kept.bodies {
         let body = bodies.entry(key).or_default();
@@ -232,10 +426,7 @@ pub(crate) fn symbol_keeping(
         let _ = writeln!(o, "\t\t{list}");
     }
     o.push_str("\t)\n");
-    Written {
-        text: o,
-        left_out: lost,
-    }
+    (o, lost)
 }
 
 /// One pin as a symbol with names and numbers shown has it. With `exact`, a text of size zero is
@@ -258,7 +449,7 @@ fn one(version: u32, write: impl FnOnce(&mut Writer<'_>, &mut String)) -> String
     let mut w = Writer {
         version,
         kept: &Unmodelled::default(),
-        lost: Vec::new(),
+        lost: Losses::default(),
         o: String::new(),
     };
     write(&mut w, &mut o);
@@ -275,7 +466,7 @@ struct Hidden {
 struct Writer<'a> {
     version: u32,
     kept: &'a Unmodelled<'a>,
-    lost: Vec<String>,
+    lost: Losses,
     o: String,
 }
 
@@ -296,6 +487,9 @@ fn old_overbars(text: &str) -> Option<String> {
     (any && common::convert_overbars(&out) == text).then_some(out)
 }
 
+/// A field whose name KiCad takes for that of a standard one, which has another value.
+const TAKEN: &str = "the field {:?}, which KiCad takes for a standard one";
+
 impl Writer<'_> {
     /// A name or value with overbars in the notation of the version.
     fn overbars<'t>(&mut self, text: &'t str) -> Cow<'t, str> {
@@ -304,7 +498,7 @@ impl Writer<'_> {
         }
         old_overbars(text).map_or_else(
             || {
-                self.lost.push(format!("the overbars of {text:?}"));
+                self.lost.about(Kind::Look, "the overbars of {:?}", text);
                 text.into()
             },
             Cow::Owned,
@@ -343,7 +537,7 @@ impl Writer<'_> {
         let standard = &standard[..if described { 5 } else { 4 }];
         let mut written: Vec<&str> = vec!["description", "datasheet"];
         // The model's own keys for these facts, which are the fields' unless both are given.
-        for (key, name) in [("description", "Description"), ("datasheet", "Datasheet")] {
+        for key in ["description", "datasheet"] {
             let main = if key == "datasheet" {
                 &standard[3].2
             } else {
@@ -353,8 +547,7 @@ impl Writer<'_> {
             let old = symbol.properties.get("ki_description");
             let same = own == Some(main) || key == "description" && own == old;
             if own.is_some_and(|v| !v.is_empty()) && !same {
-                self.lost
-                    .push(format!("the field {key:?}, which KiCad takes for {name}"));
+                self.lost.about(Kind::Other, TAKEN, key);
             }
         }
         for (i, (key, role, value)) in standard.iter().enumerate() {
@@ -399,9 +592,7 @@ impl Writer<'_> {
             if key == "ki_description" {
                 if described {
                     if !value.is_empty() && value != description {
-                        self.lost.push(format!(
-                            "the field {key:?}, which KiCad takes for Description"
-                        ));
+                        self.lost.about(Kind::Other, TAKEN, key);
                     }
                     continue;
                 }
@@ -410,14 +601,13 @@ impl Writer<'_> {
                 if !symbol.properties.contains_key("ki_description") {
                     continue;
                 }
-            } else if let Some((name, _, main)) = standard
+            } else if let Some((_, _, main)) = standard
                 .iter()
                 .find(|(name, ..)| name.eq_ignore_ascii_case(key))
             {
                 // KiCad takes it for the standard field.
                 if !value.is_empty() && value != *main {
-                    self.lost
-                        .push(format!("the field {key:?}, which KiCad takes for {name}"));
+                    self.lost.about(Kind::Other, TAKEN, key);
                 }
                 continue;
             }
@@ -437,7 +627,7 @@ impl Writer<'_> {
             let key = old.name.as_str();
             let replaced = !simulation.is_empty() && key.starts_with("Sim.");
             if !old.value.is_empty() && !written.contains(&key) && !replaced {
-                self.lost.push(format!("the field {key:?}"));
+                self.lost.about(Kind::Other, "the field {:?}", key);
             }
         }
     }
@@ -468,7 +658,7 @@ impl Writer<'_> {
         if field.is_some_and(|f| f.show_name) {
             if self.version < KICAD_7 {
                 self.lost
-                    .push(format!("that the field {key:?} shows its name"));
+                    .about(Kind::Look, "that the field {:?} shows its name", key);
             } else {
                 settings.push_str(if beside {
                     " (show_name yes)"
@@ -508,7 +698,7 @@ impl Writer<'_> {
             let spaced = (style.effective_line_spacing() - 1.0).abs() > 1e-9;
             if style.color.is_some() || style.font.is_some() || spaced {
                 self.lost
-                    .push(format!("the color, font or line spacing of {text:?}"));
+                    .about(Kind::Look, "the color, font or line spacing of {:?}", text);
             }
             style.color = None;
             style.font = None;
@@ -521,7 +711,8 @@ impl Writer<'_> {
     fn text(&mut self, o: &mut String, f: &Field) {
         let t = &f.text;
         if !t.visible {
-            self.lost.push(format!("the hidden text {:?}", t.text));
+            self.lost
+                .about(Kind::Other, "the hidden text {:?}", &t.text);
             return;
         }
         let effects = self.effects(&t.style, "", &t.text);
@@ -538,7 +729,7 @@ impl Writer<'_> {
     fn text_box(&mut self, o: &mut String, b: &SchTextBox) {
         let text = &b.text.text;
         if self.version < KICAD_7 {
-            self.lost.push(format!("the text box {text:?}"));
+            self.lost.about(Kind::Other, "the text box {:?}", text);
             return;
         }
         let m = &b.margins;
@@ -550,7 +741,7 @@ impl Writer<'_> {
             let fixed = BoxMargins::uniform((b.text.style.height as f64 * 0.8).round() as Coord);
             if *m != fixed {
                 self.lost
-                    .push(format!("the margins of the text box {text:?}"));
+                    .about(Kind::Look, "the margins of the text box {:?}", text);
             }
             String::new()
         };
@@ -574,7 +765,7 @@ impl Writer<'_> {
             if self.version >= LINE_ENDINGS {
                 ends = endings(g);
             } else {
-                self.lost.push("the line endings of a drawing".to_owned());
+                self.lost.add(Kind::Look, "the line endings of a drawing");
             }
         }
         let tail = format!(
@@ -650,7 +841,7 @@ impl Writer<'_> {
             }
             Shape::Polygon(poly) => {
                 if !poly.holes.is_empty() {
-                    self.lost.push("the holes of a polygon".to_owned());
+                    self.lost.add(Kind::Other, "the holes of a polygon");
                 }
                 closed(&poly.outline)
             }
@@ -694,32 +885,35 @@ impl Writer<'_> {
         // KiCad reads whole quarter turns only.
         let direction = (p.direction / 90.0).round() * 90.0;
         if (p.direction - direction).abs() > 0.01 {
-            self.lost.push(format!("the slant of pin {number}"));
+            self.lost.about(Kind::Look, "the slant of pin {}", number);
         }
         if p.hidden_net.is_some() {
             self.lost
-                .push(format!("the net pin {number} joins while hidden"));
+                .about(Kind::Copper, "the net pin {} joins while hidden", number);
         }
         for (given, what) in [
             (p.color.is_some(), "the colors of pins"),
             (p.decoration_width.is_some(), "the line width of pin marks"),
+            (!p.description.is_empty(), "the descriptions of pins"),
         ] {
-            // Tools that have these set them for every pin.
-            if given && !self.lost.iter().any(|l| l == what) {
-                self.lost.push(what.to_owned());
+            if given {
+                self.lost.add(Kind::Look, what);
             }
         }
         if p.pad_numbers() != std::slice::from_ref(number) {
-            let pads = p.pad_numbers.join(", ");
-            self.lost.push(format!("the pads {pads} of pin {number}"));
+            self.lost.about(Kind::Copper, "the pads of pin {}", number);
         }
         let name = match p.name.as_str() {
             "" if self.version < LITERAL_TILDE => "~",
             name => name,
         };
         let name = self.overbars(name);
-        // Zero stands for a text without a size, unless the pin had it in the file.
+        // Zero stands for a text without a size, unless the pin had it in the file or shows no text
+        // beside pins that do: KiCad hides the texts of a single pin by this size alone.
+        let bare = !(p.show_name || p.show_number || hidden.names && hidden.numbers);
+        let bare = bare && p.name_size <= 0 && p.number_size <= 0;
         let zero = old.map_or([exact; 2], |old| old.zero_sizes);
+        let zero = zero.map(|zero| zero || bare);
         let size = |s: Coord, zero: bool| mm(if s > 0 || zero { s.max(0) } else { TEXT_SIZE });
         let text = |s: Coord, zero: bool, shown: bool| {
             let hide = if shown {
@@ -942,7 +1136,7 @@ mod tests {
         for version in [20_211_014, SYMBOL_VERSION] {
             let text = format!(
                 "(kicad_symbol_lib (version {version}) (generator t)\n{})",
-                symbol(&wrote, version)
+                symbol(&wrote, version).text
             );
             let d = crate::read_symbol_library("t.kicad_sym", &text).unwrap();
             assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);

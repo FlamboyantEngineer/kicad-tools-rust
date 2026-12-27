@@ -38,7 +38,7 @@ pub(crate) mod ratsnest;
 mod stackup;
 
 pub use ratsnest::{apply_ratsnest_settings, curved_ratsnest};
-pub use stackup::{StackupChanged, StackupError, change_stackup};
+pub use stackup::{StackupChanged, StackupError, change_stackup, stackup_support};
 
 /// The layers of `board` that KiCad's local project settings, the text of a `.kicad_prl`, hide. `None` when the
 /// settings do not say in a form that is known, so that the caller's own choice stays.

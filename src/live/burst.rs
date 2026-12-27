@@ -286,6 +286,7 @@ fn step(change: &Change) -> Result<Step<'_>, ApiError> {
             drill,
             span,
             net,
+            finish: _,
         } => {
             let item = via(*position, *diameter, *drill, *span, net.as_deref());
             Step::Create(item.map_err(|e| about("via", net.as_deref(), Some(*position), &e))?)

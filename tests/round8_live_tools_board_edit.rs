@@ -715,6 +715,7 @@ fn a_burst_names_what_kicad_cannot_take() {
             from: Layer::TOP_COPPER,
             to: Layer::TOP_COPPER,
         },
+        finish: None,
         net: Some("GND".to_owned()),
     };
     let changes = [turned("f2", 45.0), turned("f1", 45.0), via];

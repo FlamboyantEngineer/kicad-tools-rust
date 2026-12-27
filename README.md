@@ -96,18 +96,20 @@ assert!(design.board.is_some_and(|board| !board.tracks.is_empty()));
 Write a footprint, and add a symbol to a library:
 
 ```rust
-use kicad_tools::library::put_symbol_with_report;
-use kicad_tools::write::{FootprintOptions, footprint_with_report};
+use kicad_tools::library::put_symbol;
+use kicad_tools::write::{FootprintOptions, footprint};
 
 let path = "docs/samples/parts.pretty/QFN-16-1EP_3x3mm_P0.5mm.kicad_mod";
 let part = kicad_tools::read_footprint(path, &std::fs::read_to_string(path)?)?;
-let file = footprint_with_report(&part.footprints[0], &FootprintOptions::default())?;
-println!("{} bytes; left out: {:?}", file.text.len(), file.left_out);
+let file = footprint(&part.footprints[0], &FootprintOptions::default())?;
+for note in &file.diagnostics {
+    println!("{}: {}", note.code, note.message);
+}
 
 let path = "docs/samples/parts.kicad_sym";
 let parts = kicad_tools::read_symbol_library(path, &std::fs::read_to_string(path)?)?;
 // `None` starts a new library. Pass the text of an existing one to add to it.
-let library = put_symbol_with_report(None, &parts.symbols[0], false)?;
+let library = put_symbol(None, &parts.symbols[0], false)?;
 assert!(library.text.starts_with("(kicad_symbol_lib"));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

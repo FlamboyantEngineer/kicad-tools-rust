@@ -459,10 +459,10 @@ pub(crate) fn read_hierarchy(
     // back to a basename can substitute a different sheet for a missing one.
     let complete = match schematic.try_build_instances_by_path() {
         Ok(()) => follow,
-        Err(message) => {
+        Err(error) => {
             design.diagnostics.push(Diagnostic::error(
                 "kicad.sch.instance-limit",
-                message.to_string(),
+                error.to_string(),
             ));
             false
         }
@@ -2414,9 +2414,9 @@ fn read_pin(
     let (number_size, number_visible) = pin_text(number_node);
     Some(Pin {
         number,
-        description: String::new(),
         pad_numbers: Vec::new(),
         name,
+        description: String::new(),
         position,
         // A zero-length pin has no body end to point at: its direction is the written angle
         // through the symbol's transform.
@@ -3255,7 +3255,7 @@ const MAX_STACKED_PINS: usize = 4096;
 /// Past it a stacked pin stays one pin with its number as written, and further unit bodies
 /// are left out. In a symbol library every body and field counts, and past it a symbol is read
 /// without its body.
-const MAX_EXPANDED_ITEMS: usize = 1 << 19;
+pub(crate) const MAX_EXPANDED_ITEMS: usize = 1 << 19;
 /// Most body items (points of drawings, pins and pads, texts) that the placed symbols of a
 /// schematic may have together, all its sheets counted. Several times what large real designs draw, and
 /// a few hundred megabytes.

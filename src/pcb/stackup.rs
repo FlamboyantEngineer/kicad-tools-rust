@@ -10,7 +10,7 @@ use crate::sexpr::Node;
 
 mod write;
 
-pub use write::{StackupChanged, StackupError, change_stackup};
+pub use write::{StackupChanged, StackupError, change_stackup, stackup_support};
 
 /// What KiCad writes for a material that nobody chose.
 const NOT_SPECIFIED: &str = "Not specified";
