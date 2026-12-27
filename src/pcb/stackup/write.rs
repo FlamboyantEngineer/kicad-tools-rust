@@ -3,10 +3,13 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ecad_model::Board;
 use ecad_model::geometry::Color;
 use ecad_model::layer::{Layer, Side, StackEntry, StackMaterial};
-use ecad_model::stackup::{DielectricKind, DielectricModel, EdgeConnector, Stackup, SurfaceFinish};
+use ecad_model::stackup::{
+    DielectricKind, DielectricModel, EdgeConnector, FinishSupport, LayerField, Lost, Stackup,
+    StackupSupport, SurfaceFinish,
+};
+use ecad_model::{Board, Diagnostic};
 
 use super::super::{NAMED_COLORS, file_version, layer_table, read_board};
 use super::{Read, entries};
@@ -24,14 +27,85 @@ const EVEN_COPPER: u64 = 20_241_006;
 /// `Not specified`, when it saves the board.
 const UNNAMED: &str = "Unnamed";
 
+const NOT_WRITTEN: &str = "kicad.pcb.stackup-not-written";
+const CHANGED: &str = "kicad.pcb.stackup-changed";
+const COPPER_CHANGED: &str = "kicad.pcb.copper-layers-changed";
+
+/// What a board file stores of a stack-up.
+const SUPPORT: StackupSupport = StackupSupport {
+    most_copper: 32,
+    movable: &[StackMaterial::Copper, StackMaterial::Dielectric],
+    copper: &[LayerField::Name, LayerField::Thickness],
+    dielectric: DIELECTRIC.split_at(DIELECTRIC.len() - 2).0,
+    mask: &[
+        LayerField::Thickness,
+        LayerField::Color,
+        LayerField::Substance,
+        LayerField::DielectricConstant,
+        LayerField::LossTangent,
+    ],
+    print: &[LayerField::Color, LayerField::Substance],
+    finish: FinishSupport::Name,
+    hole_plating: false,
+    other_plating: false,
+    build: true,
+};
+
+/// The last two came with the version [`FREQUENCIES`].
+const DIELECTRIC: &[LayerField] = &[
+    LayerField::Thickness,
+    LayerField::ThicknessLocked,
+    LayerField::Color,
+    LayerField::Kind,
+    LayerField::Substance,
+    LayerField::DielectricConstant,
+    LayerField::LossTangent,
+    LayerField::FrequencyHz,
+    LayerField::DielectricModel,
+];
+
+/// What a `.kicad_pcb` of this format version stores of a stack-up, which is `SourceInfo::version` of the design
+/// that was read. [`change_stackup`] writes nothing else. A layer without a name has the one KiCad gives it.
+///
+/// ```
+/// use ecad_model::layer::StackMaterial;
+/// use ecad_model::stackup::LayerField;
+/// use kicad_tools::pcb::stackup_support;
+///
+/// let has = |version| {
+///     let fields = stackup_support(version).fields(StackMaterial::Dielectric);
+///     fields.contains(&LayerField::FrequencyHz)
+/// };
+/// assert!(!has(Some("20241229")) && has(Some("20260601")));
+/// ```
+pub fn stackup_support(version: Option<&str>) -> StackupSupport {
+    let version = version.and_then(|v| v.parse::<u64>().ok());
+    support_of(version.is_some_and(|v| v >= FREQUENCIES))
+}
+
+fn support_of(frequencies: bool) -> StackupSupport {
+    StackupSupport {
+        dielectric: if frequencies {
+            DIELECTRIC
+        } else {
+            SUPPORT.dielectric
+        },
+        ..SUPPORT
+    }
+}
+
 /// A board file with another stack-up.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct StackupChanged {
     /// The text of the file.
     pub text: String,
-    /// What the user has to know: what KiCad has no place for, and what to look at.
-    pub notes: Vec<String>,
+    /// The stack-up as the file reads now.
+    pub stack: Stackup,
+    /// The figures of materials that were given and KiCad has no place for.
+    pub lost: Vec<Lost>,
+    /// What the user has to know: what KiCad does not store or stores in another way, and what to look at.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Why a stack-up was not written.
@@ -53,7 +127,14 @@ impl std::fmt::Display for StackupError {
     }
 }
 
-impl std::error::Error for StackupError {}
+impl std::error::Error for StackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(e) => Some(e),
+            Self::Refused(_) => None,
+        }
+    }
+}
 
 impl From<Error> for StackupError {
     fn from(e: Error) -> Self {
@@ -209,8 +290,8 @@ fn attributes(
     out
 }
 
-/// The figures of `new` that differ from `old` and that KiCad does not store.
-fn lost(old: &StackEntry, new: &StackEntry, frequencies: bool) -> Vec<String> {
+/// The figures of `new` that differ from `old` and that KiCad does not store, by name.
+fn not_stored(old: &StackEntry, new: &StackEntry, frequencies: bool) -> Vec<String> {
     let mut out = Vec::new();
     let stored = |name: &str| frequencies && name == "Frequency";
     let before = old.properties.figures();
@@ -378,7 +459,8 @@ fn put(edits: &mut Edits, range: Range<usize>, new: String) -> Result<(), Stacku
 
 /// Checks what KiCad asks of a stack-up beside [`Stackup::check_change`].
 fn check(new: &Stackup) -> Result<(), StackupError> {
-    let mut why = Vec::new();
+    let format = SUPPORT.issues(new).into_iter();
+    let mut why: Vec<String> = format.map(|issue| issue.text).collect();
     let copper = new.copper();
     if copper.len() < 2 || copper.len() % 2 == 1 {
         why.push(format!(
@@ -444,7 +526,7 @@ struct Writer<'a> {
     source: Option<Source>,
     old: &'a Stackup,
     frequencies: bool,
-    notes: Vec<String>,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl Writer<'_> {
@@ -466,13 +548,15 @@ impl Writer<'_> {
             name: layer.entry.name.clone(),
             ..StackEntry::default()
         };
-        let lost = lost(old.unwrap_or(&none), &layer.entry, self.frequencies);
+        let lost = not_stored(old.unwrap_or(&none), &layer.entry, self.frequencies);
         if !lost.is_empty() {
-            self.notes.push(format!(
-                "KiCad does not store this of {}: {}",
+            let message = format!(
+                "KiCad does not store this of {}: {}.",
                 layer.entry.name,
                 lost.join(", ")
-            ));
+            );
+            let note = Diagnostic::warning(NOT_WRITTEN, message);
+            self.diagnostics.push(note.on_layer(&layer.entry.name));
         }
         let out = attributes(from, old, &layer.entry, self.frequencies);
         let named = |a: &Attributes| {
@@ -480,10 +564,12 @@ impl Writer<'_> {
                 .any(|(_, text)| *text == format!("(material {})", quote(UNNAMED)))
         };
         if named(&out) && !from.is_some_and(named) {
-            self.notes.push(format!(
-                "KiCad keeps a permittivity only with a material, so that of {} is called {UNNAMED}",
+            let message = format!(
+                "KiCad keeps a permittivity only with a material, so that of {} is called {UNNAMED}.",
                 layer.entry.name
-            ));
+            );
+            let note = Diagnostic::info(CHANGED, message);
+            self.diagnostics.push(note.on_layer(&layer.entry.name));
         }
         (kind, out)
     }
@@ -577,10 +663,12 @@ impl Writer<'_> {
                     kept = kind;
                 }
                 if l.entry.kind != new.layers[start].entry.kind {
-                    self.notes.push(format!(
-                        "KiCad has one type for all that lies between two copper layers: {} became {usual}",
+                    let message = format!(
+                        "KiCad has one type for all that lies between two copper layers: {} became {usual}.",
                         l.entry.name
-                    ));
+                    );
+                    let note = Diagnostic::warning(CHANGED, message);
+                    self.diagnostics.push(note.on_layer(&l.entry.name));
                 }
                 parts.push(attributes);
                 i += 1;
@@ -607,8 +695,8 @@ impl Writer<'_> {
         if new.finish != self.old.finish || self.source.is_none() {
             let [top, bottom] = [name(&new.finish[0]), name(&new.finish[1])];
             if top != bottom {
-                let text = "KiCad has one finish for both sides: the one on top was written";
-                self.notes.push(text.to_owned());
+                let text = "KiCad has one finish for both sides: the one on top was written.";
+                self.diagnostics.push(Diagnostic::warning(CHANGED, text));
             }
             let finish = top.or(bottom).filter(|n| !n.is_empty());
             set(
@@ -623,13 +711,15 @@ impl Writer<'_> {
                 })
             });
             if more {
-                let text = "KiCad stores only the name of a finish";
-                self.notes.push(text.to_owned());
+                let text = "KiCad stores only the name of a finish.";
+                self.diagnostics
+                    .push(Diagnostic::warning(NOT_WRITTEN, text));
             }
         }
         if new.plating != self.old.plating {
-            let text = "KiCad's board file has no thickness of plated copper";
-            self.notes.push(text.to_owned());
+            let text = "KiCad's board file has no thickness of plated copper.";
+            self.diagnostics
+                .push(Diagnostic::warning(NOT_WRITTEN, text));
         }
         let yes = |on: bool| if on { "yes" } else { "no" }.to_owned();
         let (a, b) = (&self.old.build, &new.build);
@@ -808,11 +898,11 @@ pub fn change_stackup(
         source,
         old: &old,
         frequencies,
-        notes: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let mut lines = writer.rows(&new);
     lines.extend(writer.rest(&new));
-    let mut notes = writer.notes;
+    let mut diagnostics = writer.diagnostics;
     let end = line_end(text);
     let block = |indent: &str| {
         let lines = lines.join(&format!("\n{indent}\t"));
@@ -874,20 +964,31 @@ pub fn change_stackup(
         skip.extend(stack_range);
         copper.rename(text, &skip, &mut edits)?;
         if inner.len() != new.copper().len() {
-            notes.push(
+            diagnostics.push(Diagnostic::info(
+                COPPER_CHANGED,
                 "Copper layers were added or removed: look at custom rules and plot settings that name inner layers, and \
-                 refill the zones"
-                    .to_owned(),
-            );
+                 refill the zones.",
+            ));
         }
     }
     let text = edits.apply(text);
-    verify(file_name, &text, &new, &board)?;
-    Ok(StackupChanged { text, notes })
+    let stack = verify(file_name, &text, &new, &board)?;
+    Ok(StackupChanged {
+        text,
+        lost: new.lost_in(&stack),
+        stack,
+        diagnostics,
+    })
 }
 
-/// Reads the result again: the stack-up must be the new one and the board must hold what it did.
-fn verify(file_name: &str, text: &str, new: &Stackup, old: &Board) -> Result<(), StackupError> {
+/// Reads the result again: the stack-up must be the new one and the board must hold what it did. Gives the
+/// stack-up of the file.
+fn verify(
+    file_name: &str,
+    text: &str,
+    new: &Stackup,
+    old: &Board,
+) -> Result<Stackup, StackupError> {
     let written = read_board(file_name, text)?.board.unwrap_or_default();
     let got = written.stack();
     let same = got.layers.len() == new.layers.len()
@@ -904,7 +1005,7 @@ fn verify(file_name: &str, text: &str, new: &Stackup, old: &Board) -> Result<(),
         (items, b.graphics.len(), b.components.len())
     };
     if same && count(&written) == count(old) {
-        Ok(())
+        Ok(got)
     } else {
         Err(refused(
             "The file could not be changed without losing something of it",

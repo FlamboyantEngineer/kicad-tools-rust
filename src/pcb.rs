@@ -36,7 +36,7 @@ pub(crate) mod ratsnest;
 mod stackup;
 
 pub use ratsnest::{apply_ratsnest_settings, curved_ratsnest};
-pub use stackup::{StackupChanged, StackupError, change_stackup};
+pub use stackup::{StackupChanged, StackupError, change_stackup, stackup_support};
 
 /// Copper layers hidden in KiCad's local project settings (`.kicad_prl`).
 /// Only the modern 128-bit mask uses these even layer IDs. Missing, malformed
