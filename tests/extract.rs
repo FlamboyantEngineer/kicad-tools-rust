@@ -102,6 +102,69 @@ fn a_symbol_is_found_by_reference_id_or_name() {
     }
 }
 
+#[test]
+fn short_names_must_identify_one_library_item() {
+    let copies = kept("A:R", "R", "A") + &kept("B:R", "R", "B");
+    let first = placed("A:R", "R1", "");
+    let both = format!("{first}{}", placed("B:R", "R2", ""));
+    for placed in ["", first.as_str(), both.as_str()] {
+        let text = sheet(&copies, placed);
+        let take = |name| extract_symbol(&text, Pick::Name(name), &PLAIN);
+        assert!(matches!(take("R"), Err(LibraryError::Unsupported(_))));
+        let taken = take("B:R").unwrap();
+        assert_eq!(read_symbol(&taken.text, "R").unwrap().pins[0].name, "B");
+    }
+    let text = board(
+        20_241_229,
+        r#"(footprint "A:R" (property "Reference" "R1"))
+        (footprint "B:R" (property "Reference" "R2"))
+        (footprint "B:R" (property "Reference" "R3"))"#,
+    );
+    let take = |name| extract_footprint(&text, Pick::Name(name), &PLAIN);
+    assert!(matches!(take("R"), Err(LibraryError::Unsupported(_))));
+    assert_eq!(take("B:R").unwrap().reference, "R2");
+}
+
+#[test]
+fn distinct_sheet_copies_need_a_placement_to_choose_between_them() {
+    let text = sheet(
+        &(kept("Lib:R", "R", "IN") + &kept("R_1", "R_1", "CHANGED")),
+        &(placed("Lib:R", "R1", "") + &placed("Lib:R", "R2", r#"(lib_name "R_1")"#)),
+    );
+    assert!(matches!(
+        extract_symbol(&text, Pick::Name("Lib:R"), &PLAIN),
+        Err(LibraryError::Unsupported(_))
+    ));
+    let edited = sheet(
+        &(kept("Lib:R", "R", "IN") + &kept("R_1", "R_1", "CHANGED")),
+        &placed("Lib:R", "R2", r#"(lib_name "R_1")"#),
+    );
+    let taken = extract_symbol(&edited, Pick::Name("R"), &PLAIN).unwrap();
+    assert_eq!(
+        read_symbol(&taken.text, "R").unwrap().pins[0].name,
+        "CHANGED"
+    );
+}
+
+#[test]
+fn references_kept_only_by_other_projects_cannot_select_a_part() {
+    let other = r#"(instances (project "other" (path "/b" (reference "R2"))))"#;
+    let text = sheet(&kept("Lib:R", "R", "IN"), &placed("Lib:R", "R1", other));
+    let options = ExtractOptions {
+        project: Some("own"),
+        ..PLAIN
+    };
+    for reference in ["R1", "R2"] {
+        assert!(matches!(
+            extract_symbol(&text, Pick::Reference(reference), &options),
+            Err(LibraryError::Missing(_))
+        ));
+    }
+    let older = sheet(&kept("Lib:R", "R", "IN"), &placed("Lib:R", "R1", ""));
+    let taken = extract_symbol(&older, Pick::Reference("R1"), &options).unwrap();
+    assert_eq!(taken.name, "R");
+}
+
 /// KT-TABLE-6.1: a sheet used twice has a reference for each use, and keeps those of other projects.
 #[test]
 fn references_of_other_projects_do_not_count() {

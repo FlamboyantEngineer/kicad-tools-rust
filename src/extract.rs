@@ -226,20 +226,22 @@ fn field<'n>(node: &'n Node<'_>, name: &str) -> Option<&'n str> {
         .arg_str(1)
 }
 
-/// Whether a symbol has this reference on a sheet its file is used for: of `project`, if the symbol has
-/// any for it.
+/// A shared sheet can retain references of projects that no longer use this symbol.
+/// The property alone identifies a placement only when there are no named projects to select.
 fn is_on_a_sheet(symbol: &Node<'_>, reference: &str, project: Option<&str>) -> bool {
-    let instances = symbol.children("instances");
-    let all: Vec<_> = instances.flat_map(|i| i.children("project")).collect();
-    let known = project.filter(|name| all.iter().any(|p| p.arg_str(0) == Some(name)));
-    if known.is_none() && field(symbol, "Reference") == Some(reference) {
+    let projects = || {
+        symbol
+            .children("instances")
+            .flat_map(|i| i.children("project"))
+    };
+    let named = project.filter(|_| projects().any(|p| p.arg_str(0).is_some_and(|n| !n.is_empty())));
+    if named.is_none() && field(symbol, "Reference") == Some(reference) {
         return true;
     }
-    let counted = all
-        .iter()
-        .filter(|p| known.is_none() || p.arg_str(0) == known);
-    let mut paths = counted.flat_map(|p| p.children("path"));
-    paths.any(|p| p.value("reference") == Some(reference))
+    projects()
+        .filter(|p| named.is_none() || p.arg_str(0) == named)
+        .flat_map(|p| p.children("path"))
+        .any(|p| p.value("reference") == Some(reference))
 }
 
 fn has_id(item: &Node<'_>, id: &str) -> bool {
@@ -251,18 +253,24 @@ fn missing(pick: Pick<'_>) -> LibraryError {
     LibraryError::Missing(name.to_owned())
 }
 
-/// Refuses a reference that parts of different kinds have.
-fn one_kind<'n, 'a>(
-    found: &[&'n Node<'a>],
+fn ambiguous(pick: Pick<'_>) -> LibraryError {
+    let (Pick::Reference(name) | Pick::Id(name) | Pick::Name(name)) = pick;
+    LibraryError::Unsupported(format!(
+        "different library items match {name}: specify a unique reference or a full library id"
+    ))
+}
+
+/// Repeated placements are common, but picking between different library items by
+/// file order could export the wrong pinout.
+fn one_kind<'n, 'a: 'n, K: PartialEq>(
+    mut found: impl Iterator<Item = &'n Node<'a>>,
     pick: Pick<'_>,
-    kind: impl Fn(&'n Node<'a>) -> Option<&'n str>,
+    kind: impl Fn(&'n Node<'a>) -> K,
 ) -> Result<&'n Node<'a>, LibraryError> {
-    let first = *found.first().ok_or_else(|| missing(pick))?;
-    let differs = found.iter().any(|other| kind(other) != kind(first));
-    if let (Pick::Reference(reference), true) = (pick, differs) {
-        return Err(LibraryError::Unsupported(format!(
-            "different parts have the reference {reference}: name the library item instead"
-        )));
+    let first = found.next().ok_or_else(|| missing(pick))?;
+    let own = kind(first);
+    if found.any(|other| kind(other) != own) {
+        return Err(ambiguous(pick));
     }
     Ok(first)
 }
@@ -275,7 +283,7 @@ fn one_kind<'n, 'a>(
 /// symbol names and the schematic holds are taken along.
 ///
 /// # Errors
-/// When `text` is no sheet, it has no such symbol, or the name is empty or has a `/` or `:`.
+/// When `text` is no sheet, the selection is missing or ambiguous, or the name is empty or has a `/` or `:`.
 ///
 /// # Examples
 ///
@@ -295,49 +303,48 @@ pub fn extract_symbol(
 ) -> Result<Extracted, LibraryError> {
     read_root(text, "kicad_sch")?;
     let root = parse(text)?;
-    let id = |s: &'_ Node<'_>| s.value("lib_id").map(str::to_owned);
-    let placed: Vec<&Node<'_>> = match pick {
-        Pick::Reference(reference) => {
-            let named = |s: &&Node<'_>| is_on_a_sheet(s, reference, options.project);
-            root.children("symbol").filter(named).collect()
-        }
-        Pick::Id(uuid) => root
-            .children("symbol")
-            .filter(|s| has_id(s, uuid))
-            .collect(),
-        Pick::Name(name) => {
-            let named = |s: &&Node<'_>| s.value("lib_id").is_some_and(|id| is_named(id, name));
-            root.children("symbol").filter(named).collect()
-        }
-    };
-    let part = match one_kind(&placed, pick, |s| s.value("lib_id")) {
+    let placed = root.children("symbol").filter(|s| match pick {
+        Pick::Reference(reference) => is_on_a_sheet(s, reference, options.project),
+        Pick::Id(uuid) => has_id(s, uuid),
+        Pick::Name(name) => s.value("lib_id").is_some_and(|id| is_named(id, name)),
+    });
+    let part = match one_kind(placed, pick, |s| (s.value("lib_id"), s.value("lib_name"))) {
         Ok(part) => Some(part),
         // A sheet can keep a symbol that is not placed any more.
         Err(LibraryError::Missing(_)) if matches!(pick, Pick::Name(_)) => None,
         Err(e) => return Err(e),
     };
     // One that was changed on the sheet is kept under a name of its own.
-    let copy_of = |s: &Node<'_>| s.value("lib_name").map(str::to_owned).or_else(|| id(s));
-    let copy = part.and_then(copy_of);
+    let own_id = part.and_then(|s| s.value("lib_id"));
+    let copy = part.and_then(|s| s.value("lib_name")).or(own_id);
     let is_copy = |s: &&Node<'_>| {
         let Some(id) = s.arg_str(0) else { return false };
-        match (&copy, pick) {
+        match (copy, pick) {
             (Some(copy), _) => id == copy,
             (None, Pick::Name(name)) => is_named(id, name),
             (None, _) => false,
         }
     };
-    let mut copies = root
-        .children("lib_symbols")
-        .flat_map(|l| l.children("symbol"));
-    let found = copies.find(is_copy).ok_or_else(|| missing(pick))?;
+    let copies = || {
+        root.children("lib_symbols")
+            .flat_map(|l| l.children("symbol"))
+    };
+    // A short name can also denote a different item kept without a placement.
+    if let (Pick::Name(name), Some(own)) = (pick, own_id)
+        && !name.contains(':')
+        && copies()
+            .filter_map(|s| s.arg_str(0))
+            .any(|id| id != own && Some(id) != copy && is_named(id, name))
+    {
+        return Err(ambiguous(pick));
+    }
+    let found = one_kind(copies().filter(is_copy), pick, |s| s.arg_str(0))?;
     if found.child("extends").is_some() {
         return Err(LibraryError::Unsupported(
             "the sheet does not hold the symbol this one is derived from".to_owned(),
         ));
     }
-    let own_id = part.and_then(id);
-    let own_id = own_id.as_deref().or(found.arg_str(0)).unwrap_or_default();
+    let own_id = own_id.or_else(|| found.arg_str(0)).unwrap_or_default();
     let name = options.name.unwrap_or_else(|| item_part(own_id));
     if name.trim().is_empty() {
         return Err(LibraryError::NoName);
@@ -519,7 +526,7 @@ fn embed(designs: &[&Node<'_>], item: &mut Item, holder: &str, notes: &mut Vec<S
 /// taken along.
 ///
 /// # Errors
-/// When `text` is no board, it has no such footprint, the name cannot be that of a file, or the
+/// When `text` is no board, the selection is missing or ambiguous, the name cannot be that of a file, or the
 /// footprint is on the bottom and has something this crate cannot turn over: a pad with a shape of its own on
 /// other layers, or a table.
 ///
@@ -548,8 +555,7 @@ pub fn extract_footprint(
         Pick::Id(uuid) => has_id(f, uuid),
         Pick::Name(name) => f.arg_str(0).is_some_and(|id| is_named(id, name)),
     };
-    let found: Vec<&Node<'_>> = footprints.filter(fits).collect();
-    let part = one_kind(&found, pick, |f| f.arg_str(0))?;
+    let part = one_kind(footprints.filter(fits), pick, |f| f.arg_str(0))?;
     let old = item_part(part.arg_str(0).unwrap_or_default());
     let name = match options.name {
         Some(name) => name.to_owned(),
