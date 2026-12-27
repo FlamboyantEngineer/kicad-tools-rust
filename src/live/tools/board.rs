@@ -11,10 +11,10 @@ use super::items::{
     copper_layer, depth, field_text, is_on, layer, layer_name, layers, net_of, row, rows, same_net,
     within,
 };
+use super::zones::area::{corners, polygon};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
-    invalid, is_dry, library_id, load_libraries, nanometres, nanometres_of, on_document, page,
-    step, update, vector_nm,
+    Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, fits, invalid, is_dry,
+    library_id, load_libraries, nanometres, on_document, page, step, update, vector_nm,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -121,41 +121,6 @@ pub(super) const TOOLS: &[Entry] = &[
             "include_locked": {"type": "boolean", "description": "Default false: locked items are left as they are, and counted. A call that only locks or unlocks reaches them anyway."}"#,
         required: &[],
         run: edit_tracks,
-    },
-    Entry {
-        name: "add_zones",
-        description: "Add copper zones, or rule areas that keep copper, tracks, vias, pads or footprints out. Then refill_zones.",
-        effect: Effect::Edits,
-        properties: r#"
-            "zones": {"type": "array", "items": {"type": "object", "properties": {
-                "net": {"type": "string", "description": "For copper."},
-                "keep_out": {"type": "array", "items": {"enum": ["copper", "tracks", "vias", "pads", "footprints"]}, "description": "Makes it a rule area."},
-                "layers": {"type": "array", "items": {"type": "string"}},
-                "outline": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Corners [x, y] in mm."},
-                "holes": {"type": "array", "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "description": "Areas inside the outline that are not part of the zone, each as its corners."},
-                "name": {"type": "string"}, "priority": {"type": "integer", "description": "From 0, the default. The higher one is filled first."},
-                "clearance": {"type": "number"}, "min_width": {"type": "number"},
-                "pads": {"enum": ["thermal", "solid", "none", "thermal_for_through_holes"]},
-                "thermal_gap": {"type": "number"}, "spoke_width": {"type": "number"}},
-                "required": ["layers", "outline"]}}"#,
-        required: &["zones"],
-        run: add_zones,
-    },
-    Entry {
-        name: "refill_zones",
-        description: "Fill the copper zones of the open board again and wait for it.",
-        effect: Effect::Edits,
-        properties: r#""description": null"#,
-        required: &[],
-        run: |kicad, args| {
-            if is_dry(args)? {
-                return Err(invalid("filling zones has no dry run"));
-            }
-            let board = kicad.board()?;
-            expect_revision(&board, args)?;
-            board.refill_zones(&[])?;
-            Ok(json!({ "applied": true }))
-        },
     },
     Entry {
         name: "create_groups",
@@ -742,7 +707,7 @@ fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
     known_net(&board.nets(&[])?, name).cloned()
 }
 
-fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
+pub(super) fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
     let found = nets.iter().find(|n| n.text("name") == name);
     found.ok_or_else(|| {
         let near = nets
@@ -1047,153 +1012,6 @@ fn edit_tracks(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
-/// The corners of an outline that has an area.
-fn corners(given: Vec<[i64; 2]>) -> Result<Vec<[i64; 2]>, ApiError> {
-    let mut points = given;
-    // The first corner may be given again at the end.
-    points.dedup();
-    while points.len() > 1 && points.first() == points.last() {
-        points.pop();
-    }
-    if points.len() < 3 {
-        return Err(invalid("an outline needs three corners or more"));
-    }
-    let next = points.iter().cycle().skip(1);
-    let twice: i128 = points
-        .iter()
-        .zip(next)
-        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
-        .sum();
-    if twice == 0 {
-        return Err(invalid("the outline has no area"));
-    }
-    Ok(points)
-}
-
-fn closed_line(points: &[[i64; 2]]) -> Message {
-    let nodes = points
-        .iter()
-        .map(|p| Message::new("common.types.PolyLineNode").with("point", vector_nm(*p)));
-    Message::new("common.types.PolyLine")
-        .with_all("nodes", nodes)
-        .with("closed", true)
-}
-
-fn outline(points: &[[i64; 2]]) -> Message {
-    Message::new("common.types.PolygonWithHoles").with("outline", closed_line(points))
-}
-
-/// The holes of a zone. An error says which one is none.
-fn holes(zone: &Args) -> Result<Vec<Message>, ApiError> {
-    let given = zone.point_lists("holes")?.into_iter().enumerate();
-    given
-        .map(|(at, points)| {
-            let key = format!("holes[{at}]");
-            let points = points.into_iter().map(|p| nanometres_of(&key, p));
-            let points = points.collect::<Result<Vec<_>, _>>()?;
-            let points = corners(points).map_err(|e| invalid(format!("{key}: {e}")))?;
-            Ok(closed_line(&points))
-        })
-        .collect()
-}
-
-fn add_zones(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
-    let mut items = Vec::new();
-    for zone in args.objects("zones")? {
-        let points = corners(zone.places("outline")?)?;
-        let keep_out = zone.filter("keep_out")?;
-        let names = zone.filter("layers")?;
-        let on = if keep_out.is_empty() {
-            let on = names.iter().map(|n| copper_layer(&board, n));
-            on.collect::<Result<_, _>>()?
-        } else {
-            layers(&board, &names)?
-        };
-        let mut item = Message::new("board.types.Zone")
-            .with_all("layers", on)
-            .with(
-                "outline.polygons",
-                outline(&points).with_all("holes", holes(&zone)?),
-            )
-            .with("border.style", "ZBS_DIAGONAL_EDGE")
-            .with("border.pitch.value_nm", nm(0.5));
-        if let Some(name) = zone.text("name")? {
-            item.set("name", name);
-        }
-        if keep_out.is_empty() {
-            let net = net(&board, zone.needs_text("net")?)?;
-            let pads = match zone.text("pads")?.unwrap_or("thermal") {
-                "thermal" => "ZCS_THERMAL",
-                "solid" => "ZCS_FULL",
-                "none" => "ZCS_NONE",
-                "thermal_for_through_holes" => "ZCS_PTH_THERMAL",
-                other => return Err(invalid(format!("pads cannot be {other}"))),
-            };
-            let distance = |key: &str, usual| {
-                Ok::<_, ApiError>(zone.distance(key)?.unwrap_or_else(|| nm(usual)))
-            };
-            let size =
-                |key: &str, usual| Ok::<_, ApiError>(zone.size(key)?.unwrap_or_else(|| nm(usual)));
-            // Whole, says the schema.
-            let priority = zone.number("priority")?.unwrap_or(0.0);
-            if !(0.0..=f64::from(u32::MAX)).contains(&priority) {
-                return Err(invalid(format!(
-                    "priority is {priority}: it is a whole number from 0; 0 is filled last"
-                )));
-            }
-            item.set("type", "ZT_COPPER")
-                .set("priority", priority as i64)
-                .set("copper_settings.net", net)
-                .set(
-                    "copper_settings.clearance.value_nm",
-                    distance("clearance", 0.2)?,
-                )
-                .set(
-                    "copper_settings.min_thickness.value_nm",
-                    size("min_width", 0.25)?,
-                )
-                .set("copper_settings.connection.zone_connection", pads)
-                .set(
-                    "copper_settings.connection.thermal_spokes.gap.value_nm",
-                    distance("thermal_gap", 0.5)?,
-                )
-                .set(
-                    "copper_settings.connection.thermal_spokes.width.value_nm",
-                    size("spoke_width", 0.5)?,
-                )
-                .set("copper_settings.fill_mode", "ZFM_SOLID")
-                .set("copper_settings.island_mode", "IRM_ALWAYS");
-        } else {
-            let of_copper = [
-                "net",
-                "priority",
-                "clearance",
-                "min_width",
-                "pads",
-                "thermal_gap",
-                "spoke_width",
-            ];
-            if let Some(key) = of_copper.iter().find(|k| zone.get(k).is_some()) {
-                return Err(invalid(format!("{key} is for copper, not with keep_out")));
-            }
-            item.set("type", "ZT_RULE_AREA");
-            item.set("rule_area_settings.placement_enabled", false);
-            for what in keep_out {
-                let field = format!("rule_area_settings.keepout_{what}");
-                if !item.has_field(&field) {
-                    return Err(invalid(format!("nothing keeps {what} out")));
-                }
-                item.set(&field, true);
-            }
-        }
-        items.push(item);
-    }
-    edit_step(&board, args, "Add zones", || {
-        Ok(json!({ "created": created(&board, args, &items)? }))
-    })
-}
-
 fn symbol_of(footprint: &Message) -> Option<&str> {
     footprint
         .messages("symbol_path.path")
@@ -1334,7 +1152,7 @@ fn create_areas(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
                 .with("type", "ZT_RULE_AREA")
                 .with_all("layers", ["BL_F_Cu", "BL_B_Cu"])
                 .with("name", name.trim_matches('/'))
-                .with("outline.polygons", outline(&corners))
+                .with("outline.polygons", polygon(&corners))
                 .with("border.style", "ZBS_DIAGONAL_EDGE")
                 .with("border.pitch.value_nm", nm(0.5))
                 .with("rule_area_settings.placement_enabled", true)

@@ -30,6 +30,7 @@ mod routing;
 mod schematic;
 mod settings;
 mod sheets;
+mod zones;
 
 use std::sync::Arc;
 
@@ -76,9 +77,10 @@ struct Entry {
     run: fn(&Toolbox, &Args) -> Result<Json, ApiError>,
 }
 
-const GROUPS: [&[Entry]; 12] = [
+const GROUPS: [&[Entry]; 13] = [
     items::TOOLS,
     board::TOOLS,
+    zones::TOOLS,
     schematic::TOOLS,
     settings::TOOLS,
     library::TOOLS,
