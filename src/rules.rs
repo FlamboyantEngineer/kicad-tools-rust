@@ -10,6 +10,10 @@ use crate::common;
 use crate::json::Json;
 use crate::sexpr;
 
+mod design;
+
+pub use design::design_rules;
+
 /// Apply the project's classes before inferring pairs, resolving rules or measuring lengths.
 /// The model has one display class per net. Keep extra memberships until rules are resolved.
 pub(crate) fn finish_board(
@@ -183,13 +187,18 @@ fn apply_net_classes<'a>(
     }
 }
 
+/// The text of a `.kicad_dru` file as one list.
+fn wrapped(text: &str) -> String {
+    // The parser takes a byte order mark at the start only, where it is not after wrapping.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    format!("(dru\n{text}\n)")
+}
+
 /// Reads the `length` and `skew` constraints of a `.kicad_dru` file. Lengths are millimetres
 /// unless they carry `mm`, `mil`, `in` or `um`; a value in `ps` makes the rule a delay rule.
 /// A later rule overrides an earlier one, so the last has priority 1.
 fn read_dru(text: &str, board: &Board, extra: &ExtraClasses) -> Result<Dru, sexpr::ParseError> {
-    // The parser takes a byte order mark at the start only, where it is not after wrapping.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let wrapped = format!("(dru\n{text}\n)");
+    let wrapped = wrapped(text);
     let (root, rest) = sexpr::parse_with_rest(&wrapped)?;
     let mut out: Vec<LengthRule> = Vec::new();
     let mut unreadable = Vec::new();
@@ -314,30 +323,15 @@ fn value(node: &sexpr::Node) -> Option<Value> {
     }
 }
 
-/// The nets a simple condition selects, all of them without one: `A.NetClass == 'X'`, `A.hasNetclass('X')`,
-/// `A.NetName == 'X'` (wildcards allowed) or `A.inDiffPair('X')`. Anything more complex
-/// (`&&`, `||`, other properties) resolves to nothing; the expression stays in `scope`.
-fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
-    if condition.trim().is_empty() {
-        return (0..board.nets.len()).collect();
-    }
-    // Require exactly one complete comparison or call. Operators in a quoted net
-    // name are ordinary characters, while trailing expressions must remain unresolved.
-    let Some(c) = condition
-        .trim()
-        .strip_prefix('A')
-        .and_then(|s| s.trim_start().strip_prefix('.'))
-        .map(str::trim_start)
-    else {
-        return Vec::new();
-    };
-    let Some(start) = c.find(['\'', '"']) else {
-        return Vec::new();
-    };
+/// The property that a condition compares or the function that it calls, and the text for that. `None` for anything
+/// but exactly one complete comparison or call. Operators in a quoted net name are ordinary characters, while
+/// trailing expressions must remain unresolved.
+fn predicate(condition: &str) -> Option<(Option<&str>, Option<&str>, &str)> {
+    let c = condition.trim().strip_prefix('A')?;
+    let c = c.trim_start().strip_prefix('.')?.trim_start();
+    let start = c.find(['\'', '"'])?;
     let quote = char::from(c.as_bytes()[start]);
-    let Some((arg, rest)) = c[start + 1..].split_once(quote) else {
-        return Vec::new();
-    };
+    let (arg, rest) = c[start + 1..].split_once(quote)?;
     let prefix = c[..start].trim_end();
     let property = prefix
         .strip_suffix("==")
@@ -347,6 +341,19 @@ fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
         .strip_suffix('(')
         .filter(|_| rest.trim_start() == ")")
         .map(str::trim_end);
+    Some((property, call, arg))
+}
+
+/// The nets a simple condition selects, all of them without one: `A.NetClass == 'X'`, `A.hasNetclass('X')`,
+/// `A.NetName == 'X'` (wildcards allowed) or `A.inDiffPair('X')`. Anything more complex
+/// (`&&`, `||`, other properties) resolves to nothing; the expression stays in `scope`.
+fn resolve(condition: &str, board: &Board, extra: &ExtraClasses) -> Vec<NetId> {
+    if condition.trim().is_empty() {
+        return (0..board.nets.len()).collect();
+    }
+    let Some((property, call, arg)) = predicate(condition) else {
+        return Vec::new();
+    };
     let nets = board.nets.iter().enumerate();
     if property == Some("NetClass") || call == Some("hasNetclass") {
         nets.filter(|(id, n)| {

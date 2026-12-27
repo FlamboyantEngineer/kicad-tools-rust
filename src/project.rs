@@ -1,6 +1,7 @@
 //! Which files a project uses, and reading it from files that are held as bytes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use ecad_model::Diagnostic;
 use ecad_model::files::{Loaded, SourceFiles, Tracked};
@@ -174,6 +175,15 @@ pub(crate) fn roots(project: Option<&Json>, stem: &str) -> (Vec<RootSheet>, [Roo
         ..RootSheet::default()
     };
     (listed.collect(), [own])
+}
+
+/// The text variables of a project.
+pub(crate) fn text_variables(project: Option<&Json>) -> BTreeMap<String, String> {
+    let variables = project.and_then(|p| p.get("text_variables"));
+    let variables = variables.map_or(&[][..], Json::members).iter();
+    variables
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect()
 }
 
 /// Reads bytes as text, and remembers the files that are not UTF-8.

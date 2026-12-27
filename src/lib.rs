@@ -81,6 +81,7 @@ use std::fmt;
 
 pub use pcb::{read_board, read_footprint, read_footprints};
 pub use project::{ProjectFiles, project_files, read_project_from, read_project_sheets_from};
+pub use rules::design_rules;
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Compiles and runs the examples of the README.
@@ -404,14 +405,7 @@ fn read_project_dyn(
     let mut variant_names = std::collections::HashSet::new();
     let project_text = sch::ProjectText {
         name: Some(stem.rsplit(['/', '\\']).next().unwrap_or(stem).to_owned()),
-        variables: project
-            .as_ref()
-            .and_then(|p| p.get("text_variables"))
-            .map(json::Json::members)
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-            .collect(),
+        variables: project::text_variables(project.as_ref()),
         // KiCad 10 project variants: `schematic.variants` = [{"name", "description"}].
         variants: project
             .as_ref()
