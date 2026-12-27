@@ -10,7 +10,7 @@ use super::board::wanted_nets;
 use super::pictures::Copy;
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
-    page, revision, sheet,
+    page, revision, sheet, zones,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -654,8 +654,16 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         document.patched(&update)?
     };
     let target = target(&document, args)?;
+    let notes = if is_board(&document) {
+        zones::notes_on(&Board::new(document.clone()), &updated)?
+    } else {
+        Vec::new()
+    };
     edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
+        if !notes.is_empty() {
+            out["notes"] = json!(notes);
+        }
         if !create.is_empty() {
             out["created"] = created(&target, args, &create)?;
         }

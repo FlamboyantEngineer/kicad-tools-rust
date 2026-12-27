@@ -104,6 +104,7 @@ dependencies = [
  "base64",
  "ecad-edit",
  "ecad-model",
+ "i_overlay",
  "pcb-scene3d",
  "ruzstd",
  "serde_json",

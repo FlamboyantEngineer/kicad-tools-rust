@@ -31,8 +31,12 @@ struct World {
     refuse: Option<(&'static str, &'static str)>,
     refuse_drop: bool,
     closed: bool,
-    /// The board as a file.
+    /// The board as a file. When it is empty, the file has only which zones are locked.
     text: &'static str,
+    /// The locked zones, which the API does not tell.
+    locked: Vec<String>,
+    /// The selection, when there is a window to select in.
+    selected: Option<Vec<String>>,
 }
 
 const TYPES: [(&str, &str); 9] = [
@@ -174,6 +178,8 @@ impl World {
                     .collect();
                 for item in &done {
                     let place = self.place(item_id(item));
+                    // KiCad 11.0.0-rc1 unlocks a zone that is updated.
+                    self.locked.retain(|id| id != item_id(item));
                     self.items[place] = item.clone();
                 }
                 accepted(
@@ -264,7 +270,47 @@ impl World {
             }
             "GetBoardOrigin" => vector(0.0, 0.0),
             "SaveDocumentToString" => {
-                m("common.commands.SavedDocumentResponse").with("contents", self.text)
+                let zone = |id: &String| format!("(zone (locked yes) (uuid \"{id}\"))");
+                let zones: Vec<_> = self.locked.iter().map(zone).collect();
+                let locks = format!("(kicad_pcb {})", zones.join(" "));
+                let text = if self.text.is_empty() {
+                    &locks
+                } else {
+                    self.text
+                };
+                m("common.commands.SavedDocumentResponse").with("contents", text)
+            }
+            "GetBoardEnabledLayers" => m("board.commands.BoardEnabledLayersResponse")
+                .with("copper_layer_count", 4)
+                .with_all(
+                    "layers",
+                    [
+                        "BL_F_Cu",
+                        "BL_In1_Cu",
+                        "BL_In2_Cu",
+                        "BL_B_Cu",
+                        "BL_F_SilkS",
+                        "BL_Edge_Cuts",
+                    ],
+                ),
+            "GetSelection" | "AddToSelection" | "ClearSelection" => {
+                let Some(selected) = &mut self.selected else {
+                    return Err("AS_UNHANDLED");
+                };
+                match kind {
+                    "AddToSelection" => selected.extend(Self::ids(command, "items")),
+                    "ClearSelection" => selected.clear(),
+                    _ => {}
+                }
+                let selected = selected.clone();
+                let found = |i: &Message| selected.iter().any(|id| id == item_id(i));
+                let found = self.items.iter().filter(|i| found(i)).map(Message::pack);
+                m("common.commands.SelectionResponse").with_all("items", found)
+            }
+            "RunAction" => {
+                assert_eq!(command.text("action"), "pcbnew.EditorControl.lock");
+                self.locked.extend(self.selected.clone().unwrap());
+                m("common.commands.RunActionResponse").with("status", "RAS_OK")
             }
             "GetBoardDesignRules" => m("board.commands.BoardDesignRulesResponse")
                 .with("rules", m("board.BoardDesignRules")),
@@ -1766,4 +1812,545 @@ fn a_pad_without_copper_is_listed_as_the_others() {
         (&pads[0]["size"], &pads[2]["size"]),
         (&json!([1.0, 1.0]), &Json::Null)
     );
+}
+
+// ---- Zones ----
+
+const LOW: [f64; 4] = [0.0, 0.0, 100.0, 100.0];
+const HIGH: [f64; 4] = [40.0, 40.0, 60.0, 60.0];
+
+/// A pour on a net, filled on the front.
+fn pour(id: &str, net: &str, priority: i64, place: [f64; 4]) -> Message {
+    let fill = zone("", "ZT_COPPER", place).message("outline").cloned();
+    zone(id, "ZT_COPPER", place)
+        .with("name", id.to_uppercase())
+        .with("priority", priority)
+        .with("copper_settings.net.name", net)
+        .with("copper_settings.min_thickness.value_nm", 250_000)
+        .with("filled", true)
+        .with(
+            "filled_polygons",
+            m("board.types.ZoneFilledPolygons")
+                .with("layer", "BL_F_Cu")
+                .with("shapes", fill.unwrap()),
+        )
+}
+
+/// A board with zones: `a` below everything, and `b` and `c` over it with the same priority.
+fn poured() -> World {
+    World {
+        documents: vec![("DOCTYPE_PCB", "a")],
+        items: vec![
+            pour("a", "GND", 0, LOW),
+            pour("b", "VCC", 2, HIGH),
+            pour("c", "CH1_A", 2, [55.0, 55.0, 70.0, 70.0]),
+            zone("r", "ZT_RULE_AREA", HIGH).with("rule_area_settings.keepout_tracks", true),
+            zone("t", "ZT_TEARDROP", HIGH),
+        ],
+        ..World::default()
+    }
+}
+
+fn priorities(kicad: &KiCad) -> Vec<i64> {
+    let ids = ["a", "b", "c"];
+    ids.map(|id| kicad.item(id).int("priority")).to_vec()
+}
+
+/// KT-TOOLS-9.1
+#[test]
+fn zones_are_listed_in_the_order_of_filling() {
+    let mut world = poured();
+    world.locked = vec!["b".into()];
+    let kicad = KiCad::new(world);
+    let all = kicad.run("list_zones", json!({"outlines": true}));
+    let zones = all["zones"].as_array().unwrap();
+    let ids: Vec<_> = zones.iter().map(|z| z["id"].as_str().unwrap()).collect();
+    // The larger identifier decides between b and c.
+    assert_eq!(ids, ["c", "b", "a", "r"]);
+    assert_eq!(all["teardrops"], 1);
+    let b = &zones[1];
+    assert_eq!((&b["locked"], &b["net"]), (&json!(true), &json!("VCC")));
+    assert_eq!(b["filled"]["F.Cu"], json!({"area": 400.0, "pieces": 1}));
+    assert_eq!(b["box"], json!([40.0, 40.0, 60.0, 60.0]));
+    assert_eq!(b["outline"][2], json!([60.0, 60.0]));
+    let over: Vec<_> = b["overlaps"].as_array().unwrap().iter().collect();
+    assert_eq!(
+        (&over[0]["id"], &over[0]["wins"]),
+        (&json!("c"), &json!(true))
+    );
+    assert_eq!(
+        (&over[0]["area"], &over[1]["wins"]),
+        (&json!(25.0), &json!(false))
+    );
+    assert_eq!(zones[3]["keep_out"], json!(["tracks"]));
+
+    let some = |args: Json| kicad.run("list_zones", args)["total"].clone();
+    assert_eq!(some(json!({"nets": ["VCC", "CH?_*"]})), 2);
+    assert_eq!(some(json!({"types": ["teardrop"]})), 1);
+    assert_eq!(some(json!({"zones": ["A", "c"], "layers": ["F.Cu"]})), 2);
+    assert_eq!(some(json!({"layers": ["B.Cu"]})), 0);
+    let none = kicad.refusal("list_zones", json!({"zones": ["D"]}));
+    assert!(none.contains("no zone D"), "{none}");
+}
+
+/// KT-TOOLS-9.2: what a tool is told comes back from `list_zones`.
+#[test]
+fn every_setting_goes_in_and_comes_out() {
+    let kicad = KiCad::new(poured());
+    let square = json!([[0, 0], [10, 0], [10, 10], [0, 10]]);
+    let hatched = json!({
+        "name": "H", "net": "GND", "layers": ["F.Cu", "In1.Cu"], "priority": 7, "clearance": 0.3, "min_width": 0.2,
+        "pads": "thermal_for_through_holes", "thermal_gap": 0.4, "spoke_width": 0.6,
+        "islands": "remove_small", "min_island_area": 2.5,
+        "fill": "hatched",
+        "hatch": {"width": 0.5, "gap": 0.8, "angle": 45.0, "min_hole": 0.3, "edge": "min_width",
+            "offsets": [{"layer": "In1.Cu", "x": 0.1, "y": 0.2}]},
+        "corner_smoothing": "fillet", "corner_radius": 1.5,
+        "border": {"style": "full", "pitch": 0.7},
+    });
+    let thieving = json!({
+        "layers": ["B.Cu"], "fill": "thieving",
+        "thieving": {"pattern": "crosshatch", "size": 0.6, "gap": 0.9, "line_width": 0.2, "stagger": true, "angle": 30.0},
+    });
+    let rule = json!({
+        "layers": ["F.Cu"], "keep_out": ["vias", "pads"],
+        "placement": {"source": "component_class", "name": "Power", "enabled": true},
+    });
+    let graphic = json!({"layers": ["F.SilkS"], "min_width": 0.15, "fill": "solid"});
+    let given = [hatched, thieving, rule, graphic];
+    let zones = given.iter().map(|z| {
+        let mut z = z.clone();
+        z["outline"] = square.clone();
+        z
+    });
+    let done = kicad.run("add_zones", json!({"zones": zones.collect::<Vec<_>>()}));
+    assert!(done["filled"].is_array(), "{done}");
+    let kinds = ["copper", "copper", "rule_area", "graphic"];
+    for (at, (given, kind)) in given.iter().zip(kinds).enumerate() {
+        let id = done["created"][at]["id"].clone();
+        let listed = kicad.run("list_zones", json!({"zones": [id]}))["zones"][0].clone();
+        assert_eq!(listed["type"], kind);
+        for (key, value) in given.as_object().unwrap() {
+            assert_eq!(&listed[key], value, "{key}");
+        }
+    }
+    // The first numbers that no zone has: 0 and 2 are taken, and 7 by the first of the call.
+    let priority = |id: &str| kicad.item(id).int("priority");
+    assert_eq!([priority("new-2"), priority("new-4")], [1, 3]);
+}
+
+/// KT-TOOLS-9.2 and 9.3
+#[test]
+fn settings_that_do_not_fit_a_zone_are_refused() {
+    let kicad = KiCad::new(poured());
+    let square = json!([[0, 0], [10, 0], [10, 10], [0, 10]]);
+    let add = |more: Json| {
+        let mut zone = json!({"net": "GND", "layers": ["F.Cu"], "outline": square});
+        for (key, value) in more.as_object().unwrap() {
+            zone[key] = value.clone();
+        }
+        ("add_zones", json!({ "zones": [zone] }))
+    };
+    let edit = |more: Json| ("edit_zones", json!({ "changes": [more] }));
+    for ((tool, args), says) in [
+        (
+            add(json!({"outline": [[0, 0], [9, 9], [9, 0], [0, 4]]})),
+            "crosses or touches itself",
+        ),
+        (add(json!({"outline": null})), "needs an outline"),
+        (add(json!({"layers": null})), "needs layers"),
+        (add(json!({"net": null})), "net is missing"),
+        (
+            add(json!({"net": null, "layers": ["F.Cu", "F.SilkS"]})),
+            "copper layers or on others",
+        ),
+        (
+            add(json!({"net": null, "layers": ["F.SilkS"], "clearance": 1})),
+            "clearance is for copper",
+        ),
+        (
+            add(json!({"layers": ["In7.Cu"]})),
+            "does not use the layer In7.Cu",
+        ),
+        (add(json!({"name": "A"})), "would be named A"),
+        (add(json!({"covers_board": true})), "give one of outline"),
+        (add(json!({"clearance": 101})), "KiCad takes 0 to 100"),
+        (add(json!({"min_width": 0.01})), "KiCad takes 0.025 to 100"),
+        (
+            add(json!({"min_width": 0.6, "spoke_width": 0.5})),
+            "below the min_width",
+        ),
+        (
+            add(json!({"hatch": {"gap": 1}})),
+            "for a zone with the fill hatched",
+        ),
+        (
+            add(json!({"fill": "hatched", "hatch": {"gap": 0.1}})),
+            "below the min_width",
+        ),
+        (
+            add(json!({"fill": "hatched", "hatch": {"offsets": [{"layer": "B.Cu"}]}})),
+            "not on the layer B.Cu",
+        ),
+        (add(json!({"fill": "thieving"})), "on no net"),
+        (
+            add(json!({"fill": "thieving", "net": null, "layers": ["*.Cu"]})),
+            "on one layer",
+        ),
+        (
+            add(json!({"corner_smoothing": "fillet"})),
+            "need each other",
+        ),
+        (add(json!({"border": {"pitch": 5}})), "KiCad takes 0.1 to 2"),
+        (
+            add(json!({"net": null, "placement": {"source": "sheet"}})),
+            "needs a source and the name",
+        ),
+        (edit(json!({"zones": ["A"]})), "nothing to change"),
+        (
+            edit(json!({"zones": ["A"], "keep_out": ["vias"]})),
+            "keep_out is for rule areas",
+        ),
+        (
+            edit(json!({"zones": ["r"], "net": "GND"})),
+            "net is for copper",
+        ),
+        (
+            edit(json!({"zones": ["r"], "keep_out": []})),
+            "keeps something out",
+        ),
+        (
+            edit(json!({"zones": ["*"], "name": "X"})),
+            "is for one zone",
+        ),
+        (
+            edit(json!({"zones": ["A"], "name": "B"})),
+            "would be named B",
+        ),
+        (
+            edit(json!({"zones": ["A"], "layers": ["F.SilkS"]})),
+            "cannot be on",
+        ),
+        (edit(json!({"zones": ["t"], "net": "VCC"})), "is a teardrop"),
+        (
+            edit(json!({"zones": ["A"], "locked": true})),
+            "only with its window",
+        ),
+        (("edit_zones", json!({})), "nothing to change or delete"),
+        (
+            (
+                "edit_zones",
+                json!({"delete": ["A"], "changes": [{"zones": ["A"], "net": "VCC"}]}),
+            ),
+            "changed and deleted",
+        ),
+    ] {
+        let error = kicad.refusal(tool, args.clone());
+        assert!(error.contains(says), "{args}: {error}");
+    }
+}
+
+/// KT-TOOLS-9.2: outlines from what is on the board.
+#[test]
+fn a_zone_takes_its_outline_from_the_board() {
+    let mut world = poured();
+    let line = |id: &str, a: [f64; 2], b: [f64; 2]| {
+        m("board.types.BoardGraphicShape")
+            .with("id.value", id)
+            .with("layer", "BL_Edge_Cuts")
+            .with("shape.segment.start", vector(a[0], a[1]))
+            .with("shape.segment.end", vector(b[0], b[1]))
+    };
+    let circle = m("board.types.BoardGraphicShape")
+        .with("id.value", "circle")
+        .with("layer", "BL_F_SilkS")
+        .with("shape.circle.center", vector(5.0, 5.0))
+        .with("shape.circle.radius_point", vector(8.0, 5.0));
+    world.items.extend([
+        line("e1", [0.0, 0.0], [30.0, 0.0]),
+        line("e2", [30.0, 0.0], [30.0, 20.0]),
+        circle,
+    ]);
+    let kicad = KiCad::new(world);
+    kicad.run(
+        "add_zones",
+        json!({"zones": [
+            {"net": "GND", "layers": ["*.Cu"], "covers_board": true},
+            {"net": "GND", "layers": ["B.Cu"], "outline_from": "circle"},
+            {"like": "B", "layers": ["B.Cu"], "dx": 10, "turn": 90},
+        ]}),
+    );
+    let listed = |id: &str| {
+        let args = json!({"zones": [id], "outlines": true});
+        kicad.run("list_zones", args)["zones"][0].clone()
+    };
+    let board = listed("new-1");
+    assert_eq!(board["box"], json!([0.0, 0.0, 30.0, 20.0]));
+    assert_eq!(board["layers"].as_array().unwrap().len(), 4);
+    let circle = listed("new-2");
+    assert_eq!(
+        (&circle["arcs"], &circle["box"]),
+        (&json!(2), &json!([2.0, 2.0, 8.0, 8.0]))
+    );
+    let copy = listed("new-3");
+    assert_eq!(
+        (&copy["net"], &copy["layers"]),
+        (&json!("VCC"), &json!(["B.Cu"]))
+    );
+    assert_eq!(copy["box"], json!([50.0, 40.0, 70.0, 60.0]));
+    assert!(copy["name"].is_null() && copy["filled"] == json!({}));
+    let error = kicad.refusal(
+        "add_zones",
+        json!({"zones": [{"net": "GND", "layers": ["F.Cu"], "outline_from": "e1"}]}),
+    );
+    assert!(error.contains("not a polygon"), "{error}");
+}
+
+/// KT-TOOLS-9.3
+#[test]
+fn zones_are_changed_cut_and_deleted_in_one_step() {
+    let kicad = KiCad::new(poured());
+    let slit = json!([[48, 30], [52, 30], [52, 70], [48, 70]]);
+    let args = |dry_run: bool| {
+        json!({
+            "dry_run": dry_run,
+            "changes": [
+                {"zones": ["A"], "net": "VCC", "name": "Plane"},
+                {"zones": ["B"], "cut_outs": [slit]},
+            ],
+            "delete": ["C"],
+        })
+    };
+    let dry = kicad.run("edit_zones", args(true));
+    assert_eq!(
+        (&dry["applied"], &dry["filled"]),
+        (&json!(false), &Json::Null)
+    );
+    assert!(kicad.has("c") && kicad.world().log.is_empty());
+
+    let done = kicad.run("edit_zones", args(false));
+    assert_eq!(done["deleted"][0]["name"], "C");
+    let steps = kicad.world().log.clone();
+    let commits = steps.iter().filter(|s| *s == "CMA_COMMIT").count();
+    assert_eq!(
+        (commits, steps.last().unwrap().as_str()),
+        (1, "StartRefillZonesTask")
+    );
+    let (plane, part, piece) = (kicad.item("a"), kicad.item("b"), kicad.item("new-1"));
+    assert_eq!(plane.text("copper_settings.net.name"), "VCC");
+    assert!(!plane.flag("filled") && plane.list("filled_polygons").is_empty());
+    let area = |z: &Message| {
+        let area = kicad.run("list_zones", json!({"zones": [item_id(z)]}));
+        area["zones"][0]["area"].as_f64().unwrap()
+    };
+    assert_eq!([area(&part), area(&piece)], [160.0, 160.0]);
+    assert_eq!(
+        (piece.text("copper_settings.net.name"), piece.text("name")),
+        ("VCC", "")
+    );
+
+    // Only a name: no copper changes.
+    let named = kicad.run(
+        "edit_zones",
+        json!({"changes": [{"zones": ["a"], "name": "P"}]}),
+    );
+    assert!(named["filled"].is_null(), "{named}");
+    let same = kicad.run(
+        "edit_zones",
+        json!({"changes": [{"zones": ["a"], "name": "P"}]}),
+    );
+    assert_eq!(
+        (&same["applied"], &same["unchanged"]),
+        (&json!(false), &json!(["P"]))
+    );
+    let all = kicad.refusal(
+        "edit_zones",
+        json!({"changes": [{"zones": ["b"], "cut_outs": [[[0, 0], [99, 0], [99, 99], [0, 99]]]}]}),
+    );
+    assert!(all.contains("delete it instead"), "{all}");
+}
+
+/// KT-TOOLS-9.4
+#[test]
+fn a_locked_zone_stays_locked() {
+    let mut world = poured();
+    world.locked = vec!["b".into()];
+    world.selected = Some(vec!["a".into()]);
+    let kicad = KiCad::new(world);
+    let change = json!([{"zones": ["B"], "clearance": 0.4}]);
+    let error = kicad.refusal("edit_zones", json!({ "changes": change }));
+    assert!(error.contains("B is locked"), "{error}");
+    let args = json!({"changes": change, "include_locked": true});
+    let done = kicad.run("edit_zones", args.clone());
+    assert!(done["notes"].is_null(), "{done}");
+    assert_eq!(kicad.world().locked, ["b"]);
+    assert_eq!(
+        kicad.world().selected.as_deref(),
+        Some(&["a".to_owned()][..])
+    );
+
+    let lock = |locked: bool| json!({"changes": [{"zones": ["B"], "locked": locked}]});
+    kicad.run("edit_zones", lock(false));
+    assert_eq!(kicad.world().locked, Vec::<String>::new());
+    kicad.run("edit_zones", lock(true));
+    assert_eq!(kicad.world().locked, ["b"]);
+
+    // Without a window it is said.
+    kicad.world().selected = None;
+    let mut args = args;
+    args["changes"][0]["clearance"] = json!(0.5);
+    let done = kicad.run("edit_zones", args);
+    assert!(
+        done["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("not locked now"),
+        "{done}"
+    );
+    kicad.world().locked = vec!["b".into()];
+    let raw = kicad.run(
+        "edit_items",
+        json!({"document": "pcb", "update": [{"id": "b", "name": "N"}]}),
+    );
+    assert!(
+        raw["notes"][0].as_str().unwrap().contains("was locked"),
+        "{raw}"
+    );
+}
+
+/// KT-TOOLS-9.4
+#[test]
+fn what_the_api_cannot_keep_is_said() {
+    let mut world = poured();
+    world.text = "(kicad_pcb (zone (uuid \"b\") (fill (hatch_smoothing_level 2) (hatch_smoothing_value 0.2)))
+        (zone (uuid \"r\") (placement (enabled yes) (link \"x\"))))";
+    let kicad = KiCad::new(world);
+    let done = kicad.run(
+        "edit_zones",
+        json!({"changes": [{"zones": ["B", "r"], "border": {"style": "line"}}]}),
+    );
+    let notes = done["notes"].to_string();
+    assert!(
+        notes.contains("smoothing") && notes.contains("link to other"),
+        "{notes}"
+    );
+}
+
+/// KT-TOOLS-9.5
+#[test]
+fn zones_get_another_order() {
+    let kicad = KiCad::new(poured());
+    let order = |args: Json| {
+        let done = kicad.run("reorder_zones", args);
+        let ids = done["order"].as_array().unwrap().clone();
+        let ids: Vec<_> = ids
+            .iter()
+            .map(|z| z["id"].as_str().unwrap().to_owned())
+            .collect();
+        (ids.join(""), done["changed"].clone())
+    };
+    assert_eq!(
+        order(json!({"move": "A", "to": "top"})),
+        ("acb".into(), json!(1))
+    );
+    assert_eq!(priorities(&kicad), [3, 2, 2]);
+    assert_eq!(
+        order(json!({"move": "A", "to": "bottom"})),
+        ("cba".into(), json!(1))
+    );
+    assert_eq!(priorities(&kicad), [0, 2, 2]);
+    // b passes c, which it overlaps.
+    assert_eq!(
+        order(json!({"move": "B", "to": "up"})),
+        ("bca".into(), json!(1))
+    );
+    assert_eq!(priorities(&kicad), [0, 3, 2]);
+    assert_eq!(
+        order(json!({"move": "A", "above": "C"})),
+        ("bac".into(), json!(2))
+    );
+    assert_eq!(order(json!({"order": ["C", "A", "B"]})).0, "cab");
+    // Then it is as asked for.
+    assert_eq!(order(json!({"order": ["C", "A", "B"]})).1, 0);
+    // The small ones go over the large one, and the smaller of two that meet over the other.
+    assert_eq!(order(json!({"automatic": true})).0, "cba");
+
+    for (args, says) in [
+        (json!({}), "give one of order"),
+        (json!({"move": "A"}), "one of to, above and below"),
+        (json!({"order": ["A", "a"]}), "twice"),
+        (json!({"move": "r", "to": "top"}), "is not filled"),
+        (json!({"move": "C", "to": "up"}), "on top there"),
+    ] {
+        let error = kicad.refusal("reorder_zones", args);
+        assert!(error.contains(says), "{error}");
+    }
+    kicad.world().locked = vec!["a".into(), "b".into(), "c".into()];
+    let error = kicad.refusal("reorder_zones", json!({"move": "C", "to": "bottom"}));
+    assert!(error.contains("locked zone"), "{error}");
+}
+
+/// KT-TOOLS-9.5: more pads and vias of its own net put a zone over another one.
+#[test]
+fn a_zone_with_more_joints_goes_first() {
+    let mut world = poured();
+    world.items.truncate(2);
+    let via = |id: &str, net: &str, x: f64| {
+        m("board.types.Via")
+            .with("id.value", id)
+            .with("net.name", net)
+            .with("position", vector(x, 50.0))
+            .with_all("pad_stack.layers", ["BL_F_Cu", "BL_B_Cu"])
+    };
+    world.items.extend([
+        via("v1", "GND", 45.0),
+        via("v2", "GND", 50.0),
+        via("v3", "VCC", 55.0),
+        via("v4", "VCC", 90.0),
+    ]);
+    let kicad = KiCad::new(world);
+    let done = kicad.run("reorder_zones", json!({"automatic": true}));
+    assert_eq!(done["order"][0]["name"], "A");
+}
+
+/// KT-TOOLS-9.6
+#[test]
+fn zones_are_merged() {
+    let mut world = poured();
+    world
+        .items
+        .push(pour("d", "GND", 5, [90.0, 0.0, 120.0, 100.0]));
+    world
+        .items
+        .push(pour("e", "GND", 0, [200.0, 0.0, 210.0, 10.0]));
+    let kicad = KiCad::new(world);
+    let error = |zones: Json| kicad.refusal("merge_zones", json!({ "zones": zones }));
+    assert!(error(json!(["A", "B"])).contains("differ in net"));
+    assert!(error(json!(["A", "E"])).contains("do not touch"));
+    assert!(error(json!(["A"])).contains("two zones"));
+    kicad.run("merge_zones", json!({"zones": ["A", "D"]}));
+    assert!(!kicad.has("d"));
+    assert_eq!(kicad.item("a").int("priority"), 5);
+    let whole = kicad.run("list_zones", json!({"zones": ["A"]}))["zones"][0].clone();
+    assert_eq!(whole["area"], 12000.0);
+}
+
+/// KT-TOOLS-9.7
+#[test]
+fn zones_are_filled_and_unfilled_by_name() {
+    let kicad = KiCad::new(poured());
+    let done = kicad.run("refill_zones", json!({"zones": ["B"]}));
+    let filled = done["filled"].as_array().unwrap();
+    assert_eq!((filled.len(), &filled[0]["name"]), (1, &json!("B")));
+    let rule = kicad.refusal("refill_zones", json!({"zones": ["r"]}));
+    assert!(rule.contains("has no copper"), "{rule}");
+    kicad.run("refill_zones", json!({"zones": ["B"], "unfill": true}));
+    assert!(!kicad.item("b").flag("filled") && kicad.item("a").flag("filled"));
+    kicad.run("refill_zones", json!({"unfill": true}));
+    assert!(!kicad.item("a").flag("filled"));
+    let quiet = kicad.run(
+        "edit_zones",
+        json!({"changes": [{"zones": ["A"], "clearance": 1}], "refill": false}),
+    );
+    assert!(quiet["notes"][0].as_str().unwrap().contains("refill_zones"));
 }
