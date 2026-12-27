@@ -68,8 +68,8 @@
   found by its reference, its id, or the library id; the last also finds a symbol that is kept and not placed. With `project`, the
   references of a sheet for other projects do not count, even if only other projects are listed. Without any named project the
   reference property also counts. A selection matching different library ids or different sheet copies is `Unsupported`.
-  This includes a short name shared by two libraries, for symbols and footprints alike. Repeated placements of the same
-  library item still select the first placement.
+  This includes a short name shared by two libraries, even when only one of the two symbols is placed. Repeated placements
+  of the same symbol or footprint still select the first placement.
 - **6.2** Without `keep_fields` the fields are those of the library symbol. With it, the value, the part number and the other fields of the
   placed part come along; the reference stays the prefix.
 - **6.3** The new library states the newest version of the symbol library format that is not after that of the sheet. `replace_symbol` puts

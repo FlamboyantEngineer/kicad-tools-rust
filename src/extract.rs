@@ -253,6 +253,13 @@ fn missing(pick: Pick<'_>) -> LibraryError {
     LibraryError::Missing(name.to_owned())
 }
 
+fn ambiguous(pick: Pick<'_>) -> LibraryError {
+    let (Pick::Reference(name) | Pick::Id(name) | Pick::Name(name)) = pick;
+    LibraryError::Unsupported(format!(
+        "different library items match {name}: specify a unique reference or a full library id"
+    ))
+}
+
 /// Repeated placements are common, but picking between different library items by
 /// file order could export the wrong pinout.
 fn one_kind<'n, 'a: 'n, K: PartialEq>(
@@ -263,10 +270,7 @@ fn one_kind<'n, 'a: 'n, K: PartialEq>(
     let first = found.next().ok_or_else(|| missing(pick))?;
     let own = kind(first);
     if found.any(|other| kind(other) != own) {
-        let (Pick::Reference(name) | Pick::Id(name) | Pick::Name(name)) = pick;
-        return Err(LibraryError::Unsupported(format!(
-            "different library items match {name}: specify a unique reference or a full library id"
-        )));
+        return Err(ambiguous(pick));
     }
     Ok(first)
 }
@@ -321,10 +325,20 @@ pub fn extract_symbol(
             (None, _) => false,
         }
     };
-    let copies = root
-        .children("lib_symbols")
-        .flat_map(|l| l.children("symbol"));
-    let found = one_kind(copies.filter(is_copy), pick, |s| s.arg_str(0))?;
+    let copies = || {
+        root.children("lib_symbols")
+            .flat_map(|l| l.children("symbol"))
+    };
+    // A short name can also denote a different item kept without a placement.
+    if let (Pick::Name(name), Some(own)) = (pick, own_id)
+        && !name.contains(':')
+        && copies()
+            .filter_map(|s| s.arg_str(0))
+            .any(|id| id != own && Some(id) != copy && is_named(id, name))
+    {
+        return Err(ambiguous(pick));
+    }
+    let found = one_kind(copies().filter(is_copy), pick, |s| s.arg_str(0))?;
     if found.child("extends").is_some() {
         return Err(LibraryError::Unsupported(
             "the sheet does not hold the symbol this one is derived from".to_owned(),

@@ -105,8 +105,9 @@ fn a_symbol_is_found_by_reference_id_or_name() {
 #[test]
 fn short_names_must_identify_one_library_item() {
     let copies = kept("A:R", "R", "A") + &kept("B:R", "R", "B");
-    let parts = placed("A:R", "R1", "") + &placed("B:R", "R2", "");
-    for placed in ["", parts.as_str()] {
+    let first = placed("A:R", "R1", "");
+    let both = format!("{first}{}", placed("B:R", "R2", ""));
+    for placed in ["", first.as_str(), both.as_str()] {
         let text = sheet(&copies, placed);
         let take = |name| extract_symbol(&text, Pick::Name(name), &PLAIN);
         assert!(matches!(take("R"), Err(LibraryError::Unsupported(_))));
@@ -134,6 +135,15 @@ fn distinct_sheet_copies_need_a_placement_to_choose_between_them() {
         extract_symbol(&text, Pick::Name("Lib:R"), &PLAIN),
         Err(LibraryError::Unsupported(_))
     ));
+    let edited = sheet(
+        &(kept("Lib:R", "R", "IN") + &kept("R_1", "R_1", "CHANGED")),
+        &placed("Lib:R", "R2", r#"(lib_name "R_1")"#),
+    );
+    let taken = extract_symbol(&edited, Pick::Name("R"), &PLAIN).unwrap();
+    assert_eq!(
+        read_symbol(&taken.text, "R").unwrap().pins[0].name,
+        "CHANGED"
+    );
 }
 
 #[test]
