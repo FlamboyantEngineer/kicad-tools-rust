@@ -97,6 +97,41 @@ pub fn lock_file(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!("~{name}.lck"))
 }
 
+/// The lock file by which KiCad says that it has the schematic with the sheet at `path` open, or else the
+/// [`lock_file`] of the sheet itself, which need not exist.
+///
+/// KiCad locks only the root sheet of a project. So the locks of all sheets count that are in the folder of this one or
+/// in those above it, up to the first with a `.kicad_pro`. For a sheet with a project file of its own name only its own lock
+/// counts, and so it does when no folder above has a project file or one of them cannot be listed.
+pub fn schematic_lock(path: &std::path::Path) -> std::path::PathBuf {
+    let own = lock_file(path);
+    if own.exists() || path.with_extension("kicad_pro").exists() {
+        return own;
+    }
+    project_lock(path).unwrap_or(own)
+}
+
+fn project_lock(sheet: &std::path::Path) -> Option<std::path::PathBuf> {
+    let sheet = std::fs::canonicalize(sheet).ok()?;
+    let mut found = None;
+    for folder in sheet.ancestors().skip(1) {
+        let mut project = false;
+        for entry in std::fs::read_dir(folder).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            project |= name.ends_with(".kicad_pro");
+            if name.starts_with('~') && name.ends_with(".kicad_sch.lck") {
+                found.get_or_insert_with(|| entry.path());
+            }
+        }
+        if project {
+            return found;
+        }
+    }
+    None
+}
+
 /// Whether KiCad made the file at `path` for itself beside a design: an autosave (`_autosave-…`), a lock or
 /// temporary copy (`~…`), or a copy in a `<project>-backups` folder.
 pub fn is_backup(path: &str) -> bool {

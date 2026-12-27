@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ecad_edit::file::{Keep, backup_of};
+use ecad_edit::file::{Keep, ReplaceError, backup_of, replace};
 use ecad_edit::{Access, Applied, ApplyError, Change, Snapshot, Target};
 use ecad_model::Diagnostic;
 use ecad_model::stackup::Stackup;
@@ -12,6 +12,7 @@ use ecad_model::stackup::Stackup;
 use super::editor::Editor;
 use super::via::differences;
 use super::{EditError, FieldChange, FieldsChanged, any_gone, as_planned, change_fields, read};
+use crate::files::{lock_file, schematic_lock};
 use crate::pcb::{StackupChanged, change_stackup};
 
 /// A `.kicad_pcb` file that no KiCad has open, as a [`Target`] for bursts of changes. For a board that is open, use
@@ -52,11 +53,6 @@ impl std::fmt::Debug for Known {
         out.field("length", &self.texts.board.len())
             .finish_non_exhaustive()
     }
-}
-
-fn replace(path: &Path, old: &[u8], new: &[u8], keep: Keep) -> Result<Option<PathBuf>, EditError> {
-    let lock = |path: &Path| Some(crate::files::lock_file(path));
-    Ok(ecad_edit::file::replace(path, old, new, keep, lock)?)
 }
 
 /// The text of a file. What is not UTF-8 would be lost when it is written again.
@@ -165,7 +161,8 @@ impl BoardFile {
 
     fn write(&mut self, now: &Known, mut new: Known) -> Result<(), EditError> {
         let (old, text) = (now.texts.board.as_bytes(), new.texts.board.as_bytes());
-        replace(&self.path, old, text, self.keep)?;
+        let lock = |path: &Path| Some(lock_file(path));
+        replace(&self.path, old, text, self.keep, lock)?;
         new.written = true;
         self.known = Some(Arc::new(new));
         Ok(())
@@ -177,7 +174,8 @@ impl BoardFile {
 /// made in the new file.
 ///
 /// # Errors
-/// As [`change_fields`], or when the file cannot be read or written, or is open in KiCad.
+/// As [`change_fields`], or when the file cannot be read or written, or is open in KiCad, also as a sheet of a project
+/// ([`schematic_lock`]).
 pub fn change_fields_in_file(
     path: &Path,
     changes: &[FieldChange],
@@ -191,13 +189,14 @@ pub fn change_fields_in_file(
             return Ok(result);
         }
         tries += 1;
-        match replace(path, text.as_bytes(), &result.bytes, keep) {
+        let lock = |path: &Path| Some(schematic_lock(path));
+        match replace(path, text.as_bytes(), &result.bytes, keep, lock) {
             Ok(backup) => {
                 result.backup = backup;
                 return Ok(result);
             }
-            Err(EditError::Changed(_)) if tries < TRIES => {}
-            Err(e) => return Err(e),
+            Err(ReplaceError::Changed(_)) if tries < TRIES => {}
+            Err(e) => return Err(e.into()),
         }
     }
 }

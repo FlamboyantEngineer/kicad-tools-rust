@@ -45,7 +45,8 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **4.1** `BoardFile` is a file as an `ecad_edit::Target`. Its rules are those of KT-PROJECT-8 from the `.kicad_pro` and `.kicad_dru` of the same name beside it, and what of
   them is not used is in the diagnostics of a burst.
 - **4.2** Nothing is written when KiCad's lock file (`~<name>.lck`, `files::lock_file`) is beside the file, when the file is read-only, or when it is no longer the one that was
-  read: the burst is then planned again, and `change_fields_in_file` makes its changes in the new file.
+  read: the burst is then planned again, and `change_fields_in_file` makes its changes in the new file. KiCad locks only the root sheet of a project, so for a sheet the locks of all
+  sheets count from its folder up to the first with a `.kicad_pro` (`files::schematic_lock`), unless the sheet has a project file of its own name.
 - **4.3** The new file takes the place of the old one in one step, after its data is on the disk. The version of the user stays beside it as
   `<name>.bak`, or `<name>.2.bak` and so on when that name is taken; edits in a row have the one from before the first. With `Keep::Nothing` there is
   none. A folder `<name>.editing` is there during an edit; one that is there already stops it.
