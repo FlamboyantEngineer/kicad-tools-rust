@@ -13,9 +13,9 @@ use crate::sexpr::{Node, parse, root_lists};
 use crate::write::quote;
 
 use super::super::geometry::point;
+use super::super::ops::items::named;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, Schematic, Server, find_cli, item_id, to_mm};
-use super::board::named;
 use super::files::{Changes, plain};
 use super::items::{job, layers};
 use super::librarian::{Place, good_name, shown};

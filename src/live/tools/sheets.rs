@@ -10,10 +10,11 @@ use serde_json::{Value as Json, json};
 use crate::write::patch::line_end;
 
 use super::super::geometry::point;
+use super::super::ops::items::{field_text, types};
 use super::super::proto::Message;
 use super::super::{ApiError, Schematic, item_id, vector};
 use super::files::{Changes, inside, restore};
-use super::items::{field_text, row};
+use super::items::row;
 use super::schematic::{
     Connector, MAX_OFFSET, Pin, Placed, SheetFiles, integer, label, pins_of, place_of, reference,
     shape_of, sheet_name, sheet_symbol, split_reference, to_edit, touches, without_sheet,
@@ -182,7 +183,7 @@ fn move_to_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     sheet_name(&placed.sheets, from, name)?;
     let file = files.new_file(schematic, source, file)?;
     let on = schematic.on(from);
-    let types: Vec<_> = super::items::types(&[], false)?;
+    let types: Vec<_> = types(&[], false)?;
     let drawing: Vec<_> = on
         .items(&types)?
         .into_iter()

@@ -4,7 +4,7 @@ use super::super::ApiError;
 
 /// Whether `text` fits a pattern with `*` and `?`, or holds it when it has neither; case does not
 /// count.
-pub(in super::super) fn fits(pattern: &str, text: &str) -> bool {
+pub(in crate::live) fn fits(pattern: &str, text: &str) -> bool {
     let (pattern, text) = (pattern.to_lowercase(), text.to_lowercase());
     if !pattern.contains(['*', '?']) {
         return text.contains(&pattern);
@@ -33,7 +33,7 @@ pub(in super::super) fn fits(pattern: &str, text: &str) -> bool {
 
 /// The places in `all` of what `name` names, where `all` gives references with identifiers. A reference
 /// that is there is no pattern, such as the `R?` and `REF**` of parts without a number.
-pub(in super::super) fn named<'a>(
+pub(in crate::live) fn named<'a>(
     all: impl Iterator<Item = (&'a str, &'a str)>,
     name: &str,
 ) -> Vec<usize> {
@@ -50,7 +50,7 @@ pub(in super::super) fn named<'a>(
 }
 
 /// Says that `name` is to name one of `things` and names several.
-pub(in super::super) fn several(things: &str, name: &str, ids: &[&str]) -> ApiError {
+pub(in crate::live) fn several(things: &str, name: &str, ids: &[&str]) -> ApiError {
     ApiError::Invalid(format!(
         "{} {things} are called {name}; give an id: {}",
         ids.len(),

@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion, point};
+use super::super::ops;
+use super::super::ops::items::{field_text, is_on, named, net_filter, net_of, parts, put_at};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
-use super::board::{named, net_filter, parts, put_at, reference, to_edit, wanted_nets};
-use super::items::{field_text, is_on, layer_name, net_of, row, rows};
+use super::board::{to_edit, wanted_nets};
+use super::items::{layer_name, row, rows};
 use super::{
     Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
     on_document, page, tried, update,
@@ -83,45 +85,10 @@ pub(super) const TOOLS: &[Entry] = &[
 ];
 
 fn connectivity(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let board = kicad.board()?;
-    let wanted = net_filter(&wanted_nets(&board, args)?);
-    let mut nets: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (_, footprint) in board.footprints()? {
-        for pad in parts(&footprint, "Pad") {
-            let net = net_of(&pad);
-            if !net.is_empty() && wanted(net) {
-                let name = format!("{}.{}", reference(&footprint), pad.text("number"));
-                let pads = nets.entry(net.to_owned()).or_default();
-                pads.push((item_id(&pad).to_owned(), name));
-            }
-        }
-    }
-    let mut open = Vec::new();
-    for (net, pads) in nets.iter().filter(|(_, pads)| pads.len() > 1) {
-        let mut left: BTreeMap<&str, &str> = pads.iter().map(|(i, n)| (&**i, &**n)).collect();
-        let mut islands = Vec::new();
-        while let Some((first, name)) = left.pop_first() {
-            let mut island = BTreeSet::from([name]);
-            // KiCad gives the neighbours, so go on from what is new.
-            let mut seen = BTreeSet::from([first.to_owned()]);
-            let mut next = vec![first.to_owned()];
-            while !next.is_empty() {
-                let ids: Vec<_> = next.iter().map(String::as_str).collect();
-                let found = board.connected(&ids, &[])?;
-                next = found
-                    .iter()
-                    .map(|i| item_id(i).to_owned())
-                    .filter(|i| seen.insert(i.clone()))
-                    .collect();
-                island.extend(next.iter().filter_map(|i| left.remove(i.as_str())));
-            }
-            islands.push(island);
-        }
-        if islands.len() > 1 {
-            open.push(json!({ "net": net, "parts": islands }));
-        }
-    }
-    page(args, "unconnected", open, 50)
+    let open = ops::connectivity(&kicad.board()?, &args.filter("nets")?)?;
+    let open = open.into_iter();
+    let open = open.map(|n| json!({ "net": n.net, "parts": n.parts }));
+    page(args, "unconnected", open.collect(), 50)
 }
 
 /// Where two tracks meet.

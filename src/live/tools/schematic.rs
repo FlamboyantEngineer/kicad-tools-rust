@@ -7,13 +7,13 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::point;
+use super::super::ops::items::{field_text, lock, types};
 use super::super::ops::names;
 use super::super::proto::Message;
 use super::super::schematic::orientation;
 use super::super::{ApiError, LibraryType, Schematic, Sheet, item_id, nm, vector};
-use super::board::lock;
 use super::files::{inside, plain, real};
-use super::items::{field_text, project_path, row, rows};
+use super::items::{project_path, row, rows};
 use super::{
     Args, Effect, Entry, Toolbox, at, expect_revision, fits, invalid, library_id, load_libraries,
     page, sheet, step, tried, update,
@@ -1920,7 +1920,7 @@ fn copy_sheet(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         &on_it,
         &taken,
     )?;
-    let types: Vec<_> = super::items::types(&[], false)?
+    let types: Vec<_> = types(&[], false)?
         .into_iter()
         .filter(|t| !["KOT_SCH_GROUP", "KOT_SCH_SHEET"].contains(t))
         .collect();

@@ -68,7 +68,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   that do not are named. Copper that is there already is not added again, nor is a sheet laid out twice that is named twice. Rule areas
   whose outline is around the source's footprints are copied with their rules; placement areas, teardrops and copper without a net are
   not.
-- **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity.
+- **3.4** `check_connectivity` gives the groups of pads that copper does not join, from KiCad's own connectivity. One
+  question goes along all nets at once, so their number does not add to the questions.
 - **3.5** `fillet_tracks` rounds a corner where exactly two tracks of one net, layer and width meet. It skips corners on pads and vias, at
   locked tracks and where a track is too short, and says so. It also skips a corner when an end, a crossing track, an arc, a via or a pad
   of the net touches a piece that the arc replaces and not what stays of the tracks: it would lose its contact.

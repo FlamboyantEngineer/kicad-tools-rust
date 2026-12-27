@@ -5,13 +5,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion, point};
+use super::super::ops::items::{
+    check_nets, depth, distance, is_on, known_net, lock, named, net_of, parts, put_at, reference,
+    within,
+};
 use super::super::ops::names;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
-use super::items::{
-    copper_layer, depth, field_text, is_on, layer, layer_name, layers, net_of, row, rows, same_net,
-    within,
-};
+use super::items::{copper_layer, layer, layer_name, layers, row, rows, same_net};
 use super::{
     Args, Effect, Entry, Toolbox, at, created, delete, edit_step, existing, expect_revision, fits,
     invalid, is_dry, library_id, load_libraries, nanometres, nanometres_of, on_document, page,
@@ -277,10 +278,6 @@ fn nets(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     page(args, "nets", rows.collect(), 100)
 }
 
-fn distance(a: [i64; 2], b: [i64; 2]) -> f64 {
-    ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
-}
-
 fn arc_length(arc: &Message) -> f64 {
     let [a, m, b] = ["start", "mid", "end"].map(|f| arc.message(f).map(point).unwrap_or_default());
     let (chord, half) = (distance(a, b), distance(a, m));
@@ -293,49 +290,6 @@ fn arc_length(arc: &Message) -> f64 {
     let radius = half * other * chord / (2.0 * cross.abs());
     let angle = |c: f64| 2.0 * (c / (2.0 * radius)).clamp(-1.0, 1.0).asin();
     radius * (angle(half) + angle(other))
-}
-
-/// Whether a net fits one of the names or patterns; any does when there are none.
-pub(super) fn net_filter<'a>(names: &[&'a str]) -> impl Fn(&str) -> bool + use<'a> {
-    let names = names.to_vec();
-    move |net| {
-        let fit = |n: &&str| *n == net || n.contains(['*', '?']) && fits(n, net);
-        names.is_empty() || names.iter().any(fit)
-    }
-}
-
-/// The items of one kind in a footprint.
-pub(super) fn parts(footprint: &Message, kind: &'static str) -> impl Iterator<Item = Message> {
-    let items = footprint.messages("definition.items");
-    let items = items.filter_map(Message::unpack);
-    items.filter(move |i| i.kind() == kind)
-}
-
-pub(super) fn reference(footprint: &Message) -> &str {
-    field_text(footprint, "reference_field")
-}
-
-/// The footprints that references, patterns and ids name. A name that fits none is an error. A reference
-/// that has a star in it, such as the `REF**` of a part without a number, is no pattern.
-pub(super) fn named<'a>(
-    all: &'a [(String, Message)],
-    names: &[&str],
-) -> Result<Vec<&'a Message>, ApiError> {
-    let mut out: Vec<&Message> = Vec::new();
-    for name in names {
-        let names = all.iter().map(|(r, f)| (r.as_str(), item_id(f)));
-        let found = names::named(names, name);
-        if found.is_empty() {
-            return Err(invalid(format!("there is no footprint {name}")));
-        }
-        for at in found {
-            let (_, footprint) = &all[at];
-            if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
-                out.push(footprint);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn pads(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
@@ -536,16 +490,6 @@ fn flip_over(
         .collect())
 }
 
-/// Puts a footprint at a place with everything in it, or says which one cannot go there whole.
-pub(super) fn put_at(
-    footprint: &mut Message,
-    place: [i64; 2],
-    angle: Option<f64>,
-) -> Result<(), ApiError> {
-    let moved = geometry::try_place(footprint, place, angle);
-    moved.map_err(|e| invalid(format!("{}: {e}", reference(footprint))))
-}
-
 /// Makes one change on a footprint. The models it removes are taken out of `left`.
 fn change_footprint(
     board: &Board,
@@ -632,10 +576,6 @@ fn change_footprint(
         }
     }
     Ok(())
-}
-
-pub(super) fn lock(locked: bool) -> &'static str {
-    if locked { "LS_LOCKED" } else { "LS_UNLOCKED" }
 }
 
 /// Changes a field of a footprint, one of its own or one the user added.
@@ -739,33 +679,11 @@ fn net(board: &Board, name: &str) -> Result<Message, ApiError> {
     known_net(&board.nets(&[])?, name).cloned()
 }
 
-fn known_net<'n>(nets: &'n [Message], name: &str) -> Result<&'n Message, ApiError> {
-    let found = nets.iter().find(|n| n.text("name") == name);
-    found.ok_or_else(|| {
-        let near = nets
-            .iter()
-            .map(|n| n.text("name"))
-            .filter(|n| fits(name, n));
-        let near: Vec<_> = near.take(5).collect();
-        invalid(format!(
-            "there is no net {name}; similar: {}",
-            near.join(" ")
-        ))
-    })
-}
-
 /// The names and patterns of the argument `nets`; none when it is not given. A name that no net has is an
 /// error, a pattern that fits none is not.
 pub(super) fn wanted_nets<'a>(board: &Board, args: &Args<'a>) -> Result<Vec<&'a str>, ApiError> {
     let names = args.filter("nets")?;
-    let exact = |n: &&&str| !n.is_empty() && !n.contains(['*', '?']);
-    let mut exact = names.iter().filter(exact).peekable();
-    if exact.peek().is_some() {
-        let nets = board.nets(&[])?;
-        for name in exact {
-            known_net(&nets, name)?;
-        }
-    }
+    check_nets(board, &names)?;
     Ok(names)
 }
 

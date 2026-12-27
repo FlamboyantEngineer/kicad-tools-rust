@@ -6,9 +6,10 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::point;
+use super::super::ops::items::types;
 use super::super::proto::Message;
 use super::super::{ApiError, Document, Schematic, item_id, nm, to_mm};
-use super::items::{row, types};
+use super::items::row;
 use super::schematic::body;
 use super::{Args, Effect, Entry, Toolbox, at, digest, invalid, is_board, page, sheet};
 

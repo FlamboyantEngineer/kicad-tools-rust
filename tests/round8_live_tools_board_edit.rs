@@ -31,6 +31,8 @@ struct World {
     refuse: Option<(&'static str, &'static str)>,
     refuse_drop: bool,
     closed: bool,
+    /// Two items that a shape without a net joins.
+    bridge: Option<(&'static str, &'static str)>,
     /// The board as a file.
     text: &'static str,
 }
@@ -100,6 +102,7 @@ impl World {
             .iter()
             .any(|k| kind.contains(k))
             && !kind.starts_with("Get")
+            || kind == "GetConnectedItems"
         {
             self.log.push(match kind {
                 "EndCommit" => command.enumeration("action"),
@@ -275,11 +278,49 @@ impl World {
             "GetTaskStatus" => m("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED"),
             "GetDocumentModifiedState" => m("common.commands.GetDocumentModifiedStateResponse")
                 .with("state", "DMS_UNMODIFIED"),
-            "GetConnectedItems" => items(Vec::new()),
+            "GetConnectedItems" => {
+                let asked = Self::ids(command, "items");
+                let all = self.all();
+                let is_asked = |i: &Message| asked.iter().any(|a| a == item_id(i));
+                let from: Vec<_> = all.iter().filter(|i| is_asked(i)).collect();
+                let from: Vec<_> = from.into_iter().filter_map(contacts).collect();
+                let touches = |i: &&Message| {
+                    contacts(i).is_some_and(|(net, ends)| {
+                        from.iter()
+                            .any(|(n, at)| *n == net && ends.iter().any(|e| at.contains(e)))
+                    })
+                };
+                let mut next: Vec<_> = all.iter().filter(touches).cloned().collect();
+                if let Some((one, other)) = self.bridge {
+                    let is = |id: &str| asked.iter().any(|a| a == id);
+                    if is(one) || is(other) {
+                        next.push(m("board.types.BoardGraphicShape").with("id.value", "bridge"));
+                    }
+                    if is("bridge") {
+                        next.extend(
+                            all.iter()
+                                .filter(|i| [one, other].contains(&item_id(i)))
+                                .cloned(),
+                        );
+                    }
+                }
+                items(next)
+            }
             "GetBoardLayerByName" => return Err("AS_BAD_REQUEST"),
             _ => return Err("AS_UNHANDLED"),
         })
     }
+}
+
+/// The net of an item that is copper, and where it ends.
+fn contacts(item: &Message) -> Option<(String, Vec<[i64; 2]>)> {
+    if !["Track", "Via", "Pad"].contains(&item.kind()) {
+        return None;
+    }
+    let ends = ["position", "start", "end"].into_iter();
+    let ends = ends.filter(|f| item.has_field(f));
+    let ends = ends.filter_map(|f| item.message(f).map(geometry::point));
+    Some((item.text("net.name").to_owned(), ends.collect()))
 }
 
 /// The box of an item in nanometres, without the width of lines.
@@ -1569,6 +1610,60 @@ fn a_fillet_is_made_where_nothing_is_lost() {
         (middle.int("start.y_nm"), middle.int("end.y_nm")),
         (24_900_000, 25_100_000)
     );
+}
+
+// ---- Connections ----
+
+/// Part of a net: two pads `10 mm` apart with `pieces` tracks from the first one on.
+fn chain(net: &str, y: f64, pieces: u32) -> Vec<Message> {
+    let at = |n: u32| f64::from(n) * 2.0;
+    let pads = [("a", 0.0), ("b", 10.0)].map(|(part, x)| {
+        let id = format!("{net}{part}");
+        let pad = pad(&format!("{id}-pad"), "1", net, [x, y]);
+        footprint(&id, &format!("{net}_{part}"), [x, y], vec![pad])
+    });
+    let tracks = (0..pieces).map(|n| {
+        let id = format!("{net}-t{n}");
+        track(&id, net, [at(n), y], [at(n + 1), y])
+    });
+    pads.into_iter().chain(tracks).collect()
+}
+
+/// KT-TOOLS-3.4: with one question for all nets at each step along them.
+#[test]
+fn open_connections_are_found_in_few_questions() {
+    let mut items = Vec::new();
+    for n in 0..100 {
+        let pieces = if n % 10 == 0 { 3 } else { 5 };
+        items.extend(chain(&format!("N{n:02}"), f64::from(n), pieces));
+    }
+    let kicad = KiCad::new(World {
+        items,
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    });
+    let done = kicad.run("check_connectivity", json!({"nets": ["N*"]}));
+    assert_eq!(done["total"], 10, "{done}");
+    assert_eq!(
+        done["unconnected"][1],
+        json!({"net": "N10", "parts": [["N10_a.1"], ["N10_b.1"]]})
+    );
+    let world = kicad.world();
+    let questions = world.log.iter().filter(|c| *c == "GetConnectedItems");
+    let questions = questions.count();
+    assert!(questions <= 10, "{questions} questions");
+}
+
+/// KT-TOOLS-3.4: what KiCad gives without a net belongs to the net that was asked about.
+#[test]
+fn a_connection_through_something_without_a_net_counts() {
+    let mut world = board();
+    world.items = chain("A", 0.0, 3);
+    world.items.extend(chain("B", 5.0, 5));
+    world.bridge = Some(("A-t2", "Ab-pad"));
+    let kicad = KiCad::new(world);
+    let done = kicad.run("check_connectivity", json!({}));
+    assert_eq!(done["total"], 0, "{done}");
 }
 
 // ---- Channels ----

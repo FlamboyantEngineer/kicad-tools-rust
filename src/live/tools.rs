@@ -38,9 +38,11 @@ use serde_json::{Map, Value as Json, json};
 pub use pictures::{Picture, PictureFormat};
 
 use super::client::renewed;
+use super::ops::invalid;
 use super::ops::names::fits;
+use super::ops::step::{Step, library_id, load_libraries, nanometres, on_document, sheet, tried};
 use super::proto::Message;
-use super::{ApiError, Board, Client, Document, LibraryType, Options, Schematic, Sheet, nm, to_mm};
+use super::{ApiError, Board, Client, Document, Options, Schematic, to_mm};
 
 /// One tool.
 #[derive(Debug, Clone)]
@@ -310,10 +312,6 @@ fn only_schematic(mut found: Vec<Document>) -> Result<Schematic, ApiError> {
     }
 }
 
-fn invalid(why: impl Into<String>) -> ApiError {
-    ApiError::Invalid(why.into())
-}
-
 /// Whether a document is a board.
 fn is_board(document: &Document) -> bool {
     document.spec().enumeration("type") == "DOCTYPE_PCB"
@@ -357,75 +355,56 @@ fn done(applied: bool, result: Json) -> Json {
     out
 }
 
-/// Makes the changes of `change` one undo step, or takes them back in a dry run, and says which.
+/// The undo step the arguments ask for.
+fn step_of<'a>(args: &Args<'a>) -> Result<Step<'a>, ApiError> {
+    Ok(Step {
+        title: args.text("description")?,
+        dry_run: is_dry(args)?,
+    })
+}
+
+/// [`Step::make`] with the result of a tool.
 fn step(
     document: &Document,
     args: &Args,
     title: &str,
     change: impl FnOnce() -> Result<Json, ApiError>,
 ) -> Result<Json, ApiError> {
-    if is_dry(args)? {
-        return Ok(done(false, tried(document, change)?));
-    }
-    let title = args.text("description")?.unwrap_or(title);
-    Ok(done(true, document.commit(title, |_| change())?))
+    let step = step_of(args)?;
+    Ok(done(!step.dry_run, step.make(document, title, change)?))
 }
 
-/// [`step`] for a change that sends all it changes through [`created`], [`delete`] and [`update`]. They
-/// send nothing in a dry run, so that there is no step to take back.
+/// [`Step::send`] with the result of a tool. The change goes through [`created`], [`delete`] and [`update`].
 fn edit_step(
     document: &Document,
     args: &Args,
     title: &str,
     change: impl FnOnce() -> Result<Json, ApiError>,
 ) -> Result<Json, ApiError> {
-    if is_dry(args)? {
-        return Ok(done(false, change()?));
-    }
-    step(document, args, title, change)
-}
-
-/// Makes changes to see what KiCad makes of them, and takes them back. When KiCad refuses that, they are
-/// on the document, and the error says so.
-fn tried<T>(
-    document: &Document,
-    change: impl FnOnce() -> Result<T, ApiError>,
-) -> Result<T, ApiError> {
-    let mut seen = None;
-    let dropped = document.commit("Look", |_| {
-        seen = Some(change()?);
-        // An error is what makes `commit` take the changes back.
-        Err::<(), _>(invalid(
-            "changes made only to look at them could not be taken back",
-        ))
-    });
-    match (seen, dropped) {
-        (_, Err(open @ ApiError::StepOpen { .. })) | (None, Err(open)) => Err(open),
-        (Some(seen), _) => Ok(seen),
-        (None, Ok(())) => Err(invalid("KiCad made nothing to look at")),
-    }
+    let step = step_of(args)?;
+    Ok(done(!step.dry_run, step.send(document, title, change)?))
 }
 
 /// Adds items inside an [`edit_step`] and gives a row about each. In a dry run they have no id.
 fn created(document: &Document, args: &Args, items: &[Message]) -> Result<Json, ApiError> {
-    if !is_dry(args)? {
-        return Ok(items::rows(&document.create(items)?));
-    }
-    let mut rows = items::rows(items);
-    for row in rows.as_array_mut().into_iter().flatten() {
-        if let Some(row) = row.as_object_mut() {
-            row.remove("id");
+    let made = step_of(args)?.create(document, items)?;
+    let mut rows = items::rows(&made);
+    if is_dry(args)? {
+        for row in rows.as_array_mut().into_iter().flatten() {
+            if let Some(row) = row.as_object_mut() {
+                row.remove("id");
+            }
         }
     }
     Ok(rows)
 }
 
-/// Deletes items inside an [`edit_step`].
 fn delete(document: &Document, args: &Args, ids: &[&str]) -> Result<(), ApiError> {
-    if is_dry(args)? {
-        return Ok(());
-    }
-    document.delete(ids)
+    step_of(args)?.delete(document, ids)
+}
+
+fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<Message>, ApiError> {
+    step_of(args)?.update(document, items)
 }
 
 /// The items with these ids. One that is not there is an error.
@@ -445,30 +424,6 @@ fn existing(document: &Document, ids: &[&str]) -> Result<Vec<Message>, ApiError>
     Ok(found)
 }
 
-/// Changes items inside a [`step`]. A dry run sends nothing: when a change of a footprint in a group
-/// is dropped, KiCad 11.0.0-rc1 crashes at the next save.
-fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<Message>, ApiError> {
-    if is_dry(args)? {
-        return Ok(items);
-    }
-    document.update(&items)
-}
-
-/// `Device:R` as its two parts.
-fn library_id(id: &str) -> Result<(&str, &str), ApiError> {
-    let parts = id
-        .split_once(':')
-        .filter(|(l, n)| !l.is_empty() && !n.is_empty());
-    parts.ok_or_else(|| invalid(format!("{id} names no library: write it like Device:R")))
-}
-
-/// Has a KiCad without a window load its libraries; asking again is cheap. An editor loads them
-/// itself and refuses. What is missing afterwards shows in the command that needs it.
-fn load_libraries(client: &Client, kind: LibraryType) {
-    // Told by the command that needs the library, see above.
-    let _ = client.load_libraries(&[kind]);
-}
-
 /// The part of a list `offset` and `limit` ask for.
 fn page(args: &Args, name: &str, rows: Vec<Json>, usual: usize) -> Result<Json, ApiError> {
     let total = rows.len();
@@ -484,28 +439,6 @@ fn page(args: &Args, name: &str, rows: Vec<Json>, usual: usize) -> Result<Json, 
         out["next_offset"] = json!(next);
     }
     Ok(out)
-}
-
-/// The farthest a place can be from the origin and the longest a length can be, in nanometres (KT-LIMIT-3).
-const FARTHEST: i64 = 2_147_483_637;
-
-/// Millimetres as nanometres, when `what` can be that long.
-fn nanometres(what: &str, mm: f64) -> Result<i64, ApiError> {
-    let length = nm(mm);
-    if mm.is_finite() && length.unsigned_abs() <= FARTHEST.unsigned_abs() {
-        return Ok(length);
-    }
-    Err(invalid(format!(
-        "{what} is {mm}: lengths are millimetres, at most 2147"
-    )))
-}
-
-/// A place that was worked out, when a document reaches that far.
-fn on_document(what: &str, place: [i64; 2]) -> Result<[i64; 2], ApiError> {
-    for value in place {
-        nanometres(what, to_mm(value))?;
-    }
-    Ok(place)
 }
 
 /// A place or size in nanometres as KiCad's message.
@@ -672,31 +605,6 @@ fn mm(nm: i64) -> Json {
 /// A point in millimetres.
 fn at([x, y]: [i64; 2]) -> Json {
     json!([to_mm(x), to_mm(y)])
-}
-
-/// The sheet with this path of identifiers or of names, or this name.
-fn sheet(schematic: &Schematic, name: &str) -> Result<Sheet, ApiError> {
-    let sheets = schematic.sheets()?;
-    let wanted = name.trim_end_matches('/');
-    let root = name == "/";
-    let mut found = sheets.iter().filter(|s| {
-        s.path == name
-            || s.names.trim_end_matches('/') == wanted && (root || !wanted.is_empty())
-            || s.name == name
-    });
-    match (found.next(), found.next()) {
-        (Some(sheet), None) => Ok(sheet.clone()),
-        (Some(_), Some(_)) => Err(invalid(format!(
-            "more than one sheet is named {name}: give its path"
-        ))),
-        (None, _) => {
-            let names: Vec<_> = sheets.iter().map(|s| s.names.as_str()).collect();
-            Err(invalid(format!(
-                "there is no sheet {name}; the sheets are {}",
-                names.join(" ")
-            )))
-        }
-    }
 }
 
 #[cfg(test)]
