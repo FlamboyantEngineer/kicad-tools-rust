@@ -122,9 +122,12 @@ pcb-viewer-rust.
   filled again afterwards. A via between a layer and itself is an error.
   A new via has its own mask, what closes its hole and its lands, or without a finish those of the board setup.
 - **10.2** Afterwards KiCad has what the plan says, and what the user changed meanwhile.
-- **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net. A class
-  below the minimums of the board setup gets those. Custom rules are not read. What is locked, itself or by its group,
-  has no id, and neither has what shares its id with another item.
+- **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net,
+  with the width and gap of its differential pairs. It has the name of the net's class, or of all of them with commas between
+  when there are several. A class below the minimums of the board setup gets those. The
+  limits of custom rules on length and skew are read as in KT-PROJECT-4, those in time are left out. Other custom rules
+  are not read, and none when KiCad refuses the rules file. What is locked, itself or by its group, has no id.
+  It has no id either when it shares it with another item.
 - **10.4** A burst for a board that has changed is refused as `Changed`, also when the only change is that an item it needs
   was deleted or locked, so that `run` merges again. Everything is looked up before the first change, so that
   a burst that cannot be made leaves no trace.

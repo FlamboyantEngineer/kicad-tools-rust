@@ -1,6 +1,6 @@
 //! Clearances, track widths and via sizes from the files of a project.
 
-use ecad_model::rules::Rules;
+use ecad_model::rules::{PairRule, Rules};
 use kicad_tools::design_rules;
 
 const PROJECT: &str = r#"{
@@ -8,8 +8,9 @@ const PROJECT: &str = r#"{
     "min_clearance": 0.3, "min_track_width": 0.1, "min_via_diameter": 0.5, "min_through_hole_diameter": 0.25,
     "min_copper_edge_clearance": 0.4, "min_hole_to_hole": 0.2 } } },
   "net_settings": { "classes": [
-    { "name": "Default", "clearance": 0.2, "track_width": 0.15, "via_diameter": 0.6, "via_drill": 0.3 },
-    { "name": "HS", "clearance": 0.5, "via_drill": 0.2 },
+    { "name": "Default", "clearance": 0.2, "track_width": 0.15, "via_diameter": 0.6, "via_drill": 0.3,
+      "diff_pair_width": 0.2, "diff_pair_gap": 0.25 },
+    { "name": "HS", "clearance": 0.5, "via_drill": 0.2, "diff_pair_width": 0.18, "diff_pair_gap": 0.35 },
     { "name": "Power", "track_width": 0.4 } ] }
 }"#;
 
@@ -25,6 +26,9 @@ fn classes_take_the_rest_from_default_and_keep_the_minimums() {
     assert_eq!(rules.classes["HS"].via_diameter, 600_000);
     assert_eq!(rules.classes["Power"].track_width, 400_000);
     assert_eq!(rules.classes["Power"].clearance, 300_000);
+    let pair = |width, gap| Some(PairRule { width, gap });
+    assert_eq!(rules.classes["HS"].pair, pair(180_000, 350_000));
+    assert_eq!(rules.classes["Power"].pair, pair(200_000, 300_000));
     assert_eq!(
         (rules.edge_clearance, rules.hole_to_hole),
         (400_000, 200_000)

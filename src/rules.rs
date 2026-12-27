@@ -143,6 +143,13 @@ fn line_in(text: &str, node: &sexpr::Node<'_>) -> Option<u32> {
     Some(sexpr::line_at(text, offset).saturating_sub(1).max(1))
 }
 
+/// The length and skew limits of custom rules in the text of a `.kicad_dru` file, for a board whose nets have
+/// their classes. Rules that cannot be read are left out.
+#[cfg(feature = "live")]
+pub(crate) fn length_rules(board: &Board, dru: &str) -> Vec<LengthRule> {
+    read_dru(dru, board).map_or_else(|_| Vec::new(), |read| read.rules)
+}
+
 /// What a `.kicad_dru` file gives.
 struct Dru {
     rules: Vec<LengthRule>,
@@ -325,8 +332,10 @@ fn read_dru(text: &str, board: &Board) -> Result<Dru, sexpr::ParseError> {
                     r.max_delay_ps = ps(max);
                 }
             }
+            r.within_pairs =
+                kind == "skew" && (c.has_atom(WITHIN_PAIRS) || c.child(WITHIN_PAIRS).is_some());
             // `(within_diff_pairs)` compares the two nets of each pair, not those of the whole selection.
-            if kind == "skew" && (c.has_atom(WITHIN_PAIRS) || c.child(WITHIN_PAIRS).is_some()) {
+            if r.within_pairs {
                 let chosen: HashSet<NetId> = std::mem::take(&mut r.nets).into_iter().collect();
                 let pairs = board.diff_pairs.iter().map(|p| [p.positive, p.negative]);
                 let before = out.len();
@@ -523,12 +532,13 @@ mod tests {
         }
         board.diff_pairs = ecad_model::length::infer_diff_pairs(&board);
         let rules = read_dru(
-            "(version 1)\n(rule HS (condition \"A.NetClass == 'HS'\")\n  (constraint length (min 10mm) (max 400mil)))\n(rule DP (condition \"A.inDiffPair('/D')\") (constraint skew (max 0.1)))\n(rule T (condition \"A.hasNetclass('HS')\") (constraint length (min 29.83ps) (max 29.85ps)))",
+            "(version 1)\n(rule HS (condition \"A.NetClass == 'HS'\")\n  (constraint length (min 10mm) (max 400mil)))\n(rule DP (condition \"A.inDiffPair('/D')\") (constraint skew (max 0.1) (within_diff_pairs)))\n(rule T (condition \"A.hasNetclass('HS')\") (constraint length (min 29.83ps) (max 29.85ps)))",
             &board,
         )
         .unwrap()
         .rules;
         assert_eq!(rules.len(), 3);
+        assert!(rules[1].within_pairs && !rules[0].within_pairs);
         assert_eq!(rules[0].nets, vec![0]);
         assert_eq!(
             (rules[0].min, rules[0].max),

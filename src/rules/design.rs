@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use ecad_model::Diagnostic;
 use ecad_model::geometry::Coord;
-use ecad_model::rules::{NetRule, Rules};
+use ecad_model::rules::{NetRule, PairRule, Rules};
 
 use super::{INVALID_RULES, UNSUPPORTED, Value, predicate, value, wrapped};
 use crate::common;
@@ -24,6 +24,8 @@ struct Sizes {
     track_width: Option<Coord>,
     via_diameter: Option<Coord>,
     via_drill: Option<Coord>,
+    pair_width: Option<Coord>,
+    pair_gap: Option<Coord>,
 }
 
 impl Sizes {
@@ -33,6 +35,11 @@ impl Sizes {
             track_width: self.track_width.unwrap_or(base.track_width),
             via_diameter: self.via_diameter.unwrap_or(base.via_diameter),
             via_drill: self.via_drill.unwrap_or(base.via_drill),
+            pair: self
+                .pair_width
+                .or(base.pair.map(|pair| pair.width))
+                .zip(self.pair_gap.or(base.pair.map(|pair| pair.gap)))
+                .map(|(width, gap)| PairRule { width, gap }),
         }
     }
 
@@ -51,7 +58,7 @@ struct Setup {
     hole_to_hole: Option<Coord>,
 }
 
-/// The clearances, track widths and via sizes that new copper has to keep, from the texts of a `.kicad_pro`, a
+/// The clearances, track widths, pair sizes and via sizes that new copper has to keep, from the texts of a `.kicad_pro`, a
 /// `.kicad_pcb` and a `.kicad_dru` file.
 ///
 /// Net classes and minimums come from the project, or from the board, where KiCad 5 kept them, when the project has
@@ -135,6 +142,10 @@ pub fn design_rules(
         rule.track_width = rule.track_width.max(least.track_width.unwrap_or(0));
         rule.via_diameter = rule.via_diameter.max(least.via_diameter.unwrap_or(0));
         rule.via_drill = rule.via_drill.max(least.via_drill.unwrap_or(0));
+        if let Some(pair) = &mut rule.pair {
+            pair.width = pair.width.max(least.track_width.unwrap_or(0));
+            pair.gap = pair.gap.max(least.clearance.unwrap_or(0));
+        }
     }
     let edge = setup.edge_clearance.unwrap_or(0);
     rules.edge_clearance = rules.edge_clearance.max(edge);
@@ -163,6 +174,8 @@ fn of_project(project: &Json) -> Setup {
             track_width: size(number(class, "track_width")),
             via_diameter: size(number(class, "via_diameter")),
             via_drill: size(number(class, "via_drill")),
+            pair_width: size(number(class, "diff_pair_width")),
+            pair_gap: size(number(class, "diff_pair_gap")),
         };
         Some((class.get("name")?.as_str()?.to_owned(), sizes))
     });
@@ -175,6 +188,7 @@ fn of_project(project: &Json) -> Setup {
             track_width: least("min_track_width"),
             via_diameter: least("min_via_diameter"),
             via_drill: least("min_through_hole_diameter"),
+            ..Sizes::default()
         },
         edge_clearance: least("min_copper_edge_clearance"),
         hole_to_hole: least("min_hole_to_hole"),
@@ -189,6 +203,8 @@ fn of_board(root: &Node) -> Setup {
             track_width: size(class.number("trace_width")),
             via_diameter: size(class.number("via_dia")),
             via_drill: size(class.number("via_drill")),
+            pair_width: size(class.number("diff_pair_width")),
+            pair_gap: size(class.number("diff_pair_gap")),
         };
         Some((class.arg_str(0)?.to_owned(), sizes))
     });
@@ -201,6 +217,7 @@ fn of_board(root: &Node) -> Setup {
             track_width: least("trace_min"),
             via_diameter: least("via_min_size"),
             via_drill: least("via_min_drill"),
+            ..Sizes::default()
         },
         ..Setup::default()
     }

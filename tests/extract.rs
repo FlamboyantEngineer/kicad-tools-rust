@@ -267,6 +267,10 @@ fn an_older_library_keeps_its_format() {
     assert_eq!(again, Err(LibraryError::Exists("R".into())));
     let again = put_extracted_symbol(Some(&new.text), &taken, true).unwrap();
     assert_eq!(again.text, new.text);
+    // A program that kept only the name and the text gets the same.
+    let kept = Extracted::new(taken.name.as_str(), taken.text.as_str());
+    let from_kept = put_extracted_symbol(Some(library), &kept, false).unwrap();
+    assert_eq!(from_kept, new);
     let whole = put_extracted_symbol(None, &taken, false).unwrap();
     assert!(whole.text.contains("SDA") && whole.diagnostics.is_empty());
 }

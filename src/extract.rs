@@ -62,6 +62,20 @@ pub struct Extracted {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl Extracted {
+    /// An item that a program kept as text: `text` is a `.kicad_sym` library with the one symbol `name`, or a
+    /// `.kicad_mod` file. [`put_extracted_symbol`](crate::library::put_extracted_symbol) takes it.
+    #[must_use]
+    pub fn new(name: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            reference: String::new(),
+            text: text.into(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
 /// Versions of the symbol library format. A library that states a later one than KiCad knows does not
 /// open, and those of sheets are others.
 const LIBRARY_VERSIONS: [u32; 34] = [

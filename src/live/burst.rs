@@ -1,8 +1,9 @@
 //! Many changes of the open board in one step, through [`ecad_edit`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
-use ecad_edit::{Access, Applied, ApplyError, Change, NetRule, Rules, Snapshot, Target};
+use ecad_edit::{Access, Applied, ApplyError, Change, NetRule, PairRule, Rules, Snapshot, Target};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::Layer;
 use ecad_model::{Diagnostic, Severity};
@@ -187,6 +188,63 @@ struct Commands {
     update: Vec<Message>,
 }
 
+/// The limits in custom rules on the length of nets and on differences in length, as in a `.kicad_dru` file. Limits in
+/// time are left out: the API does not say their unit.
+fn length_limits(rules: &[Message]) -> String {
+    let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut out = String::new();
+    for rule in rules {
+        let limits = rule.messages("constraints").filter_map(|limit| {
+            let kind = match limit.enumeration("type").as_str() {
+                "CRCT_LENGTH" => "length",
+                "CRCT_SKEW" | "CRCT_DIFF_PAIR_INTRA_SKEW" => "skew",
+                _ => return None,
+            };
+            let options = limit.enums("options");
+            let has = |name: &str| options.iter().any(|option| option == name);
+            if has("CRCO_TIME_DOMAIN") {
+                return None;
+            }
+            let values = ["min", "opt", "max"].into_iter().filter_map(|key| {
+                let path = format!("numeric.{key}");
+                let value = limit.has(&path).then(|| limit.int(&path))?;
+                Some(format!(" ({key} {}mm)", to_mm(value)))
+            });
+            let values: String = values.collect();
+            let within = has("CRCO_SKEW_WITHIN_DIFF_PAIRS")
+                || limit.enumeration("type") == "CRCT_DIFF_PAIR_INTRA_SKEW";
+            let within = if within { " (within_diff_pairs)" } else { "" };
+            Some(format!("(constraint {kind}{values}{within})"))
+        });
+        let limits: String = limits.collect();
+        if limits.is_empty() {
+            continue;
+        }
+        let off = rule.enumeration("severity") == "RS_IGNORE";
+        let _ = writeln!(
+            out,
+            "(rule {} (condition {}) {}{limits})",
+            quoted(rule.text("name")),
+            quoted(rule.text("condition")),
+            if off { "(severity ignore) " } else { "" },
+        );
+    }
+    out
+}
+
+/// The explicit classes that make up the class in force for a net. KiCad names that one after the net.
+fn parts_of(class: &Message) -> Vec<String> {
+    let parts = class.texts("constituents");
+    let mut parts: Vec<String> = parts.into_iter().map(str::to_owned).collect();
+    if parts.is_empty() {
+        parts.push(class.text("name").to_owned());
+    }
+    if parts.len() > 1 {
+        parts.retain(|part| part != "Default");
+    }
+    parts
+}
+
 impl BurstBoard {
     /// Changes `board` in bursts.
     pub fn new(board: Board) -> Self {
@@ -199,37 +257,44 @@ impl BurstBoard {
     }
 
     /// The sizes and distances of the board setup and of the class in force for each net, whose name goes
-    /// in the net.
+    /// in the net, with all its classes when it has several.
     fn rules(&self, board: &mut ecad_model::Board) -> Result<Rules, ApiError> {
         let setup = self.0.rules()?;
         let least = |field: &str| setup.int(&format!("constraints.{field}.value_nm"));
         let size = |class: &Message| {
             let land = class.messages("board.via_stack.copper_layers").next();
+            let least_width = least("min_track_width");
+            let gap = class.int("board.diff_pair_gap.value_nm");
+            let width = class.int("board.diff_pair_track_width.value_nm");
             NetRule {
                 clearance: class
                     .int("board.clearance.value_nm")
                     .max(least("min_clearance")),
-                track_width: class
-                    .int("board.track_width.value_nm")
-                    .max(least("min_track_width")),
+                track_width: class.int("board.track_width.value_nm").max(least_width),
                 via_diameter: land
                     .map_or(0, |l| l.int("size.x_nm"))
                     .max(least("min_via_size")),
                 via_drill: class
                     .int("board.via_stack.drill.diameter.x_nm")
                     .max(least("min_through_drill")),
+                pair: (gap > 0 && width > 0).then(|| PairRule {
+                    width: width.max(least_width),
+                    gap: gap.max(least("min_clearance")),
+                }),
             }
         };
         let mut classes = BTreeMap::new();
         let mut of_net = BTreeMap::new();
         for (net, class) in self.0.classes_of(&self.0.nets(&[])?)? {
-            let name = class.text("name").to_owned();
-            classes.entry(name.clone()).or_insert_with(|| size(&class));
-            of_net.insert(net, name);
+            let parts = parts_of(&class);
+            let name = parts.join(", ");
+            classes.entry(name).or_insert_with(|| size(&class));
+            of_net.insert(net, parts);
         }
         for net in &mut board.nets {
-            if let Some(class) = of_net.get(&net.name) {
-                net.class = Some(class.clone());
+            if let Some(parts) = of_net.remove(&net.name) {
+                net.class = Some(parts.join(", "));
+                net.classes = if parts.len() > 1 { parts } else { Vec::new() };
             }
         }
         let mut out = Rules {
@@ -404,6 +469,12 @@ impl Target for BurstBoard {
         let (design, ids) = read.map_err(|e| ApiError::UnexpectedAnswer(e.to_string()))?;
         let mut board = design.board.unwrap_or_default();
         let rules = self.rules(&mut board)?;
+        // KiCad itself tells the user about rules with an error, and uses none of them then.
+        let custom = match self.0.custom_rules() {
+            Err(ApiError::Refused { .. }) => Vec::new(),
+            custom => custom?,
+        };
+        board.length_rules = crate::rules::length_rules(&board, &length_limits(&custom));
         Ok(Snapshot::new(board, board_ids(ids), rules))
     }
 
@@ -495,6 +566,58 @@ mod tests {
     use ecad_model::layer::LayerSpan;
 
     use super::*;
+
+    /// KT-LIVE-10.3
+    #[test]
+    fn the_class_in_force_is_named_after_its_parts() {
+        let class = |name: &str, parts: &[&str]| {
+            let new = Message::new("common.project.NetClass").with("name", name);
+            new.with_all("constituents", parts.iter().copied())
+        };
+        let own = "Effective for net: USB_P";
+        assert_eq!(parts_of(&class(own, &["USB", "Default"])), ["USB"]);
+        assert_eq!(
+            parts_of(&class(own, &["USB", "Fast", "Default"])),
+            ["USB", "Fast"]
+        );
+        assert_eq!(parts_of(&class("Default", &["Default"])), ["Default"]);
+        assert_eq!(parts_of(&class("USB", &[])), ["USB"]);
+    }
+
+    /// KT-LIVE-10.3
+    #[test]
+    fn length_limits_of_custom_rules() {
+        let rule = |json: &str| {
+            Message::from_json("board.CustomRule", &serde_json::from_str(json).unwrap()).unwrap()
+        };
+        let rules = [
+            rule(
+                r#"{"name": "pair \"a\"", "condition": "A.hasNetclass('USB')", "constraints": [
+                    {"type": "CRCT_SKEW", "numeric": {"max": 100000}, "options": ["CRCO_SKEW_WITHIN_DIFF_PAIRS"]},
+                    {"type": "CRCT_CLEARANCE", "numeric": {"min": 200000}}]}"#,
+            ),
+            rule(
+                r#"{"name": "bus", "condition": "A.hasNetclass('DDR')", "severity": "RS_IGNORE", "constraints": [
+                    {"type": "CRCT_LENGTH", "numeric": {"min": 20000000, "opt": 21000000, "max": 22500000}}]}"#,
+            ),
+            rule(
+                r#"{"name": "time", "constraints": [
+                    {"type": "CRCT_LENGTH", "numeric": {"max": 5}, "options": ["CRCO_TIME_DOMAIN"]}]}"#,
+            ),
+        ];
+        let text = length_limits(&rules);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let read = crate::rules::length_rules(&ecad_model::Board::default(), &text);
+        assert_eq!(read.len(), 2, "{text}");
+        assert!(read[0].within_pairs && read[0].enabled);
+        assert_eq!(read[0].name, "pair \"a\"");
+        assert_eq!(read[0].tolerance, Some(100_000));
+        assert!(!read[1].enabled && !read[1].within_pairs);
+        assert_eq!(
+            [read[1].min, read[1].max],
+            [Some(20_000_000), Some(22_500_000)]
+        );
+    }
 
     fn plain(span: LayerSpan) -> NewVia<'static> {
         NewVia {
