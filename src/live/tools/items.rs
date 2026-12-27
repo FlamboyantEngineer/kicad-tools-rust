@@ -12,7 +12,7 @@ use super::board::wanted_nets;
 use super::files::{inside, plain};
 use super::{
     Args, Effect, Entry, Scope, Toolbox, at, created, edit_step, existing, expect_revision, fits,
-    invalid, is_board, mm, page, revision, sheet,
+    invalid, is_board, mm, page, revision, sheet, zones,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -537,8 +537,16 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         document.patched(&update)?
     };
     let target = target(&document, args)?;
+    let notes = if is_board(&document) {
+        zones::notes_on(&Board::new(document.clone()), &updated)?
+    } else {
+        Vec::new()
+    };
     edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
+        if !notes.is_empty() {
+            out["notes"] = json!(notes);
+        }
         if !create.is_empty() {
             out["created"] = created(&target, args, &create)?;
         }

@@ -869,3 +869,97 @@ fn restart() {
     assert!(matches!(other, ApiError::NotRunning(_)), "{other}");
     tool(&Toolbox::new(vec![new]), "list_items", &list);
 }
+
+/// KT-TOOLS-9: the tools for zones, against the board as a file.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn zones_keep_what_they_are_given() {
+    let sample = Sample::new("zones");
+    let server = sample.open("kicad_pcb");
+    let kicad = Toolbox::new(vec![server.client().clone()]);
+    let run = |name: &str, args: Json| tool(&kicad, name, &args);
+    let square = |x: i32, y: i32, side: i32| {
+        json!([[x, y], [x + side, y], [x + side, y + side], [x, y + side]])
+    };
+    let via = |x: i32, y: i32| json!({"at": [x, y]});
+    // KiCad fills only inside the board's edge: a second board beside the first.
+    let corner = |x: i64, y: i64| json!({"xNm": x * 1_000_000, "yNm": y * 1_000_000});
+    let edge = json!({"@type": "board.types.BoardGraphicShape", "layer": "BL_Edge_Cuts", "shape": {
+        "attributes": {"stroke": {"width": {"valueNm": 50_000}}},
+        "rectangle": {"topLeft": corner(195, 195), "bottomRight": corner(305, 245)}}});
+    run("edit_items", json!({"document": "pcb", "create": [edge]}));
+    run(
+        "add_tracks",
+        json!({"net": "GND", "vias": [via(210, 210), via(235, 235), via(290, 210)]}),
+    );
+    run("add_tracks", json!({"net": "VIN", "vias": [via(230, 230)]}));
+    run(
+        "add_zones",
+        json!({"zones": [
+            {"name": "Low", "net": "GND", "layers": ["*.Cu"], "outline": square(200, 200, 40), "fill": "hatched",
+             "min_width": 0.2, "hatch": {"width": 0.5, "gap": 0.8, "angle": 45, "min_hole": 0.3, "edge": "min_width",
+                "offsets": [{"layer": "B.Cu", "x": 0.1, "y": 0.2}]},
+             "islands": "remove_small", "min_island_area": 2.5, "corner_smoothing": "fillet", "corner_radius": 1.5},
+            {"name": "High", "net": "VIN", "layers": ["F.Cu"], "outline": square(225, 225, 10), "pads": "solid"},
+            {"name": "Dots", "layers": ["F.Cu"], "outline": square(250, 200, 20), "fill": "thieving",
+             "thieving": {"pattern": "squares", "size": 0.6, "gap": 0.9, "stagger": true}},
+            {"layers": ["F.SilkS"], "outline": square(250, 230, 5)},
+            {"name": "Room", "layers": ["F.Cu"], "outline": square(280, 200, 20), "keep_out": ["vias"],
+             "placement": {"source": "group", "name": "Pull-ups"}},
+        ]}),
+    );
+    let text = || kicad.board().unwrap().to_text().unwrap();
+    let written = text();
+    for word in [
+        "(mode hatch)",
+        "(hatch_thickness 0.5)",
+        "(hatch_gap 0.8)",
+        "(hatch_orientation 45)",
+        "(island_removal_mode 2)",
+        "(island_area_min 2.5)",
+        "(smoothing fillet)",
+        "(radius 1.5)",
+        "(connect_pads yes",
+        "(vias not_allowed)",
+        "Pull-ups",
+        "\"F.SilkS\"",
+    ] {
+        assert!(written.contains(word), "{word}");
+    }
+    let one = |name: &str| run("list_zones", json!({"zones": [name]}))["zones"][0].clone();
+    let front = |name: &str| one(name)["filled"]["F.Cu"]["area"].as_f64().unwrap_or(0.0);
+    let (low, high) = (front("Low"), front("High"));
+    assert!(high > 90.0 && low > 100.0, "{low} {high}");
+    assert_eq!(one("Dots")["thieving"]["pattern"], "squares");
+    assert!(front("Dots") > 10.0);
+
+    // The large one takes the place of the small one, and gives it back.
+    run("reorder_zones", json!({"move": "Low", "above": "High"}));
+    assert!(front("High") < 1.0);
+    run("reorder_zones", json!({"automatic": true}));
+    assert!((front("High") - high).abs() < 0.1);
+
+    let cut = json!([[219, 190], [221, 190], [221, 250], [219, 250]]);
+    let done = run(
+        "edit_zones",
+        json!({"changes": [{"zones": ["Low"], "cut_outs": [cut], "fill": "solid"},
+            {"zones": ["Room"], "locked": false, "keep_out": ["tracks"]}], "delete": ["Dots"]}),
+    );
+    let piece = done["created"][0]["id"].clone();
+    assert!((one("Low")["area"].as_f64().unwrap() - 760.0).abs() < 0.01);
+    let gap = run(
+        "add_zones",
+        json!({"zones": [{"like": "Low", "name": "Bridge", "outline": square(215, 205, 10)}]}),
+    );
+    assert!(gap["applied"].as_bool().unwrap());
+    run("merge_zones", json!({"zones": ["Low", piece, "Bridge"]}));
+    assert!((one("Low")["area"].as_f64().unwrap() - 1540.0).abs() < 0.01);
+
+    run("refill_zones", json!({"unfill": true}));
+    assert_eq!(one("Low")["filled"], json!({}));
+    let filled = run("refill_zones", json!({"zones": ["High"]}));
+    assert_eq!(filled["filled"][0]["name"], "High");
+    assert_eq!(one("Low")["filled"], json!({}));
+    assert!(!text().contains("Dots"));
+    kicad.board().unwrap().save().unwrap();
+}

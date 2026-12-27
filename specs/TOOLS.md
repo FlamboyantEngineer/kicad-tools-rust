@@ -7,7 +7,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 | Group | Tools |
 |---|---|
 | Any document | `get_session`, `list_items`, `get_items`, `get_item_schema`, `edit_items`, `get_selection`, `select_items`, `run_design_checks`, `get_design_changes`, `save_document`, `revert_document`, `export_file`, `send_command` |
-| Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `add_zones`, `refill_zones`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
+| Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
+| Zones | `list_zones`, `add_zones`, `edit_zones`, `reorder_zones`, `merge_zones`, `refill_zones` |
 | Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb` |
 | Settings | `get_settings`, `update_settings`, `update_net_classes` |
 | Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint`, `find_library_uses`, `manage_library`, `manage_library_items`, `extract_library_items`, `restore_library_backup`, `compare_footprints` |
@@ -57,7 +58,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   refilling keeps it. An edit with an `expected_revision` that is no longer the document's is refused before
   anything else is looked at, also in a dry run and when there would be nothing to change.
 - **2.4** Moving a locked footprint is an error without `move_locked`. `edit_tracks` leaves locked items and counts them;
-  only `include_locked`, or a call that does nothing but lock or unlock, reaches them.
+  only `include_locked`, or a call that does nothing but lock or unlock, reaches them. A locked zone is an error (KT-TOOLS-9.4).
 - **2.5** All changes of a call are worked out and checked before the first is sent, and `applied` is only true when something was sent.
   A footprint that cannot be turned or moved whole (KT-LIVE-5.2, 5.7) is such an error.
 
@@ -87,7 +88,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
   buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.
 - **3.9** An outline needs an area, and so does each of a zone's `holes`: areas inside the outline that are not part of the zone, such as
-  the place of another net's plane. `keep_out` does not go with what is for copper.
+  the place of another net's plane. An outline that crosses or touches itself is an error.
 
 ## KT-TOOLS-4 Schematic
 
@@ -215,7 +216,38 @@ The tools change the files themselves, because 11.0.0-rc1 has no command for it.
 - **8.9** A 3D model that a footprint or its board holds is written to a file for the picture or the measurement, because 11.0.0-rc1 can fail to
   read it from the board. The answer has the name of the design.
 
+## KT-TOOLS-9 Zones
+
+- **9.1** `list_zones` gives every setting of a zone by the names that `add_zones` and `edit_zones` take, its lock, the box and area of its outline,
+  and for each layer the area of its copper and in how many pieces it is. Zones come in the order in which KiCad fills them: the higher
+  priority first, and between equal ones the larger identifier; rule areas are last. `overlaps` names the zones that share a layer and
+  area, and says which of the two wins there. Arcs of an outline are given as corners at most 2 µm off, and counted. Teardrops
+  are counted; `types` or an id shows them. Zones of footprints are given on request, without their place.
+- **9.2** `add_zones` makes copper zones, zones on other layers and rule areas, which keep something out or hold the footprints of a sheet,
+  component class or group. The outline is given by its corners, taken from a drawn polygon, rectangle or circle, or is the box around
+  the board's edge. `like` copies a zone but for its name, lock and priority. Without a `priority` a zone gets the first that no zone has,
+  as in KiCad. A layer that the board does not use, a name that is taken and a setting that the type of the zone does not have are
+  errors, as are values that KiCad's dialogs refuse.
+- **9.3** `edit_zones` changes what is given and nothing else, and deletes, in one undo step. `cut_outs` takes areas away. Of a zone that falls
+  apart, the largest piece stays the zone, and each other one becomes a zone without a name. After a cut or a merge, arcs of the outline
+  are corners.
+- **9.4** KiCad 11.0.0-rc1 unlocks a zone that is changed through its API, and does not tell which are locked. The tools read the lock from the
+  board's text. Changing a locked zone is an error without `include_locked`. Afterwards it is locked again with the editor's own
+  action, a step of its own, and the selection is put back. That needs KiCad's window: without one, `locked: true` is an error, and a zone
+  that was locked is named in `notes`. The API also drops how the openings of a hatch are smoothed and the link of a placement area:
+  `notes` says so, also for `edit_items`.
+- **9.5** `reorder_zones` puts zones in a given order, moves one to the top or bottom, past the next one that it overlaps, or above or below
+  another, or orders all of them: where two of different nets overlap, first is the one with at least a fifth more pads and vias of its net
+  there, else the smaller one. As few priorities as possible change. Zones that are put in place share no priority with a neighbor. A
+  locked zone keeps its priority; when the order is not possible then, that is an error.
+- **9.6** `merge_zones` joins zones of one net, type and set of layers. They have to touch. The first keeps its identifier and settings, and gets
+  the highest priority.
+- **9.7** A change of what is copper clears the fills of the changed zones and then fills all zones, in a step of its own, unless `refill` is
+  false. When filling fails, the change stays and `notes` says it. `refill_zones` fills all zones or those named, or takes their copper
+  away with `unfill`.
+
 ## Not covered
 
 - Routing a board automatically.
+- What the API has no field for: the defaults for new zones, how hatch openings are smoothed, and whether a fill is out of date.
 - What 11.0.0-rc1 has no command for: text variables, writing the stackup, adding a library to a table.

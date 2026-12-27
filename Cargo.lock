@@ -112,6 +112,7 @@ dependencies = [
  "ecad-edit",
  "ecad-model",
  "ecad-project",
+ "i_overlay",
  "pcb-scene3d",
  "ruzstd",
  "serde_json",

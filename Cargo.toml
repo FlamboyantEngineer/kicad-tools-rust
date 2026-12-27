@@ -24,6 +24,8 @@ base64 = "0.22"
 # Not older than 0.9.1: before it a block could expand far past the format's 128 KiB.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_json = { version = "1", optional = true }
+# What the areas of zones have in common, and what is left of one without another.
+i_overlay = { version = "9.3.0", default-features = false, optional = true }
 
 [dev-dependencies]
 # Compares a part taken off a board with its library.
@@ -36,8 +38,8 @@ pcb-scene3d = { path = "../pcb-viewer-rust/crates/pcb-scene3d", version = "0.1.0
 ipc = []
 # Reads and edits the board and schematic open in KiCad. Adds serde_json.
 live = ["ipc", "edit", "dep:serde_json"]
-# Offers all this to agents as tools with JSON in and out.
-live-tools = ["live"]
+# Offers all this to agents as tools with JSON in and out. Adds i_overlay.
+live-tools = ["live", "dep:i_overlay"]
 # Changes boards and fields of schematics that are not open in KiCad (`edit`). Also for WebAssembly.
 edit = ["dep:ecad-edit"]
 

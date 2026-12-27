@@ -30,6 +30,7 @@ mod schematic;
 mod session;
 mod settings;
 mod sheets;
+mod zones;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,9 +108,10 @@ struct Entry {
 /// The kinds of documents the tools work on.
 const KINDS: [&str; 2] = ["DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"];
 
-const GROUPS: [&[Entry]; 12] = [
+const GROUPS: [&[Entry]; 13] = [
     items::TOOLS,
     board::TOOLS,
+    zones::TOOLS,
     schematic::TOOLS,
     settings::TOOLS,
     library::TOOLS,
