@@ -2248,3 +2248,82 @@ fn user_layers_of_type_signal_are_not_copper() {
     assert_eq!(board.copper_layer_count, 2);
     assert_eq!(board.copper_layers().len(), 2);
 }
+
+/// KT-BOARD-4.5
+#[test]
+fn a_copper_zone_has_the_fill_settings_that_its_file_states() {
+    use ecad_model::board::{Islands, PadJoin, Thermal, ZoneSettings};
+    let settings = |zone: &str| {
+        let text = format!(
+            r#"(kicad_pcb (version 20241229) (net 1 "GND") (zone (net 1) (net_name "GND") {zone}
+              (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10)))))"#
+        );
+        let board = read_board("z.kicad_pcb", &text).unwrap().board.unwrap();
+        board
+            .zones
+            .into_iter()
+            .map(|z| z.settings)
+            .collect::<Vec<_>>()
+    };
+    let relief = Thermal {
+        gap: mm(0.4),
+        spoke: mm(0.6),
+    };
+    let full = ZoneSettings {
+        clearance: Some(mm(3.0)),
+        min_width: Some(mm(0.3)),
+        pads: Some(PadJoin::Thermal(relief)),
+        islands: Some(Islands::Remove),
+    };
+    let zone = |word: &str, islands: &str| {
+        settings(&format!(
+            r#"(layers "F.Cu" "B.Cu") (connect_pads {word} (clearance 3)) (min_thickness 0.3)
+            (fill yes (thermal_gap 0.4) (thermal_bridge_width 0.6) {islands})"#
+        ))
+    };
+    assert_eq!(zone("", ""), [Some(full.clone()), Some(full)]);
+    for (word, pads) in [
+        ("yes", Some(PadJoin::Solid)),
+        ("no", Some(PadJoin::Apart)),
+        ("thru_hole_only", Some(PadJoin::ThermalHoles(relief))),
+        ("some_day", None),
+    ] {
+        assert_eq!(zone(word, "")[0].as_ref().unwrap().pads, pads, "{word}");
+    }
+    for (mode, islands) in [
+        ("(island_removal_mode 0)", Some(Islands::Remove)),
+        (
+            "(island_removal_mode 1) (island_area_min 10)",
+            Some(Islands::Keep),
+        ),
+        (
+            "(island_removal_mode 2) (island_area_min 2.5)",
+            Some(Islands::RemoveBelow {
+                area: 2_500_000_000_000,
+            }),
+        ),
+        ("(island_removal_mode 2)", None),
+        ("(island_removal_mode 7)", None),
+    ] {
+        assert_eq!(
+            zone("", mode)[0].as_ref().unwrap().islands,
+            islands,
+            "{mode}"
+        );
+    }
+    // Half a relief is none, and a figure below nothing is no figure.
+    let half = r#"(layer "F.Cu") (connect_pads (clearance -1)) (min_thickness 0.2) (fill (thermal_gap 0.4))"#;
+    let expected = ZoneSettings {
+        min_width: Some(mm(0.2)),
+        islands: Some(Islands::Remove),
+        ..ZoneSettings::default()
+    };
+    assert_eq!(settings(half), [Some(expected)]);
+    // Nothing is stated, a rule area, and an area of silkscreen.
+    assert_eq!(settings(r#"(layer "F.Cu")"#), [None]);
+    assert_eq!(
+        settings(r#"(layer "F.Cu") (min_thickness 0.2) (keepout (tracks not_allowed))"#),
+        [None]
+    );
+    assert_eq!(settings(r#"(layer "F.SilkS") (min_thickness 0.2)"#), [None]);
+}

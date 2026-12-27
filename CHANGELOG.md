@@ -27,7 +27,8 @@ are what the readers give.
 | `library::read_symbol -> Result<SchSymbol>` | `Result<Read<SchSymbol>>`: `item` and `diagnostics` |
 
 New: `read_any_bytes`; `ReadOptions` with `read_board_with`, `read_footprints_with` and `read_project_from_with`; `design_rules`;
-`models::unpack_models`; `library::simulation`; ids of tracks, vias, zones, drawings, texts and pads.
+`models::unpack_models`; `library::simulation`; ids of tracks, vias, zones, drawings, texts and pads; `Zone::settings` with the clearance, least width, pad
+connection and islands of each copper zone.
 
 ### Writing and libraries
 

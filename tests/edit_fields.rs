@@ -236,3 +236,45 @@ fn fields_in_a_file_leave_a_backup_unless_the_host_wants_none() {
     let open = change_fields_in_file(&path, &[set("C1", "Value", "5u")], Keep::Beside);
     assert!(matches!(open, Err(EditError::Open { .. })));
 }
+
+/// KT-EDIT-4.2
+#[test]
+fn a_sheet_of_an_open_project_is_not_written() {
+    let dir = Fixture::new();
+    let folder = dir.join("parts/power");
+    fs::create_dir_all(&folder).unwrap();
+    let sheet = folder.join("s.kicad_sch");
+    fs::copy(SENSOR, &sheet).unwrap();
+    let edit =
+        |value: &str| change_fields_in_file(&sheet, &[set("C1", "Value", value)], Keep::Nothing);
+    let lock = dir.join("~main.kicad_sch.lck");
+    fs::write(&lock, "").unwrap();
+    // Without a project file above, a lock there is of another design.
+    edit("1u").unwrap();
+
+    fs::write(dir.join("main.kicad_pro"), "{}").unwrap();
+    let before = fs::read_to_string(&sheet).unwrap();
+    match edit("2u") {
+        Err(EditError::Open { lock: found }) => {
+            assert_eq!(found, fs::canonicalize(&lock).unwrap());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&sheet).unwrap(), before);
+
+    // A project between them is the one of the sheet.
+    let own = dir.join("parts/power.kicad_pro");
+    fs::write(&own, "{}").unwrap();
+    edit("3u").unwrap();
+    fs::remove_file(own).unwrap();
+    // A sheet that is a root itself.
+    let root = folder.join("s.kicad_pro");
+    fs::write(&root, "{}").unwrap();
+    edit("4u").unwrap();
+    fs::remove_file(root).unwrap();
+
+    // The board of the project is open, its schematic is not.
+    fs::remove_file(&lock).unwrap();
+    fs::write(dir.join("~main.kicad_pcb.lck"), "").unwrap();
+    edit("5u").unwrap();
+}
