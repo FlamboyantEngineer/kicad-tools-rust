@@ -1,0 +1,287 @@
+//! Which designs there are among many files, and opening them.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io;
+
+use ecad_model::files::{FoundDesign, FoundKind, SourceFiles};
+use kicad_tools::{DesignOptions, find_designs, find_designs_with, open_design, read_project_from};
+
+const PCB: &str = r#"(kicad_pcb (version 20241229) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#;
+const FOOTPRINT: &str = r#"(footprint "Copy" (layer "F.Cu"))"#;
+
+fn sheet(children: &[&str]) -> String {
+    let children: Vec<String> = children
+        .iter()
+        .enumerate()
+        .map(|(i, file)| {
+            format!(
+                r#"(sheet (at {i} 0) (size 1 1) (uuid "00000000-0000-0000-0000-00000000000{i}")
+                   (property "Sheetname" "S{i}") (property "Sheetfile" "{file}"))"#
+            )
+        })
+        .collect();
+    let children = children.concat();
+    format!(
+        r#"(kicad_sch (version 20250114) (uuid "11111111-1111-1111-1111-111111111111") {children})"#
+    )
+}
+
+fn disk(files: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+    let files = files
+        .iter()
+        .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()));
+    files.collect()
+}
+
+fn find(files: &mut BTreeMap<String, Vec<u8>>) -> Vec<FoundDesign> {
+    let paths: Vec<String> = files.keys().cloned().collect();
+    find_designs(&paths, files)
+}
+
+fn summary(found: &[FoundDesign]) -> Vec<(FoundKind, &str, Vec<&str>)> {
+    let found = found.iter();
+    found
+        .map(|d| {
+            (
+                d.kind,
+                d.path.as_str(),
+                d.files.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
+/// KT-DESIGNS-1.1, KT-DESIGNS-1.2, KT-DESIGNS-1.3, KT-DESIGNS-1.4
+#[test]
+fn a_folder_of_everything_gives_each_design_once() {
+    let (top, root) = (sheet(&["sub/Child.kicad_sch"]), sheet(&["A.kicad_sch"]));
+    let mut files = disk(&[
+        ("z/amp.kicad_pro", "{}"),
+        ("z/amp.kicad_pcb", PCB),
+        ("z/amp.kicad_sch", &top),
+        ("z/sub/child.kicad_sch", &sheet(&[])),
+        ("z/_autosave-amp.kicad_pcb", PCB),
+        ("z/amp-backups/amp.kicad_pro", "{}"),
+        // Read before the sheet that places it.
+        ("b/a.kicad_sch", &sheet(&[])),
+        ("b/root.kicad_sch", &root),
+        ("c/board.kicad_pcb", PCB),
+        ("c/board.kicad_sch", &sheet(&["more.kicad_sch"])),
+        ("c/more.kicad_sch", &sheet(&[])),
+        ("lib/R.pretty/R1.kicad_mod", FOOTPRINT),
+        ("lib/R.pretty/R2.kicad_mod", FOOTPRINT),
+        ("lib/loose.kicad_mod", FOOTPRINT),
+        ("lib/parts.kicad_sym", "(kicad_symbol_lib)"),
+        ("lib/sym-lib-table", "(sym_lib_table)"),
+        ("other/Main.PcbDoc", ""),
+        ("notes.txt", ""),
+    ]);
+    let found = find(&mut files);
+    assert_eq!(
+        summary(&found),
+        [
+            (
+                FoundKind::Project,
+                "z/amp.kicad_pro",
+                vec![
+                    "z/amp.kicad_pcb",
+                    "z/amp.kicad_sch",
+                    "z/sub/child.kicad_sch"
+                ]
+            ),
+            (
+                FoundKind::WithoutProject,
+                "b/root.kicad_sch",
+                vec!["b/root.kicad_sch", "b/a.kicad_sch"]
+            ),
+            (
+                FoundKind::WithoutProject,
+                "c/board.kicad_pcb",
+                vec!["c/board.kicad_pcb", "c/board.kicad_sch", "c/more.kicad_sch"]
+            ),
+            (
+                FoundKind::Library,
+                "lib/R.pretty",
+                vec!["lib/R.pretty/R1.kicad_mod", "lib/R.pretty/R2.kicad_mod"]
+            ),
+            (
+                FoundKind::Document,
+                "lib/loose.kicad_mod",
+                vec!["lib/loose.kicad_mod"]
+            ),
+            (
+                FoundKind::Library,
+                "lib/parts.kicad_sym",
+                vec!["lib/parts.kicad_sym"]
+            ),
+        ]
+    );
+    let names: Vec<_> = found.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "amp",
+            "root.kicad_sch",
+            "board.kicad_pcb",
+            "R.pretty",
+            "loose.kicad_mod",
+            "parts.kicad_sym"
+        ]
+    );
+}
+
+/// KT-DESIGNS-1.1
+#[test]
+fn sheets_that_place_each_other_are_one_design() {
+    let mut files = disk(&[
+        ("a.kicad_sch", &sheet(&["b.kicad_sch"])),
+        ("b.kicad_sch", &sheet(&["a.kicad_sch"])),
+    ]);
+    let found = find(&mut files);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].files.len(), 2);
+}
+
+/// KT-DESIGNS-1.5
+#[test]
+fn a_program_can_keep_the_names_of_the_sheets() {
+    let paths = ["p/x.kicad_pro", "p/Top.kicad_sch", "p/x.kicad_pcb"];
+    let asked = RefCell::new(Vec::new());
+    let found = find_designs_with(
+        &paths,
+        |path| {
+            asked.borrow_mut().push(path.to_owned());
+            Some(r#"{"schematic": {"top_level_sheets": [{"filename": "top.kicad_sch"}]}}"#)
+        },
+        |path| {
+            asked.borrow_mut().push(path.to_owned());
+            Some(Vec::<String>::new())
+        },
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].files, ["p/x.kicad_pcb", "p/Top.kicad_sch"]);
+    assert_eq!(*asked.borrow(), ["p/x.kicad_pro", "p/Top.kicad_sch"]);
+}
+
+/// KT-DESIGNS-1.6
+#[test]
+fn a_locked_sheet_is_still_part_of_its_design() {
+    let top = sheet(&["child.kicad_sch"]);
+    let mut files = |path: &str| match path {
+        "x.kicad_pro" => Ok(Some(b"{}".to_vec())),
+        "x.kicad_sch" => Ok(Some(top.clone().into_bytes())),
+        _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+    };
+    let found = find_designs(
+        &["x.kicad_pro", "x.kicad_sch", "child.kicad_sch"],
+        &mut files,
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].files, ["x.kicad_sch", "child.kicad_sch"]);
+}
+
+/// KT-DESIGNS-2.1, KT-DESIGNS-2.2
+#[test]
+fn what_was_found_opens_with_its_reader() {
+    let mut files = disk(&[
+        ("d/x.kicad_pro", "{}"),
+        ("d/x.kicad_pcb", PCB),
+        ("d/x.kicad_sch", &sheet(&["gone.kicad_sch"])),
+        ("p.pretty/A.kicad_mod", FOOTPRINT),
+        ("p.pretty/Bad.kicad_mod", "(footprint"),
+        ("q/one.kicad_mod", "(footprint \"C\" (descr \"\u{fffd}\"))"),
+        ("s.kicad_sym", r#"(kicad_symbol_lib (symbol "U"))"#),
+    ]);
+    let found = find(&mut files);
+    let all = DesignOptions::default();
+    let mut open = |path: &str, options: &DesignOptions| {
+        let found = found.iter().find(|d| d.path == path).unwrap();
+        open_design(found, &mut files, options).unwrap()
+    };
+    let project = open("d/x.kicad_pro", &all);
+    assert_eq!(
+        project.design.source.board_file.as_deref(),
+        Some("d/x.kicad_pcb")
+    );
+    assert_eq!(
+        project.read,
+        ["d/x.kicad_pcb", "d/x.kicad_pro", "d/x.kicad_sch"]
+    );
+    assert!(project.missing.contains(&"d/gone.kicad_sch".to_owned()));
+    let sheets = DesignOptions {
+        board: false,
+        ..all.clone()
+    };
+    let project = open("d/x.kicad_pro", &sheets);
+    assert!(project.design.board.is_none());
+    assert!(!project.read.contains(&"d/x.kicad_pcb".to_owned()));
+
+    let library = open("p.pretty", &all);
+    assert_eq!(library.design.footprints.len(), 1);
+    assert_eq!(library.design.footprints[0].components[0].footprint, "A");
+    assert_eq!(
+        library.design.diagnostics[0].file.as_deref(),
+        Some("p.pretty/Bad.kicad_mod")
+    );
+    assert_eq!(library.read.len(), 2);
+    assert_eq!(open("q/one.kicad_mod", &all).design.footprints.len(), 1);
+    let symbols = open("s.kicad_sym", &all);
+    assert_eq!(symbols.design.symbols.len(), 1);
+    assert_eq!(symbols.read, ["s.kicad_sym"]);
+}
+
+/// KT-DESIGNS-2.1: a folder before the name changes the paths only.
+#[test]
+fn a_project_is_the_same_design_in_any_folder() {
+    let read = |name: &str| std::fs::read(format!("docs/samples/sensor-module.{name}")).unwrap();
+    let mut files = BTreeMap::new();
+    for ending in ["kicad_pro", "kicad_pcb", "kicad_sch"] {
+        files.insert(format!("a/b/sensor-module.{ending}"), read(ending));
+        files.insert(format!("sensor-module.{ending}"), read(ending));
+    }
+    let found = find(&mut files);
+    let mut below = open_design(&found[0], &mut files, &DesignOptions::default())
+        .unwrap()
+        .design;
+    let mut top = read_project_from("sensor-module.kicad_pro", &mut files)
+        .unwrap()
+        .design;
+    let sheets = &mut below.schematic.as_mut().unwrap().sheets;
+    assert_eq!(sheets[0].file_name, "a/b/sensor-module.kicad_sch");
+    "sensor-module.kicad_sch".clone_into(&mut sheets[0].file_name);
+    assert_eq!(below.schematic, top.schematic);
+    for design in [&mut below, &mut top] {
+        design.source.board_file = None;
+    }
+    assert_eq!(below.board, top.board);
+}
+
+/// KT-DESIGNS-2.3
+#[test]
+fn errors_name_the_file() {
+    let mut files = disk(&[
+        ("a/p.pretty/X.kicad_mod", FOOTPRINT),
+        ("a/s.kicad_sym", "(other)"),
+    ]);
+    let found = find(&mut files);
+    let options = DesignOptions::default();
+    let wrong = open_design(&found[1], &mut files, &options).unwrap_err();
+    assert!(
+        matches!(wrong, kicad_tools::Error::NotKicad { .. }),
+        "{wrong}"
+    );
+    let mut locked = |_: &str| -> io::Result<Option<Vec<u8>>> { Err(io::Error::other("locked")) };
+    let locked: &mut dyn SourceFiles = &mut locked;
+    let library = open_design(&found[0], locked, &options).unwrap();
+    assert_eq!(
+        library.design.diagnostics[0].code,
+        "kicad.lib.unreadable-footprint"
+    );
+    assert_eq!(library.missing, ["a/p.pretty/X.kicad_mod"]);
+    let gone = open_design(&found[1], &mut BTreeMap::<String, Vec<u8>>::new(), &options);
+    assert_eq!(
+        gone.unwrap_err().to_string(),
+        "cannot read a/s.kicad_sym: entity not found"
+    );
+}

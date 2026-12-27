@@ -8,7 +8,10 @@
 //! assert!(is_backup("boards/_autosave-demo.kicad_pcb"));
 //! ```
 
-/// A file of KiCad, told by its name. [`FileKind::of`] finds it.
+/// How much of a document [`FileKind::of_bytes`] looks at.
+const HEAD: usize = 4096;
+
+/// A file of KiCad, told by its name ([`FileKind::of`]) or by what is in it ([`FileKind::of_bytes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum FileKind {
@@ -63,6 +66,46 @@ impl FileKind {
         }
         let mut kinds = kinds.filter(|k| k.table_name().is_some());
         kinds.find(|k| k.table_name().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+    }
+
+    /// The kind of a file by what is in it, for bytes without a name or with one that says nothing, such as an upload.
+    ///
+    /// ```
+    /// use kicad_tools::files::FileKind;
+    ///
+    /// assert_eq!(FileKind::of_bytes(b"(kicad_pcb (version 20241229))"), Some(FileKind::Board));
+    /// assert_eq!(FileKind::of_bytes(b"some text"), None);
+    /// ```
+    pub fn of_bytes(bytes: &[u8]) -> Option<Self> {
+        // The first word of a document is enough; boards are large.
+        let head = String::from_utf8_lossy(bytes.get(..HEAD).unwrap_or(bytes));
+        Some(match crate::sexpr::root_keyword(&head) {
+            "kicad_pcb" => Self::Board,
+            "kicad_sch" => Self::Schematic,
+            "footprint" | "module" => Self::Footprint,
+            "kicad_symbol_lib" => Self::SymbolLibrary,
+            "kicad_wks" | "drawing_sheet" => Self::DrawingSheet,
+            "sym_lib_table" => Self::SymbolTable,
+            "fp_lib_table" => Self::FootprintTable,
+            // Rules are a list without a root, which begins with the version.
+            "version" | "rule" => Self::Rules,
+            _ if head
+                .trim_start_matches('\u{feff}')
+                .trim_start()
+                .starts_with('{') =>
+            {
+                return Self::of_settings(&String::from_utf8_lossy(bytes));
+            }
+            _ => return None,
+        })
+    }
+
+    /// Projects and local settings have their own name in them.
+    fn of_settings(text: &str) -> Option<Self> {
+        let settings = crate::json::Json::parse(text)?;
+        let name = settings.path(&["meta", "filename"])?.as_str()?;
+        let kind = Self::of(name)?;
+        matches!(kind, Self::Project | Self::LocalSettings).then_some(kind)
     }
 
     /// The ending of such a file without the dot, such as `kicad_pcb`. `None` for the library tables, whose
@@ -186,6 +229,43 @@ mod tests {
             if let Some(extension) = kind.extension() {
                 assert_eq!(FileKind::of(&format!("x.{extension}")), Some(kind));
             }
+        }
+    }
+
+    /// KT-FILES-1.3
+    #[test]
+    fn a_file_without_a_name_is_known_by_its_content() {
+        let project = br#"{"board": {}, "meta": {"filename": "demo.kicad_pro", "version": 3}}"#;
+        let local = br#" {"meta": {"filename": "demo.kicad_prl"}}"#;
+        let long = [&b"(kicad_sch "[..], &[b' '; HEAD - 12], "é)".as_bytes()].concat();
+        for (bytes, kind) in [
+            (
+                &b"\xef\xbb\xbf\n(kicad_pcb (version 1))"[..],
+                Some(FileKind::Board),
+            ),
+            (&long, Some(FileKind::Schematic)),
+            (b"(module R (layer F.Cu))", Some(FileKind::Footprint)),
+            (b"(footprint \"R\")", Some(FileKind::Footprint)),
+            (b"(kicad_symbol_lib)", Some(FileKind::SymbolLibrary)),
+            (b"(kicad_wks)", Some(FileKind::DrawingSheet)),
+            (b"(version 1)\n(rule x)", Some(FileKind::Rules)),
+            (b"(sym_lib_table)", Some(FileKind::SymbolTable)),
+            (b"(fp_lib_table)", Some(FileKind::FootprintTable)),
+            (project, Some(FileKind::Project)),
+            (local, Some(FileKind::LocalSettings)),
+            (br#"{"meta": {"filename": "x.kicad_pcb"}}"#, None),
+            (br#"{"name": "package"}"#, None),
+            (b"(other)", None),
+            (b"{", None),
+            (b"", None),
+            (b"\xd0\xcf\x11\xe0", None),
+        ] {
+            assert_eq!(
+                FileKind::of_bytes(bytes),
+                kind,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
         }
     }
 

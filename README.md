@@ -193,6 +193,23 @@ Every byte that no change is about stays. A file that is open in KiCad or change
 stays beside it as `.bak` unless you say otherwise. Zones keep their old fill: fill them again in KiCad. `edit::change_board` and
 `edit::change_fields` do the same to text in memory, also on the web.
 
+Find out what a folder or an upload holds, and open it. The reader for each design is chosen for you:
+
+```rust
+use ecad_model::files::Folder;
+use kicad_tools::{DesignOptions, find_designs, open_design};
+
+let mut folder = Folder::new("docs/samples");
+for found in find_designs(&folder.paths()?, &mut folder) {
+    let loaded = open_design(&found, &mut folder, &DesignOptions::default())?;
+    println!("{}: read from {} files", found.name, loaded.read.len());
+}
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A map of paths and bytes takes the place of `Folder` for files in memory. `files::FileKind::of` tells a file by its name and
+`FileKind::of_bytes` by its content. For Altium's files, `altium-tools` has functions with the same names and results.
+
 `project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
 The routed lengths of a board are measured when you call `Board::update_lengths`, not when it is read.
 `install` finds the installed KiCad, its programs, and with `Environment::places` its libraries, 3D models and settings, for
