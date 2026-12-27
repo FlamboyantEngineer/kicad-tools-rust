@@ -4,7 +4,7 @@
 //! is changed in the original text; the rest of the text stays as it is, whether this crate
 //! understands it or not.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use ecad_model::board::{Board, Component, Pad, TextRole};
@@ -1054,6 +1054,59 @@ fn corners_changed(
     Some((with(before, p, q), with(after, moved(p), moved(q))))
 }
 
+/// Derived symbols share their parent's pins, but each can carry its own node assignments.
+fn check_simulation_pins(
+    root: &RootLists<'_>,
+    version: u32,
+    name: &str,
+    before: &SchSymbol,
+    after: &SchSymbol,
+) -> Result<(), LibraryError> {
+    let is_pins = |key: &str| key.eq_ignore_ascii_case("Sim.Pins");
+    if before.properties.iter().any(|(key, value)| {
+        is_pins(key)
+            && !value.trim().is_empty()
+            && after.properties.get(key) == Some(value)
+            && (after.simulation.is_none() || !key.starts_with("Sim."))
+    }) {
+        return Err(LibraryError::Unsupported(format!(
+            "replace or clear Sim.Pins on {name} when removing or renumbering pins"
+        )));
+    }
+
+    // The reader uses the last definition of a name. Index the links once, even for
+    // a long chain of symbols that appear in reverse order in the library.
+    let mut defined = HashSet::new();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    for (_, node) in root.lists.iter().rev().filter(|(_, n)| n.is("symbol")) {
+        if let Some(child) = node.arg_str(0)
+            && defined.insert(child)
+            && let Some(parent) = node.value("extends")
+        {
+            children.entry(parent).or_default().push((child, node));
+        }
+    }
+    let mut pending = vec![name];
+    while let Some(parent) = pending.pop() {
+        // Taking each list once also ends a cycle in a damaged library.
+        for (child, node) in children.remove(parent).unwrap_or_default() {
+            if node
+                .children("property")
+                .filter_map(crate::sch::property_parts)
+                .any(|(_, key, value)| {
+                    is_pins(key) && !crate::sch::property_value(value, version).trim().is_empty()
+                })
+            {
+                return Err(LibraryError::Unsupported(format!(
+                    "{child} inherits the pins of {name} and has its own Sim.Pins mapping"
+                )));
+            }
+            pending.push(child);
+        }
+    }
+    Ok(())
+}
+
 /// See [`crate::library::update_symbol`].
 pub(crate) fn symbol(
     text: &str,
@@ -1116,6 +1169,7 @@ pub(crate) fn symbol(
     {
         return unsupported("units cannot be added or removed in place".to_owned());
     }
+    let mut check_mapping = false;
     for (old, new) in old_units.iter().zip(&new_units) {
         if old.1 == new.1 && old.2 == new.2 {
             continue;
@@ -1164,6 +1218,7 @@ pub(crate) fn symbol(
                 continue;
             };
             let pin = &old.1[i];
+            check_mapping |= j.is_none_or(|j| pin.number != new.1[j].number);
             let mut found = false;
             for (r, ..) in shown().filter(|(_, n, _)| {
                 n.is("pin")
@@ -1209,6 +1264,9 @@ pub(crate) fn symbol(
             let new_unit = format!("\t(symbol {name}{line_end}{new_unit}\t\t){line_end}\t");
             edits.0.push((lists.end..lists.end, new_unit));
         }
+    }
+    if check_mapping {
+        check_simulation_pins(&root, version, name, before, after)?;
     }
     let changed = edits.apply(entry);
 
@@ -1442,6 +1500,66 @@ mod tests {
         assert_eq!(back.graphics, s.graphics);
         for kept in ["(future 1 \"two\")", "(italic yes)", "(type default)"] {
             assert!(new.contains(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn renumbering_requires_new_simulation_pins() {
+        let text = SYMBOLS.replace(r#""MPN" "OLD""#, r#""Sim.Pins" "1=in 2=out""#);
+        let mut s = read(&text, "BUF");
+        s.pins[1].number = "2".into();
+        s.pins[2].number = "1".into();
+        assert!(matches!(
+            update_symbol(&text, "BUF", &s),
+            Err(LibraryError::Unsupported(why)) if why.contains("Sim.Pins")
+        ));
+        s.properties.insert("Sim.Pins".into(), "2=in 1=out".into());
+        let changed = update_symbol(&text, "BUF", &s).unwrap();
+        assert_eq!(read(&changed, "BUF2").properties["Sim.Pins"], "2=in 1=out");
+    }
+
+    #[test]
+    fn simulation_pins_of_a_descendant_follow_the_whole_chain() {
+        let text = SYMBOLS.replace(
+            r#"(symbol "BUF2""#,
+            r#"(symbol "AMP" (extends "BUF2") (property "Sim.Pins" "1=in 2=out"))
+    (symbol "BUF2""#,
+        );
+        let mut s = read(&text, "BUF");
+        s.pins[1].name = "IN".into();
+        let mut extra = s.pins[1].clone();
+        extra.number = "4".into();
+        extra.position = Point::from_mm(-7.62, -2.54);
+        s.pins.insert(2, extra);
+        let changed = update_symbol(&text, "BUF", &s).unwrap();
+        let inherited = read(&changed, "AMP");
+        assert_eq!(inherited.pins[1].name, "IN");
+        assert!(inherited.pins.iter().any(|p| p.number == "4"));
+        assert_eq!(inherited.properties["Sim.Pins"], "1=in 2=out");
+
+        s.pins.retain(|p| p.number != "2");
+        assert!(matches!(
+            update_symbol(&text, "BUF", &s),
+            Err(LibraryError::Unsupported(why)) if why.contains("AMP") && why.contains("Sim.Pins")
+        ));
+        let unrelated = text.replace(r#"(extends "BUF2")"#, "");
+        let changed = update_symbol(&unrelated, "BUF", &s).unwrap();
+        assert!(read(&changed, "BUF").pins.iter().all(|p| p.number != "2"));
+    }
+
+    #[test]
+    fn empty_descendant_simulation_pins_allow_pin_removal() {
+        for (version, value) in [("20241209", "~"), ("20250318", "{space}")] {
+            let text = SYMBOLS.replace("20241209", version).replace(
+                r#"(extends "BUF")"#,
+                &format!(r#"(extends "BUF") (property "Sim.Pins" "{value}")"#),
+            );
+            let mut s = read(&text, "BUF");
+            s.pins.retain(|p| p.number != "2");
+            let changed = update_symbol(&text, "BUF", &s).unwrap();
+            let child = read(&changed, "BUF2");
+            assert_eq!(child.properties["Sim.Pins"].trim(), "");
+            assert!(child.pins.iter().all(|p| p.number != "2"));
         }
     }
 

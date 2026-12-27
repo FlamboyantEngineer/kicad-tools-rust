@@ -1574,21 +1574,11 @@ impl<'s> SheetReader<'_, 's> {
         let (private, key, value) = property_parts(p)?;
         // The value can name a net; other fields can hold a `~` of a path or address.
         let value = if key == "Value" {
-            self.tilde(&new_overbars(value, self.version))
+            property_value(&new_overbars(value, self.version), self.version)
         } else {
-            self.tilde(value)
+            property_value(value, self.version)
         };
         Some((private, key, value))
-    }
-
-    /// The text KiCad reads for a name or value: `~` is empty in files older than 20250318.
-    fn tilde(&self, s: &str) -> String {
-        // A lone `~` is no overbar.
-        if self.version < LITERAL_TILDE && s == "~" {
-            String::new()
-        } else {
-            common::unescape_text(s)
-        }
     }
 
     fn read_symbol(&mut self, n: &Node) {
@@ -3279,6 +3269,15 @@ fn field_text(p: &Node, value: &str, version: u32) -> Text {
         rotation,
         style,
         visible,
+    }
+}
+
+/// KiCad treats a lone `~` as an empty field in files older than 20250318.
+pub(crate) fn property_value(s: &str, version: u32) -> String {
+    if version < LITERAL_TILDE && s == "~" {
+        String::new()
+    } else {
+        common::unescape_text(s)
     }
 }
 
