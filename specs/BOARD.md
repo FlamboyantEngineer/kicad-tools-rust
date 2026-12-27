@@ -64,6 +64,10 @@
 - **4.3** A fill outside the zone's layers is skipped with `kicad.pcb.unknown-layer`.
 - **4.4** `keepout` gives the restrictions: `not_allowed` restricts. A kind it leaves out is restricted for
   tracks and vias, allowed for pads, pours and footprints. A `placement` area restricts nothing.
+- **4.5** `settings` of a copper zone has what the zone says of its own fill: the `clearance` of `connect_pads`, `min_thickness`, and
+  the pads: `yes` covers them, `no` keeps them apart, `thru_hole_only` gives reliefs to plated holes, and no word gives them to all pads. A
+  relief needs both `thermal_gap` and `thermal_bridge_width`. `island_removal_mode` 1 keeps islands, 2 removes those below
+  `island_area_min`, and 0 or a `fill` without it removes all. What is not stated or not known is `None`.
 
 ## KT-BOARD-5 Graphics and text
 

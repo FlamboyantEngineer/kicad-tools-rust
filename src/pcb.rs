@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use ecad_model::board::{
-    Board, BoardText, Component, ComponentId, Drill, Graphic, KeepOut, Model3d, NetId, NetInterner,
-    Pad, PadCopper, PadKind, PadShape, PinLength, TextRole, Track, ValueSource, Via, ViaMask,
-    ViaProtection, Zone,
+    Board, BoardText, Component, ComponentId, Drill, Graphic, Islands, KeepOut, Model3d, NetId,
+    NetInterner, Pad, PadCopper, PadJoin, PadKind, PadShape, PinLength, TextRole, Thermal, Track,
+    ValueSource, Via, ViaMask, ViaProtection, Zone, ZoneSettings,
 };
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
@@ -39,6 +39,9 @@ mod stackup;
 
 pub use ratsnest::{apply_ratsnest_settings, curved_ratsnest};
 pub use stackup::{StackupChanged, StackupError, change_stackup, stackup_support};
+
+/// Square nanometres in the unit of `island_area_min`.
+const NM2_PER_MM2: f64 = 1e12;
 
 /// The layers of `board` that KiCad's local project settings, the text of a `.kicad_prl`, hide. `None` when the
 /// settings do not say in a form that is known, so that the caller's own choice stays.
@@ -1359,12 +1362,13 @@ impl<'d> BoardReader<'d> {
                 fills.insert(layer, strokes);
             }
         }
+        let settings = zone_settings(n).filter(|_| keepout.is_none());
         // Every layer gets its own copy; the last one takes the original.
         let mut layers = layers.into_iter().peekable();
         while let Some(layer) = layers.next() {
             let last = layers.peek().is_none();
             self.board.zones.push(Zone {
-                settings: None,
+                settings: settings.clone().filter(|_| layer.is_copper()),
                 id: uuid(n).map(str::to_owned),
                 layer,
                 net,
@@ -2407,6 +2411,47 @@ fn close_with_box(shapes: &[Shape], outlines: &mut Vec<Contour>, cutouts: &mut V
     outlines.extend(islands);
     cutouts.extend(holes);
     cutouts.append(&mut kept);
+}
+
+/// How the file says that a copper zone is filled. A figure that it leaves out or that is negative stays `None`, and
+/// there are no settings when it says nothing.
+fn zone_settings(n: &Node) -> Option<ZoneSettings> {
+    let size = |node: &Node, name: &str| common::length(node, name).filter(|v| *v >= 0);
+    let connect = n.child("connect_pads");
+    let fill = n.child("fill");
+    let relief = fill.and_then(|fill| {
+        Some(Thermal {
+            gap: size(fill, "thermal_gap")?,
+            spoke: size(fill, "thermal_bridge_width")?,
+        })
+    });
+    let pads = connect.and_then(|connect| match connect.arg_str(0) {
+        Some("yes") => Some(PadJoin::Solid),
+        Some("no") => Some(PadJoin::Apart),
+        Some("thru_hole_only") => relief.map(PadJoin::ThermalHoles),
+        // KiCad writes no word for reliefs at all pads.
+        None => relief.map(PadJoin::Thermal),
+        Some(_) => None,
+    });
+    let islands = fill.and_then(|fill| match fill.value("island_removal_mode") {
+        // KiCad leaves out the mode in which it removes all of them.
+        None | Some("0") => Some(Islands::Remove),
+        Some("1") => Some(Islands::Keep),
+        Some("2") => {
+            let area = fill.number("island_area_min").filter(|v| *v >= 0.0)?;
+            Some(Islands::RemoveBelow {
+                area: (area * NM2_PER_MM2).round() as i64,
+            })
+        }
+        Some(_) => None,
+    });
+    let settings = ZoneSettings {
+        clearance: connect.and_then(|connect| size(connect, "clearance")),
+        min_width: size(n, "min_thickness"),
+        pads,
+        islands,
+    };
+    (settings != ZoneSettings::default()).then_some(settings)
 }
 
 /// The rule-area restrictions of a zone: `(keepout …)` says per item kind whether it is
