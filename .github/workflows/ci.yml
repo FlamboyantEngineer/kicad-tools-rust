@@ -62,10 +62,11 @@ jobs:
         run: >-
           python3 scripts/clean-build.py clippy --locked --all-targets -- -D warnings
           ::: clippy --locked --all-targets --features ipc -- -D warnings
+          ::: clippy --locked --all-targets --features edit -- -D warnings
           ::: clippy --locked --all-targets --features live -- -D warnings
           ::: test --locked --features live
           ::: check --locked --features live --target x86_64-pc-windows-gnu
-          ::: check --locked --target wasm32-unknown-unknown
+          ::: check --locked --features edit --target wasm32-unknown-unknown
       - name: Build the API documentation
         working-directory: kicad-tools-rust
         env:

@@ -30,10 +30,11 @@
 //!
 //! - [`write`](mod@write): a footprint file, or one symbol, as text;
 //! - [`pcb::change_stackup`]: the stack-up of a board file, changed in place;
+//! - `edit` (feature `edit`): tracks, vias and places of parts of a board, and fields of the parts of a sheet;
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
 //!
-//! These functions return text and never write files.
+//! These functions return text and never write files. Only `edit::BoardFile` and `edit::change_fields_in_file` do.
 //!
 //! # Lower level
 //!
@@ -57,6 +58,8 @@
 )]
 
 pub mod common;
+#[cfg(feature = "edit")]
+pub mod edit;
 mod embedded;
 mod extract;
 pub mod files;

@@ -1,0 +1,223 @@
+//! Changing fields of the parts of a schematic that is not open in KiCad.
+
+mod fixture;
+
+use std::fs;
+
+use ecad_model::Diagnostic;
+use fixture::Fixture;
+use kicad_tools::edit::{
+    EditError, FieldChange, FieldConflict, FieldsChanged, Keep, change_fields,
+    change_fields_in_file,
+};
+use kicad_tools::read_schematic_sheet;
+
+const SENSOR: &str = "docs/samples/sensor-module.kicad_sch";
+
+fn set(part: &str, field: &str, text: &str) -> FieldChange {
+    FieldChange {
+        part: part.to_owned(),
+        field: field.to_owned(),
+        text: text.to_owned(),
+        ..FieldChange::default()
+    }
+}
+
+fn change(text: &str, changes: &[FieldChange]) -> FieldsChanged {
+    change_fields(text, changes).unwrap()
+}
+
+/// The property of the symbols with this designator, as the reader gives it.
+fn values(text: &str, designator: &str, field: &str) -> Vec<Option<String>> {
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let read = read_schematic_sheet("s.kicad_sch", text, &mut diagnostics).unwrap();
+    let symbols = read.sheet.symbols.iter();
+    let symbols = symbols.filter(|s| {
+        s.designator == designator || s.instance_designators.values().any(|d| d == designator)
+    });
+    symbols.map(|s| s.properties.get(field).cloned()).collect()
+}
+
+/// The text without the lines that hold any of `parts`.
+fn without(text: &str, parts: &[&str]) -> String {
+    let lines = text.split_inclusive('\n');
+    lines
+        .filter(|l| !parts.iter().any(|p| l.contains(p)))
+        .collect()
+}
+
+/// A sheet with an amplifier of two units, used in two places, as each KiCad from 6 on writes it.
+fn sheet(version: u32) -> String {
+    let own = version >= 20_221_018;
+    let id = |n: u32| {
+        if version < 20_220_914 {
+            format!("(id {n}) ")
+        } else {
+            String::new()
+        }
+    };
+    let instances = |a: &str, b: &str, unit: u32| {
+        if own {
+            format!(
+                "\n\t\t(instances (project \"p\" (path \"/r/a\" (reference \"{a}\") (unit {unit})) (path \"/r/b\" (reference \"{b}\") (unit {unit}))))"
+            )
+        } else {
+            String::new()
+        }
+    };
+    let symbol = |uuid: &str, unit: u32, value: &str| {
+        format!(
+            "\t(symbol (lib_id \"Lib:AMP\") (at {unit}0 20 0) (unit {unit}) (uuid \"{uuid}\")\n\
+             \t\t(property \"Reference\" \"U1\" {}(at 1 2 0))\n\
+             \t\t(property \"Value\" \"{value}\" {}(at 1 3 0)){}\n\t)\n",
+            id(0),
+            id(1),
+            instances("U1", "U5", unit)
+        )
+    };
+    let root = if own {
+        String::new()
+    } else {
+        "\t(symbol_instances\n\
+         \t\t(path \"/s1\" (reference \"U1\") (unit 1) (value \"OLD\") (footprint \"\"))\n\
+         \t\t(path \"/s2\" (reference \"U1\") (unit 2) (value \"OLD\") (footprint \"\"))\n\
+         \t\t(path \"/x/far\" (reference \"R9\") (unit 1) (value \"1k\") (footprint \"\"))\n\t)\n"
+            .to_owned()
+    };
+    format!(
+        "(kicad_sch (version {version}) (generator eeschema)\n\t(uuid \"r\")\n\t(lib_symbols)\n{}{}{root}\t(unknown 1.50)\n)\n",
+        symbol("s1", 1, "OLD"),
+        symbol("s2", 2, "OLD"),
+    )
+}
+
+const VERSIONS: [u32; 5] = [20_211_123, 20_230_121, 20_231_120, 20_250_114, 20_260_306];
+
+/// KT-EDIT-5.1, KT-EDIT-5.2, KT-EDIT-5.5
+#[test]
+fn all_units_of_a_part_get_the_text_in_every_version() {
+    for version in VERSIONS {
+        for text in [sheet(version), sheet(version).replace('\n', "\r\n")] {
+            let changes = [set("U1", "Value", "NEW \"1\""), set("U1", "MPN", "P-1")];
+            let result = change(&text, &changes);
+            assert_eq!(result.changed, [0, 1]);
+            assert_eq!(result.added, [1]);
+            let twice = |v: &str| vec![Some(v.to_owned()); 2];
+            assert_eq!(
+                values(&result.text, "U1", "Value"),
+                twice("NEW \"1\""),
+                "{version}"
+            );
+            assert_eq!(values(&result.text, "U1", "MPN"), twice("P-1"), "{version}");
+            let touched = ["OLD", "NEW", "MPN"];
+            assert_eq!(without(&result.text, &touched), without(&text, &touched));
+            assert_eq!(
+                result.text.matches('\n').count() == result.text.matches("\r\n").count(),
+                text.contains('\r')
+            );
+            // Fields have numbers before KiCad 7.
+            let numbered = result.text.matches("\"P-1\" (id 2)").count();
+            assert_eq!(numbered, if version < 20_220_914 { 2 } else { 0 });
+            let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.as_str()).collect();
+            if version >= 20_221_018 {
+                assert_eq!(codes, ["kicad.edit.shared-part"; 2]);
+                assert_eq!(result.diagnostics[0].items, ["U1", "U5"]);
+            } else {
+                assert_eq!(codes, [""; 0]);
+            }
+        }
+    }
+}
+
+/// KT-EDIT-5.6
+#[test]
+fn values_in_the_root_sheet_of_kicad_6_change_too() {
+    let root = sheet(20_211_123);
+    let result = change(&root, &[set("R9", "Value", "2k"), set("R9", "MPN", "P")]);
+    assert_eq!(result.changed, [0]);
+    assert_eq!(result.conflicts, [(1, FieldConflict::NoPart)]);
+    assert_eq!(result.text, root.replace("\"1k\"", "\"2k\""));
+
+    let start = root.find("\t(symbol_instances").unwrap();
+    let child = format!("{})\n", &root[..start]);
+    let result = change(&child, &[set("U1", "Value", "NEW")]);
+
+    assert_eq!(
+        result.diagnostics[0].code,
+        "kicad.edit.values-in-root-sheet"
+    );
+    assert_eq!(result.diagnostics[0].count, Some(2));
+}
+
+/// KT-EDIT-5.2, KT-EDIT-5.3, KT-EDIT-5.4
+#[test]
+fn a_change_that_does_not_fit_stays_out_and_the_others_are_made() {
+    let text = fs::read_to_string(SENSOR).unwrap();
+    let was = |was: &str, change: FieldChange| FieldChange {
+        was: Some(was.to_owned()),
+        ..change
+    };
+    let changes = [
+        was("1u", set("C1", "value", "2u2")),
+        was("2u2", set("C1", "Value", "4u7")),
+        was("9u", set("C2", "Value", "4u7")),
+        set("C2", "Value", "1u"),
+        set("C99", "Value", "1u"),
+        set("C2", "Reference", "C7"),
+        was("", set("C2", "MPN", "P-2")),
+    ];
+    let result = change(&text, &changes);
+    assert_eq!((result.changed, result.already), (vec![0, 1, 6], vec![3]));
+    let now = Some("1u".to_owned());
+    assert_eq!(
+        result.conflicts,
+        [
+            (2, FieldConflict::Changed { now }),
+            (4, FieldConflict::NoPart),
+            (5, FieldConflict::Fixed)
+        ]
+    );
+    assert_eq!(
+        values(&result.text, "C1", "Value"),
+        [Some("4u7".to_owned())]
+    );
+    assert_eq!(values(&result.text, "C2", "MPN"), [Some("P-2".to_owned())]);
+
+    let clash = sheet(20_250_114).replacen("(unit 2)", "(unit 1)", 1);
+    let result = change(&clash, &[set("U1", "Value", "X"), set("s2", "Value", "Y")]);
+    let ids = ["s1", "s2"].map(str::to_owned).to_vec();
+    assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
+    assert_eq!(result.changed, [1]);
+    assert_eq!(result.text.matches("\"Y\"").count(), 1);
+
+    for bad in ["two\nlines", "a{slash}b"] {
+        match change_fields(&text, &[set("C1", "Value", bad)]) {
+            Err(EditError::Refused(why)) => assert_eq!(why[0].0, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// KT-EDIT-4.1, KT-EDIT-4.2, KT-EDIT-4.3
+#[test]
+fn fields_in_a_file_leave_a_backup_unless_the_host_wants_none() {
+    let dir = Fixture::new();
+    let path = dir.join("s.kicad_sch");
+    fs::copy(SENSOR, &path).unwrap();
+    let before = fs::read_to_string(&path).unwrap();
+    let edit = |value: &str, keep| {
+        change_fields_in_file(&path, &[set("C1", "Value", value)], keep).unwrap()
+    };
+    assert_eq!(edit("1u", Keep::Beside).backup, None);
+    assert_eq!(edit("2u", Keep::Nothing).backup, None);
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
+    fs::write(&path, &before).unwrap();
+    let backup = edit("3u", Keep::Beside).backup.unwrap();
+    assert_eq!(edit("4u", Keep::Beside).backup, Some(backup.clone()));
+    assert_eq!(fs::read_to_string(backup).unwrap(), before);
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 2);
+
+    fs::write(kicad_tools::files::lock_file(&path), "").unwrap();
+    let open = change_fields_in_file(&path, &[set("C1", "Value", "5u")], Keep::Beside);
+    assert!(matches!(open, Err(EditError::Open { .. })));
+}

@@ -104,7 +104,7 @@ pub(crate) fn with_line_ends(written: String, line_end: &str) -> String {
 }
 
 /// `new` on a line of its own after `at`, indented like the line of `at`.
-fn line_after(text: &str, at: usize, new: &str) -> String {
+pub(crate) fn line_after(text: &str, at: usize, new: &str) -> String {
     let line = text[..at].rfind('\n').map_or(0, |i| i + 1);
     let indent: String = text[line..]
         .chars()

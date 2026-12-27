@@ -33,7 +33,9 @@ pcb-scene3d = { path = "../pcb-viewer-rust/crates/pcb-scene3d", version = "0.1.0
 # Talks to a running KiCad through its API socket. Native only; adds no dependency.
 ipc = []
 # Reads and edits the board and schematic open in KiCad. Adds serde_json.
-live = ["ipc", "dep:ecad-edit", "dep:serde_json"]
+live = ["ipc", "edit", "dep:serde_json"]
+# Changes boards and fields of schematics that are not open in KiCad (`edit`). Also for WebAssembly.
+edit = ["dep:ecad-edit"]
 
 [profile.dev]
 debug = 0
@@ -121,3 +123,11 @@ struct_excessive_bools = "allow"
 [[example]]
 name = "add_symbol"
 required-features = ["ipc"]
+
+[[test]]
+name = "edit"
+required-features = ["edit"]
+
+[[test]]
+name = "edit_fields"
+required-features = ["edit"]

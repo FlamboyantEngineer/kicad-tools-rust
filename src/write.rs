@@ -32,6 +32,8 @@ mod unmodelled;
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
+#[cfg(feature = "edit")]
+pub(crate) use symbol::hidden_field;
 pub(crate) use symbol::{NEWEST, base_name, not_finite as symbol_not_finite, symbol_keeping};
 pub use symbol::{SYMBOL_VERSION, symbol, symbol_with_report};
 pub(crate) use unmodelled::{Unmodelled, find as find_symbol};
@@ -112,7 +114,7 @@ pub(crate) fn decimal(v: f64, places: usize) -> String {
     }
 }
 
-fn xy(p: Point) -> String {
+pub(crate) fn xy(p: Point) -> String {
     format!("{} {}", mm(p.x), mm(-p.y))
 }
 
