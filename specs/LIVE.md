@@ -100,9 +100,10 @@ pcb-viewer-rust.
 - **10.1** A burst is one undo step. It adds tracks, arcs and vias, deletes, and moves footprints, in this order. Zones are
   filled again afterwards. A via between a layer and itself is an error.
 - **10.2** Afterwards KiCad has what the plan says, and what the user changed meanwhile.
-- **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net. A class
-  below the minimums of the board setup gets those. Custom rules are not read. What is locked, itself or by its group,
-  has no id.
+- **10.3** `read` gives the board with its unsaved changes, KiCad's ids, and the sizes of the class in force for each net,
+  with the width and gap of its differential pairs. A class below the minimums of the board setup gets those. The
+  limits of custom rules on length and skew are read as in KT-PROJECT-4, those in time are left out. Other custom rules
+  are not read, and none when KiCad refuses the rules file. What is locked, itself or by its group, has no id.
 - **10.4** A burst for a board that has changed is refused as `Changed`, also when the only change is that an item it needs
   was deleted or locked, so that `run` merges again. Everything is looked up before the first change, so that
   a burst that cannot be made leaves no trace.

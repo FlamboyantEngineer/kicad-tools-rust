@@ -1,8 +1,11 @@
 //! Many changes of the open board in one step, through [`ecad_edit`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
-use ecad_edit::{Access, Applied, ApplyError, BoardIds, Change, NetRule, Rules, Snapshot, Target};
+use ecad_edit::{
+    Access, Applied, ApplyError, BoardIds, Change, NetRule, PairRule, Rules, Snapshot, Target,
+};
 use ecad_model::geometry::{Point, Shape};
 use ecad_model::layer::{Layer, LayerSpan};
 
@@ -148,6 +151,50 @@ struct Commands {
     update: Vec<Message>,
 }
 
+/// The limits in custom rules on the length of nets and on differences in length, as in a `.kicad_dru` file. Limits in
+/// time are left out: the API does not say their unit.
+fn length_limits(rules: &[Message]) -> String {
+    let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut out = String::new();
+    for rule in rules {
+        let limits = rule.messages("constraints").filter_map(|limit| {
+            let kind = match limit.enumeration("type").as_str() {
+                "CRCT_LENGTH" => "length",
+                "CRCT_SKEW" | "CRCT_DIFF_PAIR_INTRA_SKEW" => "skew",
+                _ => return None,
+            };
+            let options = limit.enums("options");
+            let has = |name: &str| options.iter().any(|option| option == name);
+            if has("CRCO_TIME_DOMAIN") {
+                return None;
+            }
+            let values = ["min", "opt", "max"].into_iter().filter_map(|key| {
+                let path = format!("numeric.{key}");
+                let value = limit.has(&path).then(|| limit.int(&path))?;
+                Some(format!(" ({key} {}mm)", to_mm(value)))
+            });
+            let values: String = values.collect();
+            let within = has("CRCO_SKEW_WITHIN_DIFF_PAIRS")
+                || limit.enumeration("type") == "CRCT_DIFF_PAIR_INTRA_SKEW";
+            let within = if within { " (within_diff_pairs)" } else { "" };
+            Some(format!("(constraint {kind}{values}{within})"))
+        });
+        let limits: String = limits.collect();
+        if limits.is_empty() {
+            continue;
+        }
+        let off = rule.enumeration("severity") == "RS_IGNORE";
+        let _ = writeln!(
+            out,
+            "(rule {} (condition {}) {}{limits})",
+            quoted(rule.text("name")),
+            quoted(rule.text("condition")),
+            if off { "(severity ignore) " } else { "" },
+        );
+    }
+    out
+}
+
 impl BurstBoard {
     /// Changes `board` in bursts.
     pub fn new(board: Board) -> Self {
@@ -166,19 +213,24 @@ impl BurstBoard {
         let least = |field: &str| setup.int(&format!("constraints.{field}.value_nm"));
         let size = |class: &Message| {
             let land = class.messages("board.via_stack.copper_layers").next();
+            let least_width = least("min_track_width");
+            let gap = class.int("board.diff_pair_gap.value_nm");
+            let width = class.int("board.diff_pair_track_width.value_nm");
             NetRule {
                 clearance: class
                     .int("board.clearance.value_nm")
                     .max(least("min_clearance")),
-                track_width: class
-                    .int("board.track_width.value_nm")
-                    .max(least("min_track_width")),
+                track_width: class.int("board.track_width.value_nm").max(least_width),
                 via_diameter: land
                     .map_or(0, |l| l.int("size.x_nm"))
                     .max(least("min_via_size")),
                 via_drill: class
                     .int("board.via_stack.drill.diameter.x_nm")
                     .max(least("min_through_drill")),
+                pair: (gap > 0 && width > 0).then(|| PairRule {
+                    width: width.max(least_width),
+                    gap: gap.max(least("min_clearance")),
+                }),
             }
         };
         let mut classes = BTreeMap::new();
@@ -356,6 +408,12 @@ impl Target for BurstBoard {
         let (design, ids) = read.map_err(|e| invalid(e.to_string()))?;
         let mut board = design.board.unwrap_or_default();
         let rules = self.rules(&mut board)?;
+        // KiCad itself tells the user about rules with an error, and uses none of them then.
+        let custom = match self.0.custom_rules() {
+            Err(ApiError::Refused { .. }) => Vec::new(),
+            custom => custom?,
+        };
+        board.length_rules = crate::rules::length_rules(&board, &length_limits(&custom));
         let ids = BoardIds {
             components: ids.components,
             tracks: ids.tracks,
@@ -462,6 +520,41 @@ impl Target for BurstBoard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KT-LIVE-10.3
+    #[test]
+    fn length_limits_of_custom_rules() {
+        let rule = |json: &str| {
+            Message::from_json("board.CustomRule", &serde_json::from_str(json).unwrap()).unwrap()
+        };
+        let rules = [
+            rule(
+                r#"{"name": "pair \"a\"", "condition": "A.hasNetclass('USB')", "constraints": [
+                    {"type": "CRCT_SKEW", "numeric": {"max": 100000}, "options": ["CRCO_SKEW_WITHIN_DIFF_PAIRS"]},
+                    {"type": "CRCT_CLEARANCE", "numeric": {"min": 200000}}]}"#,
+            ),
+            rule(
+                r#"{"name": "bus", "condition": "A.hasNetclass('DDR')", "severity": "RS_IGNORE", "constraints": [
+                    {"type": "CRCT_LENGTH", "numeric": {"min": 20000000, "opt": 21000000, "max": 22500000}}]}"#,
+            ),
+            rule(
+                r#"{"name": "time", "constraints": [
+                    {"type": "CRCT_LENGTH", "numeric": {"max": 5}, "options": ["CRCO_TIME_DOMAIN"]}]}"#,
+            ),
+        ];
+        let text = length_limits(&rules);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let read = crate::rules::length_rules(&ecad_model::board::Board::default(), &text);
+        assert_eq!(read.len(), 2, "{text}");
+        assert!(read[0].within_pairs && read[0].enabled);
+        assert_eq!(read[0].name, "pair \"a\"");
+        assert_eq!(read[0].tolerance, Some(100_000));
+        assert!(!read[1].enabled && !read[1].within_pairs);
+        assert_eq!(
+            [read[1].min, read[1].max],
+            [Some(20_000_000), Some(22_500_000)]
+        );
+    }
 
     /// KT-LIVE-10.1
     #[test]

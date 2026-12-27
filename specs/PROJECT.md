@@ -60,7 +60,8 @@
 
 - **4.1** Constraints `length` and `skew` become length rules. Lengths are mm unless they carry `mm`, `um`, `mil` or `in`;
   `ps`, `fs` and `ns` make a delay rule. The unit may stand apart (`2000 mil`). A limit that cannot be read is left out
-  with `kicad.project.unsupported`. `severity ignore` disables a rule.
+  with `kicad.project.unsupported`. `severity ignore` disables a rule. A `skew` with
+  `within_diff_pairs` compares only the two nets of each pair (`within_pairs`).
 - **4.2** The nets are found for a condition that is a single `A.NetClass == '…'`, `A.hasNetclass('…')`,
   `A.NetName == '…'` or `A.inDiffPair('…')`. A rule without a condition, or with a blank one, has every net. Any other
   condition gives a rule without nets; its text stays in `scope`.
