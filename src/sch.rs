@@ -443,10 +443,11 @@ pub(crate) fn read_hierarchy(
     // back to a basename can substitute a different sheet for a missing one.
     let complete = match schematic.try_build_instances_by_path() {
         Ok(()) => follow,
-        Err(message) => {
-            design
-                .diagnostics
-                .push(Diagnostic::error("kicad.sch.instance-limit", message));
+        Err(error) => {
+            design.diagnostics.push(Diagnostic::error(
+                "kicad.sch.instance-limit",
+                error.to_string(),
+            ));
             false
         }
     };
@@ -2288,6 +2289,7 @@ fn read_pin(
         number,
         pad_numbers: Vec::new(),
         name,
+        description: String::new(),
         position,
         // A zero-length pin has no body end to point at: its direction is the written angle
         // through the symbol's transform.
