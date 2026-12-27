@@ -11,14 +11,14 @@ use crate::write::quote;
 
 use super::super::export::{Copy, Kind, Scratch, with_folder};
 use super::super::geometry::point;
+use super::super::ops::items::named;
+use super::super::ops::layout::extent;
+use super::super::ops::symbols::Placed;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, DocumentKind, Schematic, item_id, to_mm};
-use super::board::named;
 use super::files::Changes;
 use super::items::layers;
 use super::librarian::{Place, good_name, shown};
-use super::review::extent;
-use super::schematic::Placed;
 use super::{Args, Effect, Entry, Scope, Toolbox, invalid, library_id};
 
 pub(super) const TOOLS: &[Entry] = &[CAPTURE];
@@ -642,7 +642,7 @@ fn sheet(
     let mut sheet = super::sheet(&schematic, args.text("sheet")?.unwrap_or("/"))?;
     let mut region = region;
     if region.is_none() && !items.is_empty() {
-        let placed = Placed::read(kicad)?;
+        let placed = Placed::read(kicad.schematic()?)?;
         let mut boxes = Vec::new();
         let mut missing = Vec::new();
         for item in items {

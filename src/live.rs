@@ -52,8 +52,12 @@ pub mod export;
 )]
 pub(crate) mod fake;
 #[cfg(feature = "live")]
+mod files;
+#[cfg(feature = "live")]
 pub mod geometry;
 mod libraries;
+#[cfg(feature = "live")]
+pub mod ops;
 #[cfg(feature = "live")]
 mod project;
 pub mod proto;

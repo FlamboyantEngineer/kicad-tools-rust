@@ -5,12 +5,12 @@ use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value as Json, json};
 
-use super::super::geometry::point;
+use super::super::ops::items::types;
+use super::super::ops::{self, LayoutOptions};
 use super::super::proto::Message;
-use super::super::{ApiError, Document, Schematic, item_id, nm, to_mm};
-use super::items::{row, types};
-use super::schematic::body;
-use super::{Args, Effect, Entry, Scope, Toolbox, at, digest, invalid, is_board, page, sheet};
+use super::super::{ApiError, Document, Schematic, item_id, nm};
+use super::items::row;
+use super::{Args, Effect, Entry, Scope, Toolbox, at, digest, invalid, is_board, page};
 
 pub(super) const TOOLS: &[Entry] = &[
     Entry {
@@ -170,131 +170,21 @@ fn changes(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(out)
 }
 
-/// The box of a symbol's drawing, a sheet, or about that of a label's text, in millimetres.
-pub(super) fn extent(item: &Message) -> Option<[f64; 4]> {
-    let at = |f: &str| item.message(f).map(point).unwrap_or_default();
-    let [x, y] = at("position");
-    let area = match item.kind() {
-        "SchematicSymbolInstance" => body(item)?,
-        "SheetSymbol" => {
-            let [w, h] = at("size");
-            [x, y, x + w, y + h]
-        }
-        _ => {
-            let [_, size] = at("text.attributes.size");
-            let count = item.text("text.text").chars().count();
-            let long = i64::try_from(count).unwrap_or(0) * size * 9 / 10;
-            // The text stands on the line, a little above it.
-            match item.enumeration("spin_style").as_str() {
-                "SLSS_UP" => [x - size, y - long, x, y],
-                "SLSS_LEFT" => [x - long, y - size, x, y],
-                "SLSS_BOTTOM" => [x - size, y, x, y + long],
-                _ => [x, y - size, x + long, y],
-            }
-        }
-    };
-    Some(area.map(to_mm))
-}
-
-/// Whether two boxes share more than an edge.
-fn overlap(a: [f64; 4], b: [f64; 4]) -> bool {
-    let by = |i: usize| a[i + 2].min(b[i + 2]) - a[i].max(b[i]);
-    by(0) > 0.05 && by(1) > 0.05
-}
-
-/// Whether a level or upright line goes through the inside of a box and does not only end there.
-fn crosses([x1, y1]: [f64; 2], [x2, y2]: [f64; 2], [l, t, r, b]: [f64; 4]) -> bool {
-    let within = |v: f64, a: f64, b: f64| v > a + 0.05 && v < b - 0.05;
-    if (y1 - y2).abs() < 1e-6 {
-        within(y1, t, b) && x1.min(x2) <= l && x1.max(x2) >= r
-    } else {
-        (x1 - x2).abs() < 1e-6 && within(x1, l, r) && y1.min(y2) <= t && y1.max(y2) >= b
-    }
-}
-
 fn layout(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    let schematic = kicad.schematic()?;
-    let sheets = match args.text("sheet")? {
-        Some(name) => vec![sheet(&schematic, name)?],
-        None => schematic.sheets()?,
+    let options = LayoutOptions {
+        sheet: args.text("sheet")?,
+        grid: args
+            .number("grid")?
+            .map_or(LayoutOptions::default().grid, nm),
     };
-    let grid = args.number("grid")?.unwrap_or(1.27);
-    if grid <= 0.0 {
-        return Err(invalid("grid is a length in mm above 0"));
-    }
-    let grid = nm(grid);
-    let mut found = Vec::new();
-    for page in &sheets {
-        let on = schematic.on(page);
-        let kinds = ["symbol", "wire", "label", "sheet"];
-        let items = on.items(&types(&kinds, false)?)?;
-        let mut note = |problem: &str, which: &[&Message], place: [i64; 2]| {
-            let which = which.iter().map(|i| {
-                let about = row(i);
-                json!({ "id": item_id(i), "kind": about["kind"], "name": about["name"] })
-            });
-            let which: Vec<_> = which.collect();
-            let sheet = &page.names;
-            found.push(
-                json!({ "problem": problem, "sheet": sheet, "at": at(place), "items": which }),
-            );
-        };
-        let end = |i: &Message, f: &str| i.message(f).map(point).unwrap_or_default();
-        let (wires, others): (Vec<_>, Vec<_>) =
-            items.iter().partition(|i| i.kind() == "SchematicLine");
-        let off = |p: &[i64; 2]| p.iter().any(|v| v % grid != 0);
-        for wire in &wires {
-            if let Some(end) = ["start", "end"]
-                .map(|f| end(wire, f))
-                .iter()
-                .find(|p| off(p))
-            {
-                note("off the grid", &[wire], *end);
-            }
-        }
-        let boxes: Vec<_> = others.iter().map(|i| extent(i)).collect();
-        for (n, (a, area)) in others.iter().zip(&boxes).enumerate() {
-            let place = end(a, "position");
-            if off(&place) {
-                note("off the grid", &[a], place);
-            }
-            let Some(area) = area else { continue };
-            for wire in wires
-                .iter()
-                .filter(|_| a.kind() == "SchematicSymbolInstance")
-            {
-                let ends = ["start", "end"].map(|f| end(wire, f).map(to_mm));
-                if crosses(ends[0], ends[1], *area) {
-                    note("a wire goes through a symbol", &[wire, a], place);
-                }
-            }
-            for (b, other) in others.iter().zip(&boxes).skip(n + 1) {
-                if other.is_none_or(|other| !overlap(*area, other)) {
-                    continue;
-                }
-                let label = |i: &Message| i.kind().ends_with("Label");
-                let what = match (label(a), label(b)) {
-                    (true, true) => "labels lie on each other",
-                    (false, false) => "symbols or sheets lie on each other",
-                    _ => "a label lies on a symbol or sheet",
-                };
-                note(what, &[a, b], end(b, "position"));
-            }
-        }
-    }
-    page(args, "problems", found, 100)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// KT-TOOLS-4.8
-    #[test]
-    fn boxes_and_wires() {
-        let a = [0.0, 0.0, 10.0, 10.0];
-        assert!(overlap(a, [9.0, 9.0, 12.0, 12.0]) && !overlap(a, [10.0, 0.0, 12.0, 5.0]));
-        assert!(crosses([-1.0, 5.0], [11.0, 5.0], a) && !crosses([-1.0, 5.0], [0.0, 5.0], a));
-        assert!(!crosses([-1.0, 10.0], [11.0, 10.0], a));
-    }
+    let found = ops::layout_problems(&kicad.schematic()?, &options)?;
+    let rows = found.iter().map(|problem| {
+        let items = problem.items.iter().map(|i| {
+            let about = row(i);
+            json!({ "id": item_id(i), "kind": about["kind"], "name": about["name"] })
+        });
+        json!({ "problem": problem.kind.to_string(), "code": problem.kind.code(),
+            "sheet": problem.sheet, "at": at(problem.at), "items": items.collect::<Vec<_>>() })
+    });
+    page(args, "problems", rows.collect(), 100)
 }

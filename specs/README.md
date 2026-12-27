@@ -22,6 +22,7 @@ requirement and its tests in the same pull request.
 | [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/round8_kicad_live_*.rs`, `tests/live.rs` (needs KiCad) |
 | [EDIT.md](EDIT.md) | Feature `edit`: changing boards and fields of sheets that are not open in KiCad | `tests/edit.rs`, `tests/edit_fields.rs` |
 | [TOOLS.md](TOOLS.md) | Feature `live-tools`: the open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/round8_live_tools_*.rs`, `tests/live.rs` |
+| [OPS.md](OPS.md) | Feature `live`: what takes several commands on the open board and schematic, as typed functions | `src/live/ops/*.rs`, `tests/round8_live_tools_board_edit.rs`, `tests/round8_live_tools_sch_edit.rs` |
 | [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/diagnostics.rs`, `tests/input_integrity.rs`, `tests/round8_kicad_pcb_limits.rs`, `tests/round8_kicad_sch_limits.rs`, `tests/round8_kicad_core_documents.rs` |
 
 Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A

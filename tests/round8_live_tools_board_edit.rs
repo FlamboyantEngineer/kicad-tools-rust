@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use kicad_tools::live::ops::{self, FilletOptions, FilletReport, NotRounded, RepeatOptions, Step};
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
 use kicad_tools::live::{ApiError, BurstBoard, Client, Options, geometry, item_id, vector};
@@ -31,6 +32,8 @@ struct World {
     refuse: Option<(&'static str, &'static str)>,
     refuse_drop: bool,
     closed: bool,
+    /// Two items that a shape without a net joins.
+    bridge: Option<(&'static str, &'static str)>,
     /// The board as a file.
     text: &'static str,
 }
@@ -100,6 +103,7 @@ impl World {
             .iter()
             .any(|k| kind.contains(k))
             && !kind.starts_with("Get")
+            || kind == "GetConnectedItems"
         {
             self.log.push(match kind {
                 "EndCommit" => command.enumeration("action"),
@@ -275,11 +279,49 @@ impl World {
             "GetTaskStatus" => m("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED"),
             "GetDocumentModifiedState" => m("common.commands.GetDocumentModifiedStateResponse")
                 .with("state", "DMS_UNMODIFIED"),
-            "GetConnectedItems" => items(Vec::new()),
+            "GetConnectedItems" => {
+                let asked = Self::ids(command, "items");
+                let all = self.all();
+                let is_asked = |i: &Message| asked.iter().any(|a| a == item_id(i));
+                let from: Vec<_> = all.iter().filter(|i| is_asked(i)).collect();
+                let from: Vec<_> = from.into_iter().filter_map(contacts).collect();
+                let touches = |i: &&Message| {
+                    contacts(i).is_some_and(|(net, ends)| {
+                        from.iter()
+                            .any(|(n, at)| *n == net && ends.iter().any(|e| at.contains(e)))
+                    })
+                };
+                let mut next: Vec<_> = all.iter().filter(touches).cloned().collect();
+                if let Some((one, other)) = self.bridge {
+                    let is = |id: &str| asked.iter().any(|a| a == id);
+                    if is(one) || is(other) {
+                        next.push(m("board.types.BoardGraphicShape").with("id.value", "bridge"));
+                    }
+                    if is("bridge") {
+                        next.extend(
+                            all.iter()
+                                .filter(|i| [one, other].contains(&item_id(i)))
+                                .cloned(),
+                        );
+                    }
+                }
+                items(next)
+            }
             "GetBoardLayerByName" => return Err("AS_BAD_REQUEST"),
             _ => return Err("AS_UNHANDLED"),
         })
     }
+}
+
+/// The net of an item that is copper, and where it ends.
+fn contacts(item: &Message) -> Option<(String, Vec<[i64; 2]>)> {
+    if !["Track", "Via", "Pad"].contains(&item.kind()) {
+        return None;
+    }
+    let ends = ["position", "start", "end"].into_iter();
+    let ends = ends.filter(|f| item.has_field(f));
+    let ends = ends.filter_map(|f| item.message(f).map(geometry::point));
+    Some((item.text("net.name").to_owned(), ends.collect()))
 }
 
 /// The box of an item in nanometres, without the width of lines.
@@ -824,6 +866,29 @@ fn a_refill_keeps_the_revision_and_heeds_it() {
     assert!(old.contains("has changed since"), "{old}");
     let named = kicad.refusal("refill_zones", json!({"description": "x"}));
     assert!(named.contains("no argument description"), "{named}");
+}
+
+/// KT-TOOLS-2.3: also when nothing would change, and in a dry run.
+#[test]
+fn an_outdated_revision_is_refused_before_anything_else() {
+    let kicad = channels(true, Vec::new());
+    kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    let place = json!([{"reference": "R1", "x": 10, "y": 14}]);
+    for (name, args) in [
+        ("edit_footprints", json!({"changes": place})),
+        ("repeat_layout", json!({"source": "Channel 1"})),
+        ("fillet_tracks", json!({"radius": 1, "nets": ["GND"]})),
+        (
+            "snap_to_grid",
+            json!({"grid": 1, "footprints": ["R1"], "dry_run": true}),
+        ),
+    ] {
+        kicad.run(name, args.clone());
+        let mut stale = args;
+        stale["expected_revision"] = json!("0");
+        let why = kicad.refusal(name, stale);
+        assert!(why.contains("changed since revision 0"), "{name}: {why}");
+    }
 }
 
 /// KT-TOOLS-4.10
@@ -1500,6 +1565,7 @@ fn a_fillet_cuts_nothing_off() {
         );
         let why = done["skipped"][0]["why"].as_str().unwrap();
         assert!(why.contains("something else joins"), "{what}: {why}");
+        assert_eq!(done["skipped"][0]["code"], "joined", "{what}");
         assert!(kicad.world().items == before, "{what}");
     }
 }
@@ -1547,6 +1613,98 @@ fn a_fillet_is_made_where_nothing_is_lost() {
         (middle.int("start.y_nm"), middle.int("end.y_nm")),
         (24_900_000, 25_100_000)
     );
+}
+
+// ---- Connections ----
+
+/// Part of a net: two pads `10 mm` apart with `pieces` tracks from the first one on.
+fn chain(net: &str, y: f64, pieces: u32) -> Vec<Message> {
+    let at = |n: u32| f64::from(n) * 2.0;
+    let pads = [("a", 0.0), ("b", 10.0)].map(|(part, x)| {
+        let id = format!("{net}{part}");
+        let pad = pad(&format!("{id}-pad"), "1", net, [x, y]);
+        footprint(&id, &format!("{net}_{part}"), [x, y], vec![pad])
+    });
+    let tracks = (0..pieces).map(|n| {
+        let id = format!("{net}-t{n}");
+        track(&id, net, [at(n), y], [at(n + 1), y])
+    });
+    pads.into_iter().chain(tracks).collect()
+}
+
+/// KT-TOOLS-3.4: with one question for all nets at each step along them.
+#[test]
+fn open_connections_are_found_in_few_questions() {
+    let mut items = Vec::new();
+    for n in 0..100 {
+        let pieces = if n % 10 == 0 { 3 } else { 5 };
+        items.extend(chain(&format!("N{n:02}"), f64::from(n), pieces));
+    }
+    let kicad = KiCad::new(World {
+        items,
+        documents: vec![("DOCTYPE_PCB", "a")],
+        ..World::default()
+    });
+    let done = kicad.run("check_connectivity", json!({"nets": ["N*"]}));
+    assert_eq!(done["total"], 10, "{done}");
+    assert_eq!(
+        done["unconnected"][1],
+        json!({"net": "N10", "parts": [["N10_a.1"], ["N10_b.1"]]})
+    );
+    let world = kicad.world();
+    let questions = world.log.iter().filter(|c| *c == "GetConnectedItems");
+    let questions = questions.count();
+    assert!(questions <= 10, "{questions} questions");
+}
+
+/// KT-TOOLS-3.4: what KiCad gives without a net belongs to the net that was asked about.
+#[test]
+fn a_connection_through_something_without_a_net_counts() {
+    let mut world = board();
+    world.items = chain("A", 0.0, 3);
+    world.items.extend(chain("B", 5.0, 5));
+    world.bridge = Some(("A-t2", "Ab-pad"));
+    let kicad = KiCad::new(world);
+    let done = kicad.run("check_connectivity", json!({}));
+    assert_eq!(done["total"], 0, "{done}");
+}
+
+/// KT-OPS-2.2
+#[test]
+fn a_program_rounds_corners_and_learns_why_others_stay() {
+    let kicad = corner(vec![
+        track("a", "VCC", [1.0, 40.0], [2.0, 40.0]),
+        track("b", "VCC", [2.0, 40.0], [2.0, 50.0]),
+        track("c", "VCC", [1.0, 60.0], [9.0, 60.0]).with("width.value_nm", 300_000),
+        track("d", "VCC", [9.0, 60.0], [9.0, 70.0]),
+        track("e", "VCC", [1.0, 80.0], [9.0, 80.0]).with("locked", "LS_LOCKED"),
+        track("f", "VCC", [9.0, 80.0], [9.0, 90.0]),
+    ]);
+    let board = kicad.client.board().unwrap();
+    let options = FilletOptions {
+        radius: 2_000_000,
+        ..FilletOptions::default()
+    };
+    let look = Step {
+        dry_run: true,
+        ..Step::default()
+    };
+    let plan = ops::fillet(&board, &options, &look).unwrap();
+    assert!(!plan.applied && kicad.count("Arc") == 0);
+    let done = ops::fillet(&board, &options, &Step::default()).unwrap();
+    assert!(done.applied);
+    assert_eq!((done.arcs.len(), kicad.count("Arc")), (1, 1));
+    let why = |report: &FilletReport| -> Vec<_> {
+        let skipped = report.skipped.iter();
+        skipped.map(|s| (s.corner.at[1], s.why)).collect()
+    };
+    let expected = [
+        (40_000_000, NotRounded::TooShort),
+        (60_000_000, NotRounded::WidthsDiffer),
+        (80_000_000, NotRounded::Locked),
+    ];
+    assert_eq!((why(&plan), why(&done)), (expected.into(), expected.into()));
+    assert_eq!(done.skipped[0].corner.tracks, ["a", "b"]);
 }
 
 // ---- Channels ----
@@ -1636,6 +1794,31 @@ fn a_sheet_named_twice_is_laid_out_once() {
     assert_eq!(kicad.item("r2").int("position.y_nm"), 14_000_000);
 }
 
+/// KT-OPS-2.3
+#[test]
+fn a_program_repeats_a_layout() {
+    let kicad = channels(true, vec![track("t", "CH1_A", [10.0, 10.0], [10.0, 12.0])]);
+    let board = kicad.client.board().unwrap();
+    let options = RepeatOptions::new("Channel 1");
+    let look = Step {
+        dry_run: true,
+        ..Step::default()
+    };
+    let plan = ops::repeat_layout(&board, &options, &look).unwrap();
+    assert!(!plan.applied && kicad.count("Track") == 1);
+    let done = ops::repeat_layout(&board, &options, &Step::default()).unwrap();
+    assert!(done.applied);
+    assert_eq!(plan.channels, done.channels);
+    let channel = &done.channels[0];
+    assert_eq!(
+        (&*channel.sheet, &*channel.anchor, channel.copied),
+        ("/Channel 2/", "J2", 1)
+    );
+    assert_eq!(done.moved.iter().map(item_id).collect::<Vec<_>>(), ["r2"]);
+    let again = ops::repeat_layout(&board, &options, &Step::default()).unwrap();
+    assert!(!again.applied && again.moved.is_empty());
+}
+
 /// KT-TOOLS-3.3
 #[test]
 fn half_a_ring_is_not_the_whole() {
@@ -1678,6 +1861,29 @@ fn copper_does_not_lose_its_net_in_another_channel() {
     let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
     assert_eq!(done["channels"][0]["nets_left_out"], json!(["CH1_B"]));
     assert_eq!(kicad.count("Track"), 1);
+}
+
+/// KT-TOOLS-3.3: each copy is looked for among much other copper.
+#[test]
+fn copper_that_is_there_is_found_among_much() {
+    let row = |n: u32, at: f64| [[at, 10.0], [at, 10.0 + f64::from(n) / 1000.0]];
+    let mut copper = Vec::new();
+    for n in 1..=400 {
+        let [a, b] = row(n, 10.0);
+        copper.push(track(&format!("a{n}"), "CH1_A", a, b));
+        // Every other one is in the second channel already, from its other end.
+        if n % 2 == 0 {
+            let [a, b] = row(n, 110.0);
+            copper.push(track(&format!("b{n}"), "CH2_A", b, a));
+        }
+    }
+    for n in 0..4000 {
+        let x = 200.0 + f64::from(n) / 100.0;
+        copper.push(track(&format!("c{n}"), "GND", [x, 50.0], [x, 60.0]));
+    }
+    let kicad = channels(true, copper);
+    let done = kicad.run("repeat_layout", json!({"source": "Channel 1"}));
+    assert_eq!(done["channels"][0]["copied"], 200);
 }
 
 /// KT-TOOLS-3.7
