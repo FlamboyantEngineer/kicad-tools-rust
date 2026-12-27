@@ -1,7 +1,7 @@
 //! Footprints that lost something on the way into a file, or got something they did not have.
 
 use ecad_model::board::{
-    Board, BoardText, Component, Graphic, Model3d, ModelFormat, ModelSource, Pad, PadKind,
+    Board, BoardText, Component, Graphic, Hole, Model3d, ModelFormat, ModelSource, Pad, PadKind,
     PadShape, TextRole,
 };
 use ecad_model::geometry::{BBox, Contour, Coord, Point, Polygon, Shape, Size, Stroke, mm};
@@ -407,8 +407,12 @@ fn numbers_that_are_not_finite_are_refused() {
 (pad \"1\" thru_hole rect (at 0 0) (size 2 2) (drill oval 1 1.5) (layers \"*.Cu\"))
 (model \"a.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"
     ));
-    let changes: [Change; 10] = [
+    let changes: [Change; 11] = [
         |b, v| b.pads[0].rotation = v,
+        |b, v| {
+            b.holes.push(Hole::default());
+            b.holes[0].drill.slot_rotation = v;
+        },
         |b, v| b.pads[0].paste_margin_ratio = Some(v),
         |b, v| b.pads[0].drill.as_mut().unwrap().slot_rotation = v,
         |b, v| b.texts[0].text.rotation = v,
