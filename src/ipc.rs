@@ -585,23 +585,79 @@ pub(crate) fn is_unsent(e: &io::Error) -> bool {
     wire::is_unsent(e)
 }
 
-/// The API sockets of the KiCad instances of this user, running or not.
-pub(crate) fn sockets() -> Vec<PathBuf> {
-    if let Some(socket) = named(std::env::var_os("KICAD_API_SOCKET")) {
-        return vec![socket];
-    }
-    let temp = std::env::temp_dir();
-    if cfg!(windows) {
-        return windows_pipes(&temp.join("kicad"));
-    }
-    listening(&folders(&temp, std::env::var_os("HOME").as_deref()))
+/// The KiCad that started this program as a plugin, by the variables it sets for one. A program that such a
+/// plugin starts has them too.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Parent {
+    socket: Option<PathBuf>,
+    token: String,
 }
 
-/// The socket `KICAD_API_SOCKET` names. An empty variable names none.
-fn named(variable: Option<OsString>) -> Option<PathBuf> {
-    let path = PathBuf::from(variable.filter(|v| !v.is_empty())?);
-    let plain = path.to_str().and_then(|p| p.strip_prefix("ipc://"));
-    Some(plain.map_or_else(|| path.clone(), PathBuf::from))
+impl Parent {
+    /// The one in this program's environment.
+    pub(crate) fn current() -> Self {
+        Self::of(
+            std::env::var_os("KICAD_API_SOCKET"),
+            std::env::var("KICAD_API_TOKEN").ok(),
+        )
+    }
+
+    /// `socket` and `token` are the values of the variables. An empty one counts as not set.
+    pub(crate) fn of(socket: Option<OsString>, token: Option<String>) -> Self {
+        let socket = socket.filter(|v| !v.is_empty()).map(PathBuf::from);
+        Self {
+            socket: socket.map(
+                |path| match path.to_str().and_then(|p| p.strip_prefix("ipc://")) {
+                    Some(plain) => plain.into(),
+                    None => path,
+                },
+            ),
+            token: token.unwrap_or_default(),
+        }
+    }
+
+    /// The token for the KiCad at `socket`. That of the variable is of the KiCad which set it, and every other
+    /// one refuses it. Empty when none is known.
+    pub(crate) fn token_for(&self, socket: &Path) -> &str {
+        let own = self
+            .socket
+            .as_deref()
+            .is_some_and(|s| same_socket(s, socket));
+        if own { &self.token } else { "" }
+    }
+
+    /// Its socket, then those of `listed` that are others.
+    fn first(self, listed: Vec<PathBuf>) -> Vec<PathBuf> {
+        let Some(own) = self.socket else {
+            return listed;
+        };
+        let others = listed.into_iter().filter(|s| !same_socket(s, &own));
+        let others: Vec<_> = others.collect();
+        std::iter::once(own).chain(others).collect()
+    }
+}
+
+/// Whether two names are of one socket.
+fn same_socket(a: &Path, b: &Path) -> bool {
+    // A pipe has the name of a path and no file.
+    let pipe = |path: &Path| {
+        let name = path.to_string_lossy().replace('/', r"\").to_lowercase();
+        name.strip_prefix(PIPE_PREFIX)
+            .map_or(name.clone(), str::to_owned)
+    };
+    same(a, b) || cfg!(windows) && pipe(a) == pipe(b)
+}
+
+/// The API sockets of the KiCad instances of this user, running or not. The one that started this program as a
+/// plugin comes first.
+pub(crate) fn sockets() -> Vec<PathBuf> {
+    let temp = std::env::temp_dir();
+    let listed = if cfg!(windows) {
+        windows_pipes(&temp.join("kicad"))
+    } else {
+        listening(&folders(&temp, std::env::var_os("HOME").as_deref()))
+    };
+    Parent::current().first(listed)
 }
 
 /// The folders KiCad puts its sockets in, for a program with this temporary and home folder.
@@ -1134,13 +1190,24 @@ mod tests {
         }
     }
 
+    /// KT-IPC-2.1
     #[test]
-    fn an_empty_variable_names_no_socket() {
-        assert_eq!(named(None), None);
-        assert_eq!(named(Some("".into())), None);
-        for name in ["/a/api.sock", "ipc:///a/api.sock"] {
-            assert_eq!(named(Some(name.into())), Some("/a/api.sock".into()));
+    fn a_plugin_finds_its_own_kicad_first_and_the_others_too() {
+        let listed: Vec<PathBuf> = vec!["/a/api.sock".into(), "/a/api-7.sock".into()];
+        for unset in [None, Some("".into())] {
+            assert_eq!(Parent::of(unset, None).first(listed.clone()), listed);
         }
+        for name in ["/a/api-7.sock", "ipc:///a/api-7.sock"] {
+            let plugin = Parent::of(Some(name.into()), Some("secret".into()));
+            assert_eq!(plugin.token_for(&listed[1]), "secret");
+            assert_eq!(plugin.token_for(&listed[0]), "");
+            assert_eq!(plugin.first(listed.clone()), [&*listed[1], &*listed[0]]);
+        }
+        let elsewhere = Parent::of(Some("/b/api.sock".into()), None);
+        assert_eq!(elsewhere.first(listed.clone()).len(), 3);
+        // Whose token it is cannot be told.
+        let token_only = Parent::of(None, Some("secret".into()));
+        assert_eq!(token_only.token_for(&listed[0]), "");
     }
 
     #[test]

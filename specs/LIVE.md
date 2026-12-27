@@ -7,9 +7,11 @@ candidate running without a window.
 
 ## KT-LIVE-1 Connecting
 
-- **1.1** `Client::connect` takes the first KiCad that answers, looked for as in KT-IPC-2.1. `connect_all` gives every one.
+- **1.1** `Client::connect` takes the first KiCad that answers, in the order of KT-IPC-2.1. `connect_all` gives every one.
 - **1.2** A KiCad older than 11, which includes the 10.99 development versions, gives `ApiError::TooOld` with its version.
 - **1.3** After the first answer every command carries that instance's token, so that another KiCad at the same socket refuses it.
+  `KICAD_API_TOKEN` is sent only to the KiCad that `KICAD_API_SOCKET` names: every other one has a token of its own. When that KiCad was
+  closed and another is at its socket, the token of the new one counts. `Options::token` is for every instance.
 - **1.4** `Server` runs `kicad-cli api-server` for a file that is not open, and stops it when dropped. It has no selection and no
   view. Its libraries have to be loaded first with `Client::load_libraries`, which returns when they are.
   `find_cli` takes the newest one from the search path and KiCad's usual folders, so an older one on the path is no obstacle.

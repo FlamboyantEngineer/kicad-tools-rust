@@ -10,7 +10,8 @@ a private `live::Server`. The unsaved-edit and reload tests use a stand-in for t
 
 ## KT-IPC-2 Finding KiCad
 
-- **2.1** Use the socket named by `KICAD_API_SOCKET` when set and not empty. Otherwise look for `api*.sock` directly in the temporary
+- **2.1** KiCad names its own socket in `KICAD_API_SOCKET` for the plugins it starts. When that is set and not empty, its socket comes first
+  and the others follow, each once. The others are `api*.sock` directly in the temporary
   folder's `kicad` directory (`/tmp/kicad` on macOS), on Linux also in `/tmp/kicad` and in the Flatpak's. On Windows, open the named pipe
   `\\.\pipe\<socket path>`. Skip subdirectories such as `kicad\kicad-tools`, where `live::Server` runs private instances.
 - **2.2** A socket that is missing, refuses, or belongs to another user is skipped.

@@ -3,12 +3,12 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::proto::Message;
 use super::{Board, Document, Schematic};
-use crate::ipc::{self, Session};
+use crate::ipc::{self, Parent, Session};
 
 /// How often a busy KiCad is asked again.
 const BUSY_PAUSE: Duration = Duration::from_millis(200);
@@ -113,8 +113,9 @@ pub struct Options {
     /// The name KiCad logs for this program. KiCad allows one open undo step for each name, so the
     /// number of the process and of the [`Client`] in it are added.
     pub name: String,
-    /// The instance's token. KiCad gives plugins it starts one in `KICAD_API_TOKEN`; empty accepts
-    /// whichever instance answers.
+    /// The token to send to every instance. Empty, the default, sends the one of `KICAD_API_TOKEN` to the KiCad
+    /// that `KICAD_API_SOCKET` names, as it does for the plugins it starts, and accepts whichever other
+    /// instance answers.
     pub token: String,
     /// How long one answer may take. Exports and checks get ten minutes.
     pub timeout: Duration,
@@ -127,7 +128,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             name: "kicad-tools".into(),
-            token: std::env::var("KICAD_API_TOKEN").unwrap_or_default(),
+            token: String::new(),
             timeout: Duration::from_secs(15),
             busy_wait: Duration::from_secs(10),
         }
@@ -195,10 +196,14 @@ impl fmt::Debug for Client {
 }
 
 /// Connects to those of `sockets` that answer, and says why the others do not.
-fn answering(sockets: &[PathBuf], options: &Options) -> (Vec<Client>, Vec<ApiError>) {
+fn answering(
+    sockets: &[PathBuf],
+    options: &Options,
+    parent: &Parent,
+) -> (Vec<Client>, Vec<ApiError>) {
     let (mut clients, mut why) = (Vec::new(), Vec::new());
     for socket in sockets {
-        match Client::open(socket, options.clone()) {
+        match Client::open_as(socket, options.clone(), parent) {
             Ok(client) => clients.push(client),
             Err(e) => why.push(e),
         }
@@ -230,7 +235,7 @@ pub(super) fn renewed(clients: &[Client], sockets: &[PathBuf]) -> Result<Vec<Cli
         .iter()
         .filter(|s| !out.iter().any(|c| c.socket() == *s));
     let new: Vec<PathBuf> = new.cloned().collect();
-    let (new, why) = answering(&new, &options);
+    let (new, why) = answering(&new, &options, &Parent::current());
     out.extend(new);
     if out.is_empty() {
         return Err(none(why));
@@ -239,7 +244,8 @@ pub(super) fn renewed(clients: &[Client], sockets: &[PathBuf]) -> Result<Vec<Cli
 }
 
 impl Client {
-    /// Connects to the running KiCad: the one `KICAD_API_SOCKET` names, else the first that answers.
+    /// Connects to the running KiCad: the one `KICAD_API_SOCKET` names when it answers, else the first
+    /// that does.
     ///
     /// # Errors
     /// When none answers. The error is the one of [`Client::connect_any`].
@@ -257,7 +263,7 @@ impl Client {
     /// Connects to every running KiCad that answers. The board and schematic editor of one project
     /// can run as two instances. [`Client::connect_any`] says why when there is none.
     pub fn connect_all(options: &Options) -> Vec<Self> {
-        answering(&ipc::sockets(), options).0
+        answering(&ipc::sockets(), options, &Parent::current()).0
     }
 
     /// [`Client::connect_all`] for a caller that needs at least one.
@@ -266,7 +272,7 @@ impl Client {
     /// When none answers: [`ApiError::TooOld`] when one is older than KiCad 11, else what a KiCad that runs
     /// said, such as that it is busy, else [`ApiError::NotRunning`].
     pub fn connect_any(options: &Options) -> Result<Vec<Self>, ApiError> {
-        let (clients, why) = answering(&ipc::sockets(), options);
+        let (clients, why) = answering(&ipc::sockets(), options, &Parent::current());
         if clients.is_empty() {
             return Err(none(why));
         }
@@ -290,12 +296,20 @@ impl Client {
     /// # Errors
     /// When it is older than KiCad 11, does not answer or belongs to an instance with another token.
     pub fn open(socket: &Path, options: Options) -> Result<Self, ApiError> {
+        Self::open_as(socket, options, &Parent::current())
+    }
+
+    /// [`Client::open`] for a program that `parent` started.
+    fn open_as(socket: &Path, options: Options, parent: &Parent) -> Result<Self, ApiError> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let socket = match socket.to_str().and_then(|s| s.strip_prefix("ipc://")) {
             Some(path) => PathBuf::from(path),
             None => socket.to_owned(),
         };
-        let token = options.token.clone();
+        let (token, of_parent) = match parent.token_for(&socket) {
+            token if options.token.is_empty() && !token.is_empty() => (token.to_owned(), true),
+            _ => (options.token.clone(), false),
+        };
         let name = format!(
             "{} {}-{}",
             options.name,
@@ -311,11 +325,22 @@ impl Client {
                 token,
             }),
         }));
-        let version = client.version()?;
+        let mut version = client.version();
+        if matches!(version, Err(ApiError::NotRunning(_))) && of_parent {
+            // The KiCad that started this program was closed, and another one may be at its socket by now.
+            client.state().token.clear();
+            version = client.version();
+        }
+        let version = version?;
         if version.major < 11 {
             return Err(ApiError::TooOld(version.full));
         }
         Ok(client)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        let state = self.0.state.lock();
+        state.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The socket this client uses.
@@ -361,8 +386,7 @@ impl Client {
     }
 
     fn call_once(&self, command: &Message, limit: Duration) -> Result<Message, ApiError> {
-        let state = self.0.state.lock();
-        let mut state = state.unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state();
         if state.session.as_ref().is_none_or(Session::is_dead) {
             // Nothing was sent, so asking again repeats nothing.
             let not_running = |e: std::io::Error| match e.kind() {
@@ -617,6 +641,7 @@ pub(super) mod tests {
     /// Answers one connection as KiCad does.
     fn serve(
         mut stream: UnixStream,
+        token: &str,
         answer: &impl Fn(&Message) -> Answer,
         log: &mpsc::Sender<Message>,
     ) {
@@ -632,7 +657,12 @@ pub(super) mod tests {
             let command = request.message("message").and_then(Message::unpack);
             let command = command.unwrap();
             let _ = log.send(command.clone());
-            let answer = answer(&command);
+            let given = request.text("header.kicad_token");
+            let answer = if given.is_empty() || given == token {
+                answer(&command)
+            } else {
+                Answer::Reply("AS_TOKEN_MISMATCH", Message::new("google.protobuf.Empty"))
+            };
             let quits = matches!(answer, Answer::Quit);
             let (status, message) = match answer {
                 Answer::Reply(status, message) => (status, message),
@@ -640,7 +670,7 @@ pub(super) mod tests {
                 Answer::Hang => continue,
             };
             let reply = Message::new("common.ApiResponse")
-                .with("header.kicad_token", "token")
+                .with("header.kicad_token", token)
                 .with("status.status", status)
                 .with("status.error_message", "why")
                 .with("message", message.pack())
@@ -671,6 +701,14 @@ pub(super) mod tests {
     pub(crate) fn kicad(
         answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
     ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
+        kicad_with("token", answer)
+    }
+
+    /// [`kicad`] whose token is `token`.
+    fn kicad_with(
+        token: &'static str,
+        answer: impl Fn(&Message) -> Answer + Send + Sync + 'static,
+    ) -> (Result<Client, ApiError>, mpsc::Receiver<Message>, Socket) {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("kicad-tools-test-{}-{count}.sock", std::process::id());
@@ -680,7 +718,7 @@ pub(super) mod tests {
         std::thread::spawn(move || {
             std::thread::scope(|scope| {
                 for stream in listener.incoming() {
-                    scope.spawn(|| serve(stream.unwrap(), &answer, &log));
+                    scope.spawn(|| serve(stream.unwrap(), token, &answer, &log));
                 }
             });
         });
@@ -814,7 +852,7 @@ pub(super) mod tests {
             busy_wait: Duration::ZERO,
             ..Options::default()
         };
-        let why = |all: &[&Socket]| none(answering(&sockets(all), &options).1);
+        let why = |all: &[&Socket]| none(answering(&sockets(all), &options, &Parent::default()).1);
         let gone = Socket("/nothing/here.sock".into());
         let (_, _, old) = kicad(|_| version(10));
         let (_, _, busy) =
@@ -825,8 +863,45 @@ pub(super) mod tests {
         assert!(why(&[&gone, &busy]).is_busy());
         assert!(matches!(why(&[&busy, &old, &gone]), ApiError::TooOld(_)));
         assert_eq!(
-            answering(&sockets(&[&old, &good, &gone]), &options).0.len(),
+            answering(
+                &sockets(&[&old, &good, &gone]),
+                &options,
+                &Parent::default()
+            )
+            .0
+            .len(),
             1
+        );
+    }
+
+    /// KT-LIVE-1.3: with the variables that a plugin gets from the KiCad that started it.
+    #[test]
+    fn a_plugin_reaches_every_kicad_with_the_token_of_each() {
+        let (_, _, own) = kicad_with("own", |_| version(11));
+        let (_, _, other) = kicad_with("other", |_| version(11));
+        let options = Options {
+            timeout: Duration::from_secs(20),
+            ..Options::default()
+        };
+        let plugin = Parent::of(Some(own.0.clone().into()), Some("own".into()));
+        let both = sockets(&[&own, &other]);
+        let (found, why) = answering(&both, &options, &plugin);
+        assert_eq!((found.len(), why), (2, Vec::new()));
+        // The one that started this program was closed, and another one is at its socket.
+        let late = Parent::of(Some(own.0.clone().into()), Some("closed".into()));
+        assert_eq!(answering(&both, &options, &late).0.len(), 2);
+        // Without the socket it is not known whose token it is.
+        let token_only = Parent::of(None, Some("own".into()));
+        assert_eq!(answering(&both, &options, &token_only).0.len(), 2);
+        // One that the caller names is for every instance.
+        let named = Options {
+            token: "own".into(),
+            ..options
+        };
+        let (found, _) = answering(&both, &named, &Parent::default());
+        assert_eq!(
+            found.iter().map(Client::socket).collect::<Vec<_>>(),
+            [&own.0]
         );
     }
 
