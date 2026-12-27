@@ -444,9 +444,10 @@ pub(crate) fn read_hierarchy(
     let complete = match schematic.try_build_instances_by_path() {
         Ok(()) => follow,
         Err(message) => {
-            design
-                .diagnostics
-                .push(Diagnostic::error("kicad.sch.instance-limit", message));
+            design.diagnostics.push(Diagnostic::error(
+                "kicad.sch.instance-limit",
+                message.to_string(),
+            ));
             false
         }
     };
@@ -2286,6 +2287,7 @@ fn read_pin(
     let (number_size, number_visible) = pin_text(number_node);
     Some(Pin {
         number,
+        description: String::new(),
         pad_numbers: Vec::new(),
         name,
         position,

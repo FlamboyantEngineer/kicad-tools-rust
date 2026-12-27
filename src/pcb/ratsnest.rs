@@ -134,8 +134,8 @@ mod tests {
 
     fn board(nets: &[(&str, Option<&str>)]) -> Board {
         let net = |(name, class): &(&str, Option<&str>)| Net {
-            name: (*name).into(),
             class: class.map(Into::into),
+            ..Net::new(*name)
         };
         Board {
             nets: nets.iter().map(net).collect(),

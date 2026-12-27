@@ -758,7 +758,9 @@ pub fn change_stackup(
     let old = board.stack();
     let mut new = new.clone();
     new.renumber();
-    new.check_change(&old).map_err(StackupError::Refused)?;
+    new.check_change(&old).map_err(|issues| {
+        StackupError::Refused(issues.into_iter().map(|issue| issue.text).collect())
+    })?;
     check(&new)?;
 
     let root = crate::sexpr::parse(text)?;

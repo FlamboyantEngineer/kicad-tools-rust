@@ -1862,6 +1862,7 @@ impl<'d> BoardReader<'d> {
         // A pad's mask opening comes from its layer set alone: KiCad stores a pad's
         // `tenting` in the padstack but uses it for vias only.
         let mut pad = Pad {
+            id: None,
             component: Some(component),
             number,
             kind,
