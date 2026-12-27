@@ -7,17 +7,22 @@
   relative to that folder, so the files can be in memory.
 - **1.2** A missing schematic gives `kicad.project.no-schematic`, a missing board `kicad.project.no-board`, both as
   information. When both are missing the result is an error.
-- **1.3** A root schematic or board that exists but cannot be read or parsed fails the whole project.
+- **1.3** A root schematic or board that exists but cannot be loaded or parsed fails the whole project. Bytes that are no UTF-8 do not
+  (1.6).
 - **1.4** A `.kicad_pro` that cannot be read, is not valid JSON, or is nested deeper than 256 levels, is ignored with
   `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
 - **1.5** `Design::source` names the schematic's version and generator, or the board's when there is none.
 - **1.6** `read_project_from` reads the same from an `ecad_model::files::SourceFiles`, files held as bytes, and does not copy the board. A
   file that cannot be loaded is told apart from one that is missing. Bytes that are no UTF-8 are replaced, with the warning
-  `kicad.project.invalid-text`. It also lists the files that were read, and those that were asked for and are not there.
+  `kicad.project.invalid-text`; `read_project`, `read_schematic` and `read_footprint_folder` do the same. It also lists the files that were read, and those that were asked for and are not there.
 - **1.7** `project_files` finds the board, the sheets of the whole hierarchy with their folders, each once, and the sheets that are named but
-  missing, without reading more than the project file and the sheet names; the board is only looked for. They are the files that
+  missing. The caller gives the project file and, for each sheet, the names that `sch::sheet_files` finds in it, which it can keep; the
+  board is only looked for. Names that differ only in case are one sheet when both have the same sheets below them. They are the files that
   reading the project uses. The board is only ever `<project>.kicad_pcb`, and `SourceInfo::board_file` names it.
 - **1.8** `read_project_sheets_from` reads the schematic alone and does not ask for the board or its rules.
+- **1.9** `read_any_bytes` reads a single file from bytes, by the rules of 1.6.
+- **1.10** The routed lengths (`Board::lengths`) are not measured. A program that needs them calls `Board::update_lengths`.
+- **1.11** With `ReadOptions::without_embedded_models` the models stored in the files stay packed (KT-EMBED-1.8).
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
 
@@ -28,8 +33,9 @@
   `schematic.drawing.text_offset_ratio` are used. Names and members of aliases lose their escapes, as labels do. A ratio
   outside 0 to 10 is clamped with `kicad.project.unsupported`. Other settings are ignored.
 - **2.3** `net_settings` gives a net its class: the board's own class, then `netclass_assignments`, then the first matching
-  pattern, then the member list of a KiCad 6 class. `Default` counts only when nothing else matches.
-- **2.4** Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
+  pattern, then the member list of a KiCad 6 class. `Default` counts only when nothing else matches. When a net has several,
+  `Net::classes` holds them all in this order.
+- **2.4** Names and patterns of nets in the settings lose their escapes, as the nets of the board do. Patterns match whole names, with `*` and `?`. Unmatched patterns that look like regular expressions give
   `kicad.project.unsupported`.
 
 - **2.5** `net_settings.net_colors` gives nets the colour of their ratsnest lines, and `pcb_color` of its class gives it to any other
@@ -68,6 +74,9 @@
   before it count, with the same warning. Other constraints are ignored.
 - **4.4** A later rule overrides an earlier one. `priority` counts the rules from the end of the file, the last is 1: of the
   rules of one kind that have a net, the one with the lowest number applies. The nets stay in every rule.
+- **4.5** `skew` with `within_diff_pairs` compares the two nets of each pair: it gives one rule for each pair among the nets of the
+  condition. Without such a pair the rule has no nets, with `kicad.project.unsupported`.
+- **4.6** The preferred value (`opt`) of a delay is not kept, with `kicad.project.unsupported`.
 
 ## KT-PROJECT-5 Text variables
 
@@ -93,8 +102,8 @@
 
 ## KT-PROJECT-7 Local settings
 
-- **7.1** `pcb::hidden_copper_layers` gives the copper layers hidden in the text of a `.kicad_prl`. It reads only the 128-bit
-  `board.visible_layers`; anything else gives an empty list. `read_project` does not read that file.
+- **7.1** `pcb::hidden_layers` gives the layers of a board that the text of a `.kicad_prl` hides. It reads only the 128-bit
+  `board.visible_layers`; anything else gives `None`, which is not the same as nothing hidden. `read_project` does not read that file.
 - **7.2** `pcb::apply_ratsnest_settings` takes the choices about the ratsnest from the text of a `.kicad_prl` over into
   `Board::net_display`: `hidden_nets`, `hidden_netclasses`, a list `visible_items` without `ratsnest`, and `net_color_mode` 0, which switches
   the colours off. Up to KiCad 8 `visible_items` holds numbers, which are ignored. `read_project` does not read that file.

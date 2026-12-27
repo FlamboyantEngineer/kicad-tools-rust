@@ -9,7 +9,11 @@ use kicad_tools::write::symbol_with_report;
 
 fn read(text: &str) -> Vec<SchSymbol> {
     let d = read_symbol_library("t.kicad_sym", text).unwrap_or_else(|e| panic!("{e}: {text}"));
-    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    // Only these have parts that the model does not hold, which the reader says.
+    let more = text.contains("(body_styles") || text.contains("(alternate");
+    let mut said = d.diagnostics.iter();
+    let expected = said.all(|d| more && d.code == "kicad.sch.unsupported");
+    assert!(expected, "{:?}", d.diagnostics);
     d.symbols
 }
 

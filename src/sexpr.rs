@@ -93,12 +93,24 @@ pub(crate) fn parse_file<'a>(
 ) -> Result<Node<'a>, ParseError> {
     let (node, rest) = parse_with_rest(input)?;
     if let Some(offset) = rest {
-        diagnostics.push(Diagnostic::warning(
-            code,
-            format!("{name}: the text after the end of the document (byte {offset}) was not read"),
-        ));
+        diagnostics.push(
+            Diagnostic::warning(
+                code,
+                format!(
+                    "{name}: the text after the end of the document (byte {offset}) was not read"
+                ),
+            )
+            .in_file(name)
+            .on_line(line_at(input, offset)),
+        );
     }
     Ok(node)
+}
+
+/// The line of a byte of `input`, counted from 1.
+pub(crate) fn line_at(input: &str, offset: usize) -> u32 {
+    let ends = input.get(..offset).unwrap_or(input).matches('\n').count();
+    u32::try_from(ends).unwrap_or(u32::MAX).saturating_add(1)
 }
 
 /// Byte offset of the root expression in `input`.
@@ -371,6 +383,16 @@ impl<'a> Node<'a> {
     /// writes them, and they would poison every computation that follows.
     pub fn as_f64(&self) -> Option<f64> {
         self.as_str()?.parse().ok().filter(|v: &f64| v.is_finite())
+    }
+
+    /// Where in the memory of the parsed text this starts, or its first word does. `None` for a string with
+    /// escapes and an empty list, which borrow nothing.
+    pub(crate) fn address(&self) -> Option<usize> {
+        match self {
+            Node::Atom(text) | Node::Str(Cow::Borrowed(text)) => Some(text.as_ptr().addr()),
+            Node::Str(Cow::Owned(_)) => None,
+            Node::List(items) => items.first()?.address(),
+        }
     }
 
     /// The keyword at the head of a list, such as `footprint` in `(footprint …)`.

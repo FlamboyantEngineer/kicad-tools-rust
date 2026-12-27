@@ -2223,7 +2223,8 @@ fn routed_lengths_die_lengths_and_stackup_permittivity() {
   (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
   (segment (start 0 2) (end 10 2) (width 0.25) (layer "F.Cu") (net 2))
 )"#;
-    let board = read_board("len.kicad_pcb", text).unwrap().board.unwrap();
+    let mut board = read_board("len.kicad_pcb", text).unwrap().board.unwrap();
+    board.update_lengths();
     assert_eq!(board.stackup[1].dielectric_constant, Some(4.2));
     assert_eq!(board.stackup[1].loss_tangent, Some(0.02));
     let die = board.pads[0].die.as_ref().expect("die length");

@@ -7,7 +7,7 @@ use ecad_model::files::{Loaded, SourceFiles, Tracked};
 
 use crate::json::Json;
 use crate::sch::{self, RootSheet};
-use crate::{Error, SheetLoader, files};
+use crate::{Error, ReadOptions, files};
 
 /// The board and the sheets of a project. The paths are as the loader gets them: from the project's
 /// folder, or with the folders that the project's name has.
@@ -54,7 +54,20 @@ pub struct ProjectFiles {
 /// # Ok::<(), kicad_tools::Error>(())
 /// ```
 pub fn read_project_from(name: &str, files: &mut dyn SourceFiles) -> Result<Loaded, Error> {
-    read_tracked(name, true, files)
+    read_project_from_with(name, files, &ReadOptions::default())
+}
+
+/// [`read_project_from`] with options.
+///
+/// # Errors
+///
+/// The same as [`read_project_from`].
+pub fn read_project_from_with(
+    name: &str,
+    files: &mut dyn SourceFiles,
+    options: &ReadOptions,
+) -> Result<Loaded, Error> {
+    read_tracked(name, true, options, files)
 }
 
 /// [`read_project_from`] for the schematic alone: sheets, their names and pages. The board, often the
@@ -64,34 +77,27 @@ pub fn read_project_from(name: &str, files: &mut dyn SourceFiles) -> Result<Load
 ///
 /// When there is no schematic, or its root cannot be loaded or is not a KiCad schematic.
 pub fn read_project_sheets_from(name: &str, files: &mut dyn SourceFiles) -> Result<Loaded, Error> {
-    read_tracked(name, false, files)
+    read_tracked(name, false, &ReadOptions::default(), files)
 }
 
 fn read_tracked(
     name: &str,
     with_board: bool,
+    options: &ReadOptions,
     files: &mut dyn SourceFiles,
 ) -> Result<Loaded, Error> {
-    let mut files = Tracked::new(Lent(files));
-    let design = crate::read_project_dyn(name, with_board, &mut files)?;
+    let mut files = Tracked::new(files);
+    let design = crate::read_project_dyn(name, with_board, options, &mut files)?;
     Ok(files.loaded(design))
-}
-
-/// A source of the caller, for [`Tracked`], which wants one of its own.
-struct Lent<'s>(&'s mut dyn SourceFiles);
-
-impl SourceFiles for Lent<'_> {
-    fn read(&mut self, path: &str) -> std::io::Result<Option<Cow<'_, [u8]>>> {
-        self.0.read(path)
-    }
 }
 
 /// Finds the files of a project without reading what is in them: only the project file and the names
 /// of the sheets in each sheet.
 ///
-/// `name` is as for [`read_project_with`](crate::read_project_with). `exists` is asked for the board,
-/// which is not loaded. `load` gives the text of the project file and of sheets; one that cannot be read
-/// counts as missing. A sheet that is no KiCad schematic is listed all the same.
+/// `name` is as for [`read_project_with`](crate::read_project_with), and `project` is the content of the
+/// `.kicad_pro` when there is one. `exists` is asked for the board, which is not loaded. `sheets_in` gives what
+/// [`sheet_files`](crate::sch::sheet_files) gives for the sheet at a path, or `None` when it is not there or
+/// cannot be read: a program that reads the same sheets often can keep these names.
 ///
 /// # Examples
 ///
@@ -106,39 +112,41 @@ impl SourceFiles for Lent<'_> {
 /// ]);
 /// let found = kicad_tools::project_files(
 ///     "demo.kicad_pro",
+///     None,
 ///     |path| files.contains_key(path),
-///     |path| files.get(path),
+///     |path| files.get(path).map(|text| kicad_tools::sch::sheet_files(text)),
 /// );
 /// assert_eq!(found.board.as_deref(), Some("demo.kicad_pcb"));
 /// assert_eq!(found.sheets, ["demo.kicad_sch", "sheets/power.kicad_sch"]);
 /// ```
-pub fn project_files<T: AsRef<[u8]>>(
+pub fn project_files<N: AsRef<str>, L: IntoIterator<Item = N>>(
     name: &str,
+    project: Option<&[u8]>,
     exists: impl FnOnce(&str) -> bool,
-    mut load: impl FnMut(&str) -> Option<T>,
+    mut sheets_in: impl FnMut(&str) -> Option<L>,
 ) -> ProjectFiles {
-    let mut text = |path: &str| {
-        let bytes = load(path)?;
-        Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())
+    let mut children = |path: &str| {
+        let names = sheets_in(path)?.into_iter();
+        Some(names.map(|n| n.as_ref().to_owned()).collect())
     };
-    let mut out = project_sheets(name, &mut text);
+    let mut out = project_sheets(name, project, &mut children);
     let board = format!("{}.kicad_pcb", stem(name));
     out.board = exists(&board).then_some(board);
     out
 }
 
-fn project_sheets(name: &str, load: &mut dyn FnMut(&str) -> Option<String>) -> ProjectFiles {
-    let stem = stem(name);
-    let project = load(&format!("{stem}.kicad_pro")).and_then(|text| Json::parse(&text));
-    let (listed, own) = roots(project.as_ref(), stem);
-    let mut load = |path: &str| Ok(load(path));
-    let mut files = SheetLoader::new(&mut load);
-    let mut load = |path: &str| files.load(path);
+fn project_sheets(
+    name: &str,
+    project: Option<&[u8]>,
+    children: &mut dyn FnMut(&str) -> Option<Vec<String>>,
+) -> ProjectFiles {
+    let project = project.and_then(|bytes| Json::parse(&String::from_utf8_lossy(bytes)));
+    let (listed, own) = roots(project.as_ref(), stem(name));
     let folder = sch::folder_of(name);
     let mut out = ProjectFiles::default();
-    sch::sheet_paths(&folder, &listed, &mut load, &mut out);
+    sch::sheet_paths(&folder, &listed, children, &mut out);
     if out.sheets.is_empty() {
-        sch::sheet_paths(&folder, &own, &mut load, &mut out);
+        sch::sheet_paths(&folder, &own, children, &mut out);
     }
     out
 }
@@ -204,6 +212,7 @@ impl Decoder {
                 "kicad.project.invalid-text",
                 format!("{name} is not all UTF-8; what is not was replaced"),
             )
+            .in_file(name)
         }));
     }
 }

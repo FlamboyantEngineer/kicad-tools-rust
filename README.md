@@ -124,6 +124,7 @@ library item, also when the library it came from is lost.
 It changes the text in place. Refill the zones in KiCad after a change of copper layers.
 
 `project_files` lists the board and the sheets of a project, and `read_project_from` reads them from bytes in memory.
+The routed lengths of a board are measured when you call `Board::update_lengths`, not when it is read.
 `install` finds the installed KiCad, its programs, and where its 3D models and settings are.
 
 With the feature `live`, work on the board that is open in KiCad 11:

@@ -16,6 +16,7 @@
 
 - **1.7** The models for analysis (KT-EMBED-3) have a limit of 128 MiB of their own, so that they never take the place of a model
   to show.
+- **1.8** With `ReadOptions::without_embedded_models` nothing is decoded: every model keeps its path, and nothing is reported.
 
 ## KT-EMBED-2 Writing
 

@@ -17,7 +17,8 @@
 - **2.2** Position and rotation come from `at`, else from the KiCad 10.99 `transform` with its scale. A scale factor
   that is not positive counts as 1, and others are clamped to 0.001 to 1000. The side is the bottom only for
   the bottom copper layer.
-- **2.3** `uid` is the last segment of `path` (the schematic symbol's UUID), else `uuid`, else `tstamp`.
+- **2.3** `uid` is the last segment of `path` (the schematic symbol's UUID), else `uuid`, else `tstamp`. A sheet that is used twice gives two
+  parts of one `uid`. `Component::id` and `Pad::id` are the item's own `uuid` or `tstamp`, also of a locked one.
 - **2.4** `Reference` and `Value` set designator and value, from properties or from `fp_text`. Every property is kept
   under its own name.
 - **2.5** `Description` and `Datasheet`, when filled in and not `~`, are also stored as `description` and `datasheet`.

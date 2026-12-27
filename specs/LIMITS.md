@@ -6,20 +6,31 @@
   read). Writing fails with `WriteError`, changing a library with `LibraryError`, and a running KiCad with `IpcError`.
 - **1.2** Everything else is read as far as possible and reported in `Design::diagnostics`.
 - **1.3** The crate forbids `unsafe` code. Input of any shape must give a result or an error, never a panic.
+- **1.4** `Error` and `LibraryError` give the error behind them as `source()`, and can get new variants.
 
 ## KT-LIMIT-2 Diagnostics
 
 - **2.1** A code has the form `kicad.<document>.<name>`. Skipped and unsupported items are counted: one diagnostic per kind, with the count
   in its message. Of more than 8 kinds of one code the rest share one diagnostic that counts them.
+- **2.2** Each file of a hierarchy counts for itself.
+- **2.3** A value that KiCad would not have written is replaced as before, and reported as a warning, once for each place in the file however
+  often a symbol is placed: a number that is missing, malformed or past the coordinate limit in a place, size, width, length, angle or
+  drill gives `invalid-number`, and an unknown kind of pad or type or shape of a pin `unknown-value`. What a file may leave out is no fault.
+  A track or drawing without its points is skipped.
+- **2.4** A diagnostic names its `file` by the path that the reader asked for, or by the name it was given. Items of one file also have the
+  `line` of the first, the `count`, and in `items` up to 8 designators, pads (`U1.3`), symbols or rules. A program goes by these and the
+  code, never by the message.
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `kicad.pcb.embedded-model` | warning | A 3D model stored in the file is missing, damaged or over a limit |
+| `kicad.pcb.invalid-number` | warning | A number that is missing, malformed or past the limit; 0, a default or the limit is used |
 | `kicad.pcb.open-outline` | warning | `Edge.Cuts` does not close |
 | `kicad.pcb.skipped` | info | Items the reader does not know or the model cannot hold |
 | `kicad.pcb.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
+| `kicad.pcb.unknown-value` | warning | A pad of an unknown kind, read as surface mount |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
 | `kicad.lib.unreadable-footprint` | error | A file of a footprint folder could not be read and is left out |
 | `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
@@ -28,17 +39,19 @@
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-schematic` | info | The project has no schematic |
-| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, limits of custom rules that cannot be read, or a setting out of range |
+| `kicad.project.unsupported` | warning | Net class patterns that look like regular expressions, limits of custom rules that cannot be read or kept, or a setting out of range |
 | `kicad.sch.duplicate-lib-symbol` | warning | Two library symbols of one name |
 | `kicad.sch.inheritance-cycle` | warning | Symbols derived from each other |
 | `kicad.sch.instance-limit` | error | The hierarchy is too large to read or expand |
 | `kicad.sch.invalid-image` | warning | An image is not valid base64 |
+| `kicad.sch.invalid-number` | warning | A number that is missing, malformed or past the limit; 0, a default or the limit is used |
 | `kicad.sch.missing-lib-symbol` | warning | A placed symbol has no library symbol in the file |
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
 | `kicad.sch.missing-sheet` | warning | A child sheet was not found |
 | `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
 | `kicad.sch.skipped` | info | Items the reader does not know |
 | `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
+| `kicad.sch.unknown-value` | warning | A pin of an unknown type, shape or direction, read as passive or a line |
 | `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be read or parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |
 

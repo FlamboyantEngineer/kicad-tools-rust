@@ -10,6 +10,7 @@ use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSource};
 use ruzstd::decoding::StreamingDecoder;
 
+use crate::pcb::ReadOptions;
 use crate::sexpr::Node;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -52,6 +53,15 @@ fn place(model: &mut Model3d, placement: &str) -> Option<()> {
     Some(())
 }
 
+/// The designator of a component, or its footprint's name when it has none.
+fn part_name(component: &Component) -> &str {
+    let names = [&component.designator, &component.footprint];
+    names
+        .into_iter()
+        .find(|n| !n.is_empty())
+        .map_or("", String::as_str)
+}
+
 /// Adds the models for analysis that the store of `footprint` names. On a board, KiCad keeps the
 /// names in the footprint and the data in the store of the board. A file that a model of the
 /// footprint shows is one for rendering, whatever its name.
@@ -81,13 +91,16 @@ fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut V
         if let Some(text) = placement
             && place(&mut *model, text).is_none()
         {
-            diagnostics.push(Diagnostic::warning(
-                "kicad.pcb.embedded-model",
-                format!(
-                    "the {PLACEMENT:?} {text:?} of {} is not understood",
-                    component.footprint
-                ),
-            ));
+            diagnostics.push(
+                Diagnostic::warning(
+                    "kicad.pcb.embedded-model",
+                    format!(
+                        "the {PLACEMENT:?} {text:?} of {} is not understood",
+                        component.footprint
+                    ),
+                )
+                .about(part_name(component)),
+            );
         }
     }
     component.analysis_models = found;
@@ -133,18 +146,22 @@ impl<'n, 'd> Payloads<'n, 'd> {
         }
     }
 
-    fn report(&mut self, name: &str, why: &str) {
+    fn report(&mut self, component: &str, name: &str, why: &str) {
         if self.reported.insert(name.to_owned()) {
-            self.diagnostics.push(Diagnostic::warning(
-                "kicad.pcb.embedded-model",
-                format!("the embedded 3D model {name} {why}"),
-            ));
+            self.diagnostics.push(
+                Diagnostic::warning(
+                    "kicad.pcb.embedded-model",
+                    format!("the embedded 3D model {name} {why}"),
+                )
+                .about(component),
+            );
         }
     }
 
     /// Resolve each model in the scope of the footprint that requested it.
     fn apply(&mut self, component: &mut Component, find: impl Fn(&str) -> Option<&'n Node<'n>>) {
         let [shown, detailed] = [component.models.len(), component.analysis_models.len()];
+        let part = part_name(component).to_owned();
         let sets = std::iter::repeat_n(0, shown).chain(std::iter::repeat_n(1, detailed));
         for (model, set) in component.all_models_mut().zip(sets) {
             let ModelSource::Path { path } = &model.source else {
@@ -157,7 +174,7 @@ impl<'n, 'd> Payloads<'n, 'd> {
                 continue;
             }
             let Some(record) = find(name) else {
-                self.report(name, "is not in the file");
+                self.report(&part, name, "is not in the file");
                 continue;
             };
             let Some(budget) = self.budgets.get_mut(set) else {
@@ -174,7 +191,7 @@ impl<'n, 'd> Payloads<'n, 'd> {
                     Some(Arc::from(decode(&frame, size)?))
                 });
             let Some(bytes) = bytes.clone() else {
-                self.report(name, "is damaged or too large");
+                self.report(&part, name, "is damaged or too large");
                 continue;
             };
             let name = name.to_owned();
@@ -183,7 +200,12 @@ impl<'n, 'd> Payloads<'n, 'd> {
     }
 }
 
-pub(crate) fn resolve(root: &Node, board: &mut Board, diagnostics: &mut Vec<Diagnostic>) {
+pub(crate) fn resolve(
+    root: &Node,
+    board: &mut Board,
+    options: &ReadOptions,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let header = records(root);
     // Components follow file order. The board store wins; two footprints may have
     // distinct local payloads with the same name. Share another footprint's payload
@@ -208,6 +230,9 @@ pub(crate) fn resolve(root: &Node, board: &mut Board, diagnostics: &mut Vec<Diag
             }
         }
     }
+    if !options.embedded_models {
+        return;
+    }
     let mut payloads = Payloads::new(diagnostics);
     for (i, component) in board.components.iter_mut().enumerate() {
         payloads.apply(component, |name| {
@@ -226,12 +251,16 @@ pub(crate) fn resolve_footprints<'n>(
     root: &'n Node<'n>,
     footprints: &[&'n Node<'n>],
     boards: &mut [Board],
+    options: &ReadOptions,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for (footprint, board) in footprints.iter().zip(&mut *boards) {
         for component in &mut board.components {
             add_analysis(footprint, component, diagnostics);
         }
+    }
+    if !options.embedded_models {
+        return;
     }
     let mut payloads = Payloads::new(diagnostics);
     // Index the library header once, independent of how many definitions use it.

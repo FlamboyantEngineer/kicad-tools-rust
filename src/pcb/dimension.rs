@@ -436,7 +436,7 @@ impl BoardReader<'_> {
             return;
         }
         let Some(lines) = dimension_lines(n, text.as_ref()) else {
-            self.note(SKIPPED, "dimension without type or points");
+            self.note(SKIPPED, "dimension without type or points", n);
             return;
         };
         let width =
