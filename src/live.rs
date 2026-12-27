@@ -32,6 +32,7 @@ mod document;
 mod editor;
 pub mod geometry;
 mod libraries;
+pub mod ops;
 mod project;
 pub mod proto;
 mod schematic;

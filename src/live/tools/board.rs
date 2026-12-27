@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::{self, Motion, point};
+use super::super::ops::names;
 use super::super::proto::Message;
 use super::super::{ApiError, Board, ImportOptions, LibraryType, item_id, nm, to_mm, vector};
 use super::items::{
@@ -317,17 +318,13 @@ pub(super) fn named<'a>(
 ) -> Result<Vec<&'a Message>, ApiError> {
     let mut out: Vec<&Message> = Vec::new();
     for name in names {
-        let same = |(reference, footprint): &&(String, Message)| {
-            reference == name || item_id(footprint) == *name
-        };
-        let mut found: Vec<_> = all.iter().filter(same).collect();
-        if found.is_empty() && name.contains(['*', '?']) {
-            found.extend(all.iter().filter(|(reference, _)| fits(name, reference)));
-        }
+        let names = all.iter().map(|(r, f)| (r.as_str(), item_id(f)));
+        let found = names::named(names, name);
         if found.is_empty() {
             return Err(invalid(format!("there is no footprint {name}")));
         }
-        for (_, footprint) in found {
+        for at in found {
+            let (_, footprint) = &all[at];
             if !out.iter().any(|f| item_id(f) == item_id(footprint)) {
                 out.push(footprint);
             }
@@ -463,19 +460,13 @@ fn chosen<'a>(
     change: &Args,
     which: &str,
 ) -> Result<Vec<&'a Message>, ApiError> {
-    let ids = |found: &[&Message]| {
-        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
-        ids.join(", ")
-    };
     let mut names = change.filter("footprints")?;
     if let Some(name) = change.text("reference")? {
         let found = named(all, &[name])?;
         if found.len() > 1 {
-            return Err(invalid(format!(
-                "{which}.reference: {} footprints are called {name}; give an id: {}",
-                found.len(),
-                ids(&found)
-            )));
+            let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
+            let error = names::several("footprints", name, &ids);
+            return Err(invalid(format!("{which}.reference: {error}")));
         }
         names.push(name);
     }
@@ -484,10 +475,11 @@ fn chosen<'a>(
     }
     let found = named(all, &names)?;
     if found.len() > 1 && change.get("x").is_some() && change.get("y").is_some() {
+        let ids: Vec<_> = found.iter().map(|f| item_id(f)).collect();
         return Err(invalid(format!(
             "{which} puts {} footprints on one place: {}",
             found.len(),
-            ids(&found)
+            ids.join(", ")
         )));
     }
     Ok(found)

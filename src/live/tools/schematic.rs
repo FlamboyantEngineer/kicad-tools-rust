@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{Value as Json, json};
 
 use super::super::geometry::point;
+use super::super::ops::names;
 use super::super::proto::Message;
 use super::super::schematic::orientation;
 use super::super::{ApiError, LibraryType, Schematic, Sheet, item_id, nm, vector};
@@ -413,31 +414,44 @@ impl Placed {
         at.ok_or_else(|| invalid(format!("there is no sheet {name}")))
     }
 
-    /// The symbols that references, patterns and ids name: every unit. None is an error.
+    /// The symbols that references, patterns and ids name: every unit. None is an error. A reference that
+    /// is there, such as the `R?` of a part without a number, is no pattern.
     pub(super) fn named(&self, names: &[&str]) -> Result<Vec<usize>, ApiError> {
         let mut out = Vec::new();
         for name in names {
-            let before = out.len();
-            for (at, (_, symbol)) in self.symbols.iter().enumerate() {
-                let fit = if name.contains(['*', '?']) {
-                    fits(name, reference(symbol))
-                } else {
-                    reference(symbol) == *name || item_id(symbol) == *name
-                };
-                if fit && !out.contains(&at) {
+            let all = self.symbols.iter().map(|(_, s)| (reference(s), item_id(s)));
+            let found = names::named(all, name);
+            if found.is_empty() {
+                return Err(invalid(format!("there is no symbol {name}")));
+            }
+            for at in found {
+                if !out.contains(&at) {
                     out.push(at);
                 }
-            }
-            if out.len() == before {
-                return Err(invalid(format!("there is no symbol {name}")));
             }
         }
         Ok(out)
     }
 
+    /// The units of the one part a reference, a pattern or an id names. Several parts are an error: those
+    /// with other references, and those that have the same one without a number.
+    pub(super) fn part(&self, name: &str) -> Result<Vec<usize>, ApiError> {
+        let found = self.named(&[name])?;
+        let symbols = || found.iter().map(|at| &self.symbols[*at].1);
+        // A sheet that is used twice shows one symbol in two places, under two references.
+        let ids: BTreeSet<_> = symbols().map(item_id).collect();
+        let references: BTreeSet<_> = symbols().map(reference).collect();
+        let numbered = references.iter().all(|r| split_reference(r).is_some());
+        if ids.len() > 1 && (references.len() > 1 || !numbered) {
+            let ids: Vec<_> = ids.into_iter().collect();
+            return Err(names::several("symbols", name, &ids));
+        }
+        Ok(found)
+    }
+
     /// The pin of a part, whichever unit it is on, and the index of its sheet.
     fn pin(&self, name: &str, number: &str) -> Result<(usize, Pin), ApiError> {
-        let symbols = self.named(&[name])?;
+        let symbols = self.part(name)?;
         let found = symbols.iter().find_map(|at| {
             let (sheet, symbol) = &self.symbols[*at];
             find_pin(&pins_of(symbol), number).map(|p| (*sheet, p))
@@ -1310,7 +1324,10 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let mut moved_pins = Vec::new();
     for change in args.objects("changes")? {
         let mut names = change.texts("references")?;
-        names.extend(change.text("reference")?);
+        if let Some(name) = change.text("reference")? {
+            placed.part(name)?;
+            names.push(name);
+        }
         let found = placed.named(&names)?;
         if found.is_empty() {
             return Err(invalid("a change names no symbol"));

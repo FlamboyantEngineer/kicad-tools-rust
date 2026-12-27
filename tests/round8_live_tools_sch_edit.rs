@@ -949,6 +949,45 @@ fn parts_without_a_number_are_changed_one_by_one() {
         ("a", "R1")
     );
 }
+/// KT-TOOLS-4.13: `R?` is what KiCad calls a new part, and no pattern while there is one.
+#[test]
+fn a_part_without_a_number_is_named_by_its_reference() {
+    let world = || {
+        let parts = [
+            ("R1", "r1", 50.8),
+            ("R2", "r2", 60.96),
+            ("R?", "new", 71.12),
+        ];
+        let parts = parts.map(|(reference, id, y)| part(reference, id, 50.8, y));
+        one_sheet(parts.into(), vec![])
+    };
+    let (k, w) = kicad(world());
+    let change = json!({"changes": [{"reference": "R?", "value": "1k"}]});
+    k.call("edit_symbols", &change).unwrap();
+    let ids: Vec<_> = updated(&w)
+        .iter()
+        .map(|s| s.text("id.value").to_owned())
+        .collect();
+    assert_eq!(ids, ["new"]);
+
+    let to = |name: &str| json!({"connections": [{"reference": name, "pin": "1", "net": "VCC"}]});
+    let (done, made) = connect(world(), &to("R?"));
+    done.unwrap();
+    assert_eq!(made, ["LocalLabel VCC (45.72, 71.12)"]);
+    let (done, made) = connect(world(), &to("R*"));
+    assert!(text(&done).contains("3 symbols are called R*"), "{done:?}");
+    assert!(made.is_empty(), "{made:?}");
+
+    let mut two = world();
+    let more = part("R?", "newer", 50.8, 81.28);
+    two.items.get_mut("/r").unwrap().push(more);
+    let (k, w) = kicad(two);
+    let refused = text(&k.call("edit_symbols", &change));
+    assert!(refused.contains("give an id: new, newer"), "{refused}");
+    let both = json!({"changes": [{"references": ["R?"], "value": "1k"}]});
+    k.call("edit_symbols", &both).unwrap();
+    assert_eq!(updated(&w).len(), 2);
+}
 /// KT-TOOLS-4.5: a sheet file used twice has one drawing.
 #[test]
 fn a_symbol_on_a_sheet_used_twice_moves_once() {

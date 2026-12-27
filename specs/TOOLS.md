@@ -114,6 +114,9 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **4.11** A new sheet's name is not empty, has no slash, and is not that of another sheet below the same parent.
 - **4.12** `update_schematic_from_pcb` takes over the usual parts without those switched off, or only those switched on. With everything off it
   is an error.
+- **4.13** Symbols are named as footprints are (3.1): by reference or id, and only when none has that name by a pattern, so `R?` is the part
+  without a number while there is one. A `reference` that names one part, for a change, a connection or the end of a wire, is an error when it
+  fits several. The units of a part with a number are one part; several parts called `R?` are told apart by their ids.
 
 ## KT-TOOLS-5 Exports and settings
 
