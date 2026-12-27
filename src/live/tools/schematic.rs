@@ -14,8 +14,8 @@ use super::board::lock;
 use super::files::{inside, plain, real};
 use super::items::{field_text, project_path, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, fits, invalid, library_id, load_libraries, page, sheet, step,
-    tried, update,
+    Args, Effect, Entry, Scope, Toolbox, at, fits, invalid, library_id, load_libraries, page,
+    sheet, step, tried, update,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -23,6 +23,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_schematic_nets",
         description: "The nets of the open schematic with their pins, such as R1.2, over all sheets.",
         effect: Effect::Reads,
+        scope: Scope::Schematic,
         properties: r#"
             "query": {"type": "string", "description": "Part of a name, or a pattern with * and ?."},
             "min_pins": {"type": "integer", "description": "1 with max_pins 1 finds pins that are alone on a net."},
@@ -36,6 +37,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_symbol_pins",
         description: "The pins of placed symbols: number, name, type, net, the place wires connect to, and the direction that leads away from the symbol.",
         effect: Effect::Reads,
+        scope: Scope::Schematic,
         properties: r#"
             "references": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."}"#,
         required: &["references"],
@@ -45,6 +47,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "place_symbols",
         description: "Place symbols from libraries on the schematic and connect their pins, all in one undo step. connect maps pin numbers to nets: each pin gets a label facing away from the symbol, or the power symbol named like the net. no_connect marks pins left open on purpose. The reply gives the place of every pin. Keep everything on the 1.27 mm grid.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "symbols": {"type": "array", "items": {"type": "object", "properties": {
                 "library_id": {"type": "string", "description": "Such as Device:R."},
@@ -69,6 +72,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "connect_pins",
         description: "Connect pins of placed symbols, in one undo step. connections put a net's label or power symbol on a pin, or mark it as not connected. wires join two ends, each a pin or a point, with one bend at most. Junctions are added where wires meet.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "connections": {"type": "array", "items": {"type": "object", "properties": {
                 "reference": {"type": "string"}, "pin": {"type": "string"},
@@ -89,6 +93,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_symbols",
         description: "Change placed symbols: reference, value, footprint, other fields, flags, place, or the library symbol. Values and fields go to every unit of a part. Wires stay where they are when a symbol moves.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "changes": {"type": "array", "items": {"type": "object", "properties": {
                 "references": {"type": "array", "items": {"type": "string"}, "description": "References, patterns with * and ?, or ids."},
@@ -109,6 +114,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "add_sheets",
         description: "Add hierarchical sheets, each with a new empty file, in one undo step. pins connect a hierarchical label of the new sheet to the parent.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "sheets": {"type": "array", "items": {"type": "object", "properties": {
                 "name": {"type": "string"}, "file": {"type": "string", "description": "A new .kicad_sch file, from the project's folder."},
@@ -126,6 +132,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "copy_sheet",
         description: "Copy a sheet and all it holds into a new sheet with its own file, such as for another channel. References are numbered on by reference_offset, and labels in rename_nets get other names. Two undo steps: the sheet, then what is on it. A sheet that has sheets inside is refused.",
         effect: Effect::Edits,
+        scope: Scope::Schematic,
         properties: r#"
             "source": {"type": "string", "description": "A sheet's name or path."},
             "name": {"type": "string"}, "file": {"type": "string"},
@@ -139,6 +146,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "update_schematic_from_pcb",
         description: "Change the open schematic to match the board, as Update Schematic from PCB does. Say what to take over; without any of the switches it is references, values, footprints and attributes. Both documents have to be open in the same KiCad.",
         effect: Effect::Writes,
+        scope: Scope::Schematic,
         properties: r#"
             "dry_run": {"type": "boolean", "description": "Report what would change. Default false."},
             "references": {"type": "boolean"}, "values": {"type": "boolean"}, "footprints": {"type": "boolean"},

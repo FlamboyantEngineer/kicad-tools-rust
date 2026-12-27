@@ -17,7 +17,7 @@ use crate::write::{SYMBOL_VERSION, quote};
 
 use super::super::{ApiError, Client, Document, LibraryScope, LibraryType, Schematic, Sheet};
 use super::files::{BACKUPS, Changes, backups, plain, restore};
-use super::{Args, Effect, Entry, Toolbox, fits, invalid, is_board, library_id, page};
+use super::{Args, Effect, Entry, Scope, Toolbox, fits, invalid, is_board, library_id, page};
 
 pub(super) mod extract;
 
@@ -26,6 +26,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "find_library_uses",
         description: "Where a library, or one item of it, is used: placed symbols, their footprint fields, footprints on boards, and the footprints that a project's own symbols come with. Looks through the files of the open project, with its unsaved changes, of further projects, and of the global symbol libraries that are not KiCad's own. not_searched names what could not be looked at.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#"
             "kind": {"enum": ["symbol", "footprint"]},
             "library": {"type": "string", "description": "A library's name, or an item such as Device:R."},
@@ -39,6 +40,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "manage_library",
         description: "Change a library as a whole: create an empty one and list it; add an existing one to the table; rename it with all uses; move its file or folder; set_path points the table elsewhere; remove takes it out of the table; delete also deletes its files. Everything is backed up. A design that has to change must be saved, and KiCad opens it again. A changed table counts once the project is opened again. A row that names a whole table of libraries, as KiCad's own do, can only be removed.",
         effect: Effect::Writes,
+        scope: Scope::Libraries,
         properties: r#"
             "action": {"enum": ["create", "add", "rename", "move", "set_path", "remove", "delete"]},
             "kind": {"enum": ["symbol", "footprint"]},
@@ -57,6 +59,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "manage_library_items",
         description: "Copy, move, rename or delete symbols or footprints in libraries. Move to another name renames. The designs that use a moved item follow; a copy leaves them unless update_uses. Everything is backed up. A design that has to change must be saved, and KiCad opens it again.",
         effect: Effect::Writes,
+        scope: Scope::Libraries,
         properties: r#"
             "action": {"enum": ["copy", "move", "delete"]},
             "kind": {"enum": ["symbol", "footprint"]},
@@ -76,6 +79,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "restore_library_backup",
         description: "Bring back the files that manage_library, manage_library_items, extract_library_items or reuse_sheet changed. Without backup, lists the backups. A restore is backed up too.",
         effect: Effect::Writes,
+        scope: Scope::Libraries,
         properties: r#"
             "backup": {"type": "string", "description": "The backup such a tool gave."},
             "force": {"type": "boolean", "description": "Also when files changed since, or lie outside the project's folder. Default false."},
@@ -98,6 +102,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "compare_footprints",
         description: "Compare the footprints of one library with those of the same names in another, such as KiCad's own: identical files, the same content, what differs (pads, drawing, texts, models, settings), or missing there.",
         effect: Effect::Reads,
+        scope: Scope::Libraries,
         properties: r#"
             "library": {"type": "string"},
             "with": {"type": "string", "description": "The other library's name in the table, or the path of a .pretty folder."},

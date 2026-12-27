@@ -1,5 +1,5 @@
 //! Pictures and measuring against stand-ins for KiCad and for `kicad-cli` (KT-TOOLS-8).
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 
@@ -446,4 +446,62 @@ fn a_footprint_picture_says_what_is_wrong() {
             "{error}"
         );
     }
+}
+
+/// KT-LIVE-8.3, KT-TOOLS-5.3
+#[test]
+fn an_export_without_a_window_has_the_changes() {
+    use kicad_tools::live::export::Kind;
+    for window in [false, true] {
+        let c = with_cli(&format!("current-{window}"));
+        let live = board("(property \"State\" \"UNSAVED\")");
+        c.put("a.kicad_pcb", board("(property \"State\" \"SAVED\")"));
+        {
+            let mut w = c.world.lock().unwrap();
+            w.board = Some(live);
+            w.window = window;
+        }
+        let board = c.kicad.board().unwrap();
+        let output = c.root.join("out.svg");
+        let made = board.export_current(Kind::BoardSvg.job(), &output);
+        if window {
+            // The open KiCad is asked itself, and this stand-in for it has no exports.
+            assert!(made.unwrap_err().is_unsupported());
+            continue;
+        }
+        assert_eq!(made.unwrap().files, std::slice::from_ref(&output));
+        assert!(output.is_file());
+        let copy = std::fs::read_to_string(c.root.join("seen/a.kicad_pcb")).unwrap();
+        assert!(copy.contains("UNSAVED"));
+    }
+}
+
+/// KT-TOOLS-5.1
+#[test]
+fn an_export_goes_into_the_folders_the_host_allows() {
+    let c = with_cli("folders");
+    {
+        let mut w = c.world.lock().unwrap();
+        w.board = Some(board(""));
+        w.window = false;
+    }
+    let (out, other) = (c.root.join("out"), c.root.join("other"));
+    let args = |file: PathBuf| json!({"kind": "pcb_svg", "output": file});
+    let error = c.call("export_file", args(out.join("a.svg"))).unwrap_err();
+    assert!(error.contains("not a path inside the project's folder"));
+
+    let kicad = c.kicad.clone().output_folders(vec![out.clone()]);
+    let export = |file: PathBuf| kicad.call("export_file", &args(file));
+    export(out.join("deep/a.svg")).unwrap();
+    assert!(out.join("deep/a.svg").is_file());
+    // The project's folder stays, by a path from it.
+    export("a.svg".into()).unwrap();
+    assert!(c.at("a.svg").is_file());
+    for no in [other.join("a.svg"), out.join("../other/a.svg")] {
+        assert!(export(no).is_err());
+    }
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, out.join("link")).unwrap();
+    assert!(export(out.join("link/a.svg")).is_err());
+    assert!(!other.join("a.svg").exists());
 }

@@ -18,10 +18,10 @@ requirement and its tests in the same pull request.
 | [WRITE-FOOTPRINT.md](WRITE-FOOTPRINT.md) | Writing `.kicad_mod`, changing in place | `tests/write_roundtrip.rs`, `src/write.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_footprint.rs`, `tests/writer_reports.rs` |
 | [WRITE-SYMBOL.md](WRITE-SYMBOL.md) | Writing library symbols, version thresholds, replacing, changing in place | `tests/symbol_roundtrip.rs`, `src/write/symbol.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_symbol.rs`, `tests/writer_reports.rs` |
 | [LIBRARY-TABLE.md](LIBRARY-TABLE.md) | `sym-lib-table` and `fp-lib-table`, copying, renaming and removing symbols, where library items are used, taking items out of designs | `src/library.rs`, `src/library/*.rs`, `tests/library_items.rs`, `tests/extract.rs`, `src/links.rs`, `src/write/patch.rs`, `tests/round8_kicad_write_library.rs` |
-| [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs` |
+| [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs`, `src/live/client.rs`, `src/live/libraries.rs`, `src/live/proto.rs` |
 | [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/round8_kicad_live_*.rs`, `tests/live.rs` (needs KiCad) |
-| [TOOLS.md](TOOLS.md) | The open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/round8_live_tools_*.rs`, `tests/live.rs` |
 | [EDIT.md](EDIT.md) | Feature `edit`: changing boards and fields of sheets that are not open in KiCad | `tests/edit.rs`, `tests/edit_fields.rs` |
+| [TOOLS.md](TOOLS.md) | Feature `live-tools`: the open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/round8_live_tools_*.rs`, `tests/live.rs` |
 | [LIMITS.md](LIMITS.md) | Errors, diagnostic codes, limits, what is not supported | `tests/diagnostics.rs`, `tests/input_integrity.rs`, `tests/round8_kicad_pcb_limits.rs`, `tests/round8_kicad_sch_limits.rs`, `tests/round8_kicad_core_documents.rs` |
 
 Terms: *the model* is `ecad-model`, whose own documentation defines its types and conventions. A

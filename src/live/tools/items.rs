@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
+use super::super::export::Kind;
 use super::super::proto::Message;
-use super::super::{ApiError, Board, Document, Schematic, geometry, item_id};
+use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry, item_id};
 use super::board::wanted_nets;
-use super::pictures::Copy;
+use super::files::{inside, plain};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, fits, invalid, is_board, mm,
-    page, revision, sheet,
+    Args, Effect, Entry, Scope, Toolbox, at, created, edit_step, existing, fits, invalid, is_board,
+    mm, page, revision, sheet,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -18,6 +19,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_session",
         description: "What is open in KiCad: each document with its project, unsaved changes and revision, and the sheets of the schematic. The revision changes with every edit; pass it to an edit to be sure nothing changed since you read.",
         effect: Effect::Reads,
+        scope: Scope::Session,
         properties: "",
         required: &[],
         run: session,
@@ -26,6 +28,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_items",
         description: "List items of the open board or schematic, one short row each: id, kind, place, layer, net, text. Filters combine.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "kinds": {"type": "array", "items": {"type": "string"}, "description": "pcb: footprint pad track arc via zone text textbox shape dimension group table image barcode field marker point. schematic: symbol wire junction no_connect label global_label hierarchical_label directive_label sheet text textbox shape image table bus_entry group rule_area. All when left out."},
@@ -43,6 +46,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_items",
         description: "Every property of items by id, in the JSON form that edit_items takes: lengths in nanometres.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "ids": {"type": "array", "items": {"type": "string"}}"#,
@@ -53,6 +57,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_item_schema",
         description: "The properties of a KiCad message such as board.types.Track, schematic.types.GlobalLabel or board.jobs.RunBoardJobExportGerbers, for edit_items, export_file and send_command. Without a name, the names that hold query.",
         effect: Effect::Reads,
+        scope: Scope::Session,
         properties: r#"
             "name": {"type": "string"},
             "query": {"type": "string"},
@@ -64,6 +69,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "edit_items",
         description: "Create, change and delete items of any kind in one undo step. Use the narrower tools where they fit. create takes whole items with an @type; update takes an id and only the properties to change; both as get_items shows them.",
         effect: Effect::Edits,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "sheet": {"type": "string", "description": "Schematic: the sheet new items go to. Default the root."},
@@ -77,6 +83,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "get_selection",
         description: "The items the user has selected in KiCad's window, as short rows.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: selection,
@@ -85,6 +92,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "select_items",
         description: "Select items in KiCad's window in place of what is selected, and bring them into view, to show them to the user. No ids clears the selection.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "ids": {"type": "array", "items": {"type": "string"}},
@@ -96,6 +104,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "run_design_checks",
         description: "Run KiCad's DRC on the open board or ERC on the open schematic, unsaved changes included. counts has every code with its number; findings can be filtered.",
         effect: Effect::Reads,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "severity": {"enum": ["error", "warning"]},
@@ -109,6 +118,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "save_document",
         description: "Save the open board or schematic in KiCad.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: |kicad, args| {
@@ -120,6 +130,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "revert_document",
         description: "Load the open board or schematic again from disk. Unsaved changes and the undo history are lost.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#""document": {"enum": ["pcb", "schematic"]}"#,
         required: &[],
         run: |kicad, args| {
@@ -131,6 +142,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "export_file",
         description: "Write an export of the open document, unsaved changes included.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "kind": {"enum": ["gerbers", "drill", "position", "ipc2581", "odb", "ipcd356", "step", "glb", "stats", "pcb_pdf", "pcb_svg", "render", "schematic_pdf", "schematic_svg", "bom", "netlist", "spice"]},
             "output": {"type": "string", "description": "The file, or for gerbers and drill the folder, from the project's folder."},
@@ -144,6 +156,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "send_command",
         description: "Send any command of KiCad's API, for what no other tool does. The open document is filled in. get_item_schema with query commands lists the commands. Changes made this way are not grouped into an undo step.",
         effect: Effect::Writes,
+        scope: Scope::Either,
         properties: r#"
             "document": {"enum": ["pcb", "schematic"]},
             "command": {"type": "string", "description": "Such as common.commands.GetVersion."},
@@ -237,7 +250,7 @@ pub(super) fn layer(board: &Board, name: &str) -> Result<String, ApiError> {
         found => found?,
     };
     if none(&found) {
-        return Err(invalid(format!("there is no layer {name}")));
+        return Err(ApiError::not_found("layer", name));
     }
     Ok(found)
 }
@@ -705,7 +718,7 @@ fn select(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 }
 
 fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
-    use super::super::Severity;
+    use ecad_model::Severity;
     let document = kicad.document(args)?;
     let (check, sheets) = if is_board(&document) {
         (Board::new(document).check()?, Vec::new())
@@ -720,22 +733,23 @@ fn check(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     };
     let mut counts = serde_json::Map::new();
     for f in &check.findings {
-        let count = counts.entry(f.code.clone()).or_insert(json!(0));
+        let count = counts.entry(f.diagnostic.code.clone()).or_insert(json!(0));
         *count = json!(count.as_u64().unwrap_or(0) + 1);
     }
     let (severity, codes) = (args.text("severity")?, args.filter("codes")?);
     let findings: Vec<_> = check
         .findings
         .iter()
-        .filter(|f| severity.is_none_or(|s| s == name(f.severity)))
-        .filter(|f| codes.is_empty() || codes.contains(&f.code.as_str()))
+        .filter(|f| severity.is_none_or(|s| s == name(f.diagnostic.severity)))
+        .filter(|f| codes.is_empty() || codes.contains(&f.diagnostic.code.as_str()))
         .map(|f| {
+            let about = &f.diagnostic;
             let mut out = json!({
-                "code": f.code,
-                "severity": name(f.severity),
-                "message": f.message,
-                "at": f.at,
-                "items": f.items,
+                "code": about.code,
+                "severity": name(about.severity),
+                "message": about.message,
+                "at": about.at.map(|p| at([p.x, p.y.saturating_neg()])),
+                "items": about.items,
             });
             if !f.sheet.is_empty() {
                 let sheet = sheets.iter().find(|s| s.path == f.sheet);
@@ -767,112 +781,33 @@ pub(super) fn project_path(document: &Document, given: &str) -> Result<PathBuf, 
     Ok(document.folder().join(given))
 }
 
-/// The message, its preset options as JSON, and whether it writes a folder.
-pub(super) fn job(kind: &str) -> Option<(&'static str, Json, bool)> {
-    let picture = json!({ "plotSettings": { "scale": 1.0, "drillMarks": "PDM_SMALL" },
-        "pageMode": "BJPM_ALL_LAYERS_ONE_PAGE" });
-    let model = |format: &str| {
-        json!({ "format": format, "overwrite": true, "includeUnspecified": true,
-            "exportBoardBody": true, "exportComponents": true, "substituteModels": true,
-            "boardOutlinesChainingEpsilon": 0.01 })
-    };
-    // KiCad uses its message for places here too; the numbers are shares from 0 to 1. Without them
-    // the picture is black.
-    let light = |share: f64| json!({ "xNm": share, "yNm": share, "zNm": share });
-    let pages = json!({ "plotSettings": { "plotAll": true, "plotDrawingSheet": true } });
-    Some(match kind {
-        "gerbers" => (
-            "board.jobs.RunBoardJobExportGerbers",
-            json!({ "useBoardPlotParams": true, "createGerberJobFile": true,
-                "includeNetlistAttributes": true, "useX2Format": true, "precision": "GP_6" }),
-            true,
-        ),
-        "drill" => (
-            "board.jobs.RunBoardJobExportDrill",
-            json!({ "format": "DF_EXCELLON", "units": "U_MM", "origin": "DO_ABSOLUTE",
-                "zerosFormat": "DZF_DECIMAL" }),
-            true,
-        ),
-        "position" => (
-            "board.jobs.RunBoardJobExportPosition",
-            json!({ "side": "PS_BOTH", "units": "U_MM", "format": "PF_CSV", "singleFile": true }),
-            false,
-        ),
-        "ipc2581" => (
-            "board.jobs.RunBoardJobExportIpc2581",
-            json!({ "units": "U_MM", "version": "IPC2581V_C", "precision": 6 }),
-            false,
-        ),
-        "odb" => (
-            "board.jobs.RunBoardJobExportODB",
-            json!({ "units": "U_MM", "precision": 2, "compression": "ODBC_ZIP" }),
-            false,
-        ),
-        "ipcd356" => ("board.jobs.RunBoardJobExportIpcD356", json!({}), false),
-        "step" => ("board.jobs.RunBoardJobExport3D", model("B3D_STEP"), false),
-        "glb" => ("board.jobs.RunBoardJobExport3D", model("B3D_GLB"), false),
-        "stats" => (
-            "board.jobs.RunBoardJobExportStats",
-            json!({ "format": "SOF_JSON", "units": "U_MM" }),
-            false,
-        ),
-        "pcb_pdf" => ("board.jobs.RunBoardJobExportPdf", picture, false),
-        "pcb_svg" => ("board.jobs.RunBoardJobExportSvg", picture, false),
-        "render" => (
-            "board.jobs.RunBoardJobExportRender",
-            json!({ "format": "RF_PNG", "quality": "RQ_BASIC", "side": "RS_TOP", "width": 1600,
-                "height": 900, "zoom": 1.0, "appearancePreset": "follow_plot_settings", "antiAlias": true,
-                "lightTopIntensity": light(0.3), "lightBottomIntensity": light(0.1),
-                "lightSideIntensity": light(0.2), "lightCameraIntensity": light(0.2),
-                "lightSideElevation": 60 }),
-            false,
-        ),
-        "schematic_pdf" => ("schematic.jobs.RunSchematicJobExportPdf", pages, false),
-        "schematic_svg" => ("schematic.jobs.RunSchematicJobExportSvg", pages, true),
-        "bom" => (
-            "schematic.jobs.RunSchematicJobExportBOM",
-            json!({ "groupSymbols": true,
-                "format": { "fieldDelimiter": ",", "stringDelimiter": "\"", "refDelimiter": "," },
-                "fields": { "sortField": "Reference", "sortDirection": "BSD_ASCENDING", "fields": [
-                    { "name": "Reference", "label": "Reference" },
-                    { "name": "Value", "label": "Value", "groupBy": true },
-                    { "name": "Footprint", "label": "Footprint", "groupBy": true },
-                    { "name": "${QUANTITY}", "label": "Qty" },
-                    { "name": "${DNP}", "label": "DNP", "groupBy": true },
-                ] } }),
-            false,
-        ),
-        "netlist" => (
-            "schematic.jobs.RunSchematicJobExportNetlist",
-            json!({ "format": "SNF_KICAD_SEXPR" }),
-            false,
-        ),
-        "spice" => (
-            "schematic.jobs.RunSchematicJobExportNetlist",
-            json!({ "format": "SNF_SPICE" }),
-            false,
-        ),
-        _ => return None,
-    })
+/// Where an export may go: into the project's folder, or by a whole path into one the host allows.
+fn output_path(kicad: &Toolbox, document: &Document, given: &str) -> Result<PathBuf, ApiError> {
+    let path = Path::new(given);
+    if path.is_absolute() && kicad.outputs.iter().any(|folder| inside(folder, path)) {
+        return Ok(plain(path));
+    }
+    project_path(document, given)
 }
 
 fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let kind = args.needs_text("kind")?;
-    let (name, preset, folder) =
-        job(kind).ok_or_else(|| invalid(format!("there is no export {kind}")))?;
-    let document: Document = if name.starts_with("board.") {
+    let kind =
+        Kind::from_name(kind).ok_or_else(|| invalid(format!("there is no export {kind}")))?;
+    let folder = kind.is_folder();
+    let document: Document = if kind.document() == DocumentKind::Board {
         (*kicad.board()?).clone()
     } else {
         (*kicad.schematic()?).clone()
     };
-    let output = project_path(&document, args.needs_text("output")?)?;
+    let output = output_path(kicad, &document, args.needs_text("output")?)?;
     let taken = if output.is_dir() {
         !folder || output.read_dir().is_ok_and(|mut d| d.next().is_some())
     } else {
         output.exists()
     };
     if taken && !args.flag("overwrite")?.unwrap_or(false) {
-        return Err(invalid(format!("{} exists already", output.display())));
+        return Err(ApiError::Exists(output));
     }
     let parent = if folder {
         Some(output.as_path())
@@ -881,18 +816,13 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     };
     if let Some(parent) = parent {
         let made = std::fs::create_dir_all(parent);
-        made.map_err(|e| invalid(format!("{}: {e}", parent.display())))?;
+        made.map_err(|e| ApiError::io(parent, &e))?;
     }
     let bad = |e: super::super::proto::ProtoError| invalid(e.to_string());
-    let mut job = Message::from_json(name, &preset).map_err(bad)?;
+    let mut job = kind.job();
     if job.has_field("plot_settings.layers") {
         let board = Board::new(document.clone());
-        let mut layers = layers(&board, &args.filter("layers")?)?;
-        if layers.is_empty() && kind != "gerbers" {
-            layers = ["BL_F_Cu", "BL_F_SilkS", "BL_Edge_Cuts"]
-                .map(String::from)
-                .into();
-        }
+        let layers = layers(&board, &args.filter("layers")?)?;
         if !layers.is_empty() {
             job = job.with_all("plot_settings.layers", layers);
         }
@@ -901,9 +831,7 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         job.merge_json(&Json::Object(options.0.clone()))
             .map_err(bad)?;
     }
-    let copy = Copy::to_export(kicad, &document)?;
-    let source = copy.as_ref().map_or(&document, |c| &c.document);
-    let done = source.export(job, &output)?;
+    let done = document.export_current(job, &output)?;
     let mut out = json!({ "files": done.files });
     if !done.warning.is_empty() {
         out["warning"] = json!(done.warning);
@@ -911,7 +839,8 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(out)
 }
 
-fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+/// The command of `send_command`, and whether it is for one document.
+fn command(args: &Args) -> Result<(Message, bool), ApiError> {
     let name = args.needs_text("command")?;
     let name = name.strip_prefix("kiapi.").unwrap_or(name);
     // `SaveDocument` is enough for `common.commands.SaveDocument`.
@@ -924,6 +853,17 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let of_a_document = ["document", "board", "schematic", "header"]
         .iter()
         .any(|f| has(f));
+    Ok((command, of_a_document))
+}
+
+/// Whether the command of `send_command` changes a document, by its name.
+pub(super) fn is_change(args: &Args) -> Result<bool, ApiError> {
+    let (command, of_a_document) = command(args)?;
+    Ok(of_a_document && !command.is_question())
+}
+
+fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
+    let (command, of_a_document) = command(args)?;
     let reply = if of_a_document {
         kicad.document(args)?.call(command)?
     } else {
@@ -938,4 +878,48 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         reply?
     };
     Ok(reply.to_json())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::super::fake::{Answer, kicad, version};
+    use super::*;
+
+    /// KT-TOOLS-1.4
+    #[test]
+    fn a_finding_is_where_kicads_editor_shows_it() {
+        let (client, _seen, _file) = kicad(|c| {
+            let reply = match c.kind() {
+                "GetVersion" => return version(11),
+                "GetOpenDocuments" => {
+                    let board =
+                        Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
+                    let open = c.enumeration("type") == "DOCTYPE_PCB";
+                    Message::new("common.commands.GetOpenDocumentsResponse")
+                        .with_all("documents", open.then_some(board))
+                }
+                "StartDrcTask" => {
+                    Message::new("common.tasks.StartTaskResponse").with("token.value", "t")
+                }
+                "GetTaskStatus" => {
+                    Message::new("common.tasks.TaskStatusResponse").with("state", "TS_COMPLETED")
+                }
+                _ => {
+                    let found = json!({"violations": [{"errorType": "DRCET_CLEARANCE", "severity": "RS_ERROR",
+                        "description": "Too near", "position": {"xNm": "10000000", "yNm": "20500000"},
+                        "items": [{"value": "a"}, {"value": "b"}]}]});
+                    Message::from_json("board.tasks.DrcTaskResult", &found).unwrap()
+                }
+            };
+            Answer::Reply("AS_OK", reply)
+        });
+        let kicad = Toolbox::new(vec![client.unwrap()]);
+        let found = kicad.call("run_design_checks", &json!({})).unwrap();
+        assert_eq!(
+            found["findings"],
+            json!([{"code": "clearance", "severity": "error", "message": "Too near",
+                "at": [10.0, 20.5], "items": ["a", "b"]}])
+        );
+        assert_eq!(found["counts"], json!({"clearance": 1}));
+    }
 }

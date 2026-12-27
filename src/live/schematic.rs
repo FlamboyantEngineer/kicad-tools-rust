@@ -184,7 +184,7 @@ impl Schematic {
             let text = std::fs::read_to_string(folder.join(path.replace('\\', "/")));
             text.ok().filter(|_| !is(".kicad_pcb"))
         };
-        crate::read_project_with(&name, read).map_err(|e| ApiError::Invalid(e.to_string()))
+        crate::read_project_with(&name, read).map_err(|e| ApiError::UnexpectedAnswer(e.to_string()))
     }
 
     /// Places a symbol of a library and returns it. `at` is in millimetres, `angle` 0, 90, 180 or 270.
@@ -212,7 +212,7 @@ impl Schematic {
         }
         let reply = self.call_for(command, &["item"])?;
         let item = reply.message("item").and_then(Message::unpack);
-        item.ok_or_else(|| ApiError::Invalid("KiCad placed no symbol".into()))
+        item.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad placed no symbol".into()))
     }
 
     /// Changes the schematic to match the board's references, values and other properties, as Update
@@ -273,7 +273,7 @@ fn sheet_file(project: &Path, folder: &Path, name: &str) -> PathBuf {
 }
 
 /// A path without `.` and `..`, as far as it can be told without the disk.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for part in path.components() {

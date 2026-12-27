@@ -1,5 +1,5 @@
 //! The library tools against a stand-in for KiCad (KT-TOOLS-7).
-#![cfg(all(feature = "live", unix))]
+#![cfg(all(feature = "live-tools", unix))]
 #[path = "round8_live_tools_lib/util.rs"]
 mod util;
 

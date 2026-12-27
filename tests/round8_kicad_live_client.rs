@@ -250,9 +250,11 @@ fn several_changes_of_one_item_add_up() {
         ("aa-1", json!({"widht": 1})),
         ("aa-1", json!({"id": {"value": "bb-1"}})),
     ] {
+        let wrong_id = wrong.0 == "bb-1";
         let first = ("aa-1", json!({"width": {"valueNm": "500"}}));
         let e = board.patch(&[first, wrong]).unwrap_err();
-        assert!(matches!(e, ApiError::Invalid(_)), "{e:?}");
+        let code = if wrong_id { "not_found" } else { "invalid" };
+        assert_eq!(e.code(), code, "{e:?}");
     }
     assert!(!kicad.sent().contains(&"UpdateItems".to_owned()));
 }
@@ -276,7 +278,67 @@ fn several_moves_of_one_footprint_add_up() {
     assert_eq!(at("reference_field.text.text.position"), vector(40.0, 49.0));
     // A track is no footprint.
     let e = board.move_footprints(&[("aa-1", [0.0, 0.0], None)]);
-    assert!(matches!(e, Err(ApiError::Invalid(_))), "{e:?}");
+    assert_eq!(e.unwrap_err(), missing("footprint", "aa-1"));
+}
+
+fn missing(what: &'static str, name: &str) -> ApiError {
+    let (name, known) = (name.to_owned(), Vec::new());
+    ApiError::NotFound { what, name, known }
+}
+
+/// KT-LIVE-5.3
+#[test]
+fn a_locked_footprint_is_named_and_stays() {
+    let kicad = Fake::new(|command| {
+        let mut answer = items(command);
+        if let Give(message) = &mut answer
+            && command.kind() == "GetItems"
+        {
+            let all: Vec<_> = message
+                .messages("items")
+                .filter_map(Message::unpack)
+                .collect();
+            let locked = all.into_iter().map(|item| match item.kind() {
+                "FootprintInstance" => item.with("locked", "LS_LOCKED"),
+                _ => item,
+            });
+            let locked: Vec<_> = locked.collect();
+            message.clear("items");
+            for item in locked {
+                message.push("items", item);
+            }
+        }
+        answer
+    });
+    let board = kicad.client().board().unwrap();
+    let e = board
+        .move_footprints(&[("ff-1", [0.0, 0.0], None)])
+        .unwrap_err();
+    let (what, name) = ("footprint", "ff-1".to_owned());
+    assert_eq!(e, ApiError::Locked { what, name });
+    assert!(!kicad.sent().contains(&"UpdateItems".to_owned()));
+}
+
+/// KT-LIVE-2.7
+#[test]
+fn library_items_that_are_not_there_are_named() {
+    let kicad = Fake::new(|command| match command.kind() {
+        "GetItemsFromLibrary" => Give(
+            m("common.commands.GetItemsResponse")
+                .with("status", "IRS_OK")
+                .with_all(
+                    "items",
+                    [m("schematic.types.SchematicSymbol")
+                        .with("id.library_nickname", "Device")
+                        .with("id.entry_name", "R")],
+                ),
+        ),
+        _ => basic(command),
+    });
+    let wanted = [("Device", "R"), ("Device", "Q"), ("Other", "R")];
+    let client = kicad.client();
+    let e = client.library_definitions(LibraryType::Symbol, &wanted, None);
+    assert_eq!(e.unwrap_err(), missing("library item", "Device:Q, Other:R"));
 }
 
 /// KT-LIVE-5.6
@@ -472,7 +534,10 @@ fn an_answer_of_another_kind_is_an_error() {
                 .map(drop),
         ];
         for (i, e) in calls.into_iter().enumerate() {
-            assert!(matches!(e, Err(ApiError::Invalid(_))), "{i} {bare}: {e:?}");
+            assert!(
+                matches!(e, Err(ApiError::UnexpectedAnswer(_))),
+                "{i} {bare}: {e:?}"
+            );
         }
         // An answer nobody reads may be any.
         board.save().unwrap();
@@ -818,6 +883,13 @@ while True:
     let start = Instant::now();
     let e = Server::start(&cli, None).unwrap_err();
     let took = start.elapsed();
-    assert_eq!(e, ApiError::TooOld("10.0.1".into()));
+    let version = "10.0.1".into();
+    assert_eq!(
+        e,
+        ApiError::TooOld {
+            version,
+            needed: 11
+        }
+    );
     assert!(took < Duration::from_secs(45), "{took:?}");
 }

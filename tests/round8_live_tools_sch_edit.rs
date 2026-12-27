@@ -1,7 +1,7 @@
 //! The schematic, sheet and settings tools against a stand-in for KiCad that keeps items per sheet. It
 //! undoes a dropped step and lists new sheets; it is no KiCad, so what KiCad makes of an edit is not
 //! tested here.
-#![cfg(all(unix, feature = "live"))]
+#![cfg(all(unix, feature = "live-tools"))]
 
 mod scratch;
 

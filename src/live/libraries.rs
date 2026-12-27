@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "live")]
+use super::Document;
 use super::client::{deadline, is_over};
 use super::proto::Message;
-use super::{ApiError, Client, Document};
+use super::{ApiError, Client};
 
 /// A type of library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +129,7 @@ impl Client {
     pub fn load_libraries(&self, kinds: &[LibraryType]) -> Result<(), ApiError> {
         let command = command("LoadAllLibraries").with_all("type", kinds.iter().map(|k| k.name()));
         done(&self.call_long_for(&command, DONE)?)?;
-        self.wait_for_libraries(kinds, super::document::LONG)
+        self.wait_for_libraries(kinds, self.options().long_timeout)
             .map(drop)
     }
 
@@ -201,6 +203,21 @@ impl Client {
         Ok(names(&self.call_for(&command, NAMES)?))
     }
 
+    /// Opens a footprint in the footprint editor, which has to be open.
+    ///
+    /// # Errors
+    /// As [`Client::call`].
+    pub fn open_library_footprint(&self, library: &str, name: &str) -> Result<(), ApiError> {
+        let command = command("OpenLibraryItem")
+            .with("type", "DOCTYPE_FOOTPRINT")
+            .with("identifier.library_nickname", library)
+            .with("identifier.entry_name", name);
+        self.call(&command).map(drop)
+    }
+}
+
+#[cfg(feature = "live")]
+impl Client {
     /// Definitions from libraries, as `schematic.types.SchematicSymbol` or `board.types.Footprint`.
     /// `document` lets the libraries of its project be used.
     ///
@@ -227,25 +244,23 @@ impl Client {
         }
         let found = Document::found(&self.call_for(&command, super::document::FOUND)?)?;
         if found.len() == items.len() {
-            Ok(found)
-        } else {
-            Err(ApiError::Invalid(format!(
+            return Ok(found);
+        }
+        let has = |(library, name): &&(&str, &str)| {
+            let is_it = |f: &Message| {
+                f.text("id.library_nickname") == *library && f.text("id.entry_name") == *name
+            };
+            found.iter().any(is_it)
+        };
+        let missing = items.iter().filter(|item| !has(item));
+        let missing: Vec<_> = missing.map(|(l, n)| format!("{l}:{n}")).collect();
+        if missing.is_empty() {
+            return Err(ApiError::UnexpectedAnswer(format!(
                 "the libraries have {} of the {} items",
                 found.len(),
                 items.len()
-            )))
+            )));
         }
-    }
-
-    /// Opens a footprint in the footprint editor, which has to be open.
-    ///
-    /// # Errors
-    /// As [`Client::call`].
-    pub fn open_library_footprint(&self, library: &str, name: &str) -> Result<(), ApiError> {
-        let command = command("OpenLibraryItem")
-            .with("type", "DOCTYPE_FOOTPRINT")
-            .with("identifier.library_nickname", library)
-            .with("identifier.entry_name", name);
-        self.call(&command).map(drop)
+        Err(ApiError::not_found("library item", missing.join(", ")))
     }
 }

@@ -10,7 +10,7 @@ use super::super::{ApiError, Board, LibraryType, item_id, nm, to_mm};
 use super::board::{named, net_filter, parts, put_at, reference, wanted_nets};
 use super::items::{field_text, is_on, layer_name, net_of, row, rows};
 use super::{
-    Args, Effect, Entry, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
+    Args, Effect, Entry, Scope, Toolbox, at, created, edit_step, existing, invalid, load_libraries,
     on_document, page, tried, update,
 };
 
@@ -19,6 +19,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "check_connectivity",
         description: "The nets whose pads copper does not join yet, with the pads of each separate part. Zones count as last filled.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns with * and ?. Default all."},
             "offset": {"type": "integer"},
@@ -30,6 +31,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "list_track_corners",
         description: "Where two tracks meet at a right angle or sharper, outside of pads.",
         effect: Effect::Reads,
+        scope: Scope::Board,
         properties: r#"
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns. Default all."},
             "offset": {"type": "integer"},
@@ -50,6 +52,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "fillet_tracks",
         description: "Round the corners where exactly two straight tracks of one net, layer and width meet, with an arc of the given radius. Corners at pads, vias, branches and locked tracks stay, and so do those with too little track for the radius or with something else on the piece the arc replaces; the reply says why. Run run_design_checks afterwards.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "radius": {"type": "number", "description": "In mm."},
             "nets": {"type": "array", "items": {"type": "string"}, "description": "Names or patterns."},
@@ -62,6 +65,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "snap_to_grid",
         description: "Put footprints, vias and track ends on the grid, counted from the board's grid origin. Each place is rounded by itself, so tracks can change their angle or lose contact: look at a dry_run first.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "grid": {"type": "number", "description": "In mm."},
             "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns or ids."},
@@ -74,6 +78,7 @@ pub(super) const TOOLS: &[Entry] = &[
         name: "refresh_footprints",
         description: "Give placed footprints the current drawing, pads and models of their library footprint, or of another one with library_id. Place, side, lock, fields, attributes, link to the symbol and the nets by pad number stay. The reply names pads that lost or have no net.",
         effect: Effect::Edits,
+        scope: Scope::Board,
         properties: r#"
             "footprints": {"type": "array", "items": {"type": "string"}, "description": "References, patterns or ids."},
             "library_id": {"type": "string", "description": "Use this footprint in place of the one they have."}"#,

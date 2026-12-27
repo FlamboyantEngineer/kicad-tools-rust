@@ -88,7 +88,9 @@ impl Board {
     fn part(&self, command: &str, field: &str) -> Result<Message, ApiError> {
         let reply = self.call_for(Self::command(command), &[field])?;
         let part = reply.message(field).cloned();
-        part.ok_or_else(|| ApiError::Invalid(format!("KiCad's answer to {command} is empty")))
+        part.ok_or_else(|| {
+            ApiError::UnexpectedAnswer(format!("KiCad's answer to {command} is empty"))
+        })
     }
 
     /// The board with its unsaved changes as this library reads it from a file.
@@ -98,7 +100,8 @@ impl Board {
     pub fn design(&self) -> Result<Design, ApiError> {
         let name = self.path().unwrap_or_default();
         let name = name.file_name().unwrap_or_default().to_string_lossy();
-        crate::read_board(&name, &self.to_text()?).map_err(|e| ApiError::Invalid(e.to_string()))
+        crate::read_board(&name, &self.to_text()?)
+            .map_err(|e| ApiError::UnexpectedAnswer(e.to_string()))
     }
 
     // ---- Nets ----
@@ -455,7 +458,7 @@ impl Board {
             .with("layer", if back { "BL_B_Cu" } else { "BL_F_Cu" });
         let reply = self.call_for(command, &["item"])?;
         let item = reply.message("item").and_then(Message::unpack);
-        item.ok_or_else(|| ApiError::Invalid("KiCad placed no footprint".into()))
+        item.ok_or_else(|| ApiError::UnexpectedAnswer("KiCad placed no footprint".into()))
     }
 
     /// Changes the board to match a netlist file, as KiCad's import does.
@@ -653,9 +656,9 @@ impl Board {
                 .find(|f| is_footprint(f) && same_id(item_id(f)) == wanted);
             let mut footprint = footprint
                 .cloned()
-                .ok_or_else(|| ApiError::Invalid(format!("there is no footprint {id}")))?;
+                .ok_or_else(|| ApiError::not_found("footprint", *id))?;
             if footprint.enumeration("locked") == "LS_LOCKED" {
-                return Err(ApiError::Invalid(format!("footprint {id} is locked")));
+                return Err(ApiError::locked("footprint", *id));
             }
             place(&mut footprint)?;
             out.push(footprint);

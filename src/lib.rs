@@ -32,7 +32,8 @@
 //! - [`pcb::change_stackup`]: the stack-up of a board file, changed in place;
 //! - `edit` (feature `edit`): tracks, vias and places of parts of a board, and fields of the parts of a sheet;
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
-//! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries.
+//! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries;
+//! - `live` (feature `live`, native only): the board and schematic open in KiCad.
 //!
 //! These functions return text and never write files. Only `edit::BoardFile` and `edit::change_fields_in_file` do.
 //!
@@ -71,7 +72,7 @@ pub mod ipc;
 mod json;
 pub mod library;
 mod links;
-#[cfg(all(feature = "live", not(target_family = "wasm")))]
+#[cfg(all(feature = "ipc", not(target_family = "wasm")))]
 pub mod live;
 mod notes;
 pub mod paths;
