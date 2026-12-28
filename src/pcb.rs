@@ -992,8 +992,19 @@ impl<'d> BoardReader<'d> {
                 if num == 0 {
                     return None;
                 }
-                if let Some(id) = self.net_numbers.get(&num) {
-                    return Some(*id);
+                if let Some(&id) = self.net_numbers.get(&num) {
+                    // A stale net code must not connect the pad to a different rail.
+                    // KiCad orphans the pad when its stated net name disagrees.
+                    if node.is("pad")
+                        && let Some(name) = net.arg_str(1)
+                        && self.raw_nets.get(name) != Some(&Some(id))
+                        && self.board.nets[id].name != common::unescape_text(&self.overbars(name))
+                    {
+                        let what = "pad net name disagrees with its ID (unconnected)";
+                        self.note(UNKNOWN_VALUE, what, net);
+                        return None;
+                    }
+                    return Some(id);
                 }
                 let name = net.arg_str(1)?;
                 self.intern_net(name)
@@ -1008,11 +1019,7 @@ impl<'d> BoardReader<'d> {
         if let Some(&id) = self.raw_nets.get(raw) {
             return id;
         }
-        let name = if self.version < FIRST_NEW_OVERBARS {
-            common::unescape_text(&common::convert_overbars(raw))
-        } else {
-            common::unescape_text(raw)
-        };
+        let name = common::unescape_text(&self.overbars(raw));
         let id = self.nets.intern(&mut self.board, &name);
         self.raw_nets.insert(raw.to_owned(), id);
         id
@@ -1287,7 +1294,6 @@ impl<'d> BoardReader<'d> {
             .unwrap_or_default();
         let placed =
             |pts: Vec<Point>| -> Vec<Point> { pts.into_iter().map(|p| place.apply(p)).collect() };
-        let net = self.net(n);
         let mut layers: Vec<Layer> = Vec::new();
         let names = n
             .child("layers")
@@ -1318,6 +1324,15 @@ impl<'d> BoardReader<'d> {
             .map(|pts| Contour::from_points(&pts))
             .collect();
         let keepout = zone_keepout(n);
+        // KiCad repairs stale zone codes from the legacy name, even for a net
+        // missing from the table. Rule areas and non-copper layers name no net.
+        let net = if keepout.is_some() || !layers.iter().any(|l| l.is_copper()) {
+            None
+        } else if let Some(raw) = n.value("net_name").filter(|s| !s.is_empty()) {
+            self.intern_net(raw)
+        } else {
+            self.net(n)
+        };
         // Before 20250210 a fill without `(filled_areas_thickness no)` was stroked: the stored
         // polygons are the centre line of a `min_thickness` wide outline.
         let stroked = keepout.is_none()
@@ -1388,7 +1403,7 @@ impl<'d> BoardReader<'d> {
                 settings: settings.clone().filter(|_| layer.is_copper()),
                 id: uuid(n).map(str::to_owned),
                 layer,
-                net,
+                net: net.filter(|_| layer.is_copper()),
                 outline: if last {
                     std::mem::take(&mut outline)
                 } else {

@@ -29,6 +29,8 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 - **2.4** A free text equal to the designator is written as `${REFERENCE}`. So a caller that gives the component another designator has to
   change such a text too.
 - **2.5** `Component::net_ties` becomes `net_tie_pad_groups`. A comma in a pad number gets a backslash, as KiCad reads it.
+- **2.6** In field values and free text, a literal escape spelling such as `{slash}` starts with `{brace}`
+  in the file so that it survives KT-MAP-4.4. Variables and markup keep their braces.
 
 ## KT-WFOOT-3 Drawings
 

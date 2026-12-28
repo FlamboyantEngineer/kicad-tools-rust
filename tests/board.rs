@@ -6,6 +6,63 @@ use ecad_model::layer::Side;
 use kicad_tools::{read_any, read_board, read_footprint};
 
 #[test]
+fn zone_names_recover_stale_codes_only_on_copper() {
+    let source = r#"(kicad_pcb (version 20241229)
+        (net 1 "VCC") (net 2 "GND")
+        (zone (net 1) (net_name "GND") (layer "F.Cu"))
+        (zone (net 7) (net_name "A{slash}B") (layer "B.Cu"))
+        (zone (net 2) (net_name "") (layer "B.Cu"))
+        (zone (net 1) (layer "F.Cu") (keepout (tracks not_allowed)))
+        (zone (net 2) (layer "B.Cu") (placement (enabled yes)))
+        (zone (net_name "NONE") (layer "F.Mask"))
+        (zone (net "007") (layers "F.Cu" "F.Mask")))"#;
+    let board = read_board("nets.kicad_pcb", source).unwrap().board.unwrap();
+    let names: Vec<_> = board
+        .zones
+        .iter()
+        .map(|z| z.net.map(|id| board.nets[id].name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some("GND"),
+            Some("A/B"),
+            Some("GND"),
+            None,
+            None,
+            None,
+            Some("007"),
+            None
+        ]
+    );
+    assert_eq!(board.net_by_name("NONE"), None);
+}
+
+#[test]
+fn conflicting_pad_net_ids_do_not_short_rails() {
+    let source = r#"(kicad_pcb (version 20171130)
+        (module P (layer F.Cu) (fp_text reference J1)
+          (pad 1 smd rect (size 1 2) (layers F.Cu) (net 1 GND))
+          (pad 2 smd rect (size 1 2) (layers F.Cu) (net 2 "A/B"))
+          (pad 3 smd rect (size 1 2) (layers F.Cu) (net 3 "~CS~"))
+          (pad 4 smd rect (size 1 2) (layers F.Cu) (net 1)))
+        (net 1 VCC) (net 2 "A{slash}B") (net 3 "~{CS}"))"#;
+    let design = read_board("pads.kicad_pcb", source).unwrap();
+    let board = design.board.unwrap();
+    assert_eq!(board.pads[0].net, None);
+    assert_eq!(board.pads[1].net, Some(1));
+    assert_eq!(board.pads[2].net, Some(2));
+    assert_eq!(board.pads[3].net, Some(0));
+    assert_eq!(board.nets.len(), 3);
+    let warning = design
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "kicad.pcb.unknown-value")
+        .unwrap();
+    assert_eq!(warning.items, ["J1.1"]);
+}
+
+#[test]
 fn footprint_text_and_boxes_expand_fields_in_any_order_with_a_size_limit() {
     let source = format!(
         r#"(footprint "R" (layer "F.Cu")

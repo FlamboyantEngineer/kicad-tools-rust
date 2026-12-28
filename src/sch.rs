@@ -173,12 +173,15 @@ fn read_sheet_raw(
     placed: &mut usize,
 ) -> Result<SheetRead, Error> {
     let first = diagnostics.len();
-    let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
+    let mut root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
         return Err(Error::NotKicad {
             expected: "kicad_sch",
             found: root.head().unwrap_or("").to_owned(),
         });
+    }
+    if text.contains("{slash}") {
+        library::normalize_embedded_ids(&mut root);
     }
     let lib = SymbolLibrary::index(root.child("lib_symbols"), diagnostics);
     let legacy = legacy_instances(&root);
@@ -1666,13 +1669,7 @@ impl<'s> SheetReader<'_, 's> {
     /// meant "empty".
     fn property<'n>(&self, p: &'n Node) -> Option<(bool, &'n str, String)> {
         let (private, key, value) = property_parts(p)?;
-        // The value can name a net; other fields can hold a `~` of a path or address.
-        let value = if key == "Value" {
-            property_value(&new_overbars(value, self.version), self.version)
-        } else {
-            property_value(value, self.version)
-        };
-        Some((private, key, value))
+        Some((private, key, field_value(key, value, self.version)))
     }
 
     fn read_symbol(&mut self, n: &Node) {
@@ -3397,6 +3394,24 @@ fn field_text(p: &Node, value: &str, version: u32) -> Text {
         rotation,
         style,
         visible,
+    }
+}
+
+/// Only slashes have a legacy escape in a library ID. Other braces are literal.
+pub(crate) fn symbol_id(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.contains("{slash}") {
+        raw.replace("{slash}", "/").into()
+    } else {
+        raw.into()
+    }
+}
+
+/// The value can name a net. Other fields can hold a `~` in a path or address.
+pub(crate) fn field_value(name: &str, raw: &str, version: u32) -> String {
+    if name == "Value" {
+        property_value(&new_overbars(raw, version), version)
+    } else {
+        property_value(raw, version)
     }
 }
 

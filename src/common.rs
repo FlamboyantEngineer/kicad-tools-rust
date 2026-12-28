@@ -469,13 +469,16 @@ pub fn text(node: &Node, content: &str, version: u64) -> Text {
 }
 
 /// The escapes of [`unescape_text`] and their characters.
-const ESCAPES: [(&str, char); 11] = [
+const ESCAPES: [(&str, char); 14] = [
     ("{slash}", '/'),
     ("{backslash}", '\\'),
     ("{dblquote}", '"'),
     ("{quote}", '\''),
     ("{lt}", '<'),
     ("{gt}", '>'),
+    ("{bar}", '|'),
+    ("{comma}", ','),
+    ("{dollar}", '$'),
     ("{colon}", ':'),
     ("{space}", ' '),
     ("{tab}", '\t'),
@@ -483,20 +486,42 @@ const ESCAPES: [(&str, char); 11] = [
     ("{brace}", '{'),
 ];
 
-/// KiCad escapes some characters in names as `{slash}`, `{dblquote}` and so on. After a `$` the
-/// same letters are a text variable, `${slash}`, and stay as written.
+/// Braces that open a variable, overbar, superscript or subscript are markup.
+fn escape_at(before: &str, at: &str) -> Option<(&'static str, char)> {
+    if before.ends_with(['$', '~', '^', '_']) {
+        return None;
+    }
+    ESCAPES.into_iter().find(|(name, _)| at.starts_with(name))
+}
+
+/// Protect a literal escape spelling in a field or drawing. KiCad decodes one level only.
+pub(crate) fn protect_text(s: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut start = 0;
+    for (i, _) in s.match_indices('{') {
+        if escape_at(&s[..i], &s[i..]).is_some() {
+            out.push_str(&s[start..i]);
+            out.push_str("{brace}");
+            start = i + 1;
+        }
+    }
+    if start == 0 {
+        return s.into();
+    }
+    out.push_str(&s[start..]);
+    out.into()
+}
+
+/// KiCad escapes some characters in names as `{slash}`, `{dblquote}` and so on.
+/// A variable such as `${slash}` and other text markup stay as written.
 pub fn unescape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find('{') {
         let (before, at) = rest.split_at(i);
         out.push_str(before);
-        if let Some((name, c)) = ESCAPES.iter().find(|(name, _)| at.starts_with(name)) {
-            if before.ends_with('$') {
-                out.push_str(name);
-            } else {
-                out.push(*c);
-            }
+        if let Some((name, c)) = escape_at(before, at) {
+            out.push(c);
             rest = &at[name.len()..];
         } else {
             out.push('{');
@@ -983,6 +1008,19 @@ mod tests {
         assert!((effects(&n, u64::MAX).0.line_spacing - 2.5).abs() < 1e-12);
         let n = parse("(t (effects (font (size 2 2))))").unwrap();
         assert!((effects(&n, u64::MAX).0.line_spacing - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn escapes_are_decoded_once_outside_variable_and_markup_delimiters() {
+        assert_eq!(unescape_text("A{bar}B{comma}{dollar}"), "A|B,$");
+        let markup = "${slash} ~{space} ^{bar} _{brace} {unknown}";
+        assert_eq!(unescape_text(markup), markup);
+        assert_eq!(protect_text(markup), markup);
+        for (token, c) in ESCAPES {
+            assert_eq!(unescape_text(token), c.to_string());
+            let text = format!("µ{token}{token} {{{token}}} \"{token}\"");
+            assert_eq!(unescape_text(&protect_text(&text)), text);
+        }
     }
 
     /// K5-5: overbars of old files.

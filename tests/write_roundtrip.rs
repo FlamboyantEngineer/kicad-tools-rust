@@ -23,6 +23,22 @@ fn write(board: &Board) -> (String, Vec<Diagnostic>) {
 }
 
 #[test]
+fn footprint_properties_preserve_literal_escape_names() {
+    let mut b = board();
+    let part = &mut b.components[0];
+    let literal = "µ{slash}{space}{brace} ${slash} ^{bar}";
+    part.value = literal.to_owned();
+    for field in ["ki_keywords", "Tolerance"] {
+        part.properties.insert(field.to_owned(), literal.to_owned());
+    }
+    let back = read(&write(&b).0);
+    let part = &back.components[0];
+    assert_eq!(part.value, literal);
+    assert_eq!(part.properties["ki_keywords"], literal);
+    assert_eq!(part.properties["Tolerance"], literal);
+}
+
+#[test]
 fn footprints_stay_the_same() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/footprints");
     let mut count = 0;

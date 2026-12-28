@@ -156,6 +156,11 @@ pub(crate) fn quote(s: &str) -> String {
     o
 }
 
+/// Only fields and drawn text go through KiCad's brace decoding on read.
+fn quote_text(s: &str) -> String {
+    quote(&crate::common::protect_text(s))
+}
+
 /// Options of [`footprint`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FootprintOptions {
@@ -404,7 +409,7 @@ pub(crate) fn footprint_as(
             }
             // Settings of the symbol, not fields: KiCad writes these without a place.
             None if key.starts_with("ki_") => {
-                let _ = writeln!(o, "\t(property {} {})", quote(key), quote(value));
+                let _ = writeln!(o, "\t(property {} {})", quote(key), quote_text(value));
             }
             None => write_property(&mut o, key, value, &hidden, form, &mut lost),
         }
@@ -476,7 +481,7 @@ pub(crate) fn footprint_as(
         let _ = writeln!(
             o,
             "\t(fp_text user {} {})",
-            quote(text),
+            quote_text(text),
             placed(t, form, &mut lost)
         );
     }
@@ -839,7 +844,7 @@ fn write_property(
         o,
         "\t(property {} {} {})",
         quote(key),
-        quote(value),
+        quote_text(value),
         placed(t, form, lost)
     );
 }

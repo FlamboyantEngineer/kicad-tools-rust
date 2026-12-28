@@ -11,6 +11,7 @@ use ecad_model::Diagnostic;
 
 use crate::embedded::{EMBEDDED, PLACEMENT};
 use crate::library::{LibraryError, check_name, read_symbol, safe_name, update_symbol, wrong_file};
+use crate::sch::{field_value, property_parts, symbol_id};
 use crate::sexpr::{Node, parse, root_keyword};
 use crate::write::{Kind, Losses, NEWEST, decimal, quote};
 
@@ -419,12 +420,26 @@ fn symbol_of(
     pick: Pick<'_>,
     options: &ExtractOptions<'_>,
 ) -> Result<Extracted, LibraryError> {
+    // Compare the same IDs as the reader, but retain the source spelling for the export name.
+    let requested = match pick {
+        Pick::Name(name) => Some(symbol_id(name)),
+        _ => None,
+    };
+    let named = |id: &str| {
+        requested
+            .as_deref()
+            .is_some_and(|name| is_named(&symbol_id(id), name))
+    };
     let placed = root.children("symbol").filter(|s| match pick {
         Pick::Reference(reference) => is_on_a_sheet(s, reference, options.project),
         Pick::Id(uuid) => has_id(s, uuid),
-        Pick::Name(name) => s.value("lib_id").is_some_and(|id| is_named(id, name)),
+        Pick::Name(_) => s.value("lib_id").is_some_and(named),
     });
-    let part = match one_kind(placed, pick, |s| (s.value("lib_id"), s.value("lib_name"))) {
+    let part = match one_kind(placed, pick, |s| {
+        let id = s.value("lib_id").map(symbol_id);
+        let copy = s.value("lib_name").map(symbol_id);
+        (id, copy)
+    }) {
         Ok(part) => Some(part),
         // A sheet can keep a symbol that is not placed any more.
         Err(LibraryError::Missing(_)) if matches!(pick, Pick::Name(_)) => None,
@@ -433,12 +448,12 @@ fn symbol_of(
     // One that was changed on the sheet is kept under a name of its own.
     let own_id = part.and_then(|s| s.value("lib_id"));
     let copy = part.and_then(|s| s.value("lib_name")).or(own_id);
+    let copy = copy.map(symbol_id);
     let is_copy = |s: &&Node<'_>| {
         let Some(id) = s.arg_str(0) else { return false };
-        match (copy, pick) {
-            (Some(copy), _) => id == copy,
-            (None, Pick::Name(name)) => is_named(id, name),
-            (None, _) => false,
+        match copy.as_deref() {
+            Some(key) => symbol_id(id) == key,
+            None => named(id),
         }
     };
     let copies = || {
@@ -450,7 +465,7 @@ fn symbol_of(
         && !name.contains(':')
         && copies()
             .filter_map(|s| s.arg_str(0))
-            .any(|id| id != own && Some(id) != copy && is_named(id, name))
+            .any(|id| named(id) && symbol_id(id) != symbol_id(own) && Some(symbol_id(id)) != copy)
     {
         return Err(ambiguous(pick));
     }
@@ -486,7 +501,7 @@ fn symbol_of(
     symbol.write(1, &mut out);
     out.push_str("\n)\n");
     if let Some(part) = part.filter(|_| options.keep_fields) {
-        out = with_fields(&out, name, part, &mut diagnostics)?;
+        out = with_fields(&out, name, part, stated, &mut diagnostics)?;
     }
     let reference = match pick {
         Pick::Reference(reference) => reference,
@@ -526,11 +541,12 @@ fn with_fields(
     text: &str,
     name: &str,
     part: &Node<'_>,
+    version: u32,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<String, LibraryError> {
     let mut after = read_symbol(text, name)?.item;
     for property in part.children("property") {
-        let (Some(key), Some(value)) = (property.arg_str(0), property.arg_str(1)) else {
+        let Some((_, key, raw)) = property_parts(property) else {
             continue;
         };
         // KiCad takes such a name for the standard field when it reads a library.
@@ -550,13 +566,14 @@ fn with_fields(
             diagnostics.push(Diagnostic::warning("kicad.lib.not-written", message).about(key));
             continue;
         }
+        let value = field_value(key, raw, version);
         match key {
             "Reference" => continue,
-            "Value" => value.clone_into(&mut after.value),
-            "Footprint" => after.footprint = Some(value.to_owned()),
+            "Value" => after.value.clone_from(&value),
+            "Footprint" => after.footprint = Some(value.clone()),
             _ => {}
         }
-        after.properties.insert(key.to_owned(), value.to_owned());
+        after.properties.insert(key.to_owned(), value);
     }
     let done = update_symbol(text, name, &after)?;
     diagnostics.extend(done.diagnostics);

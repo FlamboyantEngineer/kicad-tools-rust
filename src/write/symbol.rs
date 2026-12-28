@@ -13,7 +13,7 @@ use ecad_model::schematic::{
 use super::unmodelled::OldPin;
 use super::{
     Kind, Losses, Unmodelled, Written, arc_parts, color, contour_points, effects, flag, is_finite,
-    mm, num, on_circle, quote, stroke,
+    mm, num, on_circle, quote, quote_text, stroke,
 };
 use crate::common;
 use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE, MAX_EXPANDED_ITEMS};
@@ -679,11 +679,15 @@ impl Writer<'_> {
         }
         let private = if private { "private " } else { "" };
         let effects = self.effects(style, &tail, key);
+        if self.version < LITERAL_TILDE && value == "~" {
+            self.lost
+                .about(Kind::Other, "the literal tilde in field {:?}", key);
+        }
         let _ = writeln!(
             self.o,
             "\t\t(property {private}{} {}\n\t\t\t{}\n\t\t\t{effects}\n\t\t)",
             quote(key),
-            quote(value),
+            quote_text(value),
             settings.trim_start()
         );
     }
@@ -720,7 +724,7 @@ impl Writer<'_> {
         let _ = writeln!(
             o,
             "\t\t\t(text {} (at {} {}) {effects})",
-            quote(&self.overbars(&t.text)),
+            quote_text(&self.overbars(&t.text)),
             xy(t.position),
             num(t.rotation.rem_euclid(360.0) * 10.0),
         );
@@ -749,7 +753,7 @@ impl Writer<'_> {
         let _ = writeln!(
             o,
             "\t\t\t(text_box {} (at {} {}) (size {} {}){margins} {} {} {effects})",
-            quote(text),
+            quote_text(text),
             xy(Point::new(b.min.x, b.max.y)),
             num(b.text.rotation),
             mm(b.max.x - b.min.x),
@@ -902,6 +906,15 @@ impl Writer<'_> {
         }
         if p.pad_numbers() != std::slice::from_ref(number) {
             self.lost.about(Kind::Copper, "the pads of pin {}", number);
+        }
+        if self.version < LITERAL_TILDE {
+            if p.name == "~" {
+                self.lost
+                    .about(Kind::Other, "the literal tilde naming pin {}", number);
+            }
+            if number == "~" {
+                self.lost.add(Kind::Copper, "a literal tilde pin number");
+            }
         }
         let name = match p.name.as_str() {
             "" if self.version < LITERAL_TILDE => "~",

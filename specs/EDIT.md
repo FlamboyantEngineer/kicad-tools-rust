@@ -39,6 +39,9 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **3.3** The outlines that a file stores for texts in an outline font (`render_cache`) are for the old place and go; KiCad makes them again.
 - **3.4** A footprint with a dimension along an axis or a barcode can be moved but not turned. One with an item of an unknown kind cannot be moved, since
   that may have places on the board.
+- **3.5** A move needs an `at` or a `transform` on the footprint. A turn also needs an `at` on each pad. Missing coordinates
+  and angles in a `transform` default to zero and are added as needed. Readback checks the angles of parts and pads to one
+  millionth of a degree modulo a full turn, including items whose centres did not move.
 
 ## KT-EDIT-4 Files
 
@@ -60,7 +63,8 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 
 - **5.1** Only the text of a changed field is written. A part with several units on the sheet gets it in all of them.
 - **5.2** A part is named by its designator, also that of one of its instances, or by its `uuid`. Symbols that only share a designator, such as `R?`,
-  are the conflict `SeveralParts` with their ids. A field is named in its own case, else in any case.
+  are the conflict `SeveralParts` with their ids. Multiple units must have distinct positive integer numbers.
+  A missing unit is 1 and leading zeros do not distinguish units. A field is named in its own case, else in any case.
 - **5.3** A field with another text than `FieldChange::was` stays and is a conflict. One that has the new text already is nothing to do. The designator cannot be changed.
 - **5.4** A name or text with a line break, or one that would read back as another text, is an error.
 - **5.5** A field that the part does not have is added, hidden and at the place of the symbol, in the form of the version of the file.

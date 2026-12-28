@@ -25,7 +25,8 @@
 ## KT-BOARD-2 Nets
 
 - **2.1** Items refer to nets by number, number and name, or (KiCad 10) name. Net 0 and an empty name are no
-  net.
+  net. A pad that names a different net than the one its number identifies is left unconnected with
+  `kicad.pcb.unknown-value`. Names compare after escape and overbar conversion.
 - **2.2** KiCad 5 `net_class` members set the class of their nets. Other classes come from the project
   ([PROJECT.md](PROJECT.md)).
 - **2.3** Differential pairs are inferred from net names for every board. Routed lengths are left to the caller (KT-PROJECT-1.10).
@@ -68,6 +69,8 @@
   the pads: `yes` covers them, `no` keeps them apart, `thru_hole_only` gives reliefs to plated holes, and no word gives them to all pads. A
   relief needs both `thermal_gap` and `thermal_bridge_width`. `island_removal_mode` 1 keeps islands, 2 removes those below
   `island_area_min`, and 0 or a `fill` without it removes all. What is not stated or not known is `None`.
+- **4.6** A nonempty legacy `net_name` gives the net of a copper zone even if its number is stale or
+  missing. A rule area or a zone on a non-copper layer has no net.
 
 ## KT-BOARD-5 Graphics and text
 
