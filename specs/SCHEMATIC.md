@@ -57,8 +57,9 @@ sheets ([PROJECT.md](PROJECT.md)).
 
 ## KT-SCH-4 Placed symbols
 
-- **4.1** The body comes from the file's `lib_symbols`, by `lib_name`, else `lib_id`. A missing one gives
-  `kicad.sch.missing-lib-symbol` and a symbol without a body.
+- **4.1** The body comes from the file's `lib_symbols`, by `lib_name`, else `lib_id`. In embedded
+  symbol names, `extends`, `lib_name` and `lib_id`, the legacy spelling `{slash}` means `/`.
+  A missing definition gives `kicad.sch.missing-lib-symbol` and a symbol without a body.
 - **4.2** The symbol is rotated, then mirrored (`x` flips Y, `y` flips X), then moved. Bodies, pins and fields are in
   sheet coordinates.
 - **4.3** Unit and body style (`body_style`, older `convert`) default to 1. The bodies of other units that instances

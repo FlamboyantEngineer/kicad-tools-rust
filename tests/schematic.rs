@@ -653,6 +653,27 @@ fn invalid_library_links_are_diagnosed_without_borrowing_an_unrelated_body() {
     }
 }
 
+#[test]
+fn escaped_slashes_match_across_placements_embedded_symbols_and_parents() {
+    let lib = r#"
+      (symbol "L:Child{slash}A" (extends "Base{slash}IO"))
+      (symbol "L:Base/IO" (symbol "Base{slash}IO_1_1"
+        (pin input line (at 1 2 0) (name "A{slash}B") (number "1"))))"#;
+    let body = r#"
+      (symbol (lib_id "L:Child/A") (at 0 0 0))
+      (symbol (lib_id "L:Base{slash}IO") (at 10 0 0))
+      (symbol (lib_id "Other:X{slash}Y") (lib_name "L:Base{slash}IO") (at 20 0 0))"#;
+    let (sheet, diagnostics) = read_one(&sheet_v(20_250_318, lib, body));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert_eq!(sheet.symbols[0].lib_id, "L:Child/A");
+    assert_eq!(sheet.symbols[1].lib_id, "L:Base/IO");
+    assert_eq!(sheet.symbols[2].lib_id, "Other:X/Y");
+    for symbol in &sheet.symbols {
+        assert_eq!(symbol.pins.len(), 1);
+        assert_eq!(symbol.pins[0].name, "A{slash}B");
+    }
+}
+
 /// KS6-4 corrected this test: pin maps and footprint associations inherit as one bundle, so
 /// a derived symbol with its own maps has no association and its pins keep their numbers;
 /// a placed symbol without `in_bom` is in the BOM whatever its library symbol says.

@@ -173,12 +173,15 @@ fn read_sheet_raw(
     placed: &mut usize,
 ) -> Result<SheetRead, Error> {
     let first = diagnostics.len();
-    let root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
+    let mut root = sexpr::parse_file(file_name, text, TRAILING, diagnostics)?;
     if !root.is("kicad_sch") {
         return Err(Error::NotKicad {
             expected: "kicad_sch",
             found: root.head().unwrap_or("").to_owned(),
         });
+    }
+    if text.contains("{slash}") {
+        library::normalize_embedded_ids(&mut root);
     }
     let lib = SymbolLibrary::index(root.child("lib_symbols"), diagnostics);
     let legacy = legacy_instances(&root);
