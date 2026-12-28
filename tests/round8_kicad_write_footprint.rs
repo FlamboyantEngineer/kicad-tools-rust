@@ -296,6 +296,7 @@ fn an_embedded_model_reads_back() {
         ("step", ModelFormat::Step, "step.step"),
         ("a.STP", ModelFormat::Step, "a.STP"),
         ("b", ModelFormat::Wrl, "b.wrl"),
+        ("c", ModelFormat::Iges, "c.igs"),
     ] {
         let w = write(&with(name, format, &[1; 32]));
         let back = read(&w.text).components.remove(0).models.remove(0);
