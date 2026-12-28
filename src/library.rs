@@ -81,6 +81,7 @@ pub use folder::{
 };
 pub use listing::{LibraryPlace, Listed, library_uri, list_library, relative_path};
 
+use crate::sch::{normalize_definition, symbol_id};
 use crate::sexpr::{Node, ParseError, RootLists, line_at, root_keyword, root_lists};
 use crate::write::patch::Unmatched;
 use crate::write::{self, NewSymbol, SYMBOL_VERSION, Unmodelled, quote};
@@ -236,12 +237,13 @@ pub fn put_symbols(
     let mut items = Vec::with_capacity(symbols.len());
     let mut diagnostics = Vec::new();
     for symbol in symbols {
-        let id = symbol.lib_id.as_str();
-        let name = if there.contains_key(id) {
+        let id = symbol_id(&symbol.lib_id);
+        let name = if there.contains_key(&*id) {
             id
         } else {
-            write::base_name(symbol)
+            symbol_id(write::base_name(symbol))
         };
+        let name = &*name;
         if name.is_empty() {
             return Err(LibraryError::NoName);
         }
@@ -251,7 +253,7 @@ pub fn put_symbols(
             )));
         }
         let old = there.get(name).copied();
-        if !names.insert(name) || (old.is_some() && !replace) {
+        if !names.insert(name.to_owned()) || (old.is_some() && !replace) {
             return Err(LibraryError::Exists(name.to_owned()));
         }
         let new = NewSymbol::of(symbol, name);
@@ -367,6 +369,7 @@ fn read_symbol_report(
     name: &str,
 ) -> Result<Read<SchSymbol>, LibraryError> {
     let missing = || LibraryError::Missing(name.to_owned());
+    let name = &*symbol_id(name);
     let mut small = "(kicad_symbol_lib ".to_owned();
     if let Some((range, _)) = root.lists.iter().find(|(_, n)| n.is("version")) {
         small.push_str(&text[range.clone()]);
@@ -427,7 +430,7 @@ fn symbol_ranges(root: &RootLists<'_>, name: &str) -> Vec<std::ops::Range<usize>
 /// ```
 pub fn symbol_text(text: &str, name: &str) -> Result<String, LibraryError> {
     let root = read_root(text, "kicad_symbol_lib")?;
-    let ranges = symbol_ranges(&root, name).into_iter();
+    let ranges = symbol_ranges(&root, &symbol_id(name)).into_iter();
     let parts: Vec<&str> = ranges.map(|range| &text[range]).collect();
     if parts.is_empty() {
         return Err(LibraryError::Missing(name.to_owned()));
@@ -443,6 +446,7 @@ pub fn symbol_text(text: &str, name: &str) -> Result<String, LibraryError> {
 pub fn remove_symbol(text: &str, name: &str) -> Result<String, LibraryError> {
     let root = read_root(text, "kicad_symbol_lib")?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
+    let name = &*symbol_id(name);
     let named = |n: &Node<'_>| n.arg_str(0) == Some(name);
     if !symbols().any(|(_, n)| named(n)) {
         return Err(LibraryError::Missing(name.to_owned()));
@@ -866,15 +870,21 @@ pub(crate) fn version(root: &RootLists<'_>) -> u32 {
         .unwrap_or(write::NEWEST)
 }
 
-/// The lists of a file whose root is `expected`.
+/// The lists of a file whose root is `expected`. The names of symbols are as the reader gives them.
 pub(crate) fn read_root<'t>(
     text: &'t str,
     expected: &'static str,
 ) -> Result<RootLists<'t>, LibraryError> {
-    if root_keyword(text) == expected {
-        return Ok(root_lists(text)?);
+    if root_keyword(text) != expected {
+        return Err(wrong_file(text, expected));
     }
-    Err(wrong_file(text, expected))
+    let mut root = root_lists(text)?;
+    if text.contains("{slash}") {
+        for (_, node) in &mut root.lists {
+            normalize_definition(node);
+        }
+    }
+    Ok(root)
 }
 
 #[cfg(test)]

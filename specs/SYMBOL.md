@@ -15,6 +15,8 @@ hold for the symbols embedded in a schematic.
   dropped. Texts and text boxes of units after the first are not kept.
 - **1.6** Up to version 20230121, an arc of more than 181 degrees is drawn the short way round. Half a turn follows its middle point,
   which rounding can put a little beyond.
+- **1.7** In names and `extends`, the legacy spelling `{slash}` means `/`, as in the symbols of a sheet (KT-SCH-4.1). A symbol is found, changed,
+  renamed and removed by either spelling, and the file keeps its own.
 
 ## KT-SYMBOL-2 Derived symbols
 

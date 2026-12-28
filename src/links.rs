@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::library::{LibraryError, LibraryKind, SymbolCopy};
+use crate::sch::symbol_id;
 use crate::sexpr::{Node, RootLists, root_keyword, root_lists};
 use crate::write::patch;
 use crate::write::quote;
@@ -253,6 +254,7 @@ fn footprint(
 /// See [`crate::library::copy_symbol`] and [`crate::library::replace_symbol`].
 pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String, LibraryError> {
     let read = |text| crate::library::read_root(text, "kicad_symbol_lib");
+    let (name, new_name) = (&*symbol_id(copy.name), &*symbol_id(copy.new_name));
     let source = read(copy.from)?;
     let named = |lists: &RootLists<'_>, name: &str| {
         let mut all = lists.lists.iter().filter(|(_, n)| n.is("symbol"));
@@ -260,7 +262,7 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String
             .map(|(r, n)| (r.clone(), n.value("extends").map(str::to_owned)))
     };
     let (range, base) =
-        named(&source, copy.name).ok_or_else(|| LibraryError::Missing(copy.name.to_owned()))?;
+        named(&source, name).ok_or_else(|| LibraryError::Missing(copy.name.to_owned()))?;
     if copy.new_name.is_empty() {
         return Err(LibraryError::NoName);
     }
@@ -278,7 +280,7 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String
         &empty
     };
     let target = read(into)?;
-    let old = named(&target, copy.new_name).map(|(range, _)| range);
+    let old = named(&target, new_name).map(|(range, _)| range);
     if old.is_some() && !replace {
         return Err(LibraryError::Exists(copy.new_name.to_owned()));
     }
@@ -294,8 +296,8 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String
                 .into(),
         ));
     }
-    let entry = patch::renamed(&copy.from[range], copy.name, copy.new_name)?;
-    let entry = with_value(&entry, copy.name, copy.new_name)?;
+    let entry = patch::renamed(&copy.from[range], name, new_name)?;
+    let entry = with_value(&entry, name, new_name)?;
     if let Some(old) = old {
         return Ok(applied(into, vec![(old, entry)]));
     }
@@ -308,6 +310,7 @@ pub(crate) fn copy_symbol(copy: &SymbolCopy<'_>, replace: bool) -> Result<String
 
 /// See [`crate::library::rename_symbol`].
 pub(crate) fn rename_symbol(text: &str, name: &str, new: &str) -> Result<String, LibraryError> {
+    let (name, new) = (&*symbol_id(name), &*symbol_id(new));
     let root = crate::library::read_root(text, "kicad_symbol_lib")?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
     if new.is_empty() {

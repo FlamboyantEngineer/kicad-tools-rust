@@ -2377,6 +2377,14 @@ impl<'d> BoardReader<'d> {
     }
 }
 
+/// The outlines and cut-outs that drawings on the edge layer give, and whether some do not close.
+pub(crate) fn closed_edges(shapes: &[Shape]) -> (Vec<Contour>, bool) {
+    let tolerance = ecad_model::outline::DEFAULT_TOLERANCE;
+    let found = ecad_model::outline::assemble(shapes, tolerance);
+    let contours = found.outlines.into_iter().chain(found.cutouts);
+    (contours.collect(), found.open_segments > 0)
+}
+
 /// The board of edge drawings that do not close: their bounding box, as KiCad falls back to. Closed
 /// shapes inside it (mounting holes) are its cut-outs; those beside it stay boards of their own.
 /// Nothing changes when a closed outline is around the open drawings: they are stray lines.

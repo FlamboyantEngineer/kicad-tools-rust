@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ecad_model::SourceFormat;
-use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, Tracked};
+use ecad_model::files::{
+    FoundDesign, FoundKind, Loaded, PathList, Respelled, SourceFiles, Tracked,
+};
 
 use crate::files::{FileKind, file_name, is_backup, stem};
 use crate::{Error, ReadOptions, library, project_files, read_any_bytes, sch};
@@ -192,7 +194,7 @@ impl Default for DesignOptions {
 /// # Errors
 ///
 /// When the file is not there, cannot be read or is not KiCad's; for a project as
-/// [`read_project_from`](crate::read_project_from). Without its board, a project needs a schematic.
+/// [`read_project_from`](crate::read_project_from).
 ///
 /// # Examples
 ///
@@ -217,7 +219,22 @@ pub fn open_design(
 ) -> Result<Loaded, Error> {
     let path = found.path.as_str();
     if let Some(FileKind::Project | FileKind::Board | FileKind::Schematic) = FileKind::of(path) {
-        return crate::project::read_tracked(path, options.board, &options.read, files);
+        // A board that stands alone is all there is to read.
+        let is_sheet = |file: &String| FileKind::of(file) == Some(FileKind::Schematic);
+        let with_board = options.board || !found.files.iter().any(is_sheet);
+        // The design can spell its files in another case than they have.
+        let own = [path]
+            .into_iter()
+            .chain(found.files.iter().map(String::as_str));
+        let own: Vec<&str> = own.collect();
+        let list = || PathList::new(&own);
+        let mut files = Tracked::new(files);
+        let mut design = {
+            let mut files = Respelled::new(list(), &mut files);
+            crate::read_project_dyn(path, with_board, &options.read, &mut files)?
+        };
+        list().respell(&mut design);
+        return Ok(files.loaded(design));
     }
     let mut files = Tracked::new(files);
     if FileKind::of(path).is_none() && found.kind == FoundKind::Library {

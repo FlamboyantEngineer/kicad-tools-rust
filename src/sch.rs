@@ -181,7 +181,7 @@ fn read_sheet_raw(
         });
     }
     if text.contains("{slash}") {
-        library::normalize_embedded_ids(&mut root);
+        normalize_ids(&mut root);
     }
     let lib = SymbolLibrary::index(root.child("lib_symbols"), diagnostics);
     let legacy = legacy_instances(&root);
@@ -842,12 +842,15 @@ pub fn read_schematic(path: &Path) -> Result<Design, Error> {
 /// ```
 pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
-    let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
+    let mut root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
     if !root.is("kicad_symbol_lib") {
         return Err(Error::NotKicad {
             expected: "kicad_symbol_lib",
             found: root.head().unwrap_or("").to_owned(),
         });
+    }
+    if text.contains("{slash}") {
+        normalize_ids(&mut root);
     }
     design.source.version = root.value("version").map(str::to_owned);
     design.source.generator = root.value("generator").map(str::to_owned);
@@ -1036,8 +1039,8 @@ impl SymbolXform {
 
 mod library;
 mod simulation;
-pub(crate) use library::property_parts;
 use library::{SymbolDefinition, SymbolLibrary};
+pub(crate) use library::{normalize_definition, normalize_ids, property_parts};
 pub use simulation::simulation;
 
 /// Reads one sheet. Library symbols are looked up in the parsed file, not copied.

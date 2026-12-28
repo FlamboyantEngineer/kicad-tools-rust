@@ -7,6 +7,7 @@ use crate::library::{
     LibraryError, LibraryKind, SymbolCopy, TableRow, copy_symbol, put_table_row, remove_symbol,
     rename_footprint, rename_symbol,
 };
+use crate::sch::{normalize_ids, symbol_id};
 use crate::sexpr::{parse, root_lists};
 use crate::write::quote;
 
@@ -281,7 +282,7 @@ impl<'f> LibraryWorkspace<'f> {
                     let Ok(text) = self.source(changes, library, &name) else {
                         break;
                     };
-                    let Some(base) = bases(&text, library)?.remove(&name) else {
+                    let Some(base) = bases(&text, library)?.remove(&*symbol_id(&name)) else {
                         break;
                     };
                     known.insert(name, base.clone());
@@ -322,7 +323,7 @@ impl<'f> LibraryWorkspace<'f> {
             let new = if !copy && from == target {
                 rename_symbol(&text, name, to.name)
             } else {
-                if let Some(base) = bases(&text, from)?.remove(name) {
+                if let Some(base) = bases(&text, from)?.remove(&*symbol_id(name)) {
                     match added.get(&(from, base.as_str(), target)) {
                         Some(new) if *new != base => {
                             text = with_parent(&text, name, new).map_err(failed)?;
@@ -365,7 +366,9 @@ impl<'f> LibraryWorkspace<'f> {
     ) -> Result<(), Error> {
         let read = |library: &Path, name: &str| {
             let text = self.source(changes, library, name)?;
-            let root = parse(&text).map_err(|e| Error::library(library.display(), e))?;
+            let mut root = parse(&text).map_err(|e| Error::library(library.display(), e))?;
+            normalize_ids(&mut root);
+            let name = &*symbol_id(name);
             let found = root
                 .children("symbol")
                 .filter(|s| s.arg_str(0) == Some(name));
@@ -397,7 +400,8 @@ impl<'f> LibraryWorkspace<'f> {
 
 /// The symbol a derived one is derived from.
 fn bases(text: &str, library: &Path) -> Result<BTreeMap<String, String>, Error> {
-    let root = parse(text).map_err(|e| Error::library(library.display(), e))?;
+    let mut root = parse(text).map_err(|e| Error::library(library.display(), e))?;
+    normalize_ids(&mut root);
     let symbols = root.children("symbol");
     Ok(symbols
         .filter_map(|s| Some((s.arg_str(0)?.to_owned(), s.value("extends")?.to_owned())))
@@ -408,7 +412,8 @@ fn bases(text: &str, library: &Path) -> Result<BTreeMap<String, String>, Error> 
 fn with_parent(text: &str, name: &str, parent: &str) -> Result<String, LibraryError> {
     let missing = || LibraryError::Missing(name.to_owned());
     let mut symbols = root_lists(text)?.lists.into_iter();
-    let symbol = symbols.rfind(|(_, n)| n.is("symbol") && n.arg_str(0) == Some(name));
+    let named = |id: &str| symbol_id(id) == symbol_id(name);
+    let symbol = symbols.rfind(|(_, n)| n.is("symbol") && n.arg_str(0).is_some_and(named));
     let (symbol, _) = symbol.ok_or_else(missing)?;
     let mut inner = root_lists(&text[symbol.clone()])?.lists.into_iter();
     let place = inner.find(|(_, n)| n.is("extends"));

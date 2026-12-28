@@ -285,3 +285,50 @@ fn errors_name_the_file() {
         "cannot read a/s.kicad_sym: entity not found"
     );
 }
+
+/// KT-DESIGNS-2.1, KT-DESIGNS-1.4: files whose names differ in case from what the design says, which Windows allows.
+#[test]
+fn files_in_another_case_are_read() {
+    let mut files = disk(&[
+        ("d/Amp.kicad_pro", "{}"),
+        ("d/amp.kicad_pcb", PCB),
+        ("d/AMP.kicad_sch", &sheet(&["Sub/Power.kicad_sch"])),
+        ("d/sub/power.kicad_sch", &sheet(&[])),
+    ]);
+    let found = find(&mut files);
+    assert_eq!(found.len(), 1);
+    let opened = open_design(&found[0], &mut files, &DesignOptions::default()).unwrap();
+    assert_eq!(
+        opened.read,
+        [
+            "d/AMP.kicad_sch",
+            "d/Amp.kicad_pro",
+            "d/amp.kicad_pcb",
+            "d/sub/power.kicad_sch"
+        ]
+    );
+    let design = opened.design;
+    assert_eq!(design.diagnostics, []);
+    assert_eq!(design.source.board_file.as_deref(), Some("d/amp.kicad_pcb"));
+    let schematic = design.schematic.unwrap();
+    let names: Vec<_> = schematic
+        .sheets
+        .iter()
+        .map(|s| s.file_name.as_str())
+        .collect();
+    assert_eq!(names, ["d/AMP.kicad_sch", "d/sub/power.kicad_sch"]);
+    assert_eq!(schematic.instances.len(), 2);
+}
+
+/// KT-DESIGNS-2.2
+#[test]
+fn a_board_alone_is_read_whatever_is_asked_for() {
+    let mut files = disk(&[("x.kicad_pcb", PCB)]);
+    let found = find(&mut files);
+    let options = DesignOptions {
+        board: false,
+        ..DesignOptions::default()
+    };
+    let opened = open_design(&found[0], &mut files, &options).unwrap();
+    assert!(opened.design.board.is_some());
+}
