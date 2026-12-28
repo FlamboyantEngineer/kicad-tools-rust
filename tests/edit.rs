@@ -550,6 +550,41 @@ fn a_group_goes_with_its_last_member() {
     }
 }
 
+/// KT-EDIT-1.3, KT-EDIT-3.5
+#[test]
+fn a_turn_at_the_origin_needs_a_place_for_both_angles() {
+    let file = |placement: &str, pad: &str| {
+        format!(
+            r#"(kicad_pcb (version 20261018)
+            (footprint "Lib:R" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001")
+                {placement}
+                (fp_text reference "R1" (at 0 0) (layer "F.SilkS"))
+                (pad "1" smd rect {pad} (size 2 1) (layers "F.Cu"))))"#
+        )
+    };
+    for text in [file("", "(at 0 0)"), file("(transform)", "")] {
+        let board = read(&text);
+        let turn = move_to(&board, "R1", (0.0, 0.0), 90.0);
+        let result = change_board(&text, &board, &[turn]);
+        assert!(matches!(result, Err(EditError::Refused(why)) if why[0].0 == 0));
+    }
+    let text = file("(  transform (scale 1 1))", "(at 0 0)");
+    let board = read(&text);
+    let changes = [move_to(&board, "R1", (0.0, 0.0), 270.0)];
+    let changed = change(&text, &board, &changes);
+    let transformed = "(  transform (translate 0 0) (rotate -90) (scale 1 1))";
+    assert!(changed.text.contains(transformed));
+    let written = read(&changed.text);
+    assert_same(&written.board, &board.with(&changes).unwrap().board, 0.0);
+    for stale in [
+        file("(transform (rotate 90))", "(at 0 0)"),
+        file("(transform)", "(at 0 0 90)"),
+    ] {
+        let result = change_board(&stale, &board, &[]);
+        assert!(matches!(result, Err(EditError::NotAsPlanned)));
+    }
+}
+
 /// KT-EDIT-1.3, KT-EDIT-2.2, KT-EDIT-3.4
 #[test]
 fn what_a_file_cannot_hold_is_named_and_nothing_is_changed() {

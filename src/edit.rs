@@ -371,13 +371,19 @@ fn as_planned(
         (copper, b.components.len(), b.zones.len(), b.texts.len())
     };
     let close = |a: Point, b: Point| a.distance(b) < ROUNDING;
+    // A centred pad can stay in place even when the writer misses its turn.
+    // The file holds angles to six decimal places, on either side of zero.
+    let aligned = |a: f64, b: f64| {
+        let delta = (a - b).rem_euclid(360.0);
+        delta.min(360.0 - delta) < 1e-6
+    };
     let mut parts = std::iter::zip(&w.components, &p.components);
     let mut pads = std::iter::zip(&w.pads, &p.pads);
     let mut texts = std::iter::zip(&w.texts, &p.texts);
     let mut zones = std::iter::zip(&w.zones, &p.zones);
     let placed = count(w) == count(p)
-        && parts.all(|(a, b)| close(a.position, b.position))
-        && pads.all(|(a, b)| close(a.position, b.position))
+        && parts.all(|(a, b)| close(a.position, b.position) && aligned(a.rotation, b.rotation))
+        && pads.all(|(a, b)| close(a.position, b.position) && aligned(a.rotation, b.rotation))
         && texts.all(|(a, b)| close(a.text.position, b.text.position))
         && zones.all(|(a, b)| close(a.outline.start, b.outline.start));
 

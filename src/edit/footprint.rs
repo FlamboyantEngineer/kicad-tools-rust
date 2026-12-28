@@ -60,6 +60,10 @@ pub(super) fn place(
     edits: &mut Edits,
 ) -> Result<(), String> {
     let node = crate::sexpr::parse(&text[range.clone()]).map_err(|e| e.to_string())?;
+    let has_at = node.child("at").is_some();
+    if !has_at && node.child("transform").is_none() {
+        return Err("the footprint lacks a placement (at or transform)".to_owned());
+    }
     let old = footprint_placement(&node);
     let mut mover = Mover {
         text,
@@ -70,7 +74,7 @@ pub(super) fn place(
         },
         edits,
     };
-    mover.footprint(range, version, node.child("at").is_some())
+    mover.footprint(range, version, has_at)
 }
 
 impl<'t> Mover<'_, 't> {
@@ -85,6 +89,9 @@ impl<'t> Mover<'_, 't> {
             match head {
                 "at" => self.origin(&range)?,
                 "transform" if !has_at => self.transform(&range)?,
+                "pad" if self.motion.turn != 0.0 && node.child("at").is_none() => {
+                    return Err("a pad lacks the placement (at) that holds its angle".to_owned());
+                }
                 "pad" => self.turn_child(&range)?,
                 "property" | "fp_text" => {
                     self.turn_child(&range)?;
@@ -118,10 +125,12 @@ impl<'t> Mover<'_, 't> {
 
     /// The form of KiCad 10.99: `(transform (translate x y) (rotate r) …)`.
     fn transform(&mut self, range: &Range<usize>) -> Result<(), String> {
-        let lists = self.inside(range)?.lists;
+        let contents = self.inside(range)?;
+        let (head, _) = contents.atoms.first().ok_or("missing transform keyword")?;
+        let lists = contents.lists;
         let find = |head: &str| lists.iter().find(|(_, n)| n.is(head)).map(|(r, _)| r);
         let to = self.motion.to;
-        let start = range.start + "(transform".len();
+        let start = head.end;
         let end = if let Some(range) = find("translate") {
             self.set_place(range, to)?;
             range.end

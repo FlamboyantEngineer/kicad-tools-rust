@@ -39,6 +39,9 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **3.3** The outlines that a file stores for texts in an outline font (`render_cache`) are for the old place and go; KiCad makes them again.
 - **3.4** A footprint with a dimension along an axis or a barcode can be moved but not turned. One with an item of an unknown kind cannot be moved, since
   that may have places on the board.
+- **3.5** A move needs an `at` or a `transform` on the footprint. A turn also needs an `at` on each pad. Missing coordinates
+  and angles in a `transform` default to zero and are added as needed. Readback checks the angles of parts and pads to one
+  millionth of a degree modulo a full turn, including items whose centres did not move.
 
 ## KT-EDIT-4 Files
 
