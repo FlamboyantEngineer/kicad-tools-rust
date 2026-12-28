@@ -85,6 +85,9 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **3.7** `refresh_footprints` takes drawing, pads and models from the library. The footprint keeps its identifier, place, side, fields,
   attributes and link to the symbol, and pads the net of the pad with the same number. A field that the
   footprint has stays with its text and place, also when the library has one of that name.
+  Embedded models travel with their links. Unrelated attachments stay in place. When a name
+  already holds different data on the board, the incoming model and its links take a free name.
+  A missing embedded model stops the refresh before any footprint changes.
 - **3.8** `add_tracks` takes the two layers of a via in either order: front and back make a through via, one outer layer a blind and none a
   buried one. A micro via needs its layers. A via's drill is smaller than its diameter, also after `edit_tracks`.
 - **3.9** An outline needs an area, and so does each of a zone's `holes`: areas inside the outline that are not part of the zone, such as

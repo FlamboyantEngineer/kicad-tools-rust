@@ -40,6 +40,9 @@ struct World {
     locked: Vec<String>,
     /// The selection, when there is a window to select in.
     selected: Option<Vec<String>>,
+    /// The model supplied by the footprint library.
+    library_model: Option<Message>,
+    board_model: Option<Message>,
     /// The version in words.
     version: &'static str,
     /// What becomes of tuning patterns.
@@ -280,6 +283,9 @@ impl World {
                 };
                 items(self.all().into_iter().filter(fits).collect())
             }
+            "GetEmbeddedFiles" => {
+                m("common.types.EmbeddedFiles").with_all("files", self.board_model.iter().cloned())
+            }
             "GetItemsByNet" => {
                 let nets: Vec<_> = command.messages("nets").map(|n| n.text("name")).collect();
                 let wanted = command.enums("types");
@@ -409,6 +415,12 @@ impl World {
                 let mut placed = footprint(&id, "REF**", [10.0, 10.0], pads);
                 placed.push("definition.items", field("MPN", "FROM-LIBRARY").pack());
                 placed.push("definition.items", field("Series", "LIBRARY").pack());
+                if let Some(file) = &self.library_model {
+                    let url = format!("kicad-embed://{}", file.text("name"));
+                    let model = m("board.types.Footprint3DModel").with("filename", url);
+                    placed.push("definition.items", model.pack());
+                    placed.push("embedded_files.files", file.clone());
+                }
                 self.items.push(placed.clone());
                 m("common.commands.ItemCreationResult").with("item", placed.pack())
             }
@@ -2287,6 +2299,75 @@ fn a_refresh_keeps_the_fields() {
     assert_eq!(fields[0].int("text.text.position.y_nm"), 2_000_000);
     // The one that was looked at is gone.
     assert_eq!(kicad.count("FootprintInstance"), 4);
+}
+
+/// KT-TOOLS-3.7
+#[test]
+fn a_refresh_brings_the_model_with_its_link() {
+    let mut world = board();
+    let model = m("common.types.EmbeddedFile")
+        .with("name", "case.step")
+        .with("type", "EFT_MODEL")
+        .with("data", vec![0_u8, 255, 17])
+        .with("data_hash", "new");
+    world.library_model = Some(model.clone());
+
+    // U1 has no files. H1 has an older model and its own datasheet.
+    let stale = model
+        .clone()
+        .with("data", vec![1_u8])
+        .with("data_hash", "old");
+    world.board_model = Some(stale.clone());
+    let sheet = m("common.types.EmbeddedFile")
+        .with("name", "sheet.pdf")
+        .with("type", "EFT_DATASHEET")
+        .with("data", vec![2_u8, 3])
+        .with("data_hash", "sheet");
+    let link = m("board.types.Footprint3DModel").with("filename", "kicad-embed://case.step");
+    world.items[1]
+        .set(
+            "datasheet_field",
+            field("Datasheet", "kicad-embed://sheet.pdf"),
+        )
+        .push("definition.items", link.pack())
+        .push("embedded_files.files", stale)
+        .push("embedded_files.files", sheet.clone());
+
+    let model = model.with("name", "case_2.step");
+    let link = link.with("filename", "kicad-embed://case_2.step");
+    let before = world.items.clone();
+    let kicad = KiCad::new(world);
+    let refresh = |dry_run: bool| {
+        kicad.run(
+            "refresh_footprints",
+            json!({"footprints": ["U1", "H1"], "dry_run": dry_run}),
+        )
+    };
+    assert_eq!(refresh(true)["applied"], false);
+    assert_eq!(kicad.world().items, before);
+    for _ in 0..2 {
+        assert_eq!(refresh(false)["applied"], true);
+        assert_eq!(kicad.count("FootprintInstance"), 4);
+        for (id, count) in [("f1", 1), ("f2", 2)] {
+            let item = kicad.item(id);
+            let mut models = item
+                .messages("definition.items")
+                .filter_map(Message::unpack)
+                .filter(|part| part.kind() == "Footprint3DModel");
+            assert_eq!(models.next().as_ref(), Some(&link));
+            assert!(models.next().is_none());
+            let files: Vec<_> = item.messages("embedded_files.files").collect();
+            assert_eq!(files.len(), count);
+            assert!(files.contains(&&model));
+            if id == "f2" {
+                assert!(files.contains(&&sheet));
+                assert_eq!(
+                    item.text("datasheet_field.text.text.text"),
+                    "kicad-embed://sheet.pdf"
+                );
+            }
+        }
+    }
 }
 
 // ---- Reading ----
