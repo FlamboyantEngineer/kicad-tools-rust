@@ -38,14 +38,15 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   and ellipses become polygons with straight edges; arcs take steps of at most 10 degrees. An arc of 360 degrees or more is written as an
   unfilled circle, and one of more than 359 degrees as two arcs.
 - **3.2** A filled polygon with holes is one outline with a cut without width to each hole, the form in which KiCad stores such areas.
+  Holes that overlap are cut out as one.
   An unfilled one is an outline for each. Left out and reported: line endings, text colors and frames, erasing shapes, and keep-out shapes on
   copper. On other layers a keep-out shape is written and only its restrictions are reported.
 - **3.3** KiCad gives no net to drawings of a footprint. Tracks and copper drawings with the net of a numbered pad are therefore written as
   free-form pads with the number of the first such pad: one for each piece that hangs together on a layer. Lines, arcs and curves stay
   such. They read back as pads. Other tracks are written as drawings with their width; when they or a copper drawing had a net, that is
-  reported. Ellipses always stay drawings.
-- **3.4** `Board::outlines` and `Board::cutouts` are drawn on `Edge.Cuts`, unless the board has drawings on that layer: `read_footprint`
-  gives both.
+  reported. Ellipses always stay drawings. KiCad fills no line, arc or curve: the filling of one is reported.
+- **3.4** `Board::outlines` and `Board::cutouts` are drawn on `Edge.Cuts`, except those that the board has drawings of on that layer:
+  `read_footprint` gives both. Beside drawings there that do not close no outline is drawn.
 
 ## KT-WFOOT-4 Pads
 
@@ -66,8 +67,8 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
   reported. An opening that its margin closes is left out.
 - **4.7** Holes and slots without a pad (`Board::holes`) are written as unplated pads of the size of the hole, open to the mask. Those that
   are plated or do not go through the board are left out and reported.
-- **4.8** A via through the board is written as a plated round pad. It has the number of the first pad on its net, else of the first pad whose copper on an outer layer it is in, else
-  none, so that thermal vias are on the net of their pad. Diameters on single layers and the openings in the mask are kept. What fills or
+- **4.8** A via through the board is written as a plated round pad. It has the number of the pad on its net whose copper on an outer layer it is in, else of the first
+  pad on its net, else of any pad that it is in, else none, so that thermal vias are on the net of their pad. Diameters on single layers and the openings in the mask are kept. What fills or
   covers it is reported. A via that ends inside the board is left out and reported.
 
 ## KT-WFOOT-5 Models
@@ -112,3 +113,5 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 - **7.7** A change that `write::footprint` would leave out gives `Unsupported`; what it leaves out of the unchanged footprint
   is no error. Not reported: a changed `library` or `uid`. Zones and keep-out areas of the file stay as they are.
 - **7.8** Added tracks are written as drawings, also those with a net, and vias as in 4.8. No fields are added or moved as 2.1 does it.
+- **7.9** The outlines and cut-outs that were read are those of the drawings on `Edge.Cuts`. They go when these are taken out, and one that is
+  added is drawn.

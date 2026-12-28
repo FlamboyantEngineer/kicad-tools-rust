@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use kicad_tools::library::{LibraryError, read_symbol, update_footprint, update_symbol};
+use ecad_model::schematic::SchSymbol;
+use kicad_tools::library::{self, LibraryError, read_symbol, update_footprint, update_symbol};
 use kicad_tools::{read_footprint, read_symbol_library};
 
 /// The sample files with this ending.
@@ -95,5 +96,36 @@ fn a_changed_footprint_is_what_its_file_has() {
         let whole = read_footprint("", &changed.text).unwrap().footprints.pop();
         assert_eq!(whole.unwrap(), changed.item);
         assert_eq!(changed.item.components[0].footprint, "Renamed");
+    }
+}
+
+/// KT-SYMBOL-1.7: a library of KiCad 6 spells a slash in a name as `{slash}`, a sheet as it is.
+#[test]
+fn a_slash_in_a_name_is_found_in_either_spelling() {
+    let text = r#"(kicad_symbol_lib (version 20231120) (generator "x")
+  (symbol "A{slash}B" (property "Reference" "U" (at 0 0 0)) (property "Value" "A{slash}B" (at 0 0 0))
+    (symbol "A{slash}B_1_1" (pin input line (at 0 0 0) (length 2) (name "IN") (number "1"))))
+  (symbol "C" (extends "A{slash}B") (property "Reference" "U" (at 0 0 0)) (property "Value" "C" (at 0 0 0)))
+)
+"#;
+    assert_eq!(library::symbol_names(text).unwrap(), ["A/B", "C"]);
+    let all = read_symbol_library("x.kicad_sym", text).unwrap();
+    let pins = |s: &SchSymbol| (s.lib_id.clone(), s.pins.len());
+    let symbols: Vec<_> = all.symbols.iter().map(pins).collect();
+    assert_eq!(symbols, [("A/B".to_owned(), 1), ("C".to_owned(), 1)]);
+    assert_eq!(all.diagnostics, []);
+    for name in ["A/B", "A{slash}B"] {
+        let own = read_symbol(text, name).unwrap().item;
+        assert_eq!(pins(&own), ("A/B".to_owned(), 1));
+        assert!(library::symbol_text(text, name).unwrap().contains("IN"));
+        let mut changed = own;
+        "Buffer".clone_into(&mut changed.value);
+        let new = update_symbol(text, name, &changed).unwrap();
+        assert!(new.text.contains(r#"(symbol "A{slash}B" "#), "{}", new.text);
+        assert_eq!(new.item.value, "Buffer");
+        let renamed = library::rename_symbol(text, name, "D").unwrap();
+        assert!(renamed.contains(r#"(extends "D")"#), "{renamed}");
+        assert_eq!(read_symbol(&renamed, "C").unwrap().item.pins.len(), 1);
+        assert!(library::remove_symbol(text, name).is_err(), "C needs it");
     }
 }

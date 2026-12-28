@@ -14,6 +14,7 @@ use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 use super::symbol::NEWEST;
 use super::{FootprintOptions, Form, Losses, Unmodelled, quote};
 use crate::library::{Changed, LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
+use crate::sch::symbol_id;
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -864,6 +865,13 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
         follow_names(&before, &new, &mut after);
         (before, entry) = (new, renamed.into());
     }
+    // The outlines that were read are those of the drawings, which can have changed. New ones are drawn.
+    let (outlines, cutouts) = (
+        std::mem::take(&mut before.outlines),
+        std::mem::take(&mut before.cutouts),
+    );
+    after.outlines.retain(|c| !outlines.contains(c));
+    after.cutouts.retain(|c| !cutouts.contains(c));
     let (b, lost_before) = written(&before)?;
     let (a, lost_after) = written(&with_field_texts(&before, &after))?;
     newly_lost(&lost_before, &lost_after)?;
@@ -1106,6 +1114,7 @@ pub(crate) fn symbol(
 ) -> Result<Changed<SchSymbol>, LibraryError> {
     let unsupported = |why: String| Err(LibraryError::Unsupported(why));
     let missing = || LibraryError::Missing(name.to_owned());
+    let name = &*symbol_id(name);
     let root = read_root(text, "kicad_symbol_lib")?;
     let before = &read_symbol_of(text, &root, name)?;
     let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
@@ -1117,10 +1126,10 @@ pub(crate) fn symbol(
     let entry = &text[range.clone()];
     let mut told = Losses::default();
     // A name that stays can have a colon of its own.
-    let new_name = if after.lib_id == name {
+    let new_name = if symbol_id(&after.lib_id) == name {
         name
     } else {
-        super::base_name(after)
+        &*symbol_id(super::base_name(after))
     };
     super::symbol::name_in(after, new_name, &mut told);
     if new_name.is_empty() {
@@ -1360,13 +1369,13 @@ pub(crate) fn renamed(entry: &str, old: &str, new: &str) -> Result<String, Libra
     edits.0.push((argument(entry), quote(new)));
     let lists = root_lists(entry)?.lists;
     // A damaged library can derive a symbol from itself.
-    let own = |n: &Node<'_>| n.is("extends") && n.arg_str(0) == Some(old);
+    let own = |n: &Node<'_>| n.is("extends") && n.arg_str(0).is_some_and(|n| symbol_id(n) == old);
     for (r, _) in lists.iter().filter(|(_, n)| own(n)) {
         edits.put(r, format!("(extends {})", quote(new)))?;
     }
     for (r, n) in lists.iter().filter(|(_, n)| n.is("symbol")) {
-        let suffix = n.arg_str(0).and_then(|n| n.strip_prefix(old));
-        if let Some(suffix) = suffix {
+        let unit = n.arg_str(0).map(symbol_id);
+        if let Some(suffix) = unit.as_deref().and_then(|n| n.strip_prefix(old)) {
             let a = argument(&entry[r.clone()]);
             let new = quote(&format!("{new}{suffix}"));
             edits.0.push((r.start + a.start..r.start + a.end, new));

@@ -6,37 +6,45 @@ use std::rc::Rc;
 
 use super::{Diagnostic, MAX_EXPANDED_ITEMS, Node, common, sub_symbol_unit};
 
+fn items<'a, 's>(node: &'a mut Node<'s>) -> &'a mut [Node<'s>] {
+    match node {
+        Node::List(list) => list,
+        _ => &mut [],
+    }
+}
+
+fn decode_id(node: &mut Node<'_>) {
+    if let Some(id) = items(node).get_mut(1)
+        && let Some(text) = id.as_str()
+        && let std::borrow::Cow::Owned(name) = super::symbol_id(text)
+    {
+        *id = Node::Str(name.into());
+    }
+}
+
+/// [`normalize_ids`] for one definition. Leaves everything else as it is.
+pub(crate) fn normalize_definition(def: &mut Node<'_>) {
+    if def.is("symbol") {
+        decode_id(def);
+        for base in items(def).iter_mut().filter(|n| n.is("extends")) {
+            decode_id(base);
+        }
+    }
+}
+
 /// KiCad accepts both spellings of a slash in symbol IDs, even in a single file.
 /// Normalize before indexing so duplicate detection and inheritance agree with lookup.
-pub(super) fn normalize_embedded_ids(root: &mut Node<'_>) {
-    fn items<'a, 's>(node: &'a mut Node<'s>) -> &'a mut [Node<'s>] {
-        match node {
-            Node::List(list) => list,
-            _ => &mut [],
-        }
-    }
-
-    fn decode(node: &mut Node<'_>) {
-        if let Some(id) = items(node).get_mut(1)
-            && let Some(text) = id.as_str()
-            && let std::borrow::Cow::Owned(name) = super::symbol_id(text)
-        {
-            *id = Node::Str(name.into());
-        }
-    }
-
+pub(crate) fn normalize_ids(root: &mut Node<'_>) {
+    let is_library = root.is("kicad_symbol_lib");
     for item in items(root) {
-        if item.is("lib_symbols") {
-            for def in items(item).iter_mut().filter(|n| n.is("symbol")) {
-                decode(def);
-                for base in items(def).iter_mut().filter(|n| n.is("extends")) {
-                    decode(base);
-                }
-            }
+        if is_library {
+            normalize_definition(item);
+        } else if item.is("lib_symbols") {
+            items(item).iter_mut().for_each(normalize_definition);
         } else if item.is("symbol") {
             for field in items(item) {
                 if field.is("lib_id") || field.is("lib_name") {
-                    decode(field);
+                    decode_id(field);
                 }
             }
         }

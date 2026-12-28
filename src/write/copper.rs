@@ -11,6 +11,7 @@ use ecad_model::board::{Board, Graphic, NetId};
 use ecad_model::geometry::{BBox, Contour, Coord, Point, Polygon, Shape, signed_area};
 use ecad_model::layer::Layer;
 
+use super::holes::merged;
 use super::{arc_parts, contour_points, drawn_track, layer_name, mm, on_circle, pts, quote, xy};
 use crate::pcb::point_in_ring;
 
@@ -25,6 +26,8 @@ pub(super) struct Copper {
     pub drawings: Vec<Graphic>,
     /// How many of these have a net, which the file does not hold.
     pub without_net: usize,
+    /// How many lines among the pads were filled, which they are not in the file.
+    pub unfilled: usize,
 }
 
 impl Copper {
@@ -37,6 +40,7 @@ impl Copper {
         Self {
             pads: String::new(),
             without_net: 0,
+            unfilled: 0,
             drawings: own
                 .cloned()
                 .chain(board.tracks.iter().map(drawn_track))
@@ -83,9 +87,7 @@ impl Piece {
 
     fn touches(&self, other: &Self) -> bool {
         let (a, b) = (&self.around, &other.around);
-        let apart =
-            a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y;
-        if apart {
+        if !overlap(a, b) {
             return false;
         }
         let first = |piece: &Self| piece.lines.first().and_then(|line| line.first()).copied();
@@ -104,6 +106,11 @@ impl Piece {
             .iter()
             .any(|&a| theirs.iter().any(|&b| gap(a, b) <= reach))
     }
+}
+
+/// Whether two boxes have a point in common.
+pub(super) fn overlap(a: &BBox, b: &BBox) -> bool {
+    a.max.x >= b.min.x && b.max.x >= a.min.x && a.max.y >= b.min.y && b.max.y >= a.min.y
 }
 
 /// The least distance between two straight lines.
@@ -157,9 +164,15 @@ pub(super) fn sort(board: &Board) -> Copper {
         ..drawn_track(t)
     });
     let mut drawings = Vec::new();
+    let mut unfilled = 0;
     let mut groups: Vec<(Layer, &str, Vec<Piece>)> = Vec::new();
     for mut g in own.cloned().chain(tracks) {
         let is_copper = g.layer.is_copper() && !g.clear && g.keepout.is_none();
+        // KiCad fills no line, which is copper by its width alone.
+        let is_line = matches!(
+            g.shape,
+            Shape::Arc { .. } | Shape::Polyline { .. } | Shape::Bezier { .. } | Shape::Line { .. }
+        );
         let number = number_of(board, g.net).filter(|_| is_copper && can_be_pad(&g));
         let Some(number) = number else {
             drawings.push(g);
@@ -175,6 +188,8 @@ pub(super) fn sort(board: &Board) -> Copper {
             g.shape = Shape::Polygon(Polygon::simple(outline));
         }
         let layer = g.layer;
+        unfilled += usize::from(is_line && g.filled);
+        g.filled &= !is_line;
         let piece = Piece::new(g);
         match groups
             .iter_mut()
@@ -194,6 +209,7 @@ pub(super) fn sort(board: &Board) -> Copper {
     Copper {
         pads,
         without_net: drawings.iter().filter(bare).count(),
+        unfilled,
         drawings,
     }
 }
@@ -326,7 +342,7 @@ fn primitive(o: &mut String, g: &Graphic, origin: Point) {
 }
 
 /// The outline of a polygon with each hole joined to it by a cut without width, the form that KiCad
-/// itself stores an area with holes in.
+/// itself stores an area with holes in. Holes that overlap are one.
 pub(super) fn without_holes(polygon: &Polygon) -> Vec<Point> {
     let mut ring = contour_points(&polygon.outline);
     let right = |hole: &[Point]| {
@@ -334,15 +350,20 @@ pub(super) fn without_holes(polygon: &Polygon) -> Vec<Point> {
         ends.map(|(i, p)| (i, *p))
     };
     let turns_left = |ring: &[Point]| signed_area(ring) > 0.0;
-    // Against the direction of the outline, for programs that count turns to tell inside from outside.
-    let against = |hole: &Contour| {
+    let leftward = |hole: &Contour| {
         let mut hole = contour_points(hole);
-        if turns_left(&hole) == turns_left(&ring) {
+        if !turns_left(&hole) {
             hole.reverse();
         }
         hole
     };
-    let mut holes: Vec<Vec<Point>> = polygon.holes.iter().map(against).collect();
+    let mut holes = merged(&polygon.holes.iter().map(leftward).collect::<Vec<_>>());
+    // Against the direction of the outline, for programs that count turns to tell inside from outside.
+    if turns_left(&ring) {
+        for hole in &mut holes {
+            hole.reverse();
+        }
+    }
     // The rightmost first: the cut of a hole can then end at one that is already joined.
     holes.sort_by_key(|hole| std::cmp::Reverse(right(hole).map(|(_, p)| p.x)));
     for hole in holes {

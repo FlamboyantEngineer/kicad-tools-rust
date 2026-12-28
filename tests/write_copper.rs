@@ -279,3 +279,142 @@ fn net_ties_are_written_read_and_kept_by_a_change() {
         old.components[0].net_ties
     );
 }
+
+/// KT-WFOOT-4.8: two pads of one net, and a via in the second.
+#[test]
+fn a_via_has_the_number_of_the_pad_it_is_in() {
+    let mut board = part();
+    board.pads = vec![pad("1", 0, at(0.0, 0.0)), pad("9", 0, at(5.0, 0.0))];
+    board.pads[1].size = Size::new(mm(3.0), mm(3.0));
+    let via = |x: f64| Via {
+        net: Some(0),
+        component: Some(0),
+        ..Via::new(at(x, 0.0), mm(0.6), mm(0.3))
+    };
+    board.vias = vec![via(5.5), via(20.0)];
+    let back = read(&write(&board).text);
+    let numbers: Vec<_> = back.pads.iter().map(|p| p.number.as_str()).collect();
+    // One beside all pads has the first number of its net.
+    assert_eq!(numbers, ["1", "9", "9", "1"]);
+}
+
+fn edge(shape: Shape) -> Graphic {
+    let pen = Stroke {
+        width: mm(0.05),
+        ..Stroke::default()
+    };
+    Graphic {
+        component: Some(0),
+        ..Graphic::new(Layer::BoardOutline, shape, pen)
+    }
+}
+
+/// KT-WFOOT-3.4
+#[test]
+fn what_the_edge_drawings_do_not_show_is_drawn_beside_them() {
+    let mut board = part();
+    let hole = |x: f64| Contour::rect(at(x, -1.0), at(x + 2.0, 1.0));
+    board.graphics = vec![edge(Shape::Rect {
+        min: at(-10.0, -10.0),
+        max: at(10.0, 10.0),
+        corner_radius: 0,
+    })];
+    board.outlines = vec![Contour::rect(at(-10.0, -10.0), at(10.0, 10.0))];
+    board.cutouts = vec![hole(3.0)];
+    let written = write(&board);
+    let back = read(&written.text);
+    assert_eq!((back.outlines.len(), back.cutouts.len()), (1, 1));
+    assert_eq!(back.graphics.len(), 5);
+    // What was read has all of it as drawings, and nothing is drawn twice.
+    assert_eq!(write(&back).text, written.text);
+
+    // The same for a change in place.
+    let mut more = back;
+    more.cutouts.push(hole(-6.0));
+    let changed = update_footprint(&written.text, &more).unwrap();
+    assert_eq!(changed.item.cutouts.len(), 2);
+}
+
+/// KT-WFOOT-7.9
+#[test]
+fn edge_drawings_that_are_taken_out_stay_out() {
+    let mut board = part();
+    board.outlines = vec![Contour::rect(at(-10.0, -10.0), at(10.0, 10.0))];
+    board.cutouts = vec![Contour::rect(at(3.0, -1.0), at(5.0, 1.0))];
+    let text = write(&board).text;
+    let mut after = read(&text);
+    assert_eq!(after.graphics.len(), 8);
+    after.graphics.clear();
+    let changed = update_footprint(&text, &after).unwrap();
+    assert_eq!(changed.item.graphics, []);
+    assert!(!changed.text.contains("Edge.Cuts"));
+}
+
+/// KT-WFOOT-3.2
+#[test]
+fn holes_that_overlap_leave_no_copper() {
+    let mut board = part();
+    board.pads = vec![pad("L+", 0, at(20.0, 20.0))];
+    let area = Polygon {
+        outline: Contour::rect(at(0.0, 0.0), at(10.0, 10.0)),
+        holes: vec![
+            Contour::rect(at(2.0, 2.0), at(6.0, 6.0)),
+            Contour::rect(at(4.0, 4.0), at(8.0, 8.0)),
+        ],
+    };
+    board.graphics = vec![Graphic {
+        net: Some(0),
+        filled: true,
+        ..Graphic::new(Layer::TOP_COPPER, Shape::Polygon(area), Stroke::default())
+    }];
+    let back = read(&write(&board).text);
+    let copper = &back.pads[1];
+    for bare in [at(3.0, 3.0), at(5.0, 5.0), at(7.0, 7.0)] {
+        assert!(!covers(copper, bare), "{bare:?}");
+    }
+    assert!(covers(copper, at(3.0, 7.0)) && covers(copper, at(9.0, 5.0)));
+}
+
+/// KT-WFOOT-3.3: KiCad fills no line.
+#[test]
+fn a_filled_line_keeps_its_net_and_its_filling_is_reported() {
+    let mut board = part();
+    board.pads = vec![pad("L+", 0, at(20.0, 20.0))];
+    let shapes = [
+        Shape::Arc {
+            center: at(0.0, 0.0),
+            radius: mm(2.0),
+            start_angle: 0.0,
+            sweep: 90.0,
+        },
+        Shape::Polyline {
+            points: vec![at(5.0, 0.0), at(8.0, 0.0), at(8.0, 3.0)],
+        },
+    ];
+    let line = |shape: &Shape| Graphic {
+        net: Some(0),
+        filled: true,
+        ..Graphic::new(
+            Layer::TOP_COPPER,
+            shape.clone(),
+            Stroke {
+                width: mm(0.2),
+                ..Stroke::default()
+            },
+        )
+    };
+    board.graphics = shapes.iter().map(line).collect();
+    let written = write(&board);
+    let said: Vec<_> = written
+        .diagnostics
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        said,
+        ["The file does not hold the filling of 2 lines on copper."]
+    );
+    let back = read(&written.text);
+    let numbers: Vec<_> = back.pads.iter().map(|p| p.number.as_str()).collect();
+    assert_eq!(numbers, ["L+"; 3]);
+}

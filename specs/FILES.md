@@ -22,8 +22,9 @@
 ## KT-DESIGNS-2 Opening what was found
 
 - **2.1** `open_design` opens a project or a design without one with the project reader, a `.pretty` folder as one library, and any other file
-  by what is in it. It asks the source for the paths of the list, and the design and its diagnostics have the same paths.
-- **2.2** Without `DesignOptions::board` the board of a design is not asked for.
+  by what is in it. It asks the source for the paths of the list, and the design and its diagnostics have the same paths, also
+  where the design spells them in another case.
+- **2.2** Without `DesignOptions::board` the board of a design is not asked for, unless there is no schematic.
 - **2.3** An error names the file. A footprint of a folder that cannot be read is left out, with `kicad.lib.unreadable-footprint`.
 
 ## KT-PATHS-1 Variables in paths

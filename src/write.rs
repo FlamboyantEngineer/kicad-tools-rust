@@ -26,6 +26,7 @@
 
 mod copper;
 mod embed;
+mod holes;
 mod lost;
 pub(crate) mod patch;
 mod symbol;
@@ -48,7 +49,7 @@ use ecad_model::board::{
 };
 use ecad_model::geometry::{
     BBox, Color, Contour, Coord, Dash, HAlign, PathSegment, Point, Point3, Polygon, Shape, Size,
-    Stroke, Text, TextStyle, VAlign, normalize_degrees,
+    Stroke, Text, TextStyle, VAlign, normalize_degrees, signed_area,
 };
 use ecad_model::layer::{Layer, LayerSpan, Side};
 
@@ -533,6 +534,7 @@ pub(crate) fn footprint_as(
             copper.without_net,
             "the net of {} tracks and drawings on copper",
         ),
+        (copper.unfilled, "the filling of {} lines on copper"),
         (buried, "{} vias that do not go through the board"),
         (board.zones.len(), "{} zones and keep-out areas"),
         (
@@ -604,17 +606,17 @@ fn write_net_ties(o: &mut String, comp: &Component) {
 }
 
 /// Draws the outlines and cut-outs of the board on its edge layer. A footprint that was read has the
-/// drawings they were made of, and these are written instead.
+/// drawings that they were made of, which are written as they are: only what these do not show is drawn.
 fn write_edges(o: &mut String, board: &Board, lost: &mut Losses) {
     /// The pen of KiCad's own board edges.
     const PEN: Coord = 50_000;
-    if board
-        .graphics
-        .iter()
-        .any(|g| g.layer == Layer::BoardOutline)
-    {
-        return;
-    }
+    let edges = board.graphics.iter();
+    let edges = edges.filter(|g| g.layer == Layer::BoardOutline && !g.clear);
+    let edges: Vec<Shape> = edges.map(|g| g.shape.clone()).collect();
+    let (drawn, open) = pcb::closed_edges(&edges);
+    let is_drawn = |contour: &Contour| drawn.iter().any(|d| is_alike(d, contour));
+    // Drawings that do not close stand for a board, the box around them, and no outline tells whether it is that.
+    let outlines = board.outlines.iter().filter(|_| !open);
     let mut draw = |shape: Shape| {
         let stroke = Stroke {
             width: PEN,
@@ -622,7 +624,8 @@ fn write_edges(o: &mut String, board: &Board, lost: &mut Losses) {
         };
         write_graphic(o, &Graphic::new(Layer::BoardOutline, shape, stroke), lost);
     };
-    for contour in board.outlines.iter().chain(&board.cutouts) {
+    let contours = outlines.chain(&board.cutouts);
+    for contour in contours.filter(|contour| !is_drawn(contour)) {
         if let Some((center, radius)) = as_circle(contour) {
             draw(Shape::Circle { center, radius });
             continue;
@@ -648,6 +651,18 @@ fn write_edges(o: &mut String, board: &Board, lost: &mut Losses) {
             });
         }
     }
+}
+
+/// Whether two contours are the same but for rounding, whichever corner they begin at.
+fn is_alike(a: &Contour, b: &Contour) -> bool {
+    /// As far apart as the ends of drawings that count as joined.
+    const NEAR: Coord = ecad_model::outline::DEFAULT_TOLERANCE;
+    let near = |a: Point, b: Point| (a.x - b.x).abs() <= NEAR && (a.y - b.y).abs() <= NEAR;
+    let (x, y) = (a.bbox(), b.bbox());
+    let areas = [a, b].map(|c| signed_area(&contour_points(c)).abs());
+    // What a shift of the edge by that much changes.
+    let around = 2.0 * (x.width() as f64 + x.height() as f64);
+    near(x.min, y.min) && near(x.max, y.max) && (areas[0] - areas[1]).abs() <= around * NEAR as f64
 }
 
 /// A track as the copper line that a footprint has instead.
@@ -685,7 +700,9 @@ fn via_pad(via: &Via, board: &Board, lost: &mut Losses) -> Option<Pad> {
         .pads
         .iter()
         .filter(|p| !p.number.is_empty())
-        .find(holds);
+        .filter(holds)
+        // Of pads on each other, one with the net of the via counts first.
+        .min_by_key(|p| p.net != via.net);
     if !via.protection.is_none() {
         lost.add(Kind::Other, "what fills or covers a via");
     }
@@ -703,7 +720,10 @@ fn via_pad(via: &Via, board: &Board, lost: &mut Losses) -> Option<Pad> {
     }
     Some(Pad {
         component: Some(0),
-        number: copper::number_of(board, via.net)
+        // Several pads can have the net of the via: it is part of the one that it is in.
+        number: (around.filter(|p| via.net.is_none() || p.net == via.net))
+            .map(|p| p.number.as_str())
+            .or(copper::number_of(board, via.net))
             .or(around.map(|p| p.number.as_str()))
             .unwrap_or_default()
             .to_owned(),
@@ -996,6 +1016,13 @@ fn write_graphic(o: &mut String, g: &Graphic, lost: &mut Losses) {
             "the restrictions of a keep-out shape on {}",
             &name,
         );
+    }
+    let is_line = matches!(
+        g.shape,
+        Shape::Arc { .. } | Shape::Polyline { .. } | Shape::Bezier { .. }
+    );
+    if g.filled && is_line {
+        lost.on_layer(Kind::Look, "the filling of a line on {}", &name);
     }
     if g.stroke.has_endings() {
         lost.on_layer(Kind::Look, "the line endings of a shape on {}", &name);
