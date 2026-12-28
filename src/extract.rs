@@ -463,9 +463,9 @@ fn symbol_of(
     // A short name can also denote a different item kept without a placement.
     if let (Pick::Name(name), Some(own)) = (pick, own_id)
         && !name.contains(':')
-        && copies().filter_map(|s| s.arg_str(0)).any(|id| {
-            named(id) && symbol_id(id) != symbol_id(own) && Some(symbol_id(id)) != copy
-        })
+        && copies()
+            .filter_map(|s| s.arg_str(0))
+            .any(|id| named(id) && symbol_id(id) != symbol_id(own) && Some(symbol_id(id)) != copy)
     {
         return Err(ambiguous(pick));
     }
