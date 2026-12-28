@@ -1843,19 +1843,13 @@ fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
 /// Adds a model to the table and returns its name there: another one when `name` already
 /// holds other data.
 fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8]) -> String {
-    let (stem, extension) = match (analysis_name(name), name.rsplit_once('.')) {
-        (Some((stem, extension)), _) => (stem, format!("{ANALYSIS}.{extension}")),
-        (None, Some((stem, extension))) => (stem, format!(".{extension}")),
-        (None, None) => (name, String::new()),
-    };
-    let mut unique = name.to_owned();
-    let mut n = 1;
-    while let Some((_, other)) = table.iter().find(|(t, _)| *t == unique) {
-        if *other == data {
-            return unique;
-        }
-        n += 1;
-        unique = format!("{stem}_{n}{extension}");
+    let unique = crate::embedded::available_name(name, |candidate| {
+        table
+            .iter()
+            .any(|(existing, other)| existing == candidate && *other != data)
+    });
+    if table.iter().any(|(existing, _)| existing == &unique) {
+        return unique;
     }
     table.push((unique.clone(), data));
     unique

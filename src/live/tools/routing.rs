@@ -8,7 +8,7 @@ use super::super::geometry::{self, Motion};
 use super::super::ops::fillet::ends;
 use super::super::ops::items::{field_text, net_of, parts, put_at};
 use super::super::ops::{self, Corner, FilletOptions};
-use super::super::proto::Message;
+use super::super::proto::{Message, Value};
 use super::super::{ApiError, LibraryType, item_id, nm, to_mm};
 use super::board::named;
 use super::board::to_edit;
@@ -205,6 +205,69 @@ fn snap(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     })
 }
 
+// KiCad collects embedded files by name when it saves the board. Never let a
+// different file in that store shadow the new model or change another part.
+fn refresh_models<'a>(
+    placed: &mut Message,
+    fresh: &'a Message,
+    taken: &mut BTreeMap<String, &'a Message>,
+) -> Result<BTreeMap<&'a str, String>, ApiError> {
+    let mut names = BTreeMap::new();
+    for file in fresh
+        .messages("embedded_files.files")
+        .filter(|f| f.enumeration("type") == "EFT_MODEL")
+    {
+        let name = file.text("name");
+        if name.is_empty()
+            || !matches!(file.list("data").last(), Some(Value::Bytes(data)) if !data.is_empty())
+        {
+            return Err(invalid(format!(
+                "the library footprint lacks data for model {name}"
+            )));
+        }
+        let unique = crate::embedded::available_name(name, |candidate| {
+            taken.get(candidate).is_some_and(|old| {
+                old.enumeration("type") != "EFT_MODEL"
+                    || if file.text("data_hash").is_empty() {
+                        file.list("data") != old.list("data")
+                    } else {
+                        file.text("data_hash") != old.text("data_hash")
+                    }
+            })
+        });
+        taken.insert(unique.clone(), file);
+        names.insert(name, unique);
+    }
+    if !names.is_empty() {
+        let destinations: BTreeSet<_> = names.values().map(String::as_str).collect();
+        let mut replaced = BTreeSet::new();
+        for model in parts(placed, "Footprint3DModel") {
+            if let Some(name) = model
+                .text("filename")
+                .strip_prefix(crate::embedded::EMBEDDED)
+            {
+                replaced.insert(name.to_owned());
+            }
+        }
+        let mut files = Message::new("common.types.EmbeddedFiles");
+        for file in placed.messages("embedded_files.files") {
+            let name = file.text("name");
+            if file.enumeration("type") != "EFT_MODEL"
+                || (!replaced.contains(name)
+                    && !names.contains_key(name)
+                    && !destinations.contains(name))
+            {
+                files.push("files", file.clone());
+            }
+        }
+        for name in destinations {
+            files.push("files", taken[name].clone().with("name", name));
+        }
+        placed.set("embedded_files", files);
+    }
+    Ok(names)
+}
+
 fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let board = to_edit(kicad, args)?;
     let all = board.footprints()?;
@@ -228,7 +291,18 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         Ok(fresh)
     })?;
     let (mut items, mut report) = (Vec::new(), Vec::new());
-    for (old, new) in chosen.iter().zip(fresh) {
+    let files;
+    let mut taken = BTreeMap::new();
+    if fresh.iter().any(|f| f.has("embedded_files.files")) {
+        files = board.embedded_files()?;
+        let local = all
+            .iter()
+            .flat_map(|(_, fp)| fp.messages("embedded_files.files"));
+        for file in local.chain(&files) {
+            taken.insert(file.text("name").to_owned(), file);
+        }
+    }
+    for (old, new) in chosen.iter().zip(&fresh) {
         let old_pads: Vec<_> = parts(old, "Pad").collect();
         let mut nets: BTreeMap<&str, &Message> = BTreeMap::new();
         for pad in &old_pads {
@@ -244,11 +318,25 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let mut placed = BTreeSet::new();
         let mut no_net = BTreeSet::new();
         let mut inside = Vec::new();
+        let mut placed_item = (*old).clone();
+        let models = refresh_models(&mut placed_item, new, &mut taken)?;
         for part in new.messages("definition.items") {
             let Some(mut item) = part.unpack() else {
                 inside.push(part.clone());
                 continue;
             };
+            if item.kind() == "Footprint3DModel"
+                && let Some(name) = item
+                    .text("filename")
+                    .strip_prefix(crate::embedded::EMBEDDED)
+            {
+                let file = models.get(name).ok_or_else(|| {
+                    invalid(format!(
+                        "the library footprint lacks the embedded model {name}"
+                    ))
+                })?;
+                item.set("filename", format!("{}{file}", crate::embedded::EMBEDDED));
+            }
             if item.kind() == "Field" {
                 let same = own.iter().filter(|f| f.text("name") == item.text("name"));
                 let same: Vec<_> = same.map(Message::pack).collect();
@@ -282,7 +370,6 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         let others = own.iter().filter(|f| !placed.contains(f.text("name")));
         inside.extend(others.map(Message::pack));
-        let mut item = (*old).clone();
         let mut definition = new
             .message("definition")
             .cloned()
@@ -291,13 +378,13 @@ fn refresh(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         for part in inside {
             definition.push("items", part);
         }
-        item.set("definition", definition);
+        placed_item.set("definition", definition);
         let mut one = row(old);
         one["lost_nets"] = json!(left);
         one["pads_without_net"] = json!(no_net);
         one["value"] = json!(field_text(old, "value_field"));
         report.push(one);
-        items.push(item);
+        items.push(placed_item);
     }
     edit_step(&board, args, "Refresh footprints", || {
         update(&board, args, items)?;

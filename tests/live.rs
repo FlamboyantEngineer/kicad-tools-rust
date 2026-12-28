@@ -554,6 +554,114 @@ fn burst() {
     assert_eq!(late, Err(ApplyError::Changed));
 }
 
+const QFN: &str = "QFN-16-1EP_3x3mm_P0.5mm";
+
+fn table(root: &str, name: &str) -> String {
+    format!(
+        "({root}\n  (version 7)\n  (lib (name \"parts\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{name}\")(options \"\")(descr \"\"))\n)\n"
+    )
+}
+
+fn qfn_library(sample: &Sample) -> String {
+    let file = format!("parts.pretty/{QFN}.kicad_mod");
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/samples");
+    std::fs::create_dir(sample.0.join("parts.pretty")).unwrap();
+    std::fs::copy(from.join(&file), sample.0.join(&file)).unwrap();
+    std::fs::write(
+        sample.0.join("fp-lib-table"),
+        table("fp_lib_table", "parts.pretty"),
+    )
+    .unwrap();
+    file
+}
+
+/// KT-TOOLS-3.7: U1 already exists when the library gains an embedded STEP model.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn refresh_embedded_model() {
+    use ecad_model::board::{Component, Model3d, ModelSource};
+
+    let sample = Sample::new("refresh");
+    let file = sample.0.join(qfn_library(&sample));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut library = kicad_tools::read_footprint(QFN, &text).unwrap();
+    let part = &mut library.footprints[0];
+    part.components[0].models.push(Model3d {
+        source: ModelSource::Embedded {
+            name: "box.step".into(),
+            data: include_bytes!("fixtures/box.step").as_slice().into(),
+        },
+        ..Model3d::from_path("box.step")
+    });
+    let changed = kicad_tools::library::update_footprint(&text, part).unwrap();
+    std::fs::write(&file, &changed.text).unwrap();
+
+    let u1 = |board: &Board| {
+        let design = board.design().unwrap().board.unwrap();
+        design
+            .components
+            .into_iter()
+            .find(|c| c.designator == "U1")
+            .unwrap()
+    };
+    let check = |server: &Server, before: &Component, expected: &ModelSource| {
+        let placed = u1(&server.client().board().unwrap());
+        assert_eq!(placed.id, before.id);
+        assert_eq!(placed.value, before.value);
+        assert_eq!(placed.models.len(), 1);
+        assert!(
+            &placed.models[0].source == expected,
+            "wrong embedded STEP file"
+        );
+        let kicad = Toolbox::new(vec![server.client().clone()]);
+        let measured = tool(&kicad, "measure_3d_models", &json!({"footprint": "U1"}));
+        assert_eq!(
+            measured["models"][0]["size"],
+            json!([1.0, 1.0, 1.0]),
+            "{measured}"
+        );
+        assert!(measured.get("not_measured").is_none(), "{measured}");
+    };
+    let expected = &changed.item.components[0].models[0].source;
+    let before = {
+        let server = sample.open("kicad_pcb");
+        let board = server.client().board().unwrap();
+        let before = u1(&board);
+        assert!(before.id.is_some());
+        assert_eq!(before.models.len(), 0);
+        let kicad = Toolbox::new(vec![server.client().clone()]);
+        tool(&kicad, "refresh_footprints", &json!({"footprints": ["U1"]}));
+        check(&server, &before, expected);
+        board.save().unwrap();
+        before
+    };
+    check(&sample.open("kicad_pcb"), &before, expected);
+
+    // Replace the model under the same name, after KiCad has saved its first copy.
+    let revised = include_str!("fixtures/box.step").replace("Shape Data", "Revised Shape Data");
+    part.components[0].models[0].source = ModelSource::Embedded {
+        name: "box.step".into(),
+        data: revised.into_bytes().into(),
+    };
+    let changed = kicad_tools::library::update_footprint(&text, part).unwrap();
+    std::fs::write(file, changed.text).unwrap();
+    let mut updated = changed.item.components[0].models[0].source.clone();
+    let ModelSource::Embedded { name, .. } = &mut updated else {
+        panic!("expected an embedded model")
+    };
+    assert_eq!(name, "box.step");
+    *name = "box_2.step".into();
+    let revised = &updated;
+    {
+        let server = sample.open("kicad_pcb");
+        let kicad = Toolbox::new(vec![server.client().clone()]);
+        tool(&kicad, "refresh_footprints", &json!({"footprints": ["U1"]}));
+        check(&server, &before, revised);
+        server.client().board().unwrap().save().unwrap();
+    }
+    check(&sample.open("kicad_pcb"), &before, revised);
+}
+
 /// KT-TOOLS-7
 #[test]
 #[ignore = "needs KiCad 11"]
@@ -562,21 +670,12 @@ fn library_tools() {
     let at = |name: &str| sample.0.join(name);
     let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/samples");
     std::fs::copy(from.join("parts.kicad_sym"), at("parts.kicad_sym")).unwrap();
-    std::fs::create_dir(at("parts.pretty")).unwrap();
-    let qfn = "QFN-16-1EP_3x3mm_P0.5mm";
-    let file = format!("parts.pretty/{qfn}.kicad_mod");
-    std::fs::copy(from.join(&file), at(&file)).unwrap();
-    let table = |root: &str, name: &str| {
-        format!(
-            "({root}\n  (version 7)\n  (lib (name \"parts\")(type \"KiCad\")(uri \"${{KIPRJMOD}}/{name}\")(options \"\")(descr \"\"))\n)\n"
-        )
-    };
+    let file = qfn_library(&sample);
     std::fs::write(
         at("sym-lib-table"),
         table("sym_lib_table", "parts.kicad_sym"),
     )
     .unwrap();
-    std::fs::write(at("fp-lib-table"), table("fp_lib_table", "parts.pretty")).unwrap();
     // A second project uses the same footprints.
     std::fs::create_dir(at("second")).unwrap();
     std::fs::write(at("second/b.kicad_pro"), "{}").unwrap();
@@ -612,7 +711,7 @@ fn library_tools() {
         let files = rows.iter().map(|r| r["file"].as_str().unwrap().to_owned());
         files.collect::<Vec<_>>()
     };
-    let old = format!("parts:{qfn}");
+    let old = format!("parts:{QFN}");
     let everywhere = [
         "parts.kicad_sym",
         "second/b.kicad_pcb",

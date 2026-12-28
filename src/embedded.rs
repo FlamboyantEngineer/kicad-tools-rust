@@ -31,6 +31,22 @@ pub(crate) fn analysis_name(name: &str) -> Option<(&str, &str)> {
     (model && mark.eq_ignore_ascii_case(ANALYSIS)).then_some((part, extension))
 }
 
+/// Finds a free filename without losing the analysis marker or the format.
+pub(crate) fn available_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let (stem, extension) = match (analysis_name(name), name.rsplit_once('.')) {
+        (Some((stem, extension)), _) => (stem, format!("{ANALYSIS}.{extension}")),
+        (None, Some((stem, extension))) => (stem, format!(".{extension}")),
+        (None, None) => (name, String::new()),
+    };
+    let mut unique = name.to_owned();
+    let mut n = 1;
+    while taken(&unique) {
+        n += 1;
+        unique = format!("{stem}_{n}{extension}");
+    }
+    unique
+}
+
 /// Reads a [`PLACEMENT`]: `offset x y z rotate x y z scale x y z`, each as in the `(model …)` of a
 /// footprint. A part that is left out keeps its value in `model`.
 fn place(model: &mut Model3d, placement: &str) -> Option<()> {
