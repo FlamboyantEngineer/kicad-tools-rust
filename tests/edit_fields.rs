@@ -222,7 +222,7 @@ fn only_distinct_positive_unit_numbers_allow_a_shared_designator() {
         let result = change(&text, &[set("U1", "Value", "X")]);
         let ids = ["s1", "s2"].map(str::to_owned).to_vec();
         assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
-        assert!(result.changed.is_empty());
+        assert_eq!(text_of(&result), text);
     }
     let text = source.replacen("(unit 2)", "(unit 02)", 1);
     let result = change(&text, &[set("U1", "Value", "X")]);
