@@ -88,6 +88,33 @@ fn a_symbol_comes_as_the_sheet_has_it() {
     assert_eq!(pin("R2", Some("R_new")), ("R_new".into(), "CHANGED".into()));
 }
 
+/// KT-TABLE-6.1
+#[test]
+fn a_sheet_copy_matches_both_spellings_of_a_slash() {
+    let text = sheet(
+        &kept("L:Copy/IO", "Copy/IO", "IN"),
+        &placed("Lib:R{slash}A", "R1", r#"(lib_name "L:Copy{slash}IO")"#),
+    );
+    let options = ExtractOptions {
+        name: Some("R_A"),
+        ..PLAIN
+    };
+    for pick in [
+        Pick::Name("Lib:R/A"),
+        Pick::Name("R/A"),
+        Pick::Reference("R1"),
+    ] {
+        let taken = extract_symbol(&text, pick, &options).unwrap();
+        let symbol = read_symbol(&taken.text, "R_A").unwrap().item;
+        assert_eq!(symbol.pins[0].name, "IN");
+    }
+    let taken = extract_symbol(&text, Pick::Name("Lib:R{slash}A"), &PLAIN).unwrap();
+    assert_eq!(taken.name, "R{slash}A");
+    let text = text.replace("R{slash}A", "R/A");
+    let invalid = extract_symbol(&text, Pick::Name("R/A"), &PLAIN);
+    assert!(matches!(invalid, Err(LibraryError::Unsupported(_))));
+}
+
 /// KT-TABLE-6.1: also one that is not placed any more, by its name.
 #[test]
 fn a_symbol_is_found_by_reference_id_or_name() {
@@ -216,6 +243,26 @@ fn fields_of_the_part_come_when_asked_for() {
     };
     assert_eq!(fields(false), ["U", "R", "", ""]);
     assert_eq!(fields(true), ["U", "10k", "Lib:R", "RC-1"]);
+}
+
+/// KT-TABLE-6.2
+#[test]
+fn keeping_placed_fields_decodes_each_sheet_value_once() {
+    let more = r#"(property private "Source" "A{brace}slash}B" (at 0 0 0))"#;
+    let placed = placed("Lib:R", "R1", more)
+        .replace("10k", "1{slash}4")
+        .replace("RC-1", "R{space}1");
+    let text = sheet(&kept("Lib:R", "R", "IN"), &placed);
+    let options = ExtractOptions {
+        keep_fields: true,
+        ..PLAIN
+    };
+    let taken = extract_symbol(&text, Pick::Reference("R1"), &options).unwrap();
+    let symbol = read_symbol(&taken.text, "R").unwrap().item;
+    assert_eq!(symbol.value, "1/4");
+    assert_eq!(symbol.properties["MPN"], "R 1");
+    assert_eq!(symbol.properties["Source"], "A{slash}B");
+    assert!(!symbol.properties.contains_key("private"));
 }
 
 /// KT-TABLE-6.3: a library states a version of its own format, not that of the sheet.

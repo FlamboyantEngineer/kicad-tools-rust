@@ -63,7 +63,8 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 
 - **5.1** Only the text of a changed field is written. A part with several units on the sheet gets it in all of them.
 - **5.2** A part is named by its designator, also that of one of its instances, or by its `uuid`. Symbols that only share a designator, such as `R?`,
-  are the conflict `SeveralParts` with their ids. A field is named in its own case, else in any case.
+  are the conflict `SeveralParts` with their ids. Multiple units must have distinct positive integer numbers.
+  A missing unit is 1 and leading zeros do not distinguish units. A field is named in its own case, else in any case.
 - **5.3** A field with another text than `FieldChange::was` stays and is a conflict. One that has the new text already is nothing to do. The designator cannot be changed.
 - **5.4** A name or text with a line break, or one that would read back as another text, is an error.
 - **5.5** A field that the part does not have is added, hidden and at the place of the symbol, in the form of the version of the file.

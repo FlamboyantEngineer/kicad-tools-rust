@@ -8,7 +8,7 @@ use ecad_model::Diagnostic;
 use super::editor::{header, inside};
 use super::{EditError, FieldChange, FieldConflict, FieldsChanged};
 use crate::Error;
-use crate::sch::{file_version, new_overbars, property_parts, property_value};
+use crate::sch::{field_value, file_version, property_parts, symbol_id};
 use crate::sexpr::{Node, root_lists};
 use crate::write::patch::{Edits, line_after};
 use crate::write::{hidden_field, quote};
@@ -36,7 +36,7 @@ struct Part {
     range: Option<Range<usize>>,
     id: String,
     lib_id: String,
-    unit: String,
+    unit: Option<u32>,
     /// The designator that the symbol shows, and those of its instances.
     designators: BTreeSet<String>,
     shown: String,
@@ -52,6 +52,14 @@ struct Sheet<'t> {
     text: &'t str,
     version: u32,
     parts: Vec<Part>,
+}
+
+/// A missing unit defaults to one. Invalid numbers cannot distinguish two parts.
+fn unit(node: &Node<'_>) -> Option<u32> {
+    match node.child("unit") {
+        None => Some(1),
+        Some(n) => n.arg_str(0)?.parse().ok().filter(|&u| u > 0),
+    }
 }
 
 impl<'t> Sheet<'t> {
@@ -87,11 +95,7 @@ impl<'t> Sheet<'t> {
 
     /// The text of a property as the reader has it.
     fn read(&self, name: &str, raw: &str) -> String {
-        if name == "Value" {
-            property_value(&new_overbars(raw, self.version), self.version)
-        } else {
-            property_value(raw, self.version)
-        }
+        field_value(name, raw, self.version)
     }
 
     fn symbol(&self, range: &Range<usize>, node: &Node<'_>) -> Result<Part, EditError> {
@@ -128,8 +132,8 @@ impl<'t> Sheet<'t> {
         Ok(Part {
             range: Some(range.clone()),
             id: node.value("uuid").unwrap_or("").to_owned(),
-            lib_id: node.value("lib_id").unwrap_or("").to_owned(),
-            unit: node.value("unit").unwrap_or("1").to_owned(),
+            lib_id: symbol_id(node.value("lib_id").unwrap_or("")).into_owned(),
+            unit: unit(node),
             designators: designators.chain([shown.clone()]).collect(),
             shown,
             fields,
@@ -173,7 +177,7 @@ impl<'t> Sheet<'t> {
                     range: None,
                     id: id.to_owned(),
                     lib_id: String::new(),
-                    unit: node.value("unit").unwrap_or("1").to_owned(),
+                    unit: unit(&node),
                     designators: [designator.clone()].into(),
                     shown: designator,
                     fields,
@@ -211,7 +215,7 @@ impl<'t> Sheet<'t> {
         let one = |found: &[usize]| {
             let parts = || found.iter().map(|i| &self.parts[*i]);
             let symbols: BTreeSet<_> = parts().map(|p| &p.lib_id).collect();
-            let units: BTreeSet<_> = parts().map(|p| &p.unit).collect();
+            let units: BTreeSet<_> = parts().filter_map(|p| p.unit).collect();
             found.len() == 1 || symbols.len() == 1 && units.len() == found.len()
         };
         let here = |p: &Part| p.range.is_some();

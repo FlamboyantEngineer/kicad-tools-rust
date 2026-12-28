@@ -72,9 +72,11 @@
   references of a sheet for other projects do not count, even if only other projects are listed. Without any named project the
   reference property also counts. A selection matching different library ids or different sheet copies is `Unsupported`.
   This includes a short name shared by two libraries, even when only one of the two symbols is placed. Repeated placements
-  of the same symbol or footprint still select the first placement.
+  of the same symbol or footprint still select the first placement. In symbol IDs `{slash}` matches `/`.
+  The export name keeps the original spelling unless a new name is supplied. A literal `/` in it is refused.
 - **6.2** Without `keep_fields` the fields are those of the library symbol. With it, the value, the part number and the other fields of the
-  placed part come along; the reference stays the prefix.
+  placed part come along. Their values follow the sheet's escaping and version rules. A private field is
+  copied under its own name. The reference stays the prefix.
 - **6.3** The new library states the newest version of the symbol library format that is not after that of the sheet. `replace_symbol` puts
   it in the place of a symbol of its name, and leaves the rest of the library. `put_extracted_symbol` does either, and keeps the format of
   an older library: the symbol is written in it by [WRITE-SYMBOL.md](WRITE-SYMBOL.md), and `diagnostics` tell what does not fit, such as

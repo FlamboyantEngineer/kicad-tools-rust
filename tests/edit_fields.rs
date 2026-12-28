@@ -213,6 +213,23 @@ fn a_change_that_does_not_fit_stays_out_and_the_others_are_made() {
     }
 }
 
+/// KT-EDIT-5.2
+#[test]
+fn only_distinct_positive_unit_numbers_allow_a_shared_designator() {
+    let source = sheet(20_250_114);
+    for unit in ["(unit 01)", "", "(unit 0)", "(unit 1.5)", "(unit bad)"] {
+        let text = source.replacen("(unit 2)", unit, 1);
+        let result = change(&text, &[set("U1", "Value", "X")]);
+        let ids = ["s1", "s2"].map(str::to_owned).to_vec();
+        assert_eq!(result.conflicts, [(0, FieldConflict::SeveralParts(ids))]);
+        assert!(result.changed.is_empty());
+    }
+    let text = source.replacen("(unit 2)", "(unit 02)", 1);
+    let result = change(&text, &[set("U1", "Value", "X")]);
+    assert_eq!(result.changed, [0]);
+    assert_eq!(text_of(&result).matches("\"X\"").count(), 2);
+}
+
 /// KT-EDIT-4.1, KT-EDIT-4.2, KT-EDIT-4.3
 #[test]
 fn fields_in_a_file_leave_a_backup_unless_the_host_wants_none() {

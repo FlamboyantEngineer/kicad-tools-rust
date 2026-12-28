@@ -19,9 +19,9 @@ pub(super) fn normalize_embedded_ids(root: &mut Node<'_>) {
     fn decode(node: &mut Node<'_>) {
         if let Some(id) = items(node).get_mut(1)
             && let Some(text) = id.as_str()
-            && text.contains("{slash}")
+            && let std::borrow::Cow::Owned(name) = super::symbol_id(text)
         {
-            *id = Node::Str(text.replace("{slash}", "/").into());
+            *id = Node::Str(name.into());
         }
     }
 
