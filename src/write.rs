@@ -1792,6 +1792,7 @@ fn analysis_placement(comp: &Component) -> Option<String> {
 fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
     let extension = match format {
         ModelFormat::Step => "step",
+        ModelFormat::Iges => "igs",
         ModelFormat::Wrl => "wrl",
         ModelFormat::Gltf if data.starts_with(b"glTF") => "glb",
         ModelFormat::Gltf => "gltf",
