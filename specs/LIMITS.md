@@ -38,7 +38,7 @@
 | `kicad.pcb.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
-| `kicad.pcb.unknown-value` | warning | A pad of an unknown kind, read as surface mount |
+| `kicad.pcb.unknown-value` | warning | Unknown pad kind, read as surface mount, or conflicting net name and number, left unconnected |
 | `kicad.pcb.unreadable` | warning | `design_rules` found no net classes in the project and cannot parse the board |
 | `kicad.pcb.unsupported` | info | An item read without one of its details |
 | `kicad.lib.copper-not-written` | warning | Copper, a hole, a net or the pads of a pin are not in the written item |
