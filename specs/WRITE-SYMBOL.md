@@ -39,6 +39,9 @@ KiCad refuses a library with a token it does not know, so each form is written f
   a circle.
 - **2.2** Before version 20210606 the overbars of pin names, body texts and the value are written as `~CS~`, later as `~{CS}`. A text with a bar that
   has no such form stays as it is and is reported.
+- **2.3** In field values, body texts and text boxes, literal escape spellings follow KT-WFOOT-2.6.
+  Pin names and numbers keep their spelling. Before version 20250318 a lone literal `~` in a field
+  value, pin name or pin number reads back empty and is reported.
 
 ## KT-WSYM-3 Content
 

@@ -21,6 +21,41 @@ fn library(version: u32, symbols: &str) -> String {
     format!("(kicad_symbol_lib (version {version}) (generator t)\n{symbols})\n")
 }
 
+#[test]
+fn symbol_text_round_trips_literal_escape_names_and_markup() {
+    let version = 20_251_024;
+    let literal = "A{slash}B ${slash} {space}{brace} ~{bar} {{quote}}";
+    let mut sym = read(&library(version, &part(version))).remove(0);
+    sym.value = literal.to_owned();
+    sym.properties.insert("Zone".to_owned(), literal.to_owned());
+    sym.text_boxes[0].text.text = literal.to_owned();
+    sym.pins[0].name = "{slash}".to_owned();
+    let written = write::symbol(&sym, version);
+    let back = read(&library(version, &written.text)).remove(0);
+    assert_eq!(back.value, literal);
+    assert_eq!(back.properties["Zone"], literal);
+    assert_eq!(back.text_boxes[0].text.text, literal);
+    assert_eq!(back.pins[0].name, "{slash}");
+}
+
+#[test]
+fn old_libraries_report_a_literal_tilde_in_fields_and_pins() {
+    let mut sym = read(&library(20_241_209, &part(20_241_209))).remove(0);
+    sym.value = "~".to_owned();
+    sym.pins[0].name = "~".to_owned();
+    sym.pins[0].number = "~".to_owned();
+    for (version, expected, losses) in [(20_250_317, "", 3), (20_250_318, "~", 0)] {
+        let written = write::symbol(&sym, version);
+        let notes = written.diagnostics.iter();
+        let tildes = notes.filter(|d| d.message.contains("literal tilde"));
+        assert_eq!(tildes.count(), losses);
+        let back = read(&library(version, &written.text)).remove(0);
+        assert_eq!(back.value, expected);
+        assert_eq!(back.pins[0].name, expected);
+        assert_eq!(back.pins[0].number, expected);
+    }
+}
+
 /// Text on one line, however it was broken.
 fn flat(text: &str) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
