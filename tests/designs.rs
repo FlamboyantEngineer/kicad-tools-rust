@@ -357,6 +357,31 @@ fn files_in_another_case_are_read() {
 
 /// KT-DESIGNS-2.2
 #[test]
+fn a_listed_sheet_skips_the_board_even_with_a_different_ending() {
+    let mut files = disk(&[
+        (
+            "p.kicad_pro",
+            r#"{"schematic":{"top_level_sheets":[{"filename":"top.sch"}]}}"#,
+        ),
+        ("top.sch", &sheet(&[])),
+        ("p.kicad_pcb", "damaged"),
+        ("p.kicad_dru", "(version 1)"),
+    ]);
+    let found = find(&mut files);
+    let options = DesignOptions {
+        board: false,
+        ..DesignOptions::default()
+    };
+    let opened = open_design(&found[0], &mut files, &options).unwrap();
+    assert_eq!(opened.read, ["p.kicad_pro", "top.sch"]);
+    assert!(opened.design.board.is_none());
+    let schematic = opened.design.schematic.unwrap();
+    assert_eq!(schematic.sheets[0].file_name, "top.sch");
+    assert!(open_design(&found[0], &mut files, &DesignOptions::default()).is_err());
+}
+
+/// KT-DESIGNS-2.2
+#[test]
 fn a_board_alone_is_read_whatever_is_asked_for() {
     let mut files = disk(&[("x.kicad_pcb", PCB)]);
     let found = find(&mut files);
@@ -365,5 +390,15 @@ fn a_board_alone_is_read_whatever_is_asked_for() {
         ..DesignOptions::default()
     };
     let opened = open_design(&found[0], &mut files, &options).unwrap();
+    assert!(opened.design.board.is_some());
+
+    // Discovery can outlive a change to the file set.
+    files.insert("x.kicad_sch".to_owned(), sheet(&[]).into_bytes());
+    let opened = open_design(&found[0], &mut files, &options).unwrap();
+    assert_eq!(opened.read, ["x.kicad_sch"]);
+    let found = find(&mut files);
+    files.remove("x.kicad_sch");
+    let opened = open_design(&found[0], &mut files, &options).unwrap();
+    assert_eq!(opened.read, ["x.kicad_pcb"]);
     assert!(opened.design.board.is_some());
 }

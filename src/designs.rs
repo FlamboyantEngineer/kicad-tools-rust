@@ -6,7 +6,7 @@ use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, T
 use ecad_model::{Design, SourceFormat};
 
 use crate::files::{FileKind, file_name, is_backup, stem};
-use crate::{Error, ReadOptions, library, project_files, read_any_bytes, sch};
+use crate::{Error, ReadBoard, ReadOptions, library, project_files, read_any_bytes, sch};
 
 /// Finds the designs and libraries of KiCad in a folder, an archive or an upload. `paths` are all its files, with `/`
 /// between folders; what is not KiCad's is passed over, so other readers can look through the same list.
@@ -218,11 +218,13 @@ pub fn open_design(
 ) -> Result<Loaded, Error> {
     let path = found.path.as_str();
     if let Some(FileKind::Project | FileKind::Board | FileKind::Schematic) = FileKind::of(path) {
-        // A board that stands alone is all there is to read.
-        let is_sheet = |file: &String| FileKind::of(file) == Some(FileKind::Schematic);
-        let with_board = options.board || !found.files.iter().any(is_sheet);
+        let board = if options.board {
+            ReadBoard::Always
+        } else {
+            ReadBoard::WithoutSchematic
+        };
         return found.load_project(files, |files| {
-            crate::read_project_dyn(path, with_board, &options.read, files)
+            crate::read_project_dyn(path, board, &options.read, files)
         });
     }
     let mut files = Tracked::new(files);

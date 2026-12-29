@@ -49,7 +49,8 @@ sheets ([PROJECT.md](PROJECT.md)).
   0.75 of the text height on a sheet, and 0.8 of the text height in a symbol.
 - **3.4** Tables become text boxes, separators and borders. A border or separator is off with `no` or `false`.
 - **3.5** Images are base64 PNG, JPEG, BMP or GIF, sized by their pixels. The density is 300 ppi up to version 20230121,
-  later the image's own, else 300. A scale of zero counts as 1, and so does a negative one, with
+  later the image's own, else 300. PNG density requires a complete nine-byte `pHYs` payload with metres as the unit.
+  A scale of zero counts as 1, and so does a negative one, with
   `kicad.sch.unsupported`. An image of unknown size is drawn 10 mm square with
   `kicad.sch.unsupported`; invalid base64 gives `kicad.sch.invalid-image`.
 - **3.6** A rule area is kept as an area. Its `dnp`, `in_bom no` and `on_board no` apply to every symbol and sheet symbol
