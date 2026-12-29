@@ -46,6 +46,9 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **1.11** `Toolbox::target` gives the document a call would change, or whose project it would, with the same rules as the call. It is `None`
   for reads, dry runs, exports and libraries, and for a `send_command` that is not for one document or whose name starts with `Get`.
 - **1.12** `Toolbox::on` limits the tools to documents of the host's choice, and to the KiCads that have them open.
+- **1.13** `get_items` and `send_command` answer a file or picture inside an item, such as an embedded 3D model, by its size in bytes
+  (`dataLeftOut`, `imageDataLeftOut`), not by its data. An update in `edit_items` that repeats this keeps the data, found by the
+  name of the file. A new item cannot leave data out, and one that does is an error.
 
 ## KT-TOOLS-2 Editing
 

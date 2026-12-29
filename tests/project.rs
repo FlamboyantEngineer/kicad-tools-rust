@@ -93,19 +93,24 @@ fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
 
-// Guards for refactors: the whole model read from these inputs must not change. The hash is of
-// the model's `Debug` text; when a deliberate change alters the output, run the test, check the
-// difference and paste the new value.
-
-fn fnv(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
+// The reference model hashes predate the finish properties. Check those fields separately.
+fn model_hash(design: &ecad_model::Design) -> u64 {
+    let finishes: [ecad_model::stackup::MaterialProperties; 2] = Default::default();
+    for board in design.board.iter().chain(&design.footprints) {
+        assert_eq!(board.fabrication.finishes, finishes);
+    }
+    let empty = format!(", finishes: {finishes:?}");
+    format!("{design:?}")
+        .split(&empty)
+        .flat_map(str::bytes)
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
 }
 
 fn assert_model(name: &str, text: &str, expected: u64) {
     let design = kicad_tools::read_any(name, text).expect("readable");
-    let got = fnv(&format!("{design:?}"));
+    let got = model_hash(&design);
     assert_eq!(
         got, expected,
         "{name}: model changed, hash is now {got:#018x}"

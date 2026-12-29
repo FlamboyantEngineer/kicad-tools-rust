@@ -11,8 +11,8 @@ use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry,
 use super::board::wanted_nets;
 use super::files::{inside, plain};
 use super::{
-    Args, Effect, Entry, Scope, Toolbox, at, created, edit_step, existing, expect_revision, fits,
-    invalid, is_board, mm, page, revision, sheet, zones,
+    Args, Effect, Entry, Scope, Toolbox, at, bytes, created, edit_step, existing, expect_revision,
+    fits, invalid, is_board, mm, page, revision, sheet, zones,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -45,7 +45,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "get_items",
-        description: "Every property of items by id, in the JSON form that edit_items takes: lengths in nanometres.",
+        description: "Every property of items by id, in the JSON form that edit_items takes: lengths in nanometres. Embedded files and pictures are answered by their size (dataLeftOut); an update that repeats this keeps them.",
         effect: Effect::Reads,
         scope: Scope::Either,
         properties: r#"
@@ -468,7 +468,7 @@ fn get(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         .iter()
         .filter(|i| !items.iter().any(|item| item_id(item) == **i))
         .collect();
-    let mut out = json!({ "items": items.iter().map(Message::to_json).collect::<Vec<_>>() });
+    let mut out = json!({ "items": items.iter().map(|item| bytes::left_out(item.to_json())).collect::<Vec<_>>() });
     for (item, json) in items
         .iter()
         .zip(out["items"].as_array_mut().into_iter().flatten())
@@ -508,7 +508,9 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         let mut members = item.0.clone();
         members.remove("@type");
         members.remove("id");
-        let item = Message::from_json(name, &Json::Object(members));
+        let members = Json::Object(members);
+        bytes::complete(&members)?;
+        let item = Message::from_json(name, &members);
         create.push(item.map_err(|e| invalid(e.to_string()))?);
     }
     let mut update = Vec::new();
@@ -531,6 +533,7 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     }
     // Everything is looked at before anything is sent.
     existing(&document, &delete)?;
+    bytes::restore(&document, &mut update)?;
     let updated = if update.is_empty() {
         Vec::new()
     } else {
@@ -755,7 +758,7 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         }
         reply?
     };
-    Ok(reply.to_json())
+    Ok(bytes::left_out(reply.to_json()))
 }
 
 #[cfg(all(test, unix))]
@@ -799,5 +802,46 @@ mod tests {
                 "at": [10.0, 20.5], "items": ["a", "b"]}])
         );
         assert_eq!(found["counts"], json!({"clearance": 1}));
+    }
+
+    /// KT-TOOLS-1.13
+    #[test]
+    fn an_edit_that_repeats_an_answer_keeps_the_embedded_model() {
+        let model = "QUJD".repeat(50_000);
+        let held = json!({"id": {"value": "a"}, "embeddedFiles": {"files": [
+            {"name": "body.step", "data": model}]}});
+        let stored = Message::from_json("board.types.FootprintInstance", &held).unwrap();
+        let (client, seen, _file) = kicad(move |c| {
+            let reply = match c.kind() {
+                "GetVersion" => return version(11),
+                "GetOpenDocuments" => {
+                    let board =
+                        Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
+                    let open = c.enumeration("type") == "DOCTYPE_PCB";
+                    Message::new("common.commands.GetOpenDocumentsResponse")
+                        .with_all("documents", open.then_some(board))
+                }
+                "GetItemsById" => Message::new("common.commands.GetItemsResponse")
+                    .with("status", "IRS_OK")
+                    .with_all("items", vec![stored.clone()]),
+                "BeginCommit" => {
+                    Message::new("common.commands.BeginCommitResponse").with("id.value", "step")
+                }
+                _ => Message::new("google.protobuf.Empty"),
+            };
+            Answer::Reply("AS_OK", reply)
+        });
+        let kicad = Toolbox::new(vec![client.unwrap()]);
+        let answer = kicad.call("get_items", &json!({"ids": ["a"]})).unwrap();
+        assert!(answer.to_string().len() < 1_000, "{answer}");
+        let item = &answer["items"][0];
+        let file = &item["embeddedFiles"]["files"][0];
+        assert_eq!(file["dataLeftOut"], 150_000);
+        let update = json!({"update": [{"id": "a", "embeddedFiles": item["embeddedFiles"]}]});
+        // What KiCad answers to the update does not matter here.
+        let _ = kicad.call("edit_items", &update);
+        let sent = seen.try_iter().find(|c| c.kind() == "UpdateItems");
+        let sent = sent.expect("an update").to_json().to_string();
+        assert!(sent.contains(&model));
     }
 }
