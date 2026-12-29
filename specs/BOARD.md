@@ -55,6 +55,10 @@
 - **3.6** A via is filled, capped, plugged or covered (its `protection`) by its own `filling`, `capping`,
   `plugging` and `covering`, else by those of the board's `setup`, else not. `none` counts as missing, and each
   side is decided on its own. Before version 20250228 all are off, as in KiCad.
+- **3.7** The fabrication `property` of a pad with copper says what its land is for, in `Board::fabrication`: `pad_prop_bga`,
+  `pad_prop_heatsink` (`Thermal`), `pad_prop_testpoint`, `pad_prop_fiducial_glob` and `pad_prop_fiducial_loc`,
+  `pad_prop_mechanical`, `pad_prop_castellated`, and `pad_prop_pressfit` (`ThroughHole`). A `connect` pad without
+  one is a `Connector`. Any other pad has no record, because KiCad does not ask for the property.
 
 ## KT-BOARD-4 Zones
 

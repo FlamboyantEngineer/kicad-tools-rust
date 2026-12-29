@@ -19,11 +19,12 @@ use ecad_model::board::{
     NetInterner, Pad, PadCopper, PadJoin, PadKind, PadShape, PinLength, TextRole, Thermal, Track,
     ValueSource, Via, ViaMask, ViaProtection, Zone, ZoneSettings,
 };
+use ecad_model::fabrication::{LandFunction, LandRecord};
 use ecad_model::geometry::{
     Color, Contour, Coord, Point, Point3, Polygon, Shape, Size, Stroke, normalize_degrees,
 };
 use ecad_model::layer::{DEFAULT_BOARD_THICKNESS, Layer, LayerInfo, LayerSpan, Side};
-use ecad_model::{Design, Diagnostic, SourceFormat};
+use ecad_model::{Design, Diagnostic, Owner, SourceFormat};
 
 use crate::Error;
 use crate::common::{self, LayerMap, Placement};
@@ -539,6 +540,24 @@ pub(crate) fn pad_kind(word: &str) -> Option<PadKind> {
         "smd" => PadKind::Smd,
         _ => return None,
     })
+}
+
+/// What a pad is for, by its fabrication property or as the contact of an edge connector.
+fn land_function(pad: &Node, kind: PadKind) -> Option<LandFunction> {
+    let mut stated = pad.children("property").filter_map(|p| p.arg_str(0));
+    let stated = stated.find_map(|property| {
+        Some(match property {
+            "pad_prop_bga" => LandFunction::Bga,
+            "pad_prop_fiducial_glob" | "pad_prop_fiducial_loc" => LandFunction::Fiducial,
+            "pad_prop_testpoint" => LandFunction::Test,
+            "pad_prop_heatsink" => LandFunction::Thermal,
+            "pad_prop_castellated" => LandFunction::Castellated,
+            "pad_prop_mechanical" => LandFunction::Mechanical,
+            "pad_prop_pressfit" => LandFunction::ThroughHole,
+            _ => return None,
+        })
+    });
+    stated.or((kind == PadKind::Connector).then_some(LandFunction::Connector))
 }
 
 /// What a file loses past [`MAX_DERIVED_SHAPES`].
@@ -2144,6 +2163,13 @@ impl<'d> BoardReader<'d> {
                     pad.paste[side as usize] = false;
                 }
             }
+        }
+        if copper.is_some()
+            && let Some(function) = land_function(n, kind)
+        {
+            let mut land = LandRecord::new(Owner::Pad(self.board.pads.len()));
+            land.function = Some(function);
+            self.board.fabrication.lands.push(land);
         }
         self.board.pads.push(pad);
     }
