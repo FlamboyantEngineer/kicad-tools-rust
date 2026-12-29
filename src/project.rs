@@ -8,7 +8,7 @@ use ecad_model::files::{Loaded, SourceFiles, Tracked};
 
 use crate::json::Json;
 use crate::sch::{self, RootSheet};
-use crate::{Error, ReadOptions, files};
+use crate::{Error, ReadBoard, ReadOptions, files};
 
 /// The board and the sheets of a project. The paths are as the loader gets them: from the project's
 /// folder, or with the folders that the project's name has.
@@ -68,7 +68,7 @@ pub fn read_project_from_with(
     files: &mut dyn SourceFiles,
     options: &ReadOptions,
 ) -> Result<Loaded, Error> {
-    read_tracked(name, true, options, files)
+    read_tracked(name, ReadBoard::Always, options, files)
 }
 
 /// [`read_project_from`] for the schematic alone: sheets, their names and pages. The board, often the
@@ -78,17 +78,17 @@ pub fn read_project_from_with(
 ///
 /// When there is no schematic, or its root cannot be loaded or is not a KiCad schematic.
 pub fn read_project_sheets_from(name: &str, files: &mut dyn SourceFiles) -> Result<Loaded, Error> {
-    read_tracked(name, false, &ReadOptions::default(), files)
+    read_tracked(name, ReadBoard::Never, &ReadOptions::default(), files)
 }
 
-pub(crate) fn read_tracked(
+fn read_tracked(
     name: &str,
-    with_board: bool,
+    read_board: ReadBoard,
     options: &ReadOptions,
     files: &mut dyn SourceFiles,
 ) -> Result<Loaded, Error> {
     let mut files = Tracked::new(files);
-    let design = crate::read_project_dyn(name, with_board, options, &mut files)?;
+    let design = crate::read_project_dyn(name, read_board, options, &mut files)?;
     Ok(files.loaded(design))
 }
 

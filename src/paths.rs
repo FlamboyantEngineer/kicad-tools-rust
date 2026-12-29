@@ -8,7 +8,7 @@ use std::borrow::Cow;
 const MAX_ROUNDS: usize = 8;
 
 /// `text` with every `${NAME}` and `$(NAME)` replaced by what `value` gives for it, which may have variables
-/// itself. `None` when one is not known.
+/// itself. `None` when one is not known or needs more than eight rounds of expansion.
 ///
 /// ```
 /// use kicad_tools::paths::expand;
@@ -22,12 +22,13 @@ const MAX_ROUNDS: usize = 8;
 /// assert_eq!(expand("${OTHER}/a.step", value), None);
 /// ```
 pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let start = |s: &str| s.find("${").into_iter().chain(s.find("$(")).min();
     let mut text = text.to_owned();
     for _ in 0..MAX_ROUNDS {
         let mut out = String::new();
         let mut rest = text.as_str();
         let mut found = false;
-        while let Some(at) = rest.find("${").into_iter().chain(rest.find("$(")).min() {
+        while let Some(at) = start(rest) {
             let close = if rest[at..].starts_with("${") {
                 '}'
             } else {
@@ -45,7 +46,7 @@ pub fn expand(text: &str, value: impl Fn(&str) -> Option<String>) -> Option<Stri
         out.push_str(rest);
         text = out;
     }
-    None
+    start(&text).is_none().then_some(text)
 }
 
 /// `path` without the prefix `\\?\` that Windows gives a path when its links are followed. Programs with
@@ -91,6 +92,17 @@ mod tests {
         for unknown in ["${B}", "${A", "$(A}", "${LOOP}"] {
             assert_eq!(expand(unknown, value), None, "{unknown}");
         }
+    }
+
+    /// KT-PATHS-1.1
+    #[test]
+    fn the_eighth_expansion_can_finish_a_path() {
+        let value = |name: &str| match name.parse::<usize>().ok()? {
+            1 => Some("parts".to_owned()),
+            n => Some(format!("$({})", n - 1)),
+        };
+        assert_eq!(expand("$(8)/x", value).as_deref(), Some("parts/x"));
+        assert_eq!(expand("$(9)/x", value), None);
     }
 
     /// KT-PATHS-1.2

@@ -3711,23 +3711,26 @@ pub fn image_info(data: &[u8]) -> ImageInfo {
         info.mime = "image/png";
         info.pixels = Some((be32(&data[16..]), be32(&data[20..])));
         // Walk the chunks up to the image data looking for `pHYs`.
-        let mut pos = 8;
-        while let Some(head) = data.get(pos..pos + 8) {
-            let len = be32(head) as usize;
-            let body = pos + 8;
+        let mut chunks = &data[8..];
+        while let Some((head, rest)) = chunks.split_at_checked(8) {
+            let Some((body, tail)) = rest.split_at_checked(be32(head) as usize) else {
+                break;
+            };
             match &head[4..] {
                 b"pHYs" => {
-                    if let Some(c) = data.get(body..body + 9)
-                        && c[8] == 1
-                    {
-                        info.density = Some(Density::PerCm(f64::from(be32(c)) / 100.0));
+                    if body.len() == 9 && body[8] == 1 {
+                        info.density = Some(Density::PerCm(f64::from(be32(body)) / 100.0));
                     }
                     break;
                 }
                 b"IDAT" | b"IEND" => break,
                 _ => {}
             }
-            pos = body.saturating_add(len).saturating_add(4);
+            // Each chunk ends with a four-byte CRC outside the declared length.
+            let Some(next) = tail.get(4..) else {
+                break;
+            };
+            chunks = next;
         }
     } else if data.starts_with(&[0xFF, 0xD8]) {
         info.mime = "image/jpeg";

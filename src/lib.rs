@@ -248,8 +248,13 @@ pub fn read_any_bytes(file_name: &str, bytes: &[u8]) -> Result<ecad_model::Desig
 /// ```
 pub fn read_project(path: &Path) -> Result<ecad_model::Design, Error> {
     let (mut folder, name) = folder_and_name(path);
-    read_project_dyn(&name, true, &ReadOptions::default(), &mut folder)
-        .map_err(|e| with_full_path(path, e))
+    read_project_dyn(
+        &name,
+        ReadBoard::Always,
+        &ReadOptions::default(),
+        &mut folder,
+    )
+    .map_err(|e| with_full_path(path, e))
 }
 
 /// The folder of a file as a source, and the file's name in it.
@@ -416,15 +421,22 @@ pub fn read_project_with(
 ) -> Result<ecad_model::Design, Error> {
     // A thin generic shell: the body is compiled once, not once per caller's loader.
     let load = &mut |path: &str| Ok(load(path).map(String::into_bytes));
-    read_project_dyn(name, true, &ReadOptions::default(), load)
+    read_project_dyn(name, ReadBoard::Always, &ReadOptions::default(), load)
 }
 
 /// Largest `text_offset_ratio` of a project, in text heights: more only moves labels off the sheet.
 const MAX_TEXT_OFFSET_RATIO: f64 = 10.0;
 
+#[derive(Clone, Copy)]
+enum ReadBoard {
+    Always,
+    WithoutSchematic,
+    Never,
+}
+
 fn read_project_dyn(
     name: &str,
-    with_board: bool,
+    read_board: ReadBoard,
     options: &ReadOptions,
     source: &mut dyn ecad_model::files::SourceFiles,
 ) -> Result<ecad_model::Design, Error> {
@@ -601,6 +613,12 @@ fn read_project_dyn(
         Err(e) => return Err(e),
     }
     sheets.correct(&mut design.diagnostics);
+    // A listed root can have any extension and the files may have changed since discovery.
+    let with_board = match read_board {
+        ReadBoard::Always => true,
+        ReadBoard::WithoutSchematic => design.schematic.is_none(),
+        ReadBoard::Never => false,
+    };
     // Before the board, which is lent and has to be done with before another file is read.
     let rules_name = format!("{stem}.kicad_dru");
     let rules = if with_board {

@@ -962,6 +962,24 @@ fn embedded_images_take_their_size_from_the_files_density() {
     );
 }
 
+/// KT-SCH-3.5
+#[test]
+fn png_density_stays_within_the_declared_chunk() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend_from_slice(&[0; 17]);
+    let header = png.len();
+    png.extend_from_slice(b"\0\0\0\x08pHYs");
+    png.extend_from_slice(&3700u32.to_be_bytes());
+    png.extend_from_slice(&3700u32.to_be_bytes());
+    // The first byte of the checksum looks like the missing unit.
+    png.extend_from_slice(&[1, 0, 0, 0]);
+    assert_eq!(kicad_tools::sch::image_info(&png).density, None);
+    png[header..header + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(kicad_tools::sch::image_info(&png).density, None);
+    png[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert_eq!(kicad_tools::sch::image_info(&png).density, None);
+}
+
 #[test]
 fn texts_with_a_link_are_hyperlinks_and_directive_fields_are_parameters() {
     let body = r#"(text "KiCad" (at 10 10 0) (effects (font (size 1.27 1.27)) (href "https://kicad.org")))

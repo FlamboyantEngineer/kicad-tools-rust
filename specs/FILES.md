@@ -24,13 +24,14 @@
 - **2.1** `open_design` opens a project or a design without one with the project reader, a `.pretty` folder as one library, and any other file
   by what is in it. It asks the source for the paths of the list, and the design and its diagnostics have the same paths, also
   where the design spells them in another case.
-- **2.2** Without `DesignOptions::board` the board of a design is not asked for, unless there is no schematic.
+- **2.2** Without `DesignOptions::board` the reader skips the board and its rules whenever it loads a schematic.
+  This includes sheets named in the project with other file endings. The files present at open time determine whether a schematic exists.
 - **2.3** An error names the file. A footprint of a folder that cannot be read is left out, with `kicad.lib.unreadable-footprint`.
 
 ## KT-PATHS-1 Variables in paths
 
 - **1.1** `paths::expand` replaces `${NAME}` and `$(NAME)`, also in the values, up to eight deep. A name that is not known, or a bracket that does
-  not close, gives nothing.
+  not close, gives nothing. A path that becomes complete in the eighth round is valid.
 - **1.2** `without_prefix` takes `\\?\` and `\\?\UNC\` from a Windows path. KiCad and its tools get no path with them.
 
 ## KT-INSTALL-1 Finding KiCad
