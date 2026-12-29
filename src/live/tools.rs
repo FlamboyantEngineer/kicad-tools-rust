@@ -19,6 +19,7 @@
 
 mod arguments;
 mod board;
+mod bytes;
 mod items;
 mod librarian;
 mod library;
