@@ -1,6 +1,8 @@
 //! Board placement and layer settings across KiCad file generations.
 
+use ecad_model::Owner;
 use ecad_model::board::{KeepOut, ViaProtection};
+use ecad_model::fabrication::LandFunction;
 use ecad_model::geometry::{Contour, PathSegment, Point, Shape, mm};
 use ecad_model::layer::Side;
 use kicad_tools::{read_any, read_board, read_footprint};
@@ -2383,4 +2385,51 @@ fn a_copper_zone_has_the_fill_settings_that_its_file_states() {
         [None]
     );
     assert_eq!(settings(r#"(layer "F.SilkS") (min_thickness 0.2)"#), [None]);
+}
+
+/// KT-BOARD-3.7: the fabrication property of a pad says what it is for, and no property says nothing.
+#[test]
+fn a_pad_says_what_it_is_for() {
+    let property = |name: &str| {
+        format!(
+            r#"(pad "1" smd circle (at 0 0) (size 1 1) (property {name}) (layers "F.Cu" "F.Mask"))"#
+        )
+    };
+    let pads = [
+        property("pad_prop_bga"),
+        property("pad_prop_heatsink"),
+        property("pad_prop_testpoint"),
+        property("pad_prop_fiducial_glob"),
+        property("pad_prop_fiducial_loc"),
+        property("pad_prop_mechanical"),
+        property("pad_prop_castellated"),
+        property("pad_prop_pressfit"),
+        r#"(pad "2" connect rect (at 5 0) (size 1 1) (layers "F.Cu"))"#.to_owned(),
+        property("pad_prop_unheard_of"),
+        r#"(pad "3" smd rect (at 9 0) (size 1 1) (layers "F.Cu"))"#.to_owned(),
+        r#"(pad "" smd rect (at 9 0) (size 1 1) (property pad_prop_heatsink) (layers "F.Paste"))"#
+            .to_owned(),
+    ]
+    .concat();
+    let source = format!(r#"(kicad_pcb (version 20241229) (footprint "U" (layer "F.Cu") {pads}))"#);
+    let board = read_board("use.kicad_pcb", &source).unwrap().board.unwrap();
+    let lands = board.fabrication.lands.iter();
+    let found: Vec<_> = lands.map(|l| (l.owner, l.function)).collect();
+    let stated = [
+        LandFunction::Bga,
+        LandFunction::Thermal,
+        LandFunction::Test,
+        LandFunction::Fiducial,
+        LandFunction::Fiducial,
+        LandFunction::Mechanical,
+        LandFunction::Castellated,
+        LandFunction::ThroughHole,
+        LandFunction::Connector,
+    ];
+    let expected = stated.into_iter().enumerate();
+    let expected: Vec<_> = expected
+        .map(|(i, function)| (Owner::Pad(i), Some(function)))
+        .collect();
+    assert_eq!(found, expected);
+    assert_eq!(board.pads.len(), 12);
 }
