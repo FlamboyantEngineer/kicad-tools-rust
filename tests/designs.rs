@@ -231,6 +231,41 @@ fn what_was_found_opens_with_its_reader() {
     assert_eq!(symbols.read, ["s.kicad_sym"]);
 }
 
+/// KT-DESIGNS-2.1, KT-DESIGNS-2.3, KT-TABLE-5.1
+#[test]
+fn a_folder_reports_parse_errors_before_read_errors() {
+    const LOCKED: &str = "x.pretty/Locked.kicad_mod";
+    const MISSING: &str = "x.pretty/Missing.kicad_mod";
+    const WRONG: &str = "x.pretty/Wrong.kicad_mod";
+    let (a, z) = ("x.pretty/A.kicad_mod", "x.pretty/Z.kicad_mod");
+    let mut files = |path: &str| match path {
+        LOCKED => Err(io::Error::other("locked")),
+        MISSING => Ok(None),
+        WRONG => Ok(Some(b"(footprint".to_vec())),
+        _ => Ok(Some(FOOTPRINT.as_bytes().to_vec())),
+    };
+    let found = find_designs(&[z, a, LOCKED, MISSING, WRONG], &mut files);
+    let opened = open_design(&found[0], &mut files, &DesignOptions::default()).unwrap();
+    assert_eq!(opened.read, [a, WRONG, z]);
+    assert_eq!(opened.missing, [LOCKED, MISSING]);
+    let names = opened
+        .design
+        .footprints
+        .iter()
+        .map(|board| board.components[0].footprint.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["A", "Z"]);
+    let notes = &opened.design.diagnostics;
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|note| note.code == "kicad.lib.unreadable-footprint")
+    );
+    assert_eq!(notes[0].file.as_deref(), Some(WRONG));
+    assert_eq!(notes[1].file.as_deref(), Some(LOCKED));
+    assert_eq!(notes[1].message, "Locked.kicad_mod: locked");
+}
+
 /// KT-DESIGNS-2.1: a folder before the name changes the paths only.
 #[test]
 fn a_project_is_the_same_design_in_any_folder() {

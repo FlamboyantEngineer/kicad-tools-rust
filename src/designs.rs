@@ -2,10 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ecad_model::SourceFormat;
-use ecad_model::files::{
-    FoundDesign, FoundKind, Loaded, PathList, Respelled, SourceFiles, Tracked,
-};
+use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, Tracked};
+use ecad_model::{Design, SourceFormat};
 
 use crate::files::{FileKind, file_name, is_backup, stem};
 use crate::{Error, ReadOptions, library, project_files, read_any_bytes, sch};
@@ -74,7 +72,6 @@ pub fn find_designs_with<
     mut project: impl FnMut(&str) -> Option<B>,
     mut sheets_in: impl FnMut(&str) -> Option<L>,
 ) -> Vec<FoundDesign> {
-    let list = PathList::new(paths);
     let known: BTreeSet<(&str, FileKind)> = paths
         .iter()
         .map(AsRef::as_ref)
@@ -85,7 +82,9 @@ pub fn find_designs_with<
         let known = known.iter().filter(move |(_, kind)| *kind == wanted);
         known.map(|(path, _)| *path)
     };
+    let mut paths_by_name = None;
     let mut files_of = |path: &str, project: Option<&[u8]>| {
+        let list = paths_by_name.get_or_insert_with(|| PathList::new(paths));
         let board = |board: &str| list.find(board).is_some();
         let sheets = |sheet: &str| sheets_in(list.find(sheet)?);
         let found = project_files(path, project, board, sheets);
@@ -222,32 +221,22 @@ pub fn open_design(
         // A board that stands alone is all there is to read.
         let is_sheet = |file: &String| FileKind::of(file) == Some(FileKind::Schematic);
         let with_board = options.board || !found.files.iter().any(is_sheet);
-        // The design can spell its files in another case than they have.
-        let own = [path]
-            .into_iter()
-            .chain(found.files.iter().map(String::as_str));
-        let own: Vec<&str> = own.collect();
-        let list = || PathList::new(&own);
-        let mut files = Tracked::new(files);
-        let mut design = {
-            let mut files = Respelled::new(list(), &mut files);
-            crate::read_project_dyn(path, with_board, &options.read, &mut files)?
-        };
-        list().respell(&mut design);
-        return Ok(files.loaded(design));
+        return found.load_project(files, |files| {
+            crate::read_project_dyn(path, with_board, &options.read, files)
+        });
     }
     let mut files = Tracked::new(files);
     if FileKind::of(path).is_none() && found.kind == FoundKind::Library {
-        let mut read = Vec::new();
+        let mut design = Design::new(SourceFormat::KiCad, &found.name);
+        // Keep file access errors after the diagnostics of the footprints themselves.
         let mut unreadable = Vec::new();
         for file in &found.files {
             match files.read(file) {
-                Ok(Some(bytes)) => read.push((file, bytes.into_owned())),
+                Ok(Some(bytes)) => library::add_footprint_file(&mut design, file, &bytes),
                 Ok(None) => {}
                 Err(why) => unreadable.push(library::unreadable_footprint(file, &why)),
             }
         }
-        let mut design = library::read_footprint_folder(&found.name, read);
         design.diagnostics.append(&mut unreadable);
         return Ok(files.loaded(design));
     }
