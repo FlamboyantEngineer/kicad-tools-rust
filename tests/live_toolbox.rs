@@ -4,11 +4,9 @@
 mod util;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use kicad_tools::live::tools::PictureFormat;
 use kicad_tools::live::tools::Toolbox;
-use kicad_tools::live::{Client, Options};
 use util::*;
 
 const SVG: &str = "<?xml version=\"1.0\"?>\n<svg width=\"297mm\" height=\"210mm\" viewBox=\"0 0 297 210\"><g/></svg>";
@@ -23,34 +21,17 @@ fn folders() -> Vec<PathBuf> {
 
 /// A KiCad with a window that also draws.
 fn drawing(case: &Case) -> Toolbox {
-    let (socket, world) = (case.root.join("draws"), case.world.clone());
-    let at = socket.clone();
-    std::thread::spawn(move || {
-        listen(&at, move |c| {
-            if !c.kind().starts_with("RunBoardJob") {
-                return answer(&world.lock().unwrap(), c);
-            }
-            let file = c.text("job_settings.output_path");
-            std::fs::write(file, if file.ends_with("png") { "PNG" } else { SVG }).unwrap();
-            Ok(m("common.types.RunJobResponse")
-                .with("status", "JS_SUCCESS")
-                .with_all("output_path", [file]))
-        });
-    });
-    let options = Options {
-        timeout: Duration::from_secs(20),
-        ..Options::default()
-    };
-    let mut client = Client::open(&socket, options.clone());
-    for _ in 0..200 {
-        if client.is_ok() {
-            break;
+    let world = case.world.clone();
+    toolbox(&case.root.join("draws"), move |c| {
+        if !c.kind().starts_with("RunBoardJob") {
+            return answer(&world.lock().unwrap(), c);
         }
-        // anti-slop: allow(sleep-in-test) -- tries again, 200 times at most
-        std::thread::sleep(Duration::from_millis(20));
-        client = Client::open(&socket, options.clone());
-    }
-    Toolbox::new(vec![client.unwrap()])
+        let file = c.text("job_settings.output_path");
+        std::fs::write(file, if file.ends_with("png") { "PNG" } else { SVG }).unwrap();
+        Ok(m("common.types.RunJobResponse")
+            .with("status", "JS_SUCCESS")
+            .with_all("output_path", [file]))
+    })
 }
 
 /// KT-TOOLS-8.8

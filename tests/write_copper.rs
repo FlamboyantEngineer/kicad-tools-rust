@@ -51,6 +51,13 @@ fn track(layer: Layer, net: usize, start: Point, end: Point) -> Track {
     }
 }
 
+fn only_diagnostic(written: &Written) -> &str {
+    let [one] = written.diagnostics.as_slice() else {
+        panic!("expected one diagnostic, got {:?}", written.diagnostics);
+    };
+    &one.message
+}
+
 fn write(board: &Board) -> Written {
     footprint(board, &FootprintOptions::default()).unwrap()
 }
@@ -140,14 +147,9 @@ fn copper_whose_net_has_no_pad_stays_a_drawing_and_is_reported() {
     let mut board = part();
     board.tracks = vec![track(Layer::TOP_COPPER, 7, at(0.0, 0.0), at(5.0, 0.0))];
     let written = write(&board);
-    let said: Vec<_> = written
-        .diagnostics
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
     assert_eq!(
-        said,
-        ["The file does not hold the net of 1 tracks and drawings on copper."]
+        only_diagnostic(&written),
+        "The file does not hold the net of 1 tracks and drawings on copper."
     );
     let back = read(&written.text);
     assert_eq!((back.pads.len(), back.graphics.len()), (0, 1));
@@ -405,14 +407,9 @@ fn a_filled_line_keeps_its_net_and_its_filling_is_reported() {
     };
     board.graphics = shapes.iter().map(line).collect();
     let written = write(&board);
-    let said: Vec<_> = written
-        .diagnostics
-        .iter()
-        .map(|d| d.message.as_str())
-        .collect();
     assert_eq!(
-        said,
-        ["The file does not hold the filling of 2 lines on copper."]
+        only_diagnostic(&written),
+        "The file does not hold the filling of 2 lines on copper."
     );
     let back = read(&written.text);
     let numbers: Vec<_> = back.pads.iter().map(|p| p.number.as_str()).collect();

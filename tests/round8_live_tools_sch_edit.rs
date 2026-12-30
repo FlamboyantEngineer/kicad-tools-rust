@@ -3,14 +3,13 @@
 //! tested here.
 #![cfg(all(unix, feature = "live-tools"))]
 
+mod live_server;
 mod scratch;
 
+use live_server::Answer;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -411,43 +410,21 @@ fn answer(w: &mut World, c: &Message) -> Result<Message, &'static str> {
         _ => m("google.protobuf.Empty"),
     })
 }
-fn serve(mut s: UnixStream, w: &W) {
-    let mut hello = [0; 8];
-    if s.read_exact(&mut hello).is_err() {
-        return;
-    }
-    s.write_all(b"\0SP\0\0\x31\0\0").unwrap();
-    let mut head = [0; 9];
-    while s.read_exact(&mut head).is_ok() {
-        let mut body = vec![0; u64::from_be_bytes(head[1..].try_into().unwrap()) as usize];
-        s.read_exact(&mut body).unwrap();
-        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
-        let command = request
-            .message("message")
-            .and_then(Message::unpack)
-            .unwrap();
-        let mut reply = m("common.ApiResponse").with("header.kicad_token", "token");
-        match answer(&mut w.lock().unwrap(), &command) {
-            Ok(a) => {
-                reply.set("status.status", "AS_OK").set("message", a.pack());
-            }
-            Err(e) => {
-                reply.set("status.status", e).set(
-                    "status.error_message",
-                    format!("stand-in: {}", command.kind()),
-                );
-            }
-        }
-        let reply = reply.encode();
-        let mut out = vec![1];
-        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
-        out.extend_from_slice(&body[..4]);
-        out.extend_from_slice(&reply);
-        let _ = s.write_all(&out);
+
+struct Running {
+    tools: Toolbox,
+    _root: scratch::Project,
+}
+
+impl std::ops::Deref for Running {
+    type Target = Toolbox;
+
+    fn deref(&self) -> &Toolbox {
+        &self.tools
     }
 }
-fn kicad(mut world: World) -> (Toolbox, W) {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn kicad(mut world: World) -> (Running, W) {
     if world.docs.is_empty() {
         world.docs.push(
             m("common.types.DocumentSpecifier")
@@ -456,19 +433,14 @@ fn kicad(mut world: World) -> (Toolbox, W) {
                 .with("project.path", world.folder.as_str()),
         );
     }
-    let path = std::env::temp_dir().join(format!(
-        "round8-lts-{}-{}.sock",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
+    let root = scratch::Project::new("schematic");
+    let path = root.join("api");
     let w = Arc::new(Mutex::new(world));
-    let l = w.clone();
-    std::thread::spawn(move || {
-        for s in listener.incoming() {
-            let l = l.clone();
-            std::thread::spawn(move || serve(s.unwrap(), &l));
+    let shared = w.clone();
+    live_server::start(&path, move |_, command| {
+        match answer(&mut shared.lock().unwrap(), command) {
+            Ok(reply) => Answer::Give(reply),
+            Err(status) => Answer::Status(status, Some(format!("stand-in: {}", command.kind()))),
         }
     });
     let options = Options {
@@ -476,7 +448,8 @@ fn kicad(mut world: World) -> (Toolbox, W) {
         busy_wait: Duration::from_millis(50),
         ..Options::default()
     };
-    (Toolbox::new(vec![Client::open(&path, options).unwrap()]), w)
+    let tools = Toolbox::new(vec![Client::open(&path, options).unwrap()]);
+    (Running { tools, _root: root }, w)
 }
 fn one_sheet(items: Vec<Message>, nets: Vec<Message>) -> World {
     World {
