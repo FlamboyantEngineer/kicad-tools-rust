@@ -1,13 +1,13 @@
 //! A stand-in for KiCad on a socket: a project folder with its open documents. No KiCad runs here.
 #![allow(dead_code, missing_docs, reason = "each test file uses its own part")]
+#[path = "../live_server/mod.rs"]
+mod live_server;
 #[path = "../scratch/mod.rs"]
 mod scratch;
 
 use std::borrow::Borrow;
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,53 +166,29 @@ pub fn answer(w: &World, c: &Message) -> Result<Message, &'static str> {
     })
 }
 
-fn serve(mut s: UnixStream, f: &dyn Fn(&Message) -> Result<Message, &'static str>) {
-    let mut hello = [0; 8];
-    if s.read_exact(&mut hello).is_err() {
-        return;
-    }
-    s.write_all(b"\0SP\0\0\x31\0\0").unwrap();
-    let mut head = [0; 9];
-    while s.read_exact(&mut head).is_ok() {
-        let mut body = vec![0; u64::from_be_bytes(head[1..].try_into().unwrap()) as usize];
-        s.read_exact(&mut body).unwrap();
-        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
-        let command = request
-            .message("message")
-            .and_then(Message::unpack)
-            .unwrap();
-        let mut reply = m("common.ApiResponse").with("header.kicad_token", "token");
-        match f(&command) {
-            Ok(done) => {
-                reply
-                    .set("status.status", "AS_OK")
-                    .set("message", done.pack());
-            }
-            Err(status) => {
-                reply
-                    .set("status.status", status)
-                    .set("status.error_message", command.kind());
-            }
-        }
-        let reply = reply.encode();
-        let mut out = vec![1];
-        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
-        out.extend_from_slice(&body[..4]);
-        out.extend_from_slice(&reply);
-        let _ = s.write_all(&out);
+fn respond(command: &Message, result: Result<Message, &'static str>) -> live_server::Answer {
+    match result {
+        Ok(reply) => live_server::Answer::Give(reply),
+        Err(status) => live_server::Answer::Status(status, Some(command.kind().to_owned())),
     }
 }
 
-pub fn listen(
+/// The command-line stand-in serves requests until its parent shuts it down.
+pub fn listen(path: &Path, f: impl Fn(&Message) -> Result<Message, &'static str> + Sync) {
+    let listener = UnixListener::bind(path).unwrap();
+    live_server::listen(&listener, |_, c| respond(c, f(c)));
+}
+
+pub fn toolbox(
     path: &Path,
     f: impl Fn(&Message) -> Result<Message, &'static str> + Send + Sync + 'static,
-) {
-    let listener = UnixListener::bind(path).unwrap();
-    let f = Arc::new(f);
-    for s in listener.incoming() {
-        let f = f.clone();
-        std::thread::spawn(move || serve(s.unwrap(), &*f));
-    }
+) -> Toolbox {
+    live_server::start(path, move |_, c| respond(c, f(c)));
+    let options = Options {
+        timeout: Duration::from_secs(20),
+        ..Options::default()
+    };
+    Toolbox::new(vec![Client::open(path, options).unwrap()])
 }
 
 /// A folder `<root>/work/proj` with a project `a`, and `<root>/settings`, `<root>/stock`.
@@ -227,7 +203,6 @@ impl Case {
         Self::with(name, "proj")
     }
     pub fn with(name: &str, folder: &str) -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
         let root = scratch::Project::new(name);
         let folder = root.join("work").join(folder);
         for d in [
@@ -250,27 +225,11 @@ impl Case {
         };
         std::fs::write(world.folder.join("a.kicad_pcb"), EMPTY_BOARD).unwrap();
         let world = Arc::new(Mutex::new(world));
-        let socket = root.join(format!("s{}", COUNT.fetch_add(1, Ordering::Relaxed)));
-        let (w, at) = (world.clone(), socket.clone());
-        std::thread::spawn(move || listen(&at, move |c| answer(&w.lock().unwrap(), c)));
-        let options = Options {
-            timeout: Duration::from_secs(20),
-            ..Options::default()
-        };
-        let mut client = Client::open(&socket, options.clone());
-        for _ in 0..50 {
-            if client.is_ok() {
-                break;
-            }
-            // anti-slop: allow(sleep-in-test) -- tries again, 50 times at most
-            std::thread::sleep(Duration::from_millis(20));
-            client = Client::open(&socket, options.clone());
-        }
-        Self {
-            root,
-            world,
-            kicad: Toolbox::new(vec![client.unwrap()]),
-        }
+        let shared = world.clone();
+        let kicad = toolbox(&root.join("api"), move |c| {
+            answer(&shared.lock().unwrap(), c)
+        });
+        Self { world, kicad, root }
     }
     pub fn dir(&self) -> PathBuf {
         self.root.join("work/proj")

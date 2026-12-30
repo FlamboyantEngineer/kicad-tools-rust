@@ -60,7 +60,9 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
     let folder = folder.replace('\\', "/");
     let folder = folder.trim_end_matches('/');
     let mut models: Vec<UnpackedModel> = Vec::new();
-    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    // Copy in file order so each new path doesn't shift the whole embedded store.
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
     for (footprint, component) in footprints.into_iter().zip(components) {
         let Some(own) = text.get(footprint.clone()) else {
             continue;
@@ -82,30 +84,29 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
                 .iter()
                 .find(|m| m.uri == uri && (Arc::ptr_eq(&m.data, data) || m.data == *data));
             let path = if let Some(known) = known {
-                known.path.clone()
+                &known.path
             } else {
                 let ending = name.rsplit_once('.').map_or("", |(_, e)| e);
                 let ending = ending.chars().filter(char::is_ascii_alphanumeric);
                 let ending: String = ending.collect();
-                let path = format!("{folder}/model-{}.{ending}", models.len());
+                let index = models.len();
                 models.push(UnpackedModel {
                     uri: uri.to_owned(),
-                    path: path.clone(),
+                    path: format!("{folder}/model-{index}.{ending}"),
                     data: data.clone(),
                 });
-                path
+                &models[index].path
             };
             let model = own.get(range.clone()).unwrap_or_default();
             if let Some((place, _)) = root_lists(model)?.atoms.get(1) {
                 let start = footprint.start + range.start;
-                edits.push((start + place.start..start + place.end, quote(&path)));
+                out.push_str(&text[copied..start + place.start]);
+                out.push_str(&quote(path));
+                copied = start + place.end;
             }
         }
     }
-    let mut out = text.to_owned();
-    for (place, path) in edits.into_iter().rev() {
-        out.replace_range(place, &path);
-    }
+    out.push_str(&text[copied..]);
     Ok(Unpacked { text: out, models })
 }
 
@@ -147,6 +148,30 @@ mod tests {
         let own = print.replacen("(layer", &format!("{} (layer", store("my part.step")), 1);
         let own = unpack_models(&own, "/t").unwrap();
         assert!(own.text.contains("(model \"/t/model-0.step\""));
+    }
+
+    /// KT-EMBED-4.1
+    #[test]
+    fn unequal_paths_keep_intervening_model_text_and_the_store() {
+        let text = format!(
+            r#"(footprint "A"
+            (model "kicad-embed://a.step")
+            (model "other/µ.step")
+            (model "kicad-embed://a much longer case.step")
+            {} {})"#,
+            store("a.step"),
+            store("a much longer case.step")
+        );
+        let out = unpack_models(&text, "long/output/folder").unwrap();
+        assert_eq!(out.models.len(), 2);
+        assert_eq!(
+            out.text,
+            text.replace("kicad-embed://a.step", "long/output/folder/model-0.step")
+                .replace(
+                    "kicad-embed://a much longer case.step",
+                    "long/output/folder/model-1.step"
+                )
+        );
     }
 
     /// KT-EMBED-4.1

@@ -1493,12 +1493,22 @@ fn unused_lands_need_copper_at_the_hole() {
     assert_eq!(via.diameter_on(Layer::BOTTOM_COPPER), none);
 }
 
+fn via_lands(via: &ecad_model::board::Via) -> [Option<ecad_model::geometry::Coord>; 4] {
+    use ecad_model::layer::Layer;
+    [
+        Layer::TOP_COPPER,
+        Layer::Copper(1),
+        Layer::Copper(2),
+        Layer::BOTTOM_COPPER,
+    ]
+    .map(|layer| via.diameter_on(layer))
+}
+
 /// KP6-1 (`stacked_vias_keep_their_shared_land`): vias count as connections. Two stacked
 /// micro vias whose holes meet keep their land on the shared layer; a via whose hole touches
 /// another via's fixed land keeps its land, one short of it does not.
 #[test]
 fn stacked_vias_keep_their_shared_land() {
-    use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb (version 20241229)
       (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
       (net 1 "A")
@@ -1514,17 +1524,7 @@ fn stacked_vias_keep_their_shared_land() {
         .unwrap()
         .board
         .unwrap();
-    let lands = |i: usize| -> Vec<Option<ecad_model::geometry::Coord>> {
-        [
-            Layer::TOP_COPPER,
-            Layer::Copper(1),
-            Layer::Copper(2),
-            Layer::BOTTOM_COPPER,
-        ]
-        .iter()
-        .map(|&l| board.vias[i].diameter_on(l))
-        .collect()
-    };
+    let lands = |i: usize| via_lands(&board.vias[i]);
     let (land, hole) = (Some(mm(0.3)), Some(mm(0.1)));
     assert_eq!(lands(0), [hole, land, None, None]);
     assert_eq!(lands(1), [None, land, hole, None]);
@@ -1653,7 +1653,6 @@ fn recorded_zone_connections_expand_copper_layer_groups() {
 
 #[test]
 fn unused_via_layers_lose_their_land_where_nothing_connects() {
-    use ecad_model::layer::Layer;
     let source = r#"(kicad_pcb (version 20241229)
       (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (2 "In2.Cu" signal) (31 "B.Cu" signal))
       (net 0 "") (net 1 "GND")
@@ -1670,17 +1669,7 @@ fn unused_via_layers_lose_their_land_where_nothing_connects() {
       (segment (start 0.1 0) (end 3 0) (width 0.2) (layer "In1.Cu"))
       (segment (start 10 0) (end 12 0) (width 0.2) (layer "In1.Cu")))"#;
     let board = read_board("test.kicad_pcb", source).unwrap().board.unwrap();
-    let lands = |i: usize| -> Vec<Option<ecad_model::geometry::Coord>> {
-        [
-            Layer::TOP_COPPER,
-            Layer::Copper(1),
-            Layer::Copper(2),
-            Layer::BOTTOM_COPPER,
-        ]
-        .iter()
-        .map(|&l| board.vias[i].diameter_on(l))
-        .collect()
-    };
+    let lands = |i: usize| via_lands(&board.vias[i]);
     let (land, none) = (Some(mm(0.6)), Some(mm(0.3)));
     // Track on In1, zone connection on In2, nothing on the outer layers.
     assert_eq!(lands(0), [none, land, land, none]);

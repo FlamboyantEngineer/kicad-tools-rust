@@ -2,9 +2,10 @@
 #![cfg(all(feature = "live", unix))]
 
 mod fixture;
+mod live_server;
+mod scratch;
 
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -16,94 +17,28 @@ use serde_json::json;
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::{ApiError, Client, ImportOptions, LibraryType, Options, Server, vector};
 
-/// What the stand-in does with a command.
-enum Answer {
-    Give(Message),
-    /// `AS_OK` without a message.
-    Bare,
-    Status(&'static str),
-    Late(Duration, Message),
-    Hang,
-    /// The head of an answer of this length.
-    Head(u64),
-}
-use Answer::{Bare, Give, Hang, Head, Late, Status};
+use live_server::Answer::{self, Bare, Give, Hang, Head, Status};
 
 /// The client's name and the command.
 type Log = Arc<Mutex<Vec<(String, Message)>>>;
 
-fn serve(mut stream: UnixStream, answer: &impl Fn(&Message) -> Answer, log: &Log) {
-    let mut hello = [0; 8];
-    if stream.read_exact(&mut hello).is_err() {
-        return;
-    }
-    let _ = stream.write_all(b"\0SP\0\0\x31\0\0");
-    let mut head = [0; 9];
-    while stream.read_exact(&mut head).is_ok() {
-        let len = u64::from_be_bytes(head[1..].try_into().unwrap());
-        let mut body = vec![0; usize::try_from(len).unwrap()];
-        stream.read_exact(&mut body).unwrap();
-        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
-        let command = request.message("message").and_then(Message::unpack);
-        let command = command.unwrap();
-        let name = request.text("header.client_name").to_owned();
-        log.lock().unwrap().push((name, command.clone()));
-        let reply = m("common.ApiResponse").with("header.kicad_token", "token");
-        let ok = reply.clone().with("status.status", "AS_OK");
-        let reply = match answer(&command) {
-            Give(message) => ok.with("message", message.pack()),
-            Bare => ok,
-            Status(status) => reply.with("status.status", status),
-            Late(wait, message) => {
-                // anti-slop: allow(sleep-in-test) -- the answer is late on purpose
-                std::thread::sleep(wait);
-                ok.with("message", message.pack())
-            }
-            Hang => continue,
-            Head(len) => {
-                let mut out = vec![1];
-                out.extend_from_slice(&len.to_be_bytes());
-                let _ = stream.write_all(&out);
-                continue;
-            }
-        };
-        let reply = reply.encode();
-        let mut out = vec![1];
-        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
-        out.extend_from_slice(&body[..4]);
-        out.extend_from_slice(&reply);
-        let _ = stream.write_all(&out);
-    }
-}
-
-/// A stand-in for KiCad. Its socket goes with this value.
 struct Fake {
-    path: PathBuf,
+    root: scratch::Project,
     log: Log,
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 impl Fake {
     fn new(answer: impl Fn(&Message) -> Answer + Send + Sync + 'static) -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("kt-r8-{}-{count}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
+        let root = scratch::Project::new("client");
         let log = Log::default();
-        let (answer, seen) = (Arc::new(answer), log.clone());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let (answer, seen) = (answer.clone(), seen.clone());
-                std::thread::spawn(move || serve(stream.unwrap(), &*answer, &seen));
-            }
+        let seen = log.clone();
+        live_server::start(&root.join("api"), move |name, command| {
+            seen.lock()
+                .unwrap()
+                .push((name.to_owned(), command.clone()));
+            answer(command)
         });
-        Self { path, log }
+        Self { root, log }
     }
 
     /// Patient, since the tests may share a busy machine.
@@ -117,10 +52,11 @@ impl Fake {
             busy_wait: Duration::from_millis(1),
             ..Options::default()
         };
+        let socket = self.root.join("api");
         // The first answer may be late on a busy machine.
         let end = Instant::now() + Duration::from_secs(60);
         loop {
-            match Client::open(&self.path, options.clone()) {
+            match Client::open(&socket, options.clone()) {
                 Err(ApiError::NoAnswer(_) | ApiError::NotRunning(_)) if Instant::now() < end => {}
                 client => return client.unwrap(),
             }
@@ -381,7 +317,11 @@ fn numbers_that_are_no_places_are_not_sent() {
 #[test]
 fn a_step_begun_too_late_is_dropped() {
     let kicad = Fake::new(|command| match command.kind() {
-        "BeginCommit" => Late(Duration::from_secs(3), begun()),
+        "BeginCommit" => {
+            // anti-slop: allow(sleep-in-test) -- the answer is late on purpose
+            std::thread::sleep(Duration::from_secs(3));
+            Give(begun())
+        }
         _ => basic(command),
     });
     let board = kicad.client_with(Duration::from_secs(1)).board().unwrap();
@@ -393,7 +333,7 @@ fn a_step_begun_too_late_is_dropped() {
     // KiCad says that there is no step: the first error is all there is to tell.
     let kicad = Fake::new(|command| match command.kind() {
         "BeginCommit" => Hang,
-        "EndCommit" => Status("AS_BAD_REQUEST"),
+        "EndCommit" => Status("AS_BAD_REQUEST", None),
         _ => basic(command),
     });
     let board = kicad.client_with(Duration::from_secs(1)).board().unwrap();
@@ -406,7 +346,7 @@ fn a_step_begun_too_late_is_dropped() {
 fn a_step_that_stays_open_is_told() {
     let mine = || ApiError::Invalid("mine".into());
     let kicad = Fake::new(|command| match command.kind() {
-        "EndCommit" => Status("AS_BUSY"),
+        "EndCommit" => Status("AS_BUSY", None),
         _ => basic(command),
     });
     let board = kicad.client().board().unwrap();
@@ -641,8 +581,8 @@ fn identifiers_compare_without_case() {
 #[test]
 fn a_kicad_that_hangs_costs_no_connections() {
     let open = Arc::new(AtomicU32::new(0));
-    let path = std::env::temp_dir().join(format!("kt-r8-mute-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let root = scratch::Project::new("mute");
+    let path = root.join("api");
     let listener = UnixListener::bind(&path).unwrap();
     let count = open.clone();
     std::thread::spawn(move || {
@@ -650,11 +590,11 @@ fn a_kicad_that_hangs_costs_no_connections() {
             let count = count.clone();
             count.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
-                let answer = |command: &Message| match command.kind() {
+                let answer = |_: &str, command: &Message| match command.kind() {
                     "Ping" => Hang,
                     _ => basic(command),
                 };
-                serve(stream.unwrap(), &answer, &Log::default());
+                live_server::serve(stream.unwrap(), answer);
                 count.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -677,7 +617,6 @@ fn a_kicad_that_hangs_costs_no_connections() {
         // anti-slop: allow(sleep-in-test) -- asks again until the limit above
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -691,7 +630,7 @@ fn a_wait_may_have_no_end() {
         timeout: Duration::MAX,
         ..Options::default()
     };
-    let client = Client::open(&kicad.path, options).unwrap();
+    let client = Client::open(&kicad.root.join("api"), options).unwrap();
     let kinds = &[LibraryType::Symbol];
     client.wait_for_libraries(kinds, Duration::MAX).unwrap();
 }

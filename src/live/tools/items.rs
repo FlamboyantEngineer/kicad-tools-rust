@@ -766,19 +766,20 @@ mod tests {
     use super::super::super::fake::{Answer, kicad, version};
     use super::*;
 
+    fn open_board(request: &Message) -> Message {
+        let board = Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
+        let open = request.enumeration("type") == "DOCTYPE_PCB";
+        Message::new("common.commands.GetOpenDocumentsResponse")
+            .with_all("documents", open.then_some(board))
+    }
+
     /// KT-TOOLS-1.4
     #[test]
     fn a_finding_is_where_kicads_editor_shows_it() {
         let (client, _seen, _file) = kicad(|c| {
             let reply = match c.kind() {
                 "GetVersion" => return version(11),
-                "GetOpenDocuments" => {
-                    let board =
-                        Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
-                    let open = c.enumeration("type") == "DOCTYPE_PCB";
-                    Message::new("common.commands.GetOpenDocumentsResponse")
-                        .with_all("documents", open.then_some(board))
-                }
+                "GetOpenDocuments" => open_board(c),
                 "StartDrcTask" => {
                     Message::new("common.tasks.StartTaskResponse").with("token.value", "t")
                 }
@@ -814,13 +815,7 @@ mod tests {
         let (client, seen, _file) = kicad(move |c| {
             let reply = match c.kind() {
                 "GetVersion" => return version(11),
-                "GetOpenDocuments" => {
-                    let board =
-                        Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");
-                    let open = c.enumeration("type") == "DOCTYPE_PCB";
-                    Message::new("common.commands.GetOpenDocumentsResponse")
-                        .with_all("documents", open.then_some(board))
-                }
+                "GetOpenDocuments" => open_board(c),
                 "GetItemsById" => Message::new("common.commands.GetItemsResponse")
                     .with("status", "IRS_OK")
                     .with_all("items", vec![stored.clone()]),

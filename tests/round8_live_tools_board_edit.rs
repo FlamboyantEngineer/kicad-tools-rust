@@ -2,10 +2,10 @@
 //! No KiCad is needed.
 #![cfg(all(feature = "live-tools", unix))]
 
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod live_server;
+mod scratch;
+
+use live_server::Answer;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -556,60 +556,27 @@ fn extent(item: &Message) -> Option<[i64; 4]> {
     Some([x.clone().min()?, y.clone().min()?, x.max()?, y.max()?])
 }
 
-/// Answers what comes over one connection.
-fn serve(mut stream: UnixStream, world: &Mutex<World>) {
-    let mut hello = [0; 8];
-    if stream.read_exact(&mut hello).is_err() {
-        return;
-    }
-    let _ = stream.write_all(b"\0SP\0\0\x31\0\0");
-    let mut head = [0; 9];
-    while stream.read_exact(&mut head).is_ok() {
-        let mut body = vec![0; u64::from_be_bytes(head[1..].try_into().unwrap()) as usize];
-        stream.read_exact(&mut body).unwrap();
-        let mut world = world.lock().unwrap();
-        if world.closed {
-            return;
-        }
-        let request = Message::decode("common.ApiRequest", &body[4..]).unwrap();
-        let command = request
-            .message("message")
-            .and_then(Message::unpack)
-            .unwrap();
-        let mut reply = m("common.ApiResponse").with("header.kicad_token", "token");
-        match world.answer(&command) {
-            Ok(m) => reply.set("status.status", "AS_OK").set("message", m.pack()),
-            Err(status) => reply.set("status.status", status),
-        };
-        let reply = reply.encode();
-        let mut out = vec![1];
-        out.extend_from_slice(&(reply.len() as u64 + 4).to_be_bytes());
-        out.extend_from_slice(&body[..4]);
-        out.extend_from_slice(&reply);
-        let _ = stream.write_all(&out);
-    }
-}
-
 /// A running stand-in.
 struct KiCad {
     client: Client,
     world: Arc<Mutex<World>>,
-    socket: PathBuf,
+    root: scratch::Project,
 }
 
 impl KiCad {
     fn new(world: World) -> Self {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("ltb8-{}-{count}.sock", std::process::id());
-        let socket = std::env::temp_dir().join(name);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let root = scratch::Project::new("board");
+        let socket = root.join("api");
         let world = Arc::new(Mutex::new(world));
         let shared = Arc::clone(&world);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let world = Arc::clone(&shared);
-                std::thread::spawn(move || serve(stream.unwrap(), &world));
+        live_server::start(&socket, move |_, command| {
+            let mut world = shared.lock().unwrap();
+            if world.closed {
+                return Answer::Close;
+            }
+            match world.answer(command) {
+                Ok(reply) => Answer::Give(reply),
+                Err(status) => Answer::Status(status, None),
             }
         });
         let options = Options {
@@ -621,7 +588,7 @@ impl KiCad {
         Self {
             client,
             world,
-            socket,
+            root,
         }
     }
 
@@ -676,12 +643,6 @@ impl KiCad {
             .iter()
             .filter(|i| i.kind() == kind)
             .count()
-    }
-}
-
-impl Drop for KiCad {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -812,10 +773,10 @@ fn a_document_that_is_open_alone_needs_no_name() {
 #[test]
 fn a_kicad_that_was_closed_does_not_stop_the_other() {
     let (open, closed) = (KiCad::new(board()), KiCad::new(World::default()));
-    let both = Toolbox::new(vec![closed.client.clone(), open.client.clone()]);
+    let both = Toolbox::new(vec![closed.client.clone(), open.client]);
     both.call("list_nets", &json!({})).unwrap();
     closed.world().closed = true;
-    std::fs::remove_file(&closed.socket).unwrap();
+    std::fs::remove_file(closed.root.join("api")).unwrap();
     // The connection breaks in the first call.
     let _ = both.call("list_nets", &json!({}));
     for tool in ["list_nets", "get_session"] {
@@ -824,7 +785,7 @@ fn a_kicad_that_was_closed_does_not_stop_the_other() {
     let version = json!({"command": "GetVersion"});
     both.call("send_command", &version).unwrap();
 
-    let none = Toolbox::new(vec![closed.client.clone()]);
+    let none = Toolbox::new(vec![closed.client]);
     let error = none.call("list_nets", &json!({})).unwrap_err();
     assert!(matches!(error, ApiError::NotRunning(_)), "{error}");
 }
