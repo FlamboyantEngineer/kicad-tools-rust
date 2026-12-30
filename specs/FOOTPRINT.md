@@ -4,6 +4,7 @@
 
 - **1.1** `read_footprint` reads one `footprint` or KiCad 5 `module`, or a `kicad_footprint_lib` with exactly one
   entry. `read_footprints` reads every entry in file order. A library without footprints is an error.
+  `pcb::footprint_nodes` visits the definitions of a parsed footprint file or board in file order, including legacy modules on a board.
 - **1.2** Each footprint is a board of its own in `Design::footprints`, holding one component as placed in the file
   (at the origin when the file has no `at`).
 - **1.3** A footprint file has no layer table. Its copper layers are two plus the highest inner layer, up to 30,
@@ -53,6 +54,7 @@
 - **4.5** The model's position is the copper centre. KiCad's `at` is the hole, and the drill `offset` moves the copper
   from it.
 - **4.6** Drills are kept on `thru_hole` and `np_thru_hole` pads only. An oval drill becomes a slot.
+  `pcb::pad_drill` gives the drill entry with positive dimensions before scaling. An offset alone makes no hole.
 - **4.7** Copper, mask and paste come from the layer list. A pad without copper there is an aperture of its own size,
   with zero margins.
 - **4.8** On a board, a plated through-hole pad has copper on every layer whatever it lists, unless its footprint has

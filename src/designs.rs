@@ -6,7 +6,9 @@ use ecad_model::files::{FoundDesign, FoundKind, Loaded, PathList, SourceFiles, T
 use ecad_model::{Design, SourceFormat};
 
 use crate::files::{FileKind, file_name, is_backup, stem};
-use crate::{Error, ReadBoard, ReadOptions, library, project_files, read_any_bytes, sch};
+use crate::{
+    Error, ReadBoard, ReadOptions, library, project_files, read_any_with, read_bytes, sch,
+};
 
 /// Finds the designs and libraries of KiCad in a folder, an archive or an upload. `paths` are all its files, with `/`
 /// between folders; what is not KiCad's is passed over, so other readers can look through the same list.
@@ -85,7 +87,11 @@ pub fn find_designs_with<
     let mut paths_by_name = None;
     let mut files_of = |path: &str, project: Option<&[u8]>| {
         let list = paths_by_name.get_or_insert_with(|| PathList::new(paths));
-        let board = |board: &str| list.find(board).is_some();
+        // Projects and boards are considered before loose sheets. A board beside
+        // a remaining sheet already belongs to a different design.
+        let board = |board: &str| {
+            FileKind::of(path) != Some(FileKind::Schematic) && list.find(board).is_some()
+        };
         let sheets = |sheet: &str| sheets_in(list.find(sheet)?);
         let found = project_files(path, project, board, sheets);
         let mut seen = BTreeSet::new();
@@ -168,7 +174,7 @@ fn found(kind: FoundKind, path: &str, name: &str, files: &[&str]) -> FoundDesign
 /// How much [`open_design`] reads. By default everything is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesignOptions {
-    /// How the board is read.
+    /// How boards and footprints are read, including each footprint of a library.
     pub read: ReadOptions,
     /// Whether the board is read when there is a schematic too. Without it, a project is quick to list: its board, often
     /// the largest file by far, is not asked for.
@@ -217,7 +223,13 @@ pub fn open_design(
     options: &DesignOptions,
 ) -> Result<Loaded, Error> {
     let path = found.path.as_str();
-    if let Some(FileKind::Project | FileKind::Board | FileKind::Schematic) = FileKind::of(path) {
+    let kind = FileKind::of(path);
+    if kind == Some(FileKind::Schematic) {
+        // A project of the same name can list other roots. Opening it would
+        // silently substitute its hierarchy for the one selected.
+        return found.load_project(files, |files| sch::read_from(path, files));
+    }
+    if let Some(FileKind::Project | FileKind::Board) = kind {
         let board = if options.board {
             ReadBoard::Always
         } else {
@@ -228,13 +240,15 @@ pub fn open_design(
         });
     }
     let mut files = Tracked::new(files);
-    if FileKind::of(path).is_none() && found.kind == FoundKind::Library {
+    if kind.is_none() && found.kind == FoundKind::Library {
         let mut design = Design::new(SourceFormat::KiCad, &found.name);
         // Keep file access errors after the diagnostics of the footprints themselves.
         let mut unreadable = Vec::new();
         for file in &found.files {
             match files.read(file) {
-                Ok(Some(bytes)) => library::add_footprint_file(&mut design, file, &bytes),
+                Ok(Some(bytes)) => {
+                    library::add_footprint_file(&mut design, file, &bytes, &options.read);
+                }
                 Ok(None) => {}
                 Err(why) => unreadable.push(library::unreadable_footprint(file, &why)),
             }
@@ -245,11 +259,8 @@ pub fn open_design(
     let failed = |error| Error::Io(path.to_owned(), error);
     let bytes = files.read(path).map_err(failed)?;
     let bytes = bytes.ok_or_else(|| failed(std::io::ErrorKind::NotFound.into()))?;
-    let mut design = read_any_bytes(file_name(path), &bytes)?;
-    drop(bytes);
-    for note in &mut design.diagnostics {
-        // The reader knows the name of the file only.
-        note.file = Some(path.to_owned());
-    }
+    let design = read_bytes(path, &bytes, |text| {
+        read_any_with(file_name(path), text, &options.read)
+    })?;
     Ok(files.loaded(design))
 }

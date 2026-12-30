@@ -2094,6 +2094,11 @@ fn a_drill_on_a_surface_pad_is_ignored() {
           (pad "1" smd rect (at 10 0) (size 1 1) (drill 0.3) (layers "F.Cu" "F.Mask") (net 1 "A"))
           (pad "2" connect rect (at 12 0) (size 1 1) (drill 0.3 (offset 0.5 0)) (layers "F.Cu"))
           (pad "3" thru_hole circle (at 14 0) (size 1 1) (drill 0.3) (layers "*.Cu"))))"#;
+    let root = kicad_tools::sexpr::parse(source).unwrap();
+    let drills = kicad_tools::pcb::footprint_nodes(&root)
+        .flat_map(|fp| fp.children("pad"))
+        .filter_map(kicad_tools::pcb::pad_drill);
+    assert_eq!(drills.count(), 1);
     let board = read_board("smd.kicad_pcb", source).unwrap().board.unwrap();
     assert!(board.pads[0].drill.is_none(), "{:?}", board.pads[0].drill);
     assert!(board.pads[1].drill.is_none(), "{:?}", board.pads[1].drill);

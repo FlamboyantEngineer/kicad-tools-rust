@@ -210,3 +210,45 @@ fn an_embedded_file_used_by_many_footprints_is_decoded_once_and_shared() {
     }
     assert_eq!(&first.unwrap()[..], &payload[..]);
 }
+
+/// KT-EMBED-1.1, KT-EMBED-1.2
+#[test]
+fn model_metadata_follows_the_same_scope_as_its_payload() {
+    use kicad_tools::{models::ModelFiles, pcb::footprint_nodes, sexpr::parse};
+    let entries = r#"(footprint "A" (embedded_files
+            (file (name a.step) (type model) (id a) (data payload))
+            (file (name b.step) (type model) (id b) (data one))))
+        (module "B" (embedded_files
+            (file (name a.step) (type model) (id other) (data payload))
+            (file (name b.step) (type model) (id other) (data two))))
+        (footprint "C")"#;
+    let header = "(embedded_files
+            (file (name a.step) (type font) (data x))
+            (file (name a.step) (type model))
+            (file (name b.step) (type model) (id header) (data file)))";
+    let board = format!("(kicad_pcb {entries} {header})");
+    let root = parse(&board).unwrap();
+    let files = ModelFiles::new(&root);
+    let parts: Vec<_> = footprint_nodes(&root).collect();
+    assert_eq!(parts.len(), 3);
+    let id = |fp, name| files.get(fp, name).and_then(|file| file.value("id"));
+    assert_eq!(id(parts[0], "a.step"), Some("a"));
+    assert_eq!(id(parts[1], "a.step"), Some("other"));
+    assert_eq!(id(parts[2], "a.step"), Some("a"));
+    assert_eq!(id(parts[0], "b.step"), Some("header"));
+
+    let board = format!("(kicad_pcb {entries})");
+    let root = parse(&board).unwrap();
+    let files = ModelFiles::new(&root);
+    assert!(
+        files
+            .get(footprint_nodes(&root).last().unwrap(), "b.step")
+            .is_none()
+    );
+
+    let library = format!("(kicad_footprint_lib {entries} {header})");
+    let root = parse(&library).unwrap();
+    let files = ModelFiles::new(&root);
+    let chosen = footprint_nodes(&root).map(|fp| files.get(fp, "b.step").unwrap().value("id"));
+    assert_eq!(chosen.collect::<Vec<_>>(), [Some("b"), Some("header")]);
+}

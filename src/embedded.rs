@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ecad_model::Diagnostic;
-use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSource};
+use ecad_model::board::{Component, Model3d, ModelFormat, ModelSource};
 use ruzstd::decoding::StreamingDecoder;
 
-use crate::pcb::ReadOptions;
+use crate::pcb::{ReadOptions, footprint_nodes};
 use crate::sexpr::Node;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -122,22 +122,91 @@ fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut V
     component.analysis_models = found;
 }
 
-/// Model records by file name, from the `embedded_files` tables of `parent`; the first
-/// record of a name wins.
-fn records<'n, 'a>(parent: &'n Node<'a>) -> HashMap<&'n str, &'n Node<'a>> {
-    let mut records = HashMap::new();
-    for file in parent
+#[derive(Clone, Copy)]
+struct Record<'n> {
+    file: &'n Node<'n>,
+    // Identical payloads can share a decoder result even if their metadata differs.
+    data: &'n Node<'n>,
+}
+
+fn records<'n>(parent: &'n Node<'n>) -> impl Iterator<Item = (&'n str, Record<'n>)> {
+    parent
         .children("embedded_files")
         .flat_map(|table| table.children("file"))
-    {
-        if file.value("type") == Some("model")
-            && let (Some(name), Some(data)) = (file.value("name"), file.child("data"))
-            && data.arg_str(0).is_some()
-        {
-            records.entry(name).or_insert(data);
+        .filter(|file| file.value("type") == Some("model"))
+        .filter_map(|file| {
+            let name = file.value("name")?;
+            let data = file.child("data")?;
+            data.arg_str(0)?;
+            Some((name, Record { file, data }))
+        })
+}
+
+/// The embedded model files of a parsed board or footprint library. Only references
+/// to the syntax tree are kept. Looking up a file never decodes its data.
+pub struct ModelFiles<'n> {
+    header: HashMap<&'n str, Record<'n>>,
+    local: HashMap<(usize, &'n str), Record<'n>>,
+    shared: HashMap<&'n str, Option<Record<'n>>>,
+}
+
+impl<'n> ModelFiles<'n> {
+    /// Index the model records with data, taking the first of a name in each table.
+    pub fn new(root: &'n Node<'n>) -> Self {
+        let mut header = HashMap::new();
+        for (name, record) in records(root) {
+            header.entry(name).or_insert(record);
+        }
+        let mut local = HashMap::new();
+        let mut shared = HashMap::new();
+        let board = root.is("kicad_pcb");
+        for fp in footprint_nodes(root).filter(|fp| !std::ptr::eq(*fp, root)) {
+            for (name, mut record) in records(fp) {
+                if board && header.contains_key(name) {
+                    continue;
+                }
+                // Two placements of the same footprint may have distinct local stores.
+                let key = (std::ptr::from_ref(fp).addr(), name);
+                let std::collections::hash_map::Entry::Vacant(entry) = local.entry(key) else {
+                    continue;
+                };
+                if board {
+                    let candidate = shared.entry(name).or_insert(Some(record));
+                    if let Some(first) = *candidate
+                        && !std::ptr::eq(first.data, record.data)
+                    {
+                        if first.data == record.data {
+                            record.data = first.data;
+                        } else {
+                            *candidate = None;
+                        }
+                    }
+                }
+                entry.insert(record);
+            }
+        }
+        Self {
+            header,
+            local,
+            shared,
         }
     }
-    records
+
+    /// The `(file ...)` record for `kicad-embed://<name>` in a footprint from
+    /// [`footprint_nodes`]. Pass the name without the scheme. The board's table
+    /// wins over a local one, which wins over a library header. A board can also
+    /// share a record between footprints when its data is unambiguous.
+    pub fn get(&self, footprint: &Node, name: &str) -> Option<&'n Node<'n>> {
+        self.record(footprint, name).map(|record| record.file)
+    }
+
+    fn record(&self, footprint: &Node, name: &str) -> Option<Record<'n>> {
+        self.local
+            .get(&(std::ptr::from_ref(footprint).addr(), name))
+            .or_else(|| self.header.get(name))
+            .copied()
+            .or_else(|| self.shared.get(name).copied().flatten())
+    }
 }
 
 /// Decoded payloads shared by every model that names the same record, with the total budget
@@ -177,6 +246,9 @@ impl<'n, 'd> Payloads<'n, 'd> {
     /// Resolve each model in the scope of the footprint that requested it.
     fn apply(&mut self, component: &mut Component, find: impl Fn(&str) -> Option<&'n Node<'n>>) {
         let [shown, detailed] = [component.models.len(), component.analysis_models.len()];
+        if shown == 0 && detailed == 0 {
+            return;
+        }
         let part = part_name(component).to_owned();
         let sets = std::iter::repeat_n(0, shown).chain(std::iter::repeat_n(1, detailed));
         for (model, set) in component.all_models_mut().zip(sets) {
@@ -216,83 +288,23 @@ impl<'n, 'd> Payloads<'n, 'd> {
     }
 }
 
-pub(crate) fn resolve(
+pub(crate) fn resolve<'c>(
     root: &Node,
-    board: &mut Board,
+    components: impl IntoIterator<Item = &'c mut Component>,
     options: &ReadOptions,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let header = records(root);
-    // Components follow file order. The board store wins; two footprints may have
-    // distinct local payloads with the same name. Share another footprint's payload
-    // only when the name is unambiguous.
-    let mut local = HashMap::new();
-    let mut shared = HashMap::new();
-    for (i, fp) in root
-        .lists()
-        .filter(|n| n.is("footprint") || n.is("module"))
-        .enumerate()
-    {
-        if let Some(component) = board.components.get_mut(i) {
-            add_analysis(fp, component, diagnostics);
-        }
-        for (name, data) in records(fp) {
-            if !header.contains_key(name) {
-                let candidate = shared.entry(name).or_insert(Some(data));
-                if candidate.is_some_and(|first| first != data) {
-                    *candidate = None;
-                }
-                local.insert((i, name), candidate.unwrap_or(data));
-            }
+    let files = options.embedded_models.then(|| ModelFiles::new(root));
+    // Placement diagnostics precede those about damaged or missing files.
+    let mut notes = Vec::new();
+    let mut payloads = Payloads::new(&mut notes);
+    for (fp, component) in footprint_nodes(root).zip(components) {
+        add_analysis(fp, component, diagnostics);
+        if let Some(files) = &files {
+            payloads.apply(component, |name| Some(files.record(fp, name)?.data));
         }
     }
-    if !options.embedded_models {
-        return;
-    }
-    let mut payloads = Payloads::new(diagnostics);
-    for (i, component) in board.components.iter_mut().enumerate() {
-        payloads.apply(component, |name| {
-            header
-                .get(name)
-                .or_else(|| local.get(&(i, name)))
-                .copied()
-                .or_else(|| shared.get(name).copied().flatten())
-        });
-    }
-}
-
-/// Resolves the models of a footprint file: `boards[i]` was read from `footprints[i]`, whose
-/// own records come before those of the file's header.
-pub(crate) fn resolve_footprints<'n>(
-    root: &'n Node<'n>,
-    footprints: &[&'n Node<'n>],
-    boards: &mut [Board],
-    options: &ReadOptions,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    for (footprint, board) in footprints.iter().zip(&mut *boards) {
-        for component in &mut board.components {
-            add_analysis(footprint, component, diagnostics);
-        }
-    }
-    if !options.embedded_models {
-        return;
-    }
-    let mut payloads = Payloads::new(diagnostics);
-    // Index the library header once, independent of how many definitions use it.
-    let header = records(root);
-    for (footprint, board) in footprints.iter().zip(boards) {
-        let local = if std::ptr::eq(*footprint, root) {
-            HashMap::new()
-        } else {
-            records(footprint)
-        };
-        for component in &mut board.components {
-            payloads.apply(component, |name| {
-                local.get(name).or_else(|| header.get(name)).copied()
-            });
-        }
-    }
+    diagnostics.append(&mut notes);
 }
 
 /// The compressed bytes of a record.

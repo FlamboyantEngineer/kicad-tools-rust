@@ -129,7 +129,8 @@ pcb-viewer-rust.
   are not read, and none when KiCad refuses the rules file. What is locked, itself or by its group, has no id.
   It has no id either when it shares it with another item.
 - **10.4** A burst for a board that has changed is refused as `Changed`, also when the only change is that an item it needs
-  was deleted or locked, so that `run` merges again. Everything is looked up before the first change, so that
+  was deleted, locked or given another item's id, so that `run` merges again. Reordering items alone is harmless.
+  Everything is looked up before the first change, so that
   a burst that cannot be made leaves no trace.
 - **10.5** The errors that count for taking a burst back are those about copper, holes and parts in each other's way. Open
   connections and findings about looks do not count.

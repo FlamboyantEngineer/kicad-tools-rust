@@ -10,6 +10,7 @@ use ecad_model::board::ModelSource;
 
 use crate::Error;
 use crate::embedded::EMBEDDED;
+pub use crate::embedded::ModelFiles;
 use crate::sexpr::{root_keyword, root_lists};
 use crate::write::quote;
 
@@ -53,7 +54,7 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
         std::iter::once(0..text.len()).collect()
     } else {
         let own = root_lists(text)?.lists.into_iter();
-        let own = own.filter(|(_, n)| n.is("footprint") || n.is("module"));
+        let own = own.filter(|(_, n)| n.is("footprint") || (head == "kicad_pcb" && n.is("module")));
         own.map(|(range, _)| range).collect()
     };
     let folder = folder.replace('\\', "/");
@@ -64,17 +65,22 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
         let Some(own) = text.get(footprint.clone()) else {
             continue;
         };
-        for (range, node) in root_lists(own)?.lists {
-            let uri = node.arg_str(0).filter(|_| node.is("model"));
-            let Some((uri, name)) = uri.and_then(|u| Some((u, u.strip_prefix(EMBEDDED)?))) else {
+        // Models with a path enter the component in file order. A hidden reference
+        // can have the same name as a visible one and must stay embedded.
+        let nodes = root_lists(own)?
+            .lists
+            .into_iter()
+            .filter(|(_, node)| node.is("model") && node.arg_str(0).is_some());
+        for ((range, node), model) in nodes.zip(&component.models) {
+            let ModelSource::Embedded { name, data } = &model.source else {
                 continue;
             };
-            let data = component.models.iter().find_map(|m| match &m.source {
-                ModelSource::Embedded { name: own, data } if own == name => Some(data),
-                _ => None,
-            });
-            let Some(data) = data else { continue };
-            let known = models.iter().find(|m| m.uri == uri && m.data == *data);
+            let Some(uri) = node.arg_str(0).filter(|u| u.starts_with(EMBEDDED)) else {
+                continue;
+            };
+            let known = models
+                .iter()
+                .find(|m| m.uri == uri && (Arc::ptr_eq(&m.data, data) || m.data == *data));
             let path = if let Some(known) = known {
                 known.path.clone()
             } else {
@@ -141,6 +147,24 @@ mod tests {
         let own = print.replacen("(layer", &format!("{} (layer", store("my part.step")), 1);
         let own = unpack_models(&own, "/t").unwrap();
         assert!(own.text.contains("(model \"/t/model-0.step\""));
+    }
+
+    /// KT-EMBED-4.1
+    #[test]
+    fn only_the_visible_reference_to_a_shared_model_changes() {
+        let text = format!(
+            r#"(footprint "A" (model (type extruded))
+            (model "kicad-embed://case.step" (hide yes))
+            (model "kicad-embed://case.step")
+            {})"#,
+            store("case.step")
+        );
+        let out = unpack_models(&text, "/t").unwrap();
+        assert_eq!(out.models.len(), 1);
+        assert_eq!(
+            out.text,
+            text.replace(r#""kicad-embed://case.step")"#, r#""/t/model-0.step")"#)
+        );
     }
 
     /// KT-EMBED-4.1

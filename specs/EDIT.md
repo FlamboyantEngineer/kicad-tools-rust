@@ -15,7 +15,9 @@ The tests read the changed text with this crate. A check with KiCad itself is st
   designator of the part or the net and place of the copper. The changed text is read back, and parts, pads, texts, zones and new copper have
   to be where they were planned; else it is `EditError::NotAsPlanned`.
 - **1.4** Ids are KiCad's own and stay when it saves the board. No id has what is locked, itself or by its group, and what shares its id
-  with another item. An item that is locked by now is not changed.
+  with another item. An item that is locked by now is not changed. Before writing, `BoardFile` checks that each id to
+  remove or move still belongs to the expected item, including its geometry and net. A reassigned id causes a retry
+  even if the board has the same copper. Reordering items alone does not.
 
 ## KT-EDIT-2 Tracks and vias
 

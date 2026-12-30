@@ -263,28 +263,64 @@ pub(crate) fn board_ids(ids: ItemIds) -> BoardIds {
     out
 }
 
-/// Whether a change is for an item that had an id in `was` and has none in `now`: it was deleted or locked. The content
-/// of a board does not say that something is locked.
+fn by_id(ids: &[Option<ItemId>]) -> HashMap<&ItemId, usize> {
+    ids.iter()
+        .enumerate()
+        .filter_map(|(i, id)| Some((id.as_ref()?, i)))
+        .collect()
+}
+
+/// Content ignores ids. Between the merge and the write an item can be locked,
+/// deleted, or replaced by another item carrying its id. Check only ids we use.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn any_gone(changes: &[Change], was: &Snapshot, now: &Snapshot) -> bool {
-    let sets = |ids: &BoardIds| {
-        let lists = [&ids.tracks, &ids.vias, &ids.components];
-        lists.map(|list| {
-            list.iter()
-                .flatten()
-                .cloned()
-                .collect::<std::collections::HashSet<_>>()
-        })
+    use std::cell::LazyCell;
+
+    fn changed<'a>(
+        before: &'a [Option<ItemId>],
+        after: &'a [Option<ItemId>],
+        same: impl Fn(usize, usize) -> bool + 'a,
+    ) -> impl Fn(&ItemId) -> bool + 'a {
+        let indices = LazyCell::new(move || (by_id(before), by_id(after)));
+        move |id| match (indices.0.get(id), indices.1.get(id)) {
+            (Some(&i), Some(&j)) => !same(i, j),
+            (None, None) => false, // An invalid request is still an error of the writer.
+            _ => true,
+        }
+    }
+
+    // Saving can reorder both the items and the net table.
+    let (old, new) = (&was.board, &now.board);
+    let same_net = |a: Option<usize>, b: Option<usize>| {
+        a.and_then(|i| old.nets.get(i)) == b.and_then(|j| new.nets.get(j))
     };
-    let (was, now) = (sets(&was.ids), sets(&now.ids));
-    changes.iter().any(|change| {
-        let (list, id) = match change {
-            Change::RemoveTrack { id } => (0, id),
-            Change::RemoveVia { id } => (1, id),
-            Change::MoveComponent { id, .. } => (2, id),
-            Change::AddTrack { .. } | Change::AddVia { .. } => return false,
+    let track = changed(&was.ids.tracks, &now.ids.tracks, |i, j| {
+        let (Some(a), Some(b)) = (old.tracks.get(i), new.tracks.get(j)) else {
+            return false;
         };
-        was[list].contains(id) && !now[list].contains(id)
+        a.layer == b.layer && a.width == b.width && a.shape == b.shape && same_net(a.net, b.net)
+    });
+    let via = changed(&was.ids.vias, &now.ids.vias, |i, j| {
+        let (Some(a), Some(b)) = (old.vias.get(i), new.vias.get(j)) else {
+            return false;
+        };
+        a.position == b.position
+            && a.diameter == b.diameter
+            && a.drill == b.drill
+            && a.span == b.span
+            && a.mask == b.mask
+            && a.protection == b.protection
+            && a.layer_diameters == b.layer_diameters
+            && same_net(a.net, b.net)
+    });
+    let part = changed(&was.ids.components, &now.ids.components, |i, j| {
+        old.components.get(i) == new.components.get(j)
+    });
+    changes.iter().any(|change| match change {
+        Change::RemoveTrack { id } => track(id),
+        Change::RemoveVia { id } => via(id),
+        Change::MoveComponent { id, .. } => part(id),
+        Change::AddTrack { .. } | Change::AddVia { .. } => false,
     })
 }
 
@@ -387,10 +423,6 @@ fn as_planned(
         && texts.all(|(a, b)| close(a.text.position, b.text.position))
         && zones.all(|(a, b)| close(a.outline.start, b.outline.start));
 
-    let by_id = |ids: &[Option<ItemId>]| -> HashMap<ItemId, usize> {
-        let ids = ids.iter().enumerate();
-        ids.filter_map(|(i, id)| Some((id.clone()?, i))).collect()
-    };
     let (tracks, vias) = (by_id(&written.ids.tracks), by_id(&written.ids.vias));
     let net = |net: Option<usize>| Some(w.nets.get(net?)?.name.as_str());
     let new = |c: &&Change| matches!(c, Change::AddTrack { .. } | Change::AddVia { .. });
