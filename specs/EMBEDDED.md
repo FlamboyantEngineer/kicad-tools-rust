@@ -6,6 +6,8 @@
   worksheets, datasheets and other records are not read.
 - **1.2** On a board, the board's own store comes first, then the footprint's, then that of another footprint when the
   name stands for the same data everywhere. In a footprint file, the footprint's store comes before the library's.
+  `models::ModelFiles` returns the corresponding file record without decoding the data. The first model record
+  with data for a name wins in each store. Sharing data keeps each local record's own metadata.
 - **1.3** The data is base64 between `|` bars or in quotes, holding one Zstandard frame. The frame must state its size, use no
   dictionary, and have nothing after it. The checksum KiCad writes is not checked.
 - **1.4** Limits: 32 MiB per file and window, and 128 MiB in all. A file used by many footprints is decoded once and
@@ -51,4 +53,5 @@ with KiCad 9.0.8: saving a library and a board twice kept both files, and the ST
 
 - **4.1** `models::unpack_models` gives a board or footprint with paths of files in place of its visible embedded models, and what each
   file has to hold. The caller names the folder and writes the files. The names are numbered, so that none of the design is used as a
-  path; parts with the same model share its file. A model that is hidden, missing or damaged keeps its path. All other text stays.
+  path. Parts with the same model share its file. A model that is hidden, missing or damaged keeps its path,
+  even when a visible model names the same file. All other text stays.

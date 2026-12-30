@@ -402,3 +402,75 @@ fn a_board_alone_is_read_whatever_is_asked_for() {
     assert_eq!(opened.read, ["x.kicad_pcb"]);
     assert!(opened.design.board.is_some());
 }
+
+/// KT-DESIGNS-1.1, KT-DESIGNS-2.1
+#[test]
+fn a_sheet_outside_the_projects_hierarchy_opens_by_its_own_path() {
+    let mut files = disk(&[
+        (
+            "p.kicad_pro",
+            r#"{"schematic":{"top_level_sheets":[{"filename":"top.sch"}]}}"#,
+        ),
+        ("p.kicad_pcb", PCB),
+        ("top.sch", &sheet(&[])),
+        ("p.kicad_sch", &sheet(&["sub/Child.kicad_sch"])),
+        ("sub/child.kicad_sch", &sheet(&[])),
+    ]);
+    let found = find(&mut files);
+    assert_eq!(
+        summary(&found),
+        [
+            (
+                FoundKind::Project,
+                "p.kicad_pro",
+                vec!["p.kicad_pcb", "top.sch"]
+            ),
+            (
+                FoundKind::WithoutProject,
+                "p.kicad_sch",
+                vec!["p.kicad_sch", "sub/child.kicad_sch"]
+            ),
+        ]
+    );
+    let options = DesignOptions::default();
+    let project = open_design(&found[0], &mut files, &options).unwrap().design;
+    assert!(project.board.is_some());
+    assert_eq!(project.schematic.unwrap().sheets[0].file_name, "top.sch");
+
+    let loose = open_design(&found[1], &mut files, &options).unwrap();
+    assert_eq!(loose.read, found[1].files);
+    assert!(loose.design.board.is_none());
+    let sheets = loose.design.schematic.unwrap().sheets;
+    assert_eq!(sheets[0].file_name, "p.kicad_sch");
+    assert_eq!(sheets[1].file_name, "sub/child.kicad_sch");
+}
+
+/// KT-DESIGNS-2.4, KT-EMBED-1.8
+#[test]
+fn model_options_apply_to_loose_and_library_footprints() {
+    use ecad_model::board::ModelSource;
+    let fp = r#"(footprint "F" (model "kicad-embed://body.step")
+        (embedded_files (file (name "body.step") (type model) (data |KLUv/SAf+QAASVNPLTEwMzAzLTIxOwpFTkQtSVNPLTEwMzAzLTIxOw==|))))"#;
+    let mut files = disk(&[
+        ("a.pretty/body.kicad_mod", fp),
+        ("loose.kicad_mod", fp),
+        ("wrapped.kicad_mod", &format!("(kicad_footprint_lib {fp})")),
+    ]);
+    let found = find(&mut files);
+    assert_eq!(found.len(), 3);
+    let mut options = DesignOptions::default();
+    for item in &found {
+        for packed in [true, false] {
+            options.read.embedded_models = !packed;
+            let opened = open_design(item, &mut files, &options).unwrap();
+            let model = &opened.design.footprints[0].components[0].models[0];
+            assert_eq!(
+                matches!(model.source, ModelSource::Path { .. }),
+                packed,
+                "{}",
+                item.path
+            );
+            assert_eq!(opened.design.diagnostics, []);
+        }
+    }
+}

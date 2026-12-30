@@ -101,7 +101,7 @@ pub use project::{
     ProjectFiles, project_files, read_project_from, read_project_from_with,
     read_project_sheets_from,
 };
-pub use rules::design_rules;
+pub use rules::{design_rules, wildcard};
 pub use sch::{read_schematic, read_schematic_sheet, read_schematic_with, read_symbol_library};
 
 /// Compiles and runs the examples of the README.
@@ -172,11 +172,19 @@ impl From<sexpr::ParseError> for Error {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error> {
+    read_any_with(file_name, text, &ReadOptions::default())
+}
+
+fn read_any_with(
+    file_name: &str,
+    text: &str,
+    options: &ReadOptions,
+) -> Result<ecad_model::Design, Error> {
     match sexpr::root_keyword(text) {
-        "kicad_pcb" => read_board(file_name, text),
-        "footprint" | "module" => read_footprint(file_name, text),
-        // A footprint library file may hold several footprints.
-        "kicad_footprint_lib" => read_footprints(file_name, text),
+        "kicad_pcb" => read_board_with(file_name, text, options),
+        "footprint" | "module" | "kicad_footprint_lib" => {
+            read_footprints_with(file_name, text, options)
+        }
         "kicad_sch" => {
             let root = sch::RootSheet {
                 file: file_name.to_owned(),
@@ -220,8 +228,22 @@ pub fn read_any(file_name: &str, text: &str) -> Result<ecad_model::Design, Error
 /// # Ok::<(), kicad_tools::Error>(())
 /// ```
 pub fn read_any_bytes(file_name: &str, bytes: &[u8]) -> Result<ecad_model::Design, Error> {
+    read_bytes(file_name, bytes, |text| read_any(file_name, text))
+}
+
+fn read_bytes(
+    path: &str,
+    bytes: &[u8],
+    read: impl FnOnce(&str) -> Result<ecad_model::Design, Error>,
+) -> Result<ecad_model::Design, Error> {
     let mut decoder = project::Decoder::default();
-    let mut design = read_any(file_name, &decoder.text(file_name, bytes))?;
+    let mut design = read(&decoder.text(path, bytes))?;
+    // A document listed inside a folder keeps its file name, but each note names the full path.
+    if design.source.file_name != path {
+        for note in &mut design.diagnostics {
+            note.file = Some(path.to_owned());
+        }
+    }
     decoder.report(&mut design.diagnostics);
     Ok(design)
 }

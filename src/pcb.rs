@@ -298,7 +298,12 @@ pub(crate) fn read_board_of(
         id.take_if(|id| locked.contains(id));
     }
     let mut board = reader.finish(file_name, text);
-    crate::embedded::resolve(&root, &mut board, options, &mut design.diagnostics);
+    crate::embedded::resolve(
+        &root,
+        &mut board.components,
+        options,
+        &mut design.diagnostics,
+    );
     crate::rules::finish_board(&mut board, file_name, project, &mut design.diagnostics);
     notes::in_file(file_name, &mut design.diagnostics);
     design.board = Some(board);
@@ -325,19 +330,7 @@ pub(crate) fn read_board_of(
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn read_footprint(file_name: &str, text: &str) -> Result<Design, Error> {
-    let options = ReadOptions::default();
-    read_footprint_file(file_name, text, &options, |root| match root.head() {
-        // Nightly .kicad_mod files wrap the one definition in a library header.
-        Some("kicad_footprint_lib") => {
-            let mut entries = root.children("footprint");
-            entries
-                .next()
-                .filter(|_| entries.next().is_none())
-                .into_iter()
-                .collect()
-        }
-        _ => footprints(root),
-    })
+    read_footprint_file(file_name, text, &ReadOptions::default(), true)
 }
 
 /// Reads every footprint of a `.kicad_mod` file: a single `footprint` (or `module`), or each
@@ -362,28 +355,40 @@ pub fn read_footprints_with(
     text: &str,
     options: &ReadOptions,
 ) -> Result<Design, Error> {
-    read_footprint_file(file_name, text, options, footprints)
+    read_footprint_file(file_name, text, options, false)
 }
 
-fn footprints<'n>(root: &'n Node<'n>) -> Vec<&'n Node<'n>> {
-    match root.head() {
-        Some("footprint" | "module") => vec![root],
-        Some("kicad_footprint_lib") => root.children("footprint").collect(),
-        _ => Vec::new(),
-    }
+/// The footprints of a parsed board or footprint file, in file order. A standalone
+/// `footprint` or KiCad 5 `module` yields the root itself.
+pub fn footprint_nodes<'n>(root: &'n Node<'n>) -> impl Iterator<Item = &'n Node<'n>> {
+    let board = root.is("kicad_pcb");
+    let parent = (board || root.is("kicad_footprint_lib")).then_some(root);
+    let entries = parent.into_iter().flat_map(Node::lists);
+    let single = matches!(root.head(), Some("footprint" | "module")).then_some(root);
+    entries
+        .filter(move |n| n.is("footprint") || (board && n.is("module")))
+        .chain(single)
 }
 
-/// Reads the footprints that `pick` takes from the root of the file.
 fn read_footprint_file(
     file_name: &str,
     text: &str,
     options: &ReadOptions,
-    pick: impl for<'n> FnOnce(&'n Node<'n>) -> Vec<&'n Node<'n>>,
+    single: bool,
 ) -> Result<Design, Error> {
     let mut design = Design::new(SourceFormat::KiCad, file_name);
     let root = sexpr::parse_file(file_name, text, TRAILING, &mut design.diagnostics)?;
-    let footprints = pick(&root);
-    if footprints.is_empty() {
+    if root.is("kicad_pcb") {
+        return Err(not_a_footprint(&root));
+    }
+    let entries = footprint_nodes(&root);
+    // Two definitions already rule out a one-item library.
+    let footprints: Vec<_> = if single {
+        entries.take(2).collect()
+    } else {
+        entries.collect()
+    };
+    if footprints.is_empty() || (single && footprints.len() != 1) {
         return Err(not_a_footprint(&root));
     }
     read_definitions(&mut design, text, &root, &footprints, options);
@@ -428,13 +433,11 @@ fn read_definitions<'n>(
         let board = reader.finish(&design.source.file_name, text);
         design.footprints.push(board);
     }
-    crate::embedded::resolve_footprints(
-        root,
-        footprints,
-        &mut design.footprints,
-        options,
-        &mut design.diagnostics,
-    );
+    let components = design
+        .footprints
+        .iter_mut()
+        .flat_map(|board| &mut board.components);
+    crate::embedded::resolve(root, components, options, &mut design.diagnostics);
 }
 
 // Mask and paste settings are inherited independently, pad over footprint over board. A
@@ -540,6 +543,29 @@ pub(crate) fn pad_kind(word: &str) -> Option<PadKind> {
         "smd" => PadKind::Smd,
         _ => return None,
     })
+}
+
+/// The drill that KiCad keeps for this pad, before a footprint scale is applied.
+/// Legacy surface pads can carry a default drill or just a copper offset.
+pub fn pad_drill<'n>(pad: &'n Node<'n>) -> Option<&'n Node<'n>> {
+    let kind = pad_kind(pad.arg_str(1)?)?;
+    drill_dimensions(pad, kind).map(|(node, _, _)| node)
+}
+
+/// A round drill takes the mean scale. A slot, even one with equal axes, takes
+/// the two scales independently.
+fn drill_dimensions<'n>(
+    pad: &'n Node<'n>,
+    kind: PadKind,
+) -> Option<(&'n Node<'n>, Coord, Option<Coord>)> {
+    if !matches!(kind, PadKind::ThroughHole | PadKind::NonPlated) {
+        return None;
+    }
+    let drill = pad.child("drill")?;
+    let oval = drill.has_atom("oval");
+    let width = common::board_mm(drill.arg_f64(usize::from(oval))?);
+    let height = oval.then(|| drill.arg_f64(2).map_or(width, common::board_mm));
+    (width > 0 && height.is_none_or(|h| h > 0)).then_some((drill, width, height))
 }
 
 /// What a pad is for, by its fabrication property or as the contact of an edge connector.
@@ -2000,37 +2026,25 @@ impl<'d> BoardReader<'d> {
             let l = copper_layers.first().copied().unwrap_or(Layer::TOP_COPPER);
             Some(LayerSpan { from: l, to: l })
         };
-        let drill = n.child("drill").map(|d| {
-            let offset = -shape_offset;
-            if d.has_atom("oval") {
-                let w = common::board_mm(d.arg_f64(1).unwrap_or(0.0));
-                let h = common::board_mm(d.arg_f64(2).or_else(|| d.arg_f64(1)).unwrap_or(0.0));
-                let (w, h) = (common::scale_length(w, lsx), common::scale_length(h, lsy));
-                Drill {
-                    diameter: w.min(h),
-                    slot_length: (w != h).then_some(w.max(h)),
-                    slot_rotation: if h > w { 90.0 } else { 0.0 },
-                    offset,
-                    plated: kind != PadKind::NonPlated,
-                }
+        let drill = drill_dimensions(n, kind).map(|(_, width, height)| {
+            let (w, h) = if let Some(height) = height {
+                (
+                    common::scale_length(width, lsx),
+                    common::scale_length(height, lsy),
+                )
             } else {
-                Drill {
-                    diameter: common::scale_length(
-                        common::board_mm(d.arg_f64(0).unwrap_or(0.0)),
-                        mean,
-                    ),
-                    slot_length: None,
-                    slot_rotation: 0.0,
-                    offset,
-                    plated: kind != PadKind::NonPlated,
-                }
+                let diameter = common::scale_length(width, mean);
+                (diameter, diameter)
+            };
+            Drill {
+                diameter: w.min(h),
+                slot_length: (w != h).then_some(w.max(h)),
+                slot_rotation: if h > w { 90.0 } else { 0.0 },
+                offset: -shape_offset,
+                plated: kind != PadKind::NonPlated,
             }
         });
-        // KiCad discards the drill of a surface pad on load: old files carry a default size
-        // there. The `(offset …)` of such a drill still moves the copper (above).
-        let drill = drill.filter(|d| {
-            d.diameter > 0 && matches!(kind, PadKind::ThroughHole | PadKind::NonPlated)
-        });
+        let drill = drill.filter(|d| d.diameter > 0);
         let mut layer_overrides = Vec::new();
         if let (Some(stack), Some(span)) = (n.child("padstack"), copper) {
             for l in stack.children("layer") {

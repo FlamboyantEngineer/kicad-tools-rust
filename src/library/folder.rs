@@ -7,7 +7,6 @@ use ecad_model::{Design, Diagnostic, SourceFormat};
 
 use crate::files::{FileKind, file_name, stem};
 use crate::pcb::ReadOptions;
-use crate::project::Decoder;
 use crate::write::{self, FootprintOptions};
 
 use super::{LibraryError, LibraryKind, base_name, check_name, update_footprint};
@@ -36,31 +35,32 @@ pub fn read_footprint_folder<N: AsRef<str>, T: AsRef<[u8]>>(
     files: impl IntoIterator<Item = (N, T)>,
 ) -> Design {
     let mut out = Design::new(SourceFormat::KiCad, name);
+    let options = ReadOptions::default();
     for (path, content) in files {
-        add_footprint_file(&mut out, path.as_ref(), content.as_ref());
+        add_footprint_file(&mut out, path.as_ref(), content.as_ref(), &options);
     }
     out
 }
 
 /// A source can lend the bytes of just one file at a time.
-pub(crate) fn add_footprint_file(out: &mut Design, path: &str, content: &[u8]) {
+pub(crate) fn add_footprint_file(
+    out: &mut Design,
+    path: &str,
+    content: &[u8],
+    options: &ReadOptions,
+) {
     if FileKind::of(path) != Some(FileKind::Footprint) {
         return;
     }
-    let mut decoder = Decoder::default();
-    let text = decoder.text(path, content);
-    match crate::read_footprints(file_name(path), &text) {
+    match crate::read_bytes(path, content, |text| {
+        crate::read_footprints_with(file_name(path), text, options)
+    }) {
         Ok(mut read) => {
             // A file with several, which KiCad does not write here, has no name for each.
             if let [one] = read.footprints.as_mut_slice() {
                 set_name(one, stem(path));
             }
             out.footprints.append(&mut read.footprints);
-            decoder.report(&mut read.diagnostics);
-            for note in &mut read.diagnostics {
-                // The reader knows the name of the file only.
-                note.file = Some(path.to_owned());
-            }
             out.diagnostics.append(&mut read.diagnostics);
         }
         Err(why) => out.diagnostics.push(unreadable_footprint(path, &why)),

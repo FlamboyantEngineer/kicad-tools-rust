@@ -137,6 +137,27 @@ fn a_hole_without_copper_gets_none() {
     }
 }
 
+/// KT-FOOTPRINT-4.8, KT-WFOOT-4.4
+#[test]
+fn an_omitted_land_matches_the_offset_slot_including_its_size() {
+    let mut board = read(&file(
+        r#"(pad "1" thru_hole rect (at 1 2) (size 3 2)
+        (drill oval 0.8 1.2 (offset 0.2 0)) (layers "F.Cu" "*.Mask"))"#,
+    ));
+    let written = write(&board);
+    assert_eq!(written.diagnostics, []);
+    assert_eq!(read(&written.text).pads, board.pads);
+
+    let (layer, land) = &mut board.pads[0].layer_overrides[0];
+    assert_eq!(*layer, Layer::BOTTOM_COPPER);
+    assert_eq!(land.offset, Point::from_mm(-0.2, 0.0));
+    assert_eq!(land.size, Size::new(mm(0.8), mm(1.2)));
+    land.size = Size::default();
+    let written = write(&board);
+    assert_eq!(written.diagnostics[0].code, "kicad.lib.copper-not-written");
+    assert!(written.text.contains(r#"(layers "*.Cu" "*.Mask")"#));
+}
+
 #[test]
 fn a_hole_that_ends_inside_the_board_lists_its_layers() {
     let mut b = board();

@@ -14,7 +14,7 @@ use std::path::Path;
 use base64::Engine;
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-use ecad_model::files::SourceFiles as _;
+use ecad_model::files::SourceFiles;
 use ecad_model::geometry::{
     BBox, Contour, Coord, Dash, Fill, HAlign, Point, Polygon, Shape, Size, Stroke, Text, TextStyle,
     VAlign, mm, normalize_degrees,
@@ -812,12 +812,15 @@ pub(crate) fn sheet_names(text: &str) -> Option<Vec<(std::ops::Range<usize>, Str
 /// ```
 pub fn read_schematic(path: &Path) -> Result<Design, Error> {
     let (mut folder, name) = crate::folder_and_name(path);
+    read_from(&name, &mut folder).map_err(|e| crate::with_full_path(path, e))
+}
+
+pub(crate) fn read_from(name: &str, files: &mut dyn SourceFiles) -> Result<Design, Error> {
     let mut decoder = crate::project::Decoder::default();
-    let read = read_loaded(&name, &mut |file| {
-        let bytes = folder.read(file)?;
+    let mut design = read_loaded(name, &mut |file| {
+        let bytes = files.read(file)?;
         Ok(bytes.map(|bytes| decoder.owned(file, bytes)))
-    });
-    let mut design = read.map_err(|e| crate::with_full_path(path, e))?;
+    })?;
     decoder.report(&mut design.diagnostics);
     Ok(design)
 }

@@ -82,7 +82,7 @@ impl FileKind {
         Some(match crate::sexpr::root_keyword(&head) {
             "kicad_pcb" => Self::Board,
             "kicad_sch" => Self::Schematic,
-            "footprint" | "module" => Self::Footprint,
+            "footprint" | "module" | "kicad_footprint_lib" => Self::Footprint,
             "kicad_symbol_lib" => Self::SymbolLibrary,
             "kicad_wks" | "drawing_sheet" => Self::DrawingSheet,
             "sym_lib_table" => Self::SymbolTable,
@@ -246,6 +246,10 @@ mod tests {
             (&long, Some(FileKind::Schematic)),
             (b"(module R (layer F.Cu))", Some(FileKind::Footprint)),
             (b"(footprint \"R\")", Some(FileKind::Footprint)),
+            (
+                b"(kicad_footprint_lib (footprint X))",
+                Some(FileKind::Footprint),
+            ),
             (b"(kicad_symbol_lib)", Some(FileKind::SymbolLibrary)),
             (b"(kicad_wks)", Some(FileKind::DrawingSheet)),
             (b"(version 1)\n(rule x)", Some(FileKind::Rules)),

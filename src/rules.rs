@@ -484,9 +484,10 @@ fn resolve(condition: &str, board: &Board) -> Vec<NetId> {
     }
 }
 
-/// Whole-name match. Slice backtracking needs no per-net allocations, and a question mark
-/// advances one Unicode character. A star in the net name is treated as data.
-fn wildcard(mut pattern: &str, mut text: &str) -> bool {
+/// Matches a whole name, including any sheet path, with case preserved.
+/// A question mark matches one Unicode character and a star matches any number.
+/// Wildcards in the name itself are ordinary characters.
+pub fn wildcard(mut pattern: &str, mut text: &str) -> bool {
     if !pattern.contains(['*', '?']) {
         return pattern == text;
     }

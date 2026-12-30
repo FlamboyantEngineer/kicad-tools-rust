@@ -630,6 +630,61 @@ fn locked_items_and_shared_ids_cannot_be_changed() {
     assert_eq!(read(&group).ids.tracks[..2], [None, None]);
 }
 
+/// KT-EDIT-1.4, KT-EDIT-4.2, KT-LIVE-10.4
+#[test]
+fn a_burst_rechecks_which_item_each_id_names() {
+    let dir = Fixture::new();
+    let path = dir.join("items.kicad_pcb");
+    let mut file = BoardFile::new(&path);
+    let header = r#"(kicad_pcb (version 20240108)
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net 1 "A") (net 2 "B")"#;
+    let first = r#"(segment (start 1 1) (end 3 1) (width 0.2) (layer "F.Cu") (net 1) (uuid "t1"))"#;
+    let second =
+        r#"(segment (start 5 1) (end 7 1) (width 0.2) (layer "F.Cu") (net 2) (uuid "t2"))"#;
+    let others = r#"(via (at 2 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "v1"))
+        (via (at 4 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1) (uuid "v2"))
+        (footprint "R" (layer "F.Cu") (at 8 3) (path "/a") (uuid "f1"))
+        (footprint "R" (layer "F.Cu") (at 9 3) (path "/b") (uuid "f2"))"#;
+    let original = format!("{header} {first} {second} {others})");
+    fs::write(&path, &original).unwrap();
+    let expected = file.read().unwrap();
+    let mut swapped = original;
+    for (one, two) in [("t1", "t2"), ("v1", "v2"), ("f1", "f2")] {
+        swapped = swapped
+            .replace(one, "temp")
+            .replace(two, one)
+            .replace("temp", two);
+    }
+    fs::write(&path, &swapped).unwrap();
+    assert_eq!(file.read().unwrap().content(), expected.content());
+    let remove = Change::RemoveTrack { id: "t1".into() };
+    for change in [
+        remove.clone(),
+        Change::RemoveVia { id: "v1".into() },
+        Change::MoveComponent {
+            id: "f1".into(),
+            position: Point::ZERO,
+            rotation: 0.0,
+        },
+    ] {
+        assert!(matches!(
+            file.apply("", &expected, &[change]),
+            Err(ecad_edit::ApplyError::Changed)
+        ));
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), swapped);
+    assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1);
+
+    // Reordering the items and changing an unrelated id is harmless.
+    let reordered = format!("{header} {second} {first} {others})").replace("v1", "v3");
+    fs::write(&path, reordered).unwrap();
+    file.apply("", &expected, &[remove]).unwrap();
+    let after = file.read().unwrap();
+    assert_eq!(after.board.tracks, expected.board.tracks[1..]);
+    assert_eq!(after.ids.vias[0].as_deref(), Some("v3"));
+}
+
 fn project() -> (Fixture, std::path::PathBuf) {
     let dir = Fixture::new();
     let path = dir.join("sensor-module.kicad_pcb");

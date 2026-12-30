@@ -6,13 +6,14 @@
 - **1.2** `files::is_backup` knows what KiCad writes beside a design for itself: `_autosave-…`, `~…`, and all below a
   `<project>-backups` folder.
 - **1.3** `FileKind::of_bytes` tells the kind by the first word of a document, or for projects and local settings by the file name that they
-  hold. It looks at the first 4096 bytes of a document.
+  hold. It looks at the first 4096 bytes of a document. A `kicad_footprint_lib` wrapper identifies a footprint file.
 
 ## KT-DESIGNS-1 Finding designs
 
 - **1.1** `find_designs` looks through a list of paths and gives each design as an `ecad_model::files::FoundDesign`, projects first, then
   in the order of the paths. A project has its board and all its sheets. A board or root sheet that no project covers is a design with the
-  files of its name and the sheets below them; a sheet that another one places is none of its own.
+  files of its name and the sheets below them. A sheet that another one places is none of its own.
+  If a project names other roots and leaves the sheet of its name separate, its board belongs to the project alone.
 - **1.2** The footprints of a `.pretty` folder are one library. A `.kicad_sym` is a library, and a `.kicad_mod` elsewhere a document.
 - **1.3** Files that KiCad keeps for itself (KT-FILES-1.2) and files of other programs are left out.
 - **1.4** A sheet is found in another case than the design writes it.
@@ -21,12 +22,15 @@
 
 ## KT-DESIGNS-2 Opening what was found
 
-- **2.1** `open_design` opens a project or a design without one with the project reader, a `.pretty` folder as one library, and any other file
-  by what is in it. It asks the source for the paths of the list, and the design and its diagnostics have the same paths, also
+- **2.1** `open_design` opens a project or board with the project reader, a separate root sheet with its own hierarchy,
+  a `.pretty` folder as one library, and any other file by what is in it.
+  It asks the source for the paths of the list, and the design and its diagnostics have the same paths, also
   where the design spells them in another case.
 - **2.2** Without `DesignOptions::board` the reader skips the board and its rules whenever it loads a schematic.
   This includes sheets named in the project with other file endings. The files present at open time determine whether a schematic exists.
 - **2.3** An error names the file. A footprint of a folder that cannot be read is left out, with `kicad.lib.unreadable-footprint`.
+- **2.4** `DesignOptions::read` applies to loose footprints and every file of a `.pretty` folder as well as to boards.
+  With `without_embedded_models`, embedded models keep their paths (KT-EMBED-1.8).
 
 ## KT-PATHS-1 Variables in paths
 
