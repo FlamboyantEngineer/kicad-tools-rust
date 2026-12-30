@@ -53,38 +53,26 @@ struct Target<'a> {
 struct Steps<'a> {
     all: Vec<Step<'a>>,
     /// The items by the library's place, or by its name when that is not known.
-    wanted: BTreeMap<(PathBuf, String), usize>,
-    by_name: BTreeSet<(String, String)>,
+    wanted: BTreeMap<(&'a Path, &'a str), usize>,
+    by_name: BTreeSet<(&'a str, &'a str)>,
 }
 
 impl<'a> Steps<'a> {
-    fn add(
-        &mut self,
-        row: &ResolvedRow,
-        name: &'a str,
-        changes: &ChangeSet<'_>,
-        to: Option<Target<'a>>,
-    ) -> Result<(), Error> {
-        let from = row.place(changes)?;
-        let real = row.real.clone().unwrap_or_default();
-        let key = (real, name.to_owned());
-        self.wanted.entry(key).or_insert(self.all.len());
-        self.by_name.insert((row.row.name.clone(), name.to_owned()));
+    fn add(&mut self, row: &'a ResolvedRow, from: PathBuf, name: &'a str, to: Option<Target<'a>>) {
+        if let Some(real) = row.real.as_deref() {
+            self.wanted.entry((real, name)).or_insert(self.all.len());
+        }
+        self.by_name.insert((&row.row.name, name));
         self.all.push(Step { from, name, to });
-        Ok(())
     }
 
-    fn of(&self, library: Option<&PathBuf>, item: &str) -> Option<&Step<'a>> {
-        let key = (library?.clone(), item.to_owned());
-        self.all.get(*self.wanted.get(&key)?)
+    fn of(&self, library: Option<&Path>, item: &str) -> Option<&Step<'a>> {
+        self.all.get(*self.wanted.get(&(library?, item))?)
     }
 
     fn fits(&self, row: &ResolvedRow, item: &str) -> bool {
-        self.of(row.real.as_ref(), item).is_some()
-            || (row.path.is_none()
-                && self
-                    .by_name
-                    .contains(&(row.row.name.clone(), item.to_owned())))
+        self.of(row.real.as_deref(), item).is_some()
+            || (row.path.is_none() && self.by_name.contains(&(row.row.name.as_str(), item)))
     }
 }
 
@@ -134,7 +122,8 @@ impl<'f> LibraryWorkspace<'f> {
         let known = self.rows_in(Some(self.folder()), kind, &changes)?;
         let mut steps = Steps::default();
         for (library, name) in items {
-            steps.add(pick(&known, library)?, name, &changes, None)?;
+            let row = pick(&known, library)?;
+            steps.add(row, row.place(&changes)?, name, None);
         }
         if steps.all.is_empty() {
             return Err(Error::NoItems);
@@ -159,7 +148,7 @@ impl<'f> LibraryWorkspace<'f> {
         let mut steps = Steps::default();
         for item in items {
             let row = pick(&known, &item.library)?;
-            row.place(&changes)?;
+            let from = row.place(&changes)?;
             let target = pick(&known, &item.to_library)?;
             let to = Target {
                 library: target.place(&changes)?,
@@ -167,7 +156,7 @@ impl<'f> LibraryWorkspace<'f> {
                 nickname: &item.to_library,
                 name: good_name(&item.to_name)?,
             };
-            steps.add(row, &item.name, &changes, Some(to))?;
+            steps.add(row, from, &item.name, Some(to));
         }
         if steps.all.is_empty() {
             return Err(Error::NoItems);
@@ -201,7 +190,7 @@ impl<'f> LibraryWorkspace<'f> {
         let mut contexts = self.contexts(kind, changes)?;
         for of in &uses.all {
             let item = of.link.id.split_once(':').map_or("", |(_, i)| i);
-            let step = steps.of(of.library.as_ref(), item);
+            let step = steps.of(of.library.as_deref(), item);
             let to = step.and_then(|s| s.to.as_ref());
             let context = of.project.and_then(|at| contexts.get_mut(at));
             let (Some(to), Some(context)) = (to, context) else {
@@ -230,7 +219,7 @@ impl<'f> LibraryWorkspace<'f> {
             context.rows = self.rows_in(Some(project), kind, changes)?;
         }
         let new_id = |r: &ResolvedRow, item: &str, rows: &[ResolvedRow]| {
-            let to = steps.of(r.real.as_ref(), item)?.to.as_ref()?;
+            let to = steps.of(r.real.as_deref(), item)?.to.as_ref()?;
             let mut rows = rows.iter().filter(|r| !r.is_table);
             let row = rows.find(|r| r.real == to.real);
             Some(row.map(|r| format!("{}:{}", r.row.name, to.name)))

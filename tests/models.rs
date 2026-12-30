@@ -113,11 +113,8 @@ fn embedded_models_respect_their_footprint_scope_and_share_library_defaults() {
         .unwrap()
         .board
         .unwrap();
-    let library = kicad_tools::read_footprints(
-        "scope.kicad_mod",
-        &format!("(kicad_footprint_lib {footprints} {})", record(b"shared")),
-    )
-    .unwrap();
+    let source = format!("(kicad_footprint_lib {footprints} {})", record(b"shared"));
+    let library = kicad_tools::read_footprints("scope.kicad_mod", &source).unwrap();
     let payload = |source: &ModelSource| match source {
         ModelSource::Embedded { data, .. } => std::sync::Arc::clone(data),
         _ => panic!("embedded payload missing"),
@@ -133,6 +130,20 @@ fn embedded_models_respect_their_footprint_scope_and_share_library_defaults() {
     ));
     assert_eq!(&*library_data(2), b"shared");
     assert!(std::sync::Arc::ptr_eq(&library_data(2), &library_data(3)));
+
+    // KT-EMBED-4.1: one name with three payloads, the last used twice.
+    let unpacked = kicad_tools::models::unpack_models(&source, "/t").unwrap();
+    assert_eq!(unpacked.models.len(), 3);
+    for (i, model) in unpacked.models.iter().enumerate() {
+        assert_eq!(model.data, library_data(i));
+        assert_eq!(model.path, format!("/t/model-{i}.step"));
+    }
+    let paths = [0, 1, 2, 2].map(|i| format!("/t/model-{i}.step"));
+    let mut expected = source;
+    for path in paths {
+        expected = expected.replacen("kicad-embed://part.step", &path, 1);
+    }
+    assert_eq!(unpacked.text, expected);
 }
 
 #[test]

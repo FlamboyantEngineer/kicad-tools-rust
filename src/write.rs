@@ -260,6 +260,10 @@ impl Form {
     fn zero_margins(self) -> bool {
         self.in_place && self.version > Self::ZERO_INHERITS_UNTIL
     }
+
+    fn holds_files(self) -> bool {
+        self.in_place || self.version >= EMBEDDED_FILES
+    }
 }
 
 /// [`footprint`] in the given form.
@@ -371,7 +375,7 @@ pub(crate) fn footprint_as(
     // goes back with that text's place. KiCad has no property without a text since format
     // 20230620, so the rest are hidden texts, as KiCad writes them.
     let hidden = unplaced(Layer::Fabrication(comp.side), false);
-    let placement = analysis_placement(comp);
+    let placement = analysis_placement(comp, options, form);
     let place = placement.iter().map(|p| (PLACEMENT, p));
     let others = comp
         .properties
@@ -1685,6 +1689,44 @@ fn write_pad(
     Ok(())
 }
 
+/// An attachment and its source, or the reason the file cannot hold it.
+enum Attachment<'a> {
+    Path(&'a str),
+    Embed(&'a str, &'a [u8]),
+    Missing(&'static str, &'a str),
+    Generated,
+}
+
+fn attachments<'a>(
+    comp: &'a Component,
+    options: &'a FootprintOptions,
+    form: Form,
+) -> impl Iterator<Item = (&'a Model3d, Attachment<'a>)> {
+    use Attachment::{Embed, Generated, Missing, Path};
+    let embed = options.embed_models && form.holds_files();
+    let mut paths = options.model_paths.iter().map(String::as_str);
+    comp.models.iter().map(move |m| {
+        let link = match &m.source {
+            ModelSource::Path { path } if path.starts_with(EMBEDDED) => {
+                Missing("the 3D model {} (its data was not read)", path)
+            }
+            ModelSource::Path { path } => Path(path),
+            ModelSource::Embedded { name, data } if embed => {
+                if data.is_empty() {
+                    Missing("the embedded 3D model {} (it holds no data)", name)
+                } else {
+                    Embed(name, data)
+                }
+            }
+            ModelSource::Embedded { name, .. } => paths
+                .next()
+                .map_or(Missing("the embedded 3D model {}", name), Path),
+            ModelSource::Extruded { .. } => paths.next().map_or(Generated, Path),
+        };
+        (m, link)
+    })
+}
+
 /// Writes the 3D models and the table of those stored in the file.
 fn write_models(
     o: &mut String,
@@ -1693,44 +1735,25 @@ fn write_models(
     form: Form,
     lost: &mut Losses,
 ) -> Result<(), WriteError> {
-    let holds_files = form.in_place || form.version >= EMBEDDED_FILES;
-    let embed_models = options.embed_models && holds_files;
-    let mut paths = options.model_paths.iter();
     let mut embedded: Vec<(String, &[u8])> = Vec::new();
-    for m in &comp.models {
-        let path = match &m.source {
-            // The reader leaves this path when it has not decoded the data, so there is
-            // nothing to store under the name.
-            ModelSource::Path { path } if path.starts_with(EMBEDDED) => {
-                lost.about(Kind::Model, "the 3D model {} (its data was not read)", path);
-                continue;
-            }
-            ModelSource::Path { path } => Some(path.clone()),
-            ModelSource::Embedded { name, data } if embed_models => {
-                if data.is_empty() {
-                    lost.about(
-                        Kind::Model,
-                        "the embedded 3D model {} (it holds no data)",
-                        name,
-                    );
-                    continue;
-                }
+    for (m, link) in attachments(comp, options, form) {
+        let path = match link {
+            Attachment::Path(path) => quote(path),
+            Attachment::Embed(name, data) => {
                 let name = with_extension(name, m.format, data);
-                Some(format!(
+                quote(&format!(
                     "{EMBEDDED}{}",
-                    embed_as(&mut embedded, &name, data)
+                    embed_as(&mut embedded, &name, data, 0)
                 ))
             }
-            _ => paths.next().cloned(),
-        };
-        let Some(path) = path else {
-            match &m.source {
-                ModelSource::Embedded { name, .. } => {
-                    lost.about(Kind::Model, "the embedded 3D model {}", name);
-                }
-                _ => lost.add(Kind::Model, "a generated 3D body"),
+            Attachment::Missing(reason, name) => {
+                lost.about(Kind::Model, reason, name);
+                continue;
             }
-            continue;
+            Attachment::Generated => {
+                lost.add(Kind::Model, "a generated 3D body");
+                continue;
+            }
         };
         let mut look = String::new();
         if !m.visible {
@@ -1741,8 +1764,7 @@ fn write_models(
         }
         let _ = writeln!(
             o,
-            "\t(model {}{look}\n\t\t(offset (xyz {} {} {}))\n\t\t(scale (xyz {} {} {}))\n\t\t(rotate (xyz {} {} {}))\n\t)",
-            quote(&path),
+            "\t(model {path}{look}\n\t\t(offset (xyz {} {} {}))\n\t\t(scale (xyz {} {} {}))\n\t\t(rotate (xyz {} {} {}))\n\t)",
             mm(m.offset.x),
             mm(m.offset.y),
             mm(m.offset.z),
@@ -1754,6 +1776,8 @@ fn write_models(
             num(-m.rotation[2])
         );
     }
+    let attached = embedded.len();
+    let primary = first_analysis(comp);
     for m in &comp.analysis_models {
         let (name, data) = match &m.source {
             ModelSource::Embedded { name, data } if !data.is_empty() => (name, data),
@@ -1770,7 +1794,7 @@ fn write_models(
                 continue;
             }
         };
-        if !holds_files {
+        if !form.holds_files() {
             lost.about(Kind::Model, "the 3D model for analysis {}", name);
             continue;
         }
@@ -1780,18 +1804,14 @@ fn write_models(
             let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, "step"));
             name = format!("{stem}{ANALYSIS}.{extension}");
         }
-        if comp
-            .analysis_models
-            .first()
-            .is_some_and(|first| place_of(first) != place_of(m))
-        {
+        if primary.is_some_and(|first| place_of(first) != place_of(m)) {
             lost.about(
                 Kind::Model,
                 "the place of {}, which is not that of the first model for analysis",
                 &name,
             );
         }
-        embed_as(&mut embedded, &name, data);
+        embed_as(&mut embedded, &name, data, attached);
     }
     embed::write_models(o, &embedded)
 }
@@ -1801,12 +1821,30 @@ fn place_of(m: &Model3d) -> (Point3, [f64; 3], [f64; 3]) {
     (m.offset, m.rotation, m.scale)
 }
 
+fn first_analysis(comp: &Component) -> Option<&Model3d> {
+    comp.analysis_models
+        .iter()
+        .find(|m| matches!(&m.source, ModelSource::Embedded { data, .. } if !data.is_empty()))
+}
+
 /// The value of the property [`PLACEMENT`], when the reader would not find the models for analysis
 /// where they are without it.
-fn analysis_placement(comp: &Component) -> Option<String> {
-    let first = comp.analysis_models.first()?;
-    let plain = Model3d::from_path("");
-    if place_of(first) == place_of(comp.models.first().unwrap_or(&plain)) {
+fn analysis_placement(comp: &Component, options: &FootprintOptions, form: Form) -> Option<String> {
+    if !form.holds_files() {
+        return None;
+    }
+    let first = first_analysis(comp)?;
+    // An in-place patch keeps original links, even hidden embedded models
+    // whose data was not read. A new file inherits only from a saved link.
+    let shown = if form.in_place {
+        comp.models.first()
+    } else {
+        attachments(comp, options, form)
+            .find(|(_, link)| matches!(link, Attachment::Path(_) | Attachment::Embed(..)))
+            .map(|(model, _)| model)
+    };
+    let inherited = shown.map_or_else(|| place_of(&Model3d::from_path("")), place_of);
+    if place_of(first) == inherited {
         return None;
     }
     let (offset, rotate, scale) = place_of(first);
@@ -1840,13 +1878,19 @@ fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
     }
 }
 
-/// Adds a model to the table and returns its name there: another one when `name` already
-/// holds other data.
-fn embed_as<'a>(table: &mut Vec<(String, &'a [u8])>, name: &str, data: &'a [u8]) -> String {
+/// A file that a rendering model names cannot also be a model for analysis,
+/// even when the bytes match.
+fn embed_as<'a>(
+    table: &mut Vec<(String, &'a [u8])>,
+    name: &str,
+    data: &'a [u8],
+    reserved: usize,
+) -> String {
     let unique = crate::embedded::available_name(name, |candidate| {
         table
             .iter()
-            .any(|(existing, other)| existing == candidate && *other != data)
+            .enumerate()
+            .any(|(i, (existing, other))| existing == candidate && (i < reserved || *other != data))
     });
     if table.iter().any(|(existing, _)| existing == &unique) {
         return unique;

@@ -39,13 +39,16 @@ with KiCad 9.0.8: saving a library and a board twice kept both files, and the ST
 
 - **3.1** A stored file of type `model` whose name is `<part>.analysis.<extension>`, such as `SOIC-8.analysis.step`, is a model for
   analysis (`Component::analysis_models`) when no `(model …)` of the footprint names it. `Component::models` holds the others.
-  A user can add one in KiCad's Embedded Files by that name.
+  A user can add one in KiCad's Embedded Files by that name. When an attached file already has the name,
+  the writer chooses a distinct name for the analysis file even if the two files have identical bytes.
 - **3.2** On a board, the footprint's own table names the file and the board's store has its data.
 - **3.3** It sits where the first model for rendering sits, or where the footprint property `Analysis model placement` says:
   `offset x y z rotate x y z scale x y z`, with the numbers of a `(model …)`. A part that is left out keeps the value of the first
-  model for rendering. A text that is not understood gives `kicad.pcb.embedded-model`.
+  model for rendering. A text that is not understood gives `kicad.pcb.embedded-model` once for the footprint
+  and leaves the entire inherited placement intact.
 - **3.4** The writer stores the models for analysis with or without `embed_models`, without a `(model …)`, and adds `.analysis` to a
-  name that lacks it. The property is written when the first of them is not where the reader would put it.
+  name that lacks it. The property is written when the first stored model for analysis is not where the reader
+  would put it. Only models actually written to the file count toward this placement.
 - **3.5** A model for analysis without data, one that is a generated body, and a place other than that of the first one are
   reported as left out.
 

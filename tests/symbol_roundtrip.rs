@@ -227,21 +227,27 @@ fn flags_have_the_spelling_of_the_library() {
     }
 }
 
-#[test]
-fn a_symbol_for_an_older_version_says_what_is_left_out() {
-    let new = &read(&library(20_260_710, &part(20_260_710)))[0];
-    let w = write::symbol(new, 20_211_014);
-    for what in ["color", "text box", "shows its name", "line endings"] {
+fn reported_once(diagnostics: &[ecad_model::Diagnostic], expected: &[&str]) {
+    for &what in expected {
         assert_eq!(
-            w.diagnostics
+            diagnostics
                 .iter()
                 .filter(|d| d.message.contains(what))
                 .count(),
             1,
-            "{what} {:?}",
-            w.diagnostics
+            "{what} {diagnostics:?}"
         );
     }
+}
+
+#[test]
+fn a_symbol_for_an_older_version_says_what_is_left_out() {
+    let new = &read(&library(20_260_710, &part(20_260_710)))[0];
+    let w = write::symbol(new, 20_211_014);
+    reported_once(
+        &w.diagnostics,
+        &["color", "text box", "shows its name", "line endings"],
+    );
     assert_eq!(w.diagnostics.len(), 4, "{:?}", w.diagnostics);
     let back = read(&library(20_211_014, &w.text)).remove(0);
     assert_eq!(back.properties["ki_description"], "A meter");
@@ -353,17 +359,10 @@ fn a_replacement_says_what_it_drops() {
         ..SchSymbol::default()
     };
     let w = put_symbol(Some(&text), &new, true).unwrap();
-    for what in ["pin 1", "unit 2", "body style 2", "\"Rating\"", "\"Note\""] {
-        assert_eq!(
-            w.diagnostics
-                .iter()
-                .filter(|d| d.message.contains(what))
-                .count(),
-            1,
-            "{what} {:?}",
-            w.diagnostics
-        );
-    }
+    reported_once(
+        &w.diagnostics,
+        &["pin 1", "unit 2", "body style 2", "\"Rating\"", "\"Note\""],
+    );
     assert!(!w.text.contains("demorgan") && !w.text.contains("_1_2"));
 }
 
