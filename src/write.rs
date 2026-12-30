@@ -1860,7 +1860,9 @@ fn analysis_placement(comp: &Component, options: &FootprintOptions, form: Form) 
 /// `name`, with the extension of `format` when its own does not stand for that: KiCad and the
 /// reader tell the format of a stored model by its name.
 fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
+    let is_packed = data.starts_with(b"\x1f\x8b") || data.starts_with(b"PK\x03\x04");
     let extension = match format {
+        ModelFormat::Step if is_packed => "stpz",
         ModelFormat::Step => "step",
         ModelFormat::Iges => "igs",
         ModelFormat::Wrl => "wrl",
@@ -1870,8 +1872,14 @@ fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
         ModelFormat::Obj => "obj",
         ModelFormat::Extruded | ModelFormat::Unknown => return name.to_owned(),
     };
+    // Other names of STEP files are not known to KiCad.
+    let end = name.rsplit('.').next().unwrap_or_default();
+    let is_known = format != ModelFormat::Step
+        || ["step", "stp", "stpz", "gz"]
+            .iter()
+            .any(|known| end.eq_ignore_ascii_case(known));
     // A name that is only an extension has none.
-    if name.contains('.') && ModelFormat::from_path(name) == format {
+    if name.contains('.') && is_known && ModelFormat::from_path(name) == format {
         name.to_owned()
     } else {
         format!("{name}.{extension}")

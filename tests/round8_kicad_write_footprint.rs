@@ -316,6 +316,10 @@ fn an_embedded_model_reads_back() {
         ("a.wrl", ModelFormat::Step, "a.wrl.step"),
         ("step", ModelFormat::Step, "step.step"),
         ("a.STP", ModelFormat::Step, "a.STP"),
+        ("a.stpZ", ModelFormat::Step, "a.stpZ"),
+        ("a.stp.gz", ModelFormat::Step, "a.stp.gz"),
+        ("a.p21", ModelFormat::Step, "a.p21.step"),
+        ("a.stepz", ModelFormat::Step, "a.stepz.step"),
         ("b", ModelFormat::Wrl, "b.wrl"),
         ("c", ModelFormat::Iges, "c.igs"),
     ] {
@@ -327,6 +331,9 @@ fn an_embedded_model_reads_back() {
         };
         assert_eq!((name.as_str(), &data[..]), (stored, &[1; 32][..]));
     }
+    // KiCad unpacks a file only by its name.
+    let w = write(&with("a.stepz", ModelFormat::Step, b"PK\x03\x04"));
+    assert!(w.text.contains("a.stepz.stpz"), "{}", w.text);
     let w = write(&with("empty.step", ModelFormat::Step, &[]));
     assert!(!w.text.contains("embed"), "{}", w.text);
     assert!(
