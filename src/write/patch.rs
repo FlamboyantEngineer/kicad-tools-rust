@@ -1693,8 +1693,7 @@ mod tests {
         assert!(new.contains("(descr \"new\")"));
     }
 
-    #[test]
-    fn the_model_can_be_embedded() {
+    fn with_embedded_model() -> Board {
         use ecad_model::board::{ModelFormat, ModelSource};
         let mut b = board(FOOTPRINT);
         let model = &mut b.components[0].models[0];
@@ -1703,6 +1702,12 @@ mod tests {
             name: "a.step".into(),
             data: b"ISO-10303-21;\nX\n".to_vec().into(),
         };
+        b
+    }
+
+    #[test]
+    fn the_model_can_be_embedded() {
+        let b = with_embedded_model();
         let new = update_footprint(FOOTPRINT, &b).unwrap().text;
         assert!(!new.contains("KICAD9_3DMODEL_DIR"));
         let back = board(&new);
@@ -1760,14 +1765,7 @@ mod tests {
 
     #[test]
     fn other_embedded_files_stay_when_a_model_goes() {
-        use ecad_model::board::{ModelFormat, ModelSource};
-        let mut b = board(FOOTPRINT);
-        let model = &mut b.components[0].models[0];
-        model.format = ModelFormat::Step;
-        model.source = ModelSource::Embedded {
-            name: "a.step".into(),
-            data: b"ISO-10303-21;\nX\n".to_vec().into(),
-        };
+        let b = with_embedded_model();
         let one = update_footprint(FOOTPRINT, &b).unwrap().text;
         let font = "(file (name \"f.ttf\") (type font) (data |AAAA|) (checksum \"0\"))";
         let start = one.find("(embedded_files").unwrap() + "(embedded_files".len();

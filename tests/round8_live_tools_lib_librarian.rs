@@ -55,6 +55,15 @@ fn refused(c: &Case, tool: &str, args: impl Borrow<Json>, why: &str) {
     assert!(error.contains(why), "{args}: {error}");
 }
 
+fn assert_x_in_use(c: &Case) {
+    refused(
+        c,
+        "manage_library_items",
+        items("delete", "footprint", "fp:X", ""),
+        "still used",
+    );
+}
+
 /// A sheet with a sheet below it, named `file`.
 fn parent_of(file: &str) -> String {
     let empty = sheet_with(&[]);
@@ -74,12 +83,7 @@ fn what_only_the_open_board_uses_stays() {
         w.modified = true;
     }
     let tool = "manage_library_items";
-    refused(
-        &c,
-        tool,
-        items("delete", "footprint", "fp:X", ""),
-        "still used",
-    );
+    assert_x_in_use(&c);
     refused(&c, "manage_library", manage("delete", "fp"), "still used");
     refused(&c, "manage_library", manage("remove", "fp"), "still used");
     refused(
@@ -370,12 +374,7 @@ fn global_symbols_keep_their_footprints() {
     let uses = json!({"kind": "footprint", "library": "fp:X"});
     assert_eq!(c.call("find_library_uses", uses).unwrap()["total"], 1);
     let tool = "manage_library_items";
-    refused(
-        &c,
-        tool,
-        items("delete", "footprint", "fp:X", ""),
-        "still used",
-    );
+    assert_x_in_use(&c);
     // Other projects may have another library of this name: only the global table speaks for it.
     let dry = json!({"outside": true, "dry_run": true});
     let moved = items("move", "footprint", "fp:X", "fp:Z");
@@ -542,12 +541,7 @@ fn a_name_that_is_not_utf8_is_no_panic() {
     let uses = json!({"kind": "footprint", "library": "fp"});
     assert_eq!(c.call("find_library_uses", uses).unwrap()["total"], 1);
     let tool = "manage_library_items";
-    refused(
-        &c,
-        tool,
-        items("delete", "footprint", "fp:X", ""),
-        "still used",
-    );
+    assert_x_in_use(&c);
     refused(
         &c,
         tool,
@@ -654,12 +648,7 @@ fn a_board_of_kicad_5_counts() {
     let found = c.call("find_library_uses", uses).unwrap();
     assert_eq!(found["uses"][0]["used_by"], json!(["R1"]));
     let tool = "manage_library_items";
-    refused(
-        &c,
-        tool,
-        items("delete", "footprint", "fp:X", ""),
-        "still used",
-    );
+    assert_x_in_use(&c);
     let done = c
         .call(tool, items("move", "footprint", "fp:X", "fp:Z"))
         .unwrap();

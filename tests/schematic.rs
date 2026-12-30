@@ -44,6 +44,15 @@ fn read_files(root: &str, files: &HashMap<&str, String>) -> Design {
         .expect("readable")
 }
 
+fn three_sheets(files: &HashMap<&str, String>) -> ecad_model::schematic::Schematic {
+    let design = read_files("root.kicad_sch", files);
+    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
+    let schematic = design.schematic.unwrap();
+    assert_eq!(schematic.sheets.len(), 3);
+    assert_eq!(schematic.instances.len(), 3);
+    schematic
+}
+
 fn reference_text(sym: &SchSymbol) -> &str {
     &sym.fields
         .iter()
@@ -180,11 +189,7 @@ fn child_sheets_resolve_against_their_parents_folder() {
         ),
     ]
     .into();
-    let design = read_files("root.kicad_sch", &files);
-    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
-    let schematic = design.schematic.unwrap();
-    assert_eq!(schematic.sheets.len(), 3);
-    assert_eq!(schematic.instances.len(), 3);
+    let schematic = three_sheets(&files);
     let b = schematic
         .sheets
         .iter()
@@ -210,11 +215,7 @@ fn child_sheets_resolve_against_their_parents_folder() {
         ("y/c.kicad_sch", sheet("CY", &resistor("S2", "R2", ""))),
     ]
     .into();
-    let design = read_files("root.kicad_sch", &files);
-    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
-    let schematic = design.schematic.unwrap();
-    assert_eq!(schematic.sheets.len(), 3);
-    assert_eq!(schematic.instances.len(), 3);
+    let schematic = three_sheets(&files);
     let designators: Vec<_> = schematic.instances[1..]
         .iter()
         .map(|i| schematic.sheets[i.sheet].symbols[0].designator.clone())

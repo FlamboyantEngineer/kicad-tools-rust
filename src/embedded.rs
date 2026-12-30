@@ -50,22 +50,22 @@ pub(crate) fn available_name(name: &str, taken: impl Fn(&str) -> bool) -> String
 /// Reads a [`PLACEMENT`]: `offset x y z rotate x y z scale x y z`, each as in the `(model …)` of a
 /// footprint. A part that is left out keeps its value in `model`.
 fn place(model: &mut Model3d, placement: &str) -> Option<()> {
-    let words: Vec<&str> = placement.split_ascii_whitespace().collect();
-    let (parts, []) = words.as_chunks::<4>() else {
-        return None;
-    };
-    for [what, numbers @ ..] in parts {
+    // A bad group must not leave the preceding groups applied.
+    let (mut offset, mut rotation, mut scale) = (model.offset, model.rotation, model.scale);
+    let mut words = placement.split_ascii_whitespace();
+    while let Some(what) = words.next() {
         let mut v = [0.0; 3];
-        for (v, text) in v.iter_mut().zip(numbers) {
-            *v = text.parse().ok().filter(|n: &f64| n.is_finite())?;
+        for number in &mut v {
+            *number = words.next()?.parse().ok().filter(|n: &f64| n.is_finite())?;
         }
-        match *what {
-            "offset" => model.offset = crate::pcb::model_offset(v),
-            "rotate" => model.rotation = v.map(|angle| -angle),
-            "scale" => model.scale = v,
+        match what {
+            "offset" => offset = crate::pcb::model_offset(v),
+            "rotate" => rotation = v.map(|angle| -angle),
+            "scale" => scale = v,
             _ => return None,
         }
     }
+    (model.offset, model.rotation, model.scale) = (offset, rotation, scale);
     Some(())
 }
 
@@ -85,27 +85,34 @@ fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut V
     let files = footprint
         .children("embedded_files")
         .flat_map(|table| table.children("file"));
-    let mut found: Vec<Model3d> = Vec::new();
-    for file in files.filter(|file| file.value("type") == Some("model")) {
-        let Some(name) = file.value("name").filter(|n| analysis_name(n).is_some()) else {
-            continue;
-        };
-        let path = format!("{EMBEDDED}{name}");
-        let source = ModelSource::Path { path: path.clone() };
-        let mut known = component.models.iter().chain(&found);
-        if !known.any(|m| m.source == source) {
-            found.push(Model3d::from_path(&path));
-        }
+    let mut names = files
+        .filter(|file| file.value("type") == Some("model"))
+        .filter_map(|file| file.value("name"))
+        .filter(|name| analysis_name(name).is_some())
+        .peekable();
+    if names.peek().is_none() {
+        return;
     }
-    let placement = component.properties.get(PLACEMENT);
-    for model in &mut found {
+    let mut known: HashSet<_> = component
+        .models
+        .iter()
+        .filter_map(|m| match &m.source {
+            ModelSource::Path { path } => path.strip_prefix(EMBEDDED),
+            _ => None,
+        })
+        .collect();
+    let mut found: Vec<_> = names
+        .filter(|name| known.insert(*name))
+        .map(|name| Model3d::from_path(&format!("{EMBEDDED}{name}")))
+        .collect();
+    if let Some((first, others)) = found.split_first_mut() {
         if let Some(shown) = component.models.first() {
-            model.offset = shown.offset;
-            model.rotation = shown.rotation;
-            model.scale = shown.scale;
+            first.offset = shown.offset;
+            first.rotation = shown.rotation;
+            first.scale = shown.scale;
         }
-        if let Some(text) = placement
-            && place(&mut *model, text).is_none()
+        if let Some(text) = component.properties.get(PLACEMENT)
+            && place(first, text).is_none()
         {
             diagnostics.push(
                 Diagnostic::warning(
@@ -117,6 +124,11 @@ fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut V
                 )
                 .about(part_name(component)),
             );
+        }
+        for model in others {
+            model.offset = first.offset;
+            model.rotation = first.rotation;
+            model.scale = first.scale;
         }
     }
     component.analysis_models = found;

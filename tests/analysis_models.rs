@@ -3,7 +3,7 @@
 use ecad_model::board::{Board, Component, Model3d, ModelFormat, ModelSet, ModelSource};
 use ecad_model::geometry::{Point3, mm};
 use kicad_tools::library::update_footprint;
-use kicad_tools::write::{FootprintOptions, footprint};
+use kicad_tools::write::{FootprintOptions, OLDEST_FOOTPRINT_VERSION, footprint};
 use kicad_tools::{read_board, read_footprint};
 
 /// STEP text of whole 16-byte blocks, which is stored without padding.
@@ -115,6 +115,107 @@ fn a_detailed_model_of_any_name_is_found_again() {
     );
 }
 
+/// KT-EMBED-3.1: even identical bytes need separate records if one model is attached.
+#[test]
+fn an_attached_file_cannot_hide_a_detailed_model() {
+    let shared = step("A.analysis.step", "same");
+    let board = part(vec![shared.clone()], vec![shared]);
+    let written = footprint(&board, &embedding()).unwrap();
+    assert_eq!(written.diagnostics, []);
+    let back = read(&written.text);
+    assert_eq!(back.models, board.components[0].models);
+    assert_eq!(back.analysis_models, [step("A_2.analysis.step", "same")]);
+}
+
+/// KT-EMBED-3.4, 3.5: omitted entries cannot supply a default for the saved ones.
+#[test]
+fn only_stored_models_determine_the_placement() {
+    let mut shown = step("A.step", "omitted");
+    shown.rotation = [0.0, -90.0, 0.0];
+    let detailed = Model3d {
+        rotation: shown.rotation,
+        ..step("A.analysis.step", "detailed")
+    };
+    let options = FootprintOptions {
+        embed_models: false,
+        ..embedding()
+    };
+    let mut board = part(vec![shown], vec![detailed.clone()]);
+    let written = footprint(&board, &options).unwrap();
+    assert_eq!(written.diagnostics.len(), 1);
+    let back = read(&written.text);
+    assert_eq!(back.models, Vec::<Model3d>::new());
+    assert_eq!(back.analysis_models, board.components[0].analysis_models);
+
+    let older = FootprintOptions {
+        version: OLDEST_FOOTPRINT_VERSION,
+        ..embedding()
+    };
+    let written = footprint(&board, &older).unwrap();
+    assert!(!written.text.contains("Analysis model placement"));
+    assert!(!written.text.contains("(embedded_files"));
+
+    let kept = Model3d::from_path("B.step");
+    board.components[0].models.push(kept.clone());
+    board.components[0]
+        .analysis_models
+        .insert(0, Model3d::from_path("missing.step"));
+    let written = footprint(&board, &options).unwrap();
+    assert_eq!(written.diagnostics.len(), 2);
+    let back = read(&written.text);
+    assert_eq!(back.models, [kept]);
+    assert_eq!(back.analysis_models, [detailed]);
+}
+
+/// KT-EMBED-3.3: an in-place patch preserves the link to a hidden display model.
+#[test]
+fn a_hidden_link_still_supplies_the_default_during_an_update() {
+    let mut shown = step("A.step", "simple");
+    shown.visible = false;
+    shown.rotation[2] = 90.0;
+    let mut detailed = step("A.analysis.step", "detailed");
+    detailed.rotation[2] = 45.0;
+    let text = footprint(&part(vec![shown], vec![detailed]), &embedding())
+        .unwrap()
+        .text;
+    let mut board = read_footprint("part.kicad_mod", &text).unwrap();
+    let board = &mut board.footprints[0];
+    board.components[0].analysis_models[0].rotation = [0.0; 3];
+    let changed = update_footprint(&text, board).unwrap();
+    let back = read(&changed.text);
+    assert_eq!(back.models, board.components[0].models);
+    assert_eq!(back.analysis_models, board.components[0].analysis_models);
+}
+
+/// KT-EMBED-3.3: a bad final field invalidates the placement for the whole part.
+#[test]
+fn invalid_placement_preserves_the_inherited_transform() {
+    let mut shown = step("A.step", "simple");
+    shown.offset.x = mm(5.0);
+    let mut board = part(
+        vec![shown],
+        vec![
+            step("A.analysis.step", "one"),
+            step("B.analysis.step", "two"),
+        ],
+    );
+    let text = footprint(&board, &embedding()).unwrap().text;
+    let text = text.replace(
+        "offset 0 0 0 rotate 0 0 0 scale 1 1 1",
+        "offset 7 8 9 rotate 90 0 0 scale 1 bad 1",
+    );
+    let read = read_footprint("part.kicad_mod", &text).unwrap();
+    let codes: Vec<_> = read.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["kicad.pcb.embedded-model"]);
+    for model in &mut board.components[0].analysis_models {
+        model.offset.x = mm(5.0);
+    }
+    assert_eq!(
+        read.footprints[0].components[0].analysis_models,
+        board.components[0].analysis_models
+    );
+}
+
 /// KT-EMBED-3.3: the detailed model is where the simplified one is, or where the property says.
 #[test]
 fn a_detailed_model_keeps_its_place() {
@@ -182,10 +283,14 @@ fn a_detailed_model_keeps_its_place() {
         "offset 1 2 x",
         "offset 1 2 inf",
         "at 1 2 3",
+        "offset 3 4 5 rotate 1 2 nan",
+        "scale 2 2 2 typo 1 2 3",
     ] {
         let read = read_footprint("part.kicad_mod", &text(bad)).unwrap();
         let codes: Vec<_> = read.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(codes, ["kicad.pcb.embedded-model"], "{bad}");
+        let models = &read.footprints[0].components[0].analysis_models;
+        assert_eq!(models, &[step("A.analysis.step", "detailed")], "{bad}");
     }
 }
 

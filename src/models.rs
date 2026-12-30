@@ -3,6 +3,7 @@
 //! KiCad 11.0.0-rc1 can fail to read a STEP model from inside a board (`Cannot identify actual file type`), and
 //! many other programs read only files.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -50,6 +51,18 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
     };
     let boards = design.board.iter().chain(&design.footprints);
     let components = boards.flat_map(|b| &b.components);
+    let has_embedded = |c: &ecad_model::board::Component| {
+        c.models
+            .iter()
+            .any(|m| matches!(m.source, ModelSource::Embedded { .. }))
+    };
+    // No byte ranges are needed for designs whose links all stay as they are.
+    if !components.clone().any(has_embedded) {
+        return Ok(Unpacked {
+            text: text.to_owned(),
+            models: Vec::new(),
+        });
+    }
     let footprints: Vec<Range<usize>> = if matches!(head, "footprint" | "module") {
         std::iter::once(0..text.len()).collect()
     } else {
@@ -60,10 +73,15 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
     let folder = folder.replace('\\', "/");
     let folder = folder.trim_end_matches('/');
     let mut models: Vec<UnpackedModel> = Vec::new();
+    // Local stores can assign the same name to different bytes.
+    let mut by_name = HashMap::<&str, Vec<usize>>::new();
     // Copy in file order so each new path doesn't shift the whole embedded store.
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for (footprint, component) in footprints.into_iter().zip(components) {
+        if !has_embedded(component) {
+            continue;
+        }
         let Some(own) = text.get(footprint.clone()) else {
             continue;
         };
@@ -80,12 +98,12 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
             let Some(uri) = node.arg_str(0).filter(|u| u.starts_with(EMBEDDED)) else {
                 continue;
             };
-            let known = models
-                .iter()
-                .find(|m| m.uri == uri && (Arc::ptr_eq(&m.data, data) || m.data == *data));
-            let path = if let Some(known) = known {
-                &known.path
-            } else {
+            let candidates = by_name.entry(name).or_default();
+            let known = candidates.iter().copied().find(|&i| {
+                let other = &models[i].data;
+                Arc::ptr_eq(other, data) || other == data
+            });
+            let index = known.unwrap_or_else(|| {
                 let ending = name.rsplit_once('.').map_or("", |(_, e)| e);
                 let ending = ending.chars().filter(char::is_ascii_alphanumeric);
                 let ending: String = ending.collect();
@@ -95,13 +113,14 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
                     path: format!("{folder}/model-{index}.{ending}"),
                     data: data.clone(),
                 });
-                &models[index].path
-            };
+                candidates.push(index);
+                index
+            });
             let model = own.get(range.clone()).unwrap_or_default();
             if let Some((place, _)) = root_lists(model)?.atoms.get(1) {
                 let start = footprint.start + range.start;
                 out.push_str(&text[copied..start + place.start]);
-                out.push_str(&quote(path));
+                out.push_str(&quote(&models[index].path));
                 copied = start + place.end;
             }
         }

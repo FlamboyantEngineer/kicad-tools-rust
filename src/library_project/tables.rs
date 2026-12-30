@@ -167,6 +167,8 @@ struct Tables<'a, 'f> {
     changes: &'a ChangeSet<'f>,
     /// Each table counts once, so that tables that name each other come to an end.
     seen: BTreeSet<PathBuf>,
+    /// A newly enabled row replaces the disabled one at the same position.
+    libraries: BTreeMap<String, usize>,
     out: Vec<ResolvedRow>,
 }
 
@@ -182,34 +184,37 @@ impl Tables<'_, '_> {
         let rows = table_rows(text, self.kind)?;
         for row in rows {
             let is_table = row.kind.eq_ignore_ascii_case("table");
-            let mut all = self.out.iter();
-            let same = all.position(|r| !r.is_table && r.row.name == row.name);
-            let same = same.filter(|_| !is_table);
-            // One that is switched off hides no other.
-            let hidden = same.filter(|at| self.out[*at].row.disabled && !row.disabled);
-            if same.is_some() && hidden.is_none() {
+            let at = self.out.len();
+            let index = if is_table {
+                at
+            } else {
+                *self.libraries.entry(row.name.clone()).or_insert(at)
+            };
+            if let Some(previous) = self.out.get(index)
+                && (!previous.row.disabled || row.disabled)
+            {
                 continue;
             }
             let path = self.place.expand(&row.uri, self.project);
-            let mut under_it = under.to_vec();
-            under_it.push((table.to_owned(), row.name.clone()));
             let resolved = ResolvedRow {
                 table: table.to_owned(),
                 row,
                 global: self.global,
                 real: path.as_deref().map(|p| files.real(p)),
-                path: path.clone(),
+                path,
                 under: under.to_vec(),
                 is_table,
                 problem: None,
             };
-            if let Some(hidden) = hidden.and_then(|at| self.out.get_mut(at)) {
+            if let Some(hidden) = self.out.get_mut(index) {
                 *hidden = resolved;
                 continue;
             }
-            let at = self.out.len();
             self.out.push(resolved);
             if is_table {
+                let path = self.out[at].path.clone();
+                let mut under_it = under.to_vec();
+                under_it.push((table.to_owned(), self.out[at].row.name.clone()));
                 let problem = self.inner(path.as_deref(), &under_it).err();
                 if let Some(row) = self.out.get_mut(at) {
                     row.problem = problem;
@@ -262,6 +267,7 @@ impl<'f> LibraryWorkspace<'f> {
             kind,
             changes,
             seen: BTreeSet::new(),
+            libraries: BTreeMap::new(),
             out: Vec::new(),
         };
         let own = project
