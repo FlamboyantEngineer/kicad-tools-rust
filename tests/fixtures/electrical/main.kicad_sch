@@ -1,0 +1,952 @@
+(kicad_sch
+	(version 20261130)
+	(generator "eeschema")
+	(generator_version "11.0")
+	(uuid "00000000-0000-4000-8000-000000000001")
+	(paper "A4")
+	(lib_symbols
+		(symbol "demo:BUF2"
+			(exclude_from_sim no)
+			(in_bom yes)
+			(on_board yes)
+			(in_pos_files yes)
+			(duplicate_pin_numbers_are_jumpers no)
+			(property "Reference" "U"
+				(at 0 5.08 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Value" "BUF2"
+				(at 0 -5.08 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Footprint" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Datasheet" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Description" "Two buffers"
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(symbol "BUF2_1_1"
+				(rectangle
+					(start -2.54 2.54)
+					(end 2.54 -2.54)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type background)
+					)
+				)
+				(pin input line
+					(at -5.08 0 0)
+					(length 2.54)
+					(name "A"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(alternate "OE" input inverted)
+					(custom_property "em.v1.allowable_noise_v" "0.4")
+					(custom_property "em.v1.input_capacitance_f" "5e-12")
+					(custom_property "em.v1.load_impedance_ohm" "1000000")
+					(custom_property "em.v1.role" "\"receiver\"")
+					(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+				)
+				(pin output line
+					(at 5.08 0 180)
+					(length 2.54)
+					(name "Y"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+					(custom_property "em.v1.fall_time_s" "2e-9")
+					(custom_property "em.v1.rise_time_s" "2e-9")
+					(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+					(custom_property "em.v1.role" "\"driver\"")
+					(custom_property "em.v1.source_impedance_ohm" "25")
+					(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+					(custom_property "em.v1.voltage_swing_v" "3.3")
+				)
+			)
+			(symbol "BUF2_2_1"
+				(rectangle
+					(start -2.54 2.54)
+					(end 2.54 -2.54)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type background)
+					)
+				)
+				(pin input line
+					(at -5.08 0 0)
+					(length 2.54)
+					(name "A"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "3"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(custom_property "em.v1.allowable_noise_v" "0.4")
+					(custom_property "em.v1.input_capacitance_f" "5e-12")
+					(custom_property "em.v1.load_impedance_ohm" "1000000")
+					(custom_property "em.v1.role" "\"receiver\"")
+					(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+				)
+				(pin output line
+					(at 5.08 0 180)
+					(length 2.54)
+					(name "Y"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "4"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+					(custom_property "em.v1.fall_time_s" "2e-9")
+					(custom_property "em.v1.rise_time_s" "2e-9")
+					(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+					(custom_property "em.v1.role" "\"driver\"")
+					(custom_property "em.v1.source_impedance_ohm" "25")
+					(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+					(custom_property "em.v1.voltage_swing_v" "3.3")
+				)
+			)
+			(symbol "BUF2_3_1"
+				(pin power_in line
+					(at 0 -5.08 90)
+					(length 2.54)
+					(name "GND"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "7"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin power_in line
+					(at 0 5.08 270)
+					(length 2.54)
+					(name "VCC"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "[5,6]"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(custom_property "em.v1.role" "\"power\"")
+					(custom_property "em.v1.supply_voltage_v" "3.3")
+				)
+			)
+			(embedded_fonts no)
+		)
+		(symbol "demo:R"
+			(exclude_from_sim no)
+			(in_bom yes)
+			(on_board yes)
+			(in_pos_files yes)
+			(duplicate_pin_numbers_are_jumpers no)
+			(property "Reference" "R"
+				(at 0 2.54 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Value" "R"
+				(at 0 -2.54 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Footprint" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Datasheet" ""
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(property "Description" "Resistor"
+				(at 0 0 0)
+				(show_name no)
+				(do_not_autoplace no)
+				(hide yes)
+				(effects
+					(font
+						(size 1.27 1.27)
+					)
+				)
+			)
+			(symbol "R_1_1"
+				(rectangle
+					(start -2.54 1.016)
+					(end 2.54 -1.016)
+					(stroke
+						(width 0.254)
+						(type default)
+					)
+					(fill
+						(type none)
+					)
+				)
+				(pin passive line
+					(at -5.08 0 0)
+					(length 2.54)
+					(name ""
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "1"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+				(pin passive line
+					(at 5.08 0 180)
+					(length 2.54)
+					(name ""
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+					(number "2"
+						(effects
+							(font
+								(size 1.27 1.27)
+							)
+						)
+					)
+				)
+			)
+			(embedded_fonts no)
+		)
+	)
+	(wire
+		(pts
+			(xy 106.68 50.8) (xy 127 50.8)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "00000000-0000-4000-8000-000000000201")
+	)
+	(wire
+		(pts
+			(xy 127 50.8) (xy 152.4 50.8)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "00000000-0000-4000-8000-000000000202")
+	)
+	(wire
+		(pts
+			(xy 106.68 76.2) (xy 152.4 76.2)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "00000000-0000-4000-8000-000000000203")
+	)
+	(wire
+		(pts
+			(xy 76.2 50.8) (xy 96.52 50.8)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "00000000-0000-4000-8000-000000000204")
+	)
+	(label "CLK"
+		(at 110.49 50.8 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "00000000-0000-4000-8000-000000000101")
+		(custom_property "em.v1.allowable_noise_v" "0.2")
+	)
+	(global_label "DATA"
+		(shape input)
+		(at 110.49 76.2 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "00000000-0000-4000-8000-000000000103")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 110.49 76.2 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(custom_property "em.v1.target_impedance_ohm" "50")
+	)
+	(global_label "BAD"
+		(shape input)
+		(at 76.2 50.8 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "00000000-0000-4000-8000-000000000105")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 76.2 50.8 0)
+			(hide yes)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(custom_property "em.v1.aggressiveness" "0")
+		(custom_property "em.v1.allowable_noise_v__meta" "{\"note\":\"no value\"}")
+		(custom_property "em.v1.susceptibility" "fast")
+		(custom_property "em.v2.spectrum" "[]")
+	)
+	(netclass_flag ""
+		(length 2.54)
+		(shape round)
+		(at 114.3 50.8 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "00000000-0000-4000-8000-000000000102")
+		(property "Netclass" "HighSpeed"
+			(at 114.3 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(custom_property "em.v1.routing_priority" "2")
+		(custom_property "em.v1.target_impedance_ohm" "50")
+	)
+	(netclass_flag ""
+		(length 2.54)
+		(shape round)
+		(at 114.3 76.2 0)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "00000000-0000-4000-8000-000000000104")
+		(property "Netclass" "Default"
+			(at 114.3 76.2 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(custom_property "em.v1.target_impedance_ohm" "60")
+	)
+	(symbol
+		(lib_id "demo:BUF2")
+		(at 101.6 50.8 0)
+		(unit 1)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "00000000-0000-4000-8000-000000000301")
+		(property "Reference" "U1"
+			(at 101.6 43.18 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "BUF2"
+			(at 101.6 58.42 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 101.6 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 101.6 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 101.6 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "00000000-0000-4000-8000-000000030100")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+			(alternate "OE")
+		)
+		(pin "2"
+			(uuid "00000000-0000-4000-8000-000000030101")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "3"
+			(uuid "00000000-0000-4000-8000-000000030102")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+		)
+		(pin "4"
+			(uuid "00000000-0000-4000-8000-000000030103")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "[5,6]"
+			(uuid "00000000-0000-4000-8000-000000030104")
+			(custom_property "em.v1.role" "\"power\"")
+			(custom_property "em.v1.supply_voltage_v" "3.3")
+		)
+		(pin "7"
+			(uuid "00000000-0000-4000-8000-000000030105")
+		)
+		(instances
+			(project "main"
+				(path "/00000000-0000-4000-8000-000000000001"
+					(reference "U1")
+					(unit 1)
+				)
+			)
+		)
+		(custom_property "em.v1.supply_voltage_v" "3.3")
+		(custom_property "vendor.note" "part")
+	)
+	(symbol
+		(lib_id "demo:BUF2")
+		(at 101.6 76.2 0)
+		(unit 2)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "00000000-0000-4000-8000-000000000302")
+		(property "Reference" "U1"
+			(at 101.6 68.58 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "BUF2"
+			(at 101.6 83.82 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 101.6 76.2 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 101.6 76.2 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 101.6 76.2 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "00000000-0000-4000-8000-000000030200")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+		)
+		(pin "2"
+			(uuid "00000000-0000-4000-8000-000000030201")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "3"
+			(uuid "00000000-0000-4000-8000-000000030202")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+		)
+		(pin "4"
+			(uuid "00000000-0000-4000-8000-000000030203")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "[5,6]"
+			(uuid "00000000-0000-4000-8000-000000030204")
+			(custom_property "em.v1.role" "\"power\"")
+			(custom_property "em.v1.supply_voltage_v" "3.3")
+		)
+		(pin "7"
+			(uuid "00000000-0000-4000-8000-000000030205")
+		)
+		(instances
+			(project "main"
+				(path "/00000000-0000-4000-8000-000000000001"
+					(reference "U1")
+					(unit 2)
+				)
+			)
+		)
+	)
+	(symbol
+		(lib_id "demo:BUF2")
+		(at 50.8 50.8 0)
+		(unit 3)
+		(body_style 1)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(in_pos_files yes)
+		(dnp no)
+		(uuid "00000000-0000-4000-8000-000000000303")
+		(property "Reference" "U1"
+			(at 50.8 43.18 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Value" "BUF2"
+			(at 50.8 58.42 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Footprint" ""
+			(at 50.8 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Datasheet" ""
+			(at 50.8 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Description" ""
+			(at 50.8 50.8 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "1"
+			(uuid "00000000-0000-4000-8000-000000030300")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+		)
+		(pin "2"
+			(uuid "00000000-0000-4000-8000-000000030301")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "3"
+			(uuid "00000000-0000-4000-8000-000000030302")
+			(custom_property "em.v1.allowable_noise_v" "0.4")
+			(custom_property "em.v1.input_capacitance_f" "5e-12")
+			(custom_property "em.v1.load_impedance_ohm" "1000000")
+			(custom_property "em.v1.role" "\"receiver\"")
+			(custom_property "vendor.note" "kept \"as is\" \\ Ω 漢")
+		)
+		(pin "4"
+			(uuid "00000000-0000-4000-8000-000000030303")
+			(custom_property "em.v1.edge_time_basis" "\"10_90\"")
+			(custom_property "em.v1.fall_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s" "2e-9")
+			(custom_property "em.v1.rise_time_s__meta" "{\"source_kind\":\"datasheet\",\"source_ref\":\"demo-buffer.pdf rev 2 page 4\",\"confidence\":\"high\",\"conditions\":{\"supply_v\":3.3}}")
+			(custom_property "em.v1.role" "\"driver\"")
+			(custom_property "em.v1.source_impedance_ohm" "25")
+			(custom_property "em.v1.spectrum" "[{\"f_min_hz\":20000,\"f_max_hz\":20000,\"kind\":\"switching\"},{\"f_min_hz\":10000000,\"f_max_hz\":350000000,\"kind\":\"edge\"},{\"f_min_hz\":80000000,\"f_max_hz\":80000000,\"level\":0.25,\"kind\":\"tone\"}]")
+			(custom_property "em.v1.voltage_swing_v" "3.3")
+		)
+		(pin "[5,6]"
+			(uuid "00000000-0000-4000-8000-000000030304")
+			(custom_property "em.v1.role" "\"power\"")
+			(custom_property "em.v1.supply_voltage_v" "3.3")
+		)
+		(pin "7"
+			(uuid "00000000-0000-4000-8000-000000030305")
+		)
+		(instances
+			(project "main"
+				(path "/00000000-0000-4000-8000-000000000001"
+					(reference "U1")
+					(unit 3)
+				)
+			)
+		)
+	)
+	(sheet
+		(at 152.4 44.45)
+		(size 25.4 12.7)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "00000000-0000-4000-8000-000000000401")
+		(property "Sheetname" "Channel A"
+			(at 152.4 43.18 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Sheetfile" "channel.kicad_sch"
+			(at 152.4 58.45 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "IN" input
+			(at 152.4 50.8 180)
+			(uuid "00000000-0000-4000-8000-000000000411")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(instances
+			(project "main"
+				(path "/00000000-0000-4000-8000-000000000001"
+					(page "2")
+				)
+			)
+		)
+	)
+	(sheet
+		(at 152.4 69.85)
+		(size 25.4 12.7)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "00000000-0000-4000-8000-000000000402")
+		(property "Sheetname" "Channel B"
+			(at 152.4 68.58 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(property "Sheetfile" "channel.kicad_sch"
+			(at 152.4 83.85 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(pin "IN" input
+			(at 152.4 76.2 180)
+			(uuid "00000000-0000-4000-8000-000000000412")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+			)
+		)
+		(instances
+			(project "main"
+				(path "/00000000-0000-4000-8000-000000000001"
+					(page "3")
+				)
+			)
+		)
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+)

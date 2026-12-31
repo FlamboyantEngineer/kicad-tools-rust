@@ -73,3 +73,24 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **5.6** The parts of all places of a sheet share their fields, which `kicad.edit.shared-part` says. The root sheet of a KiCad 6 schematic
   repeats values and footprints and goes before the other sheets: they are changed there too, for parts on other sheets as well. Changing
   only a child sheet gives `kicad.edit.values-in-root-sheet`. What a variant has in place of a field stays.
+
+## KT-EDIT-6 Electrical properties
+
+`change_electrical` sets and takes off the properties of [EM-AWARE.md](EM-AWARE.md) in the text of a `.kicad_sch` or `.kicad_sym` file, and
+`change_electrical_in_file` does so in a file with the care of KT-EDIT-4.
+
+- **6.1** A change is for one property of one object: a pin of a library symbol, a placed symbol, one of its pins, or a label, directive or sheet pin by its `uuid`. Everything
+  else keeps its bytes, also unknown properties and those of others.
+- **6.2** A value that is none of its property, one for a net that belongs to a pin, evidence without a value and a library symbol itself (KT-EM-4.2) are `Refused`,
+  with every such change, and nothing is written.
+- **6.3** With another text than `was` the value stays and is the conflict `Changed`. An object that is not there is `NoOwner`. A name of several symbols is `SeveralOwners` with
+  their ids; for a pin the unit that shows it counts. The other changes are made.
+- **6.4** Without a value the key goes with its `__meta`. A new value has the evidence that is given with it, or none.
+- **6.5** A pin of a part gets its value as KiCad does it: in a copy of the library symbol for that part, with `lib_name`, and at the placed pin. `kicad.edit.own-symbol` says so. A part
+  with such a copy for itself keeps it.
+- **6.6** A new default in the library symbol of a schematic is also written where KiCad keeps its copy, at the pins of the parts that use it. Parts with a copy for themselves keep their
+  values, which `kicad.edit.own-values-stay` lists. A default in a library does not change any schematic.
+- **6.7** A file before version 20260830, or before 20261106 for pins, is `TooOld`: it is to be saved by KiCad 11 first.
+- **6.8** The parts of all places of a sheet share their values (`kicad.edit.shared-part`).
+- **6.9** The result is read again before it is given, and `NotAsPlanned` when a change is not in it.
+- **6.10** A library has the lock of its own name only. KiCad's symbol editor makes none, so the host has to know that it is closed.

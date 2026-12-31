@@ -9,7 +9,7 @@ use super::super::{ApiError, Schematic, Sheet, item_id, nm, vector};
 use super::files::{inside, plain, real};
 use super::items::types;
 use super::step::{on_document, vector_nm};
-use super::symbols::{Placed, reference, set_field, split_reference};
+use super::symbols::{Placed, reference, set_field, split_reference, with_library_ids};
 use super::{Step, invalid};
 
 /// A sheet with a file of its own.
@@ -381,6 +381,7 @@ pub fn copy_sheet(
         .filter(|t| !["KOT_SCH_GROUP", "KOT_SCH_SHEET"].contains(t))
         .collect();
     let mut items = schematic.on(from).items(&types)?;
+    with_library_ids(schematic, &mut items)?;
     let mut references = BTreeMap::new();
     for item in &mut items {
         item.clear("id");

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use base64::Engine;
 use base64::alphabet;
@@ -20,10 +21,10 @@ use ecad_model::geometry::{
     VAlign, mm, normalize_degrees,
 };
 use ecad_model::schematic::{
-    BoxMargins, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel, PartStates, Pin,
-    PinDecoration, PinElectrical, PinStack, SchArea, SchAreaKind, SchGraphic, SchHyperlink,
-    SchImage, SchSymbol, SchTextBox, Sheet, SheetInstance, SheetSymbol, StackDisplay, UnitBody,
-    Wire,
+    BoxMargins, CustomProperties, Field, FieldRole, Junction, LabelKind, LabelShape, NetLabel,
+    PartStates, Pin, PinDecoration, PinElectrical, PinStack, SchArea, SchAreaKind, SchGraphic,
+    SchHyperlink, SchImage, SchSymbol, SchTextBox, Sheet, SheetInstance, SheetSymbol, StackDisplay,
+    UnitBody, Wire,
 };
 use ecad_model::{AlternatePart, Design, Diagnostic, Schematic, SourceFormat, Variant};
 
@@ -888,7 +889,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
             reader.lib.resolve(name, reader.diagnostics)
         } else {
             reader.note(UNSUPPORTED, LIBRARY_BUDGET, node);
-            reader.lib.own(name).map(std::rc::Rc::new)
+            reader.lib.own(name).map(Rc::new)
         };
         let Some(def) = def else {
             continue;
@@ -900,6 +901,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
             power: def.power.is_some(),
             exclude_from_bom: def.exclude_from_bom,
             exclude_from_board: def.exclude_from_board,
+            custom: with_library(BTreeMap::new(), &def.custom),
             ..SchSymbol::default()
         };
         let xf = SymbolXform::default();
@@ -931,6 +933,7 @@ pub fn read_symbol_library(file_name: &str, text: &str) -> Result<Design, Error>
                 show_name: p.flag("show_name"),
             });
         }
+        reader.expanded += custom_items(sym.custom.as_deref());
         for f in &sym.fields {
             reader.expanded += 1 + text_items(&f.text.text);
         }
@@ -1410,6 +1413,8 @@ impl<'s> SheetReader<'_, 's> {
             graphics,
             length: common::length(n, "length"),
             parameters,
+            uid: n.value("uuid").map(str::to_owned),
+            custom: custom_properties(n),
         });
     }
 
@@ -1538,6 +1543,8 @@ impl<'s> SheetReader<'_, 's> {
                     graphics: Vec::new(),
                     length: None,
                     parameters: BTreeMap::new(),
+                    uid: p.value("uuid").map(str::to_owned),
+                    custom: custom_properties(p),
                 }
             })
             .collect();
@@ -1708,7 +1715,7 @@ impl<'s> SheetReader<'_, 's> {
                     .about(lib_name.as_str())
                     .at(origin),
                 );
-                std::rc::Rc::default()
+                Rc::default()
             });
         let power = def.power;
         let mut sym = SchSymbol {
@@ -1730,9 +1737,15 @@ impl<'s> SheetReader<'_, 's> {
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
+            custom: with_library(custom_properties(n), &def.custom),
             ..SchSymbol::default()
         };
-        let selection = self.pin_selection(&def, n);
+        let mut selection = self.pin_selection(&def, n);
+        if let Some(library) = own_definition(n) {
+            let base = self.lib.resolve(&library, self.diagnostics);
+            selection.base = Some(base.map(|def| def.pin_custom.clone()).unwrap_or_default());
+        }
+        self.note_pin_properties(&def, &selection, n);
         // Every placement copies its body, so a small file can describe a huge sheet. Past the
         // budget a symbol keeps its own fields only.
         let full = *self.placed < MAX_PLACED_ITEMS;
@@ -1742,6 +1755,7 @@ impl<'s> SheetReader<'_, 's> {
             let texts = texts.chain(sym.text_boxes.iter().map(|b| &b.text));
             *self.placed += body_items(&sym.graphics, &sym.pins)
                 + pin_items(&sym.pins)
+                + custom_items(sym.custom.as_deref())
                 + texts.map(|t| 1 + text_items(&t.text)).sum::<usize>();
         } else {
             sym.unit_count = def.unit_count;
@@ -1864,6 +1878,9 @@ impl<'s> SheetReader<'_, 's> {
                 graphics: Vec::new(),
                 length: None,
                 parameters: BTreeMap::new(),
+                // The symbol has the identifier and the properties.
+                uid: None,
+                custom: BTreeMap::new(),
             });
         }
         self.sheet.symbols.push(sym);
@@ -1912,6 +1929,7 @@ impl<'s> SheetReader<'_, 's> {
                 .children("pin")
                 .filter_map(|p| Some((p.arg_str(0)?, p.value("alternate")?)))
                 .collect(),
+            custom: placed_pin_properties(n),
             ..PinSelection::default()
         };
         let mut requested = n.child("pin_map_override");
@@ -1978,6 +1996,28 @@ impl<'s> SheetReader<'_, 's> {
             }
         }
         selection
+    }
+
+    /// Notes the custom properties of placed pins that KiCad 11 does not take over from the file.
+    fn note_pin_properties(&mut self, def: &SymbolDefinition, selection: &PinSelection, n: &Node) {
+        let lost = |(number, own): (&&str, &BTreeMap<String, String>)| {
+            let used = def.pin_custom.get(*number);
+            own.iter()
+                .any(|(k, v)| used.and_then(|used| used.get(k)) != Some(v))
+        };
+        let lost = selection.custom.iter().filter(|(k, v)| lost((k, v)));
+        let count = lost.count();
+        if count == 0 {
+            return;
+        }
+        let what = "placed pin with custom properties that its library pin does not have (KiCad drops them when it \
+                    opens the file)";
+        let mut references = instance_references(n);
+        self.links
+            .notes
+            .add(PIN_PROPERTIES, what, count, Some(n), || {
+                references.next().map(str::to_owned)
+            });
     }
 
     /// Counts a body against [`MAX_EXPANDED_ITEMS`]: its graphics by their points, and long
@@ -2053,7 +2093,7 @@ impl<'s> SheetReader<'_, 's> {
                                 name_offset,
                                 version: self.version,
                             },
-                            &selection.alternates,
+                            selection,
                         );
                         match pin {
                             Some(pin) => self.push_pin(sym, item, pin, &selection.pads),
@@ -2098,6 +2138,7 @@ impl<'s> SheetReader<'_, 's> {
                     | "body_styles"
                     | "unit_name"
                     | "keywords"
+                    | CUSTOM_PROPERTY
                     | "fp_filters" => {}
                     head @ ("polyline" | "rectangle" | "circle" | "arc" | "bezier" | "ellipse"
                     | "ellipse_arc") => {
@@ -2189,7 +2230,12 @@ impl SheetReader<'_, '_> {
             return;
         };
         // The file's budget bounds the expansion over all pins and placements.
-        if self.expanded.saturating_add(numbers.len()) > MAX_EXPANDED_ITEMS {
+        let each = 1 + custom_items(pin.custom.as_deref());
+        if self
+            .expanded
+            .saturating_add(numbers.len().saturating_mul(each))
+            > MAX_EXPANDED_ITEMS
+        {
             self.note(UNSUPPORTED, EXPANSION_BUDGET, node);
             pin.stack = None;
             sym.pins.push(pin);
@@ -2199,7 +2245,7 @@ impl SheetReader<'_, '_> {
         if let Some(stack) = &mut stack {
             set_numbers(stack, &pin.number, &numbers);
         }
-        self.expanded += numbers.len().saturating_sub(1);
+        self.expanded += (numbers.len() * each).saturating_sub(1);
         // The complete list can be thousands of characters. Cloning it with
         // every generated pin just to overwrite it would be quadratic.
         pin.number.clear();
@@ -2286,7 +2332,81 @@ fn unit_of(name: &str) -> (u32, u32) {
 struct PinSelection<'a> {
     alternates: HashMap<&'a str, &'a str>,
     pads: HashMap<&'a str, &'a str>,
+    /// The custom properties of the placed pins.
+    custom: HashMap<&'a str, BTreeMap<String, String>>,
+    /// Set when the part has a copy of its library symbol for itself: the custom properties of the pins of the library
+    /// symbol, or none when the schematic does not have that any more.
+    base: Option<Rc<PinProperties>>,
 }
+
+impl PinSelection<'_> {
+    /// The custom properties of the pin `number`, whose drawn library pin has `used`.
+    fn custom_of(
+        &self,
+        number: &str,
+        used: BTreeMap<String, String>,
+    ) -> Option<Box<CustomProperties>> {
+        let placed = self.custom.get(number);
+        if used.is_empty() && placed.is_none() {
+            return None;
+        }
+        let none = BTreeMap::new();
+        let base = self.base.as_ref();
+        let base = base.map(|pins| pins.get(number).unwrap_or(&none));
+        let custom = pin_sides(placed.unwrap_or(&none), used, base);
+        (custom != CustomProperties::default()).then(|| Box::new(custom))
+    }
+}
+
+/// The custom properties of library pins by their numbers.
+pub(crate) type PinProperties = HashMap<String, BTreeMap<String, String>>;
+
+/// The library symbol of a part that has a copy of it for itself (`lib_name`).
+pub(crate) fn own_definition(n: &Node) -> Option<String> {
+    let library = n.value("lib_id").unwrap_or("");
+    let own = n.value("lib_name").is_some_and(|name| name != library);
+    own.then(|| library.to_owned())
+}
+
+pub(crate) fn placed_pin_properties<'n>(
+    n: &'n Node<'_>,
+) -> HashMap<&'n str, BTreeMap<String, String>> {
+    n.children("pin")
+        .filter(|p| p.child(CUSTOM_PROPERTY).is_some())
+        .filter_map(|p| Some((p.arg_str(0)?, custom_properties(p))))
+        .collect()
+}
+
+/// Tells what a placed pin states itself from what it has from its library.
+///
+/// KiCad 11 has one set of properties for both. It takes those of the library pin in the schematic (`used`), and writes a
+/// copy of them to the placed pin. A pin that differs from its library gets a library symbol of its own (`lib_name`). Then
+/// `base` has the properties in the library symbol, or none when the schematic does not have that any more.
+pub(crate) fn pin_sides(
+    placed: &BTreeMap<String, String>,
+    used: BTreeMap<String, String>,
+    base: Option<&BTreeMap<String, String>>,
+) -> CustomProperties {
+    let library = match base {
+        None => used.clone(),
+        // One that the copy does not have was taken off this part.
+        Some(base) => {
+            let base = base.iter().filter(|(k, _)| used.contains_key(*k));
+            base.map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+    };
+    let mut all = used;
+    all.extend(placed.iter().map(|(k, v)| (k.clone(), v.clone())));
+    // A value and its evidence stay together.
+    let subject = |k: &str| k.strip_suffix(EVIDENCE).unwrap_or(k).to_owned();
+    let differ = all.iter().filter(|(k, v)| library.get(*k) != Some(v));
+    let own: BTreeSet<String> = differ.map(|(k, _)| subject(k)).collect();
+    all.retain(|k, _| own.contains(&subject(k)));
+    CustomProperties { own: all, library }
+}
+
+/// What the key of the evidence for a property ends with.
+pub(crate) const EVIDENCE: &str = "__meta";
 
 /// How a symbol shows its pins, and how the file spells an empty name.
 #[derive(Debug, Clone, Copy)]
@@ -2340,7 +2460,7 @@ fn read_pin(
     n: &Node,
     xf: SymbolXform,
     options: PinOptions,
-    alternates: &HashMap<&str, &str>,
+    selection: &PinSelection,
 ) -> Option<Pin> {
     let at = n.child("at")?;
     let parsed = common::xy_at(at, 0);
@@ -2376,7 +2496,7 @@ fn read_pin(
     let mut electrical = electrical_of(n.arg_str(0));
     let mut decoration = decoration_of(n.arg_str(1));
     // An alternate function chosen on the placed symbol replaces name, type and shape.
-    if let Some(&chosen) = alternates.get(number.as_str())
+    if let Some(&chosen) = selection.alternates.get(number.as_str())
         && let Some(alt) = n
             .children("alternate")
             .find(|a| a.arg_str(0) == Some(chosen))
@@ -2415,6 +2535,7 @@ fn read_pin(
     });
     let (name_size, name_visible) = pin_text(name_node);
     let (number_size, number_visible) = pin_text(number_node);
+    let custom = selection.custom_of(&number, custom_properties(n));
     Some(Pin {
         number,
         pad_numbers: Vec::new(),
@@ -2442,6 +2563,7 @@ fn read_pin(
         color: None,
         decoration_width: None,
         stack,
+        custom,
     })
 }
 
@@ -3239,6 +3361,8 @@ const INVALID_NUMBER: &str = "kicad.sch.invalid-number";
 const UNKNOWN_VALUE: &str = "kicad.sch.unknown-value";
 /// Diagnostic code for details of read items the model cannot carry.
 const UNSUPPORTED: &str = "kicad.sch.unsupported";
+/// Diagnostic code for custom properties of a placed pin that KiCad 11.0.0-rc1 does not read.
+const PIN_PROPERTIES: &str = "kicad.sch.pin-properties-dropped";
 /// Diagnostic code for text after the end of the document.
 const TRAILING: &str = "kicad.sch.trailing-text";
 /// The version assumed for a file that names none: the newest rules apply.
@@ -3320,9 +3444,39 @@ fn body_items(graphics: &[SchGraphic], pins: &[Pin]) -> usize {
         + pins.iter().map(|p| text_items(&p.name)).sum::<usize>()
 }
 
-/// The pins and the pads each is mapped to.
+/// The pins, the pads each is mapped to and their custom properties.
 fn pin_items(pins: &[Pin]) -> usize {
-    pins.iter().map(|p| 1 + p.pad_numbers.len()).sum()
+    let custom = |p: &Pin| custom_items(p.custom.as_deref());
+    pins.iter()
+        .map(|p| 1 + p.pad_numbers.len() + custom(p))
+        .sum()
+}
+
+/// What custom properties add to a budget, since every placement copies those of its library symbol.
+fn custom_items(custom: Option<&CustomProperties>) -> usize {
+    let sides = custom.into_iter().flat_map(|c| [&c.own, &c.library]);
+    let texts = sides
+        .flatten()
+        .map(|(k, v)| 1 + text_items(k) + text_items(v));
+    texts.sum()
+}
+
+/// A property that KiCad keeps on an item without drawing it (format 20261130 and before).
+pub(crate) const CUSTOM_PROPERTY: &str = "custom_property";
+
+/// The custom properties of an item. KiCad keeps the last of two with one key.
+pub(crate) fn custom_properties(n: &Node) -> BTreeMap<String, String> {
+    let pairs = n.children(CUSTOM_PROPERTY);
+    let pairs = pairs.filter_map(|p| Some((p.arg_str(0)?.to_owned(), p.arg_str(1)?.to_owned())));
+    pairs.collect()
+}
+
+fn with_library(
+    own: BTreeMap<String, String>,
+    library: &BTreeMap<String, String>,
+) -> Option<Box<CustomProperties>> {
+    let library = library.clone();
+    (!own.is_empty() || !library.is_empty()).then(|| Box::new(CustomProperties { own, library }))
 }
 
 /// A text of the sheet: KiCad draws every schematic text and label (hidden flags and the
@@ -3778,7 +3932,7 @@ pub fn image_info(data: &[u8]) -> ImageInfo {
 
 /// The references a placed symbol goes by: those of its instance paths, then its Reference
 /// property.
-fn instance_references<'n>(n: &'n Node<'n>) -> impl Iterator<Item = &'n str> {
+pub(crate) fn instance_references<'n>(n: &'n Node<'n>) -> impl Iterator<Item = &'n str> {
     n.child("instances")
         .into_iter()
         .flat_map(|i| i.children("project"))

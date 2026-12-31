@@ -193,6 +193,9 @@ Every byte that no change is about stays. A file that is open in KiCad or change
 stays beside it as `.bak` unless you say otherwise. Zones keep their old fill: fill them again in KiCad. `edit::change_board` and
 `edit::change_fields` do the same to text in memory, also on the web.
 
+`edit::change_electrical_in_file` sets electrical properties, such as the rise time of an output or the noise that a net bears, on parts, pins and
+labels of KiCad 11 files. `live::ops::change_electrical` does so in the open schematic. See [specs/EM-AWARE.md](specs/EM-AWARE.md).
+
 Find out what a folder or an upload holds, and open it. The reader for each design is chosen for you:
 
 ```rust

@@ -93,19 +93,22 @@ fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
 
-// The reference model hashes predate the finish properties. Check those fields separately.
+// The reference model hashes predate the finish and custom properties and the ids of labels. Check those fields
+// separately.
 fn model_hash(design: &ecad_model::Design) -> u64 {
     let finishes: [ecad_model::stackup::MaterialProperties; 2] = Default::default();
     for board in design.board.iter().chain(&design.footprints) {
         assert_eq!(board.fabrication.finishes, finishes);
     }
     let empty = format!(", finishes: {finishes:?}");
-    format!("{design:?}")
-        .split(&empty)
-        .flat_map(str::bytes)
-        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        })
+    let mut text = format!("{design:?}");
+    for new in [&empty, ", uid: None, custom: {}", ", custom: None"] {
+        text = text.replace(new, "");
+    }
+    assert!(!text.contains("custom: "), "{text}");
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 fn assert_model(name: &str, text: &str, expected: u64) {

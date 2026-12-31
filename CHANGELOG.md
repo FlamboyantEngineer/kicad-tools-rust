@@ -54,6 +54,15 @@ name beside the part.
 New: `library_project`, which works on the libraries of whole projects; `library::put_symbols`, `SheetParts` and `BoardParts` for many
 items at once; `pcb::stackup_support`; a file version of your choice in `FootprintOptions`.
 
+### Electrical properties
+
+Schematics and symbol libraries of KiCad 11 keep their custom properties in the model, for symbols, pins, labels, directives and sheet pins, and
+labels have their ids. Every `NetLabel`, `SchSymbol` and `Pin` in a literal needs the new fields of `ecad-model`.
+
+New: `edit::change_electrical` and `change_electrical_in_file` for closed files, `live::ops::change_electrical` for the open schematic, and the tools
+`get_electrical_properties` and `edit_electrical_properties`. [What KiCad 11.0.0-rc1 does with these properties](specs/EM-AWARE.md) differs from what its file
+format suggests: a placed pin has none of its own.
+
 ### Where KiCad is
 
 | Before | Now |

@@ -1,10 +1,10 @@
 //! Placed symbols with their pins and fields.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::geometry::point;
 use super::super::proto::Message;
-use super::super::{ApiError, LibraryType, Schematic, Sheet, item_id, to_mm};
+use super::super::{ApiError, Client, LibraryType, Schematic, Sheet, item_id, to_mm};
 use super::items::field_text;
 use super::step::{library_id, load_libraries, sheet, tried};
 use super::{invalid, names};
@@ -220,7 +220,106 @@ pub(in crate::live) struct Placed {
     pub(in crate::live) symbols: Vec<(usize, Message)>,
 }
 
+/// This one crashes when a second unit of a part is changed through its API, and what the user did not save is lost.
+const LOSES_UNITS: &str = "11.0.0-rc1";
+
+/// Whether the KiCad of this client may crash when units of a part are changed.
+fn loses_units(client: &Client) -> Result<bool, ApiError> {
+    Ok(client.version()?.full.contains(LOSES_UNITS))
+}
+
+/// The kind of a placed symbol.
+pub(in crate::live) const SYMBOL: &str = "SchematicSymbolInstance";
+
+/// Gives symbols the library that KiCad 11.0.0-rc1 leaves out for a part with a copy of its library symbol for itself: there
+/// it names the copy, and would write that name into the file as the library link. The text of the schematic has the link.
+pub(in crate::live) fn with_library_ids(
+    schematic: &Schematic,
+    items: &mut [Message],
+) -> Result<(), ApiError> {
+    let lacks = |i: &&mut Message| {
+        i.kind() == SYMBOL
+            && i.text("definition.id.library_nickname").is_empty()
+            && !i.text("definition.id.entry_name").is_empty()
+    };
+    let mut items = items.iter_mut().filter(lacks).peekable();
+    if items.peek().is_none() {
+        return Ok(());
+    }
+    let design = schematic.design()?;
+    let sheets = design.schematic.iter().flat_map(|s| &s.sheets);
+    let links = sheets.flat_map(|s| &s.symbols);
+    let links: HashMap<_, _> = links
+        .filter_map(|s| Some((s.uid.as_deref()?, s.lib_id.as_str())))
+        .collect();
+    for item in items {
+        let link = links.get(item_id(item)).ok_or_else(|| {
+            invalid(format!(
+                "KiCad does not tell the library of {}, and would lose it. Nothing was sent",
+                field_text(item, "reference_field")
+            ))
+        })?;
+        // A link without a library is as KiCad gave it.
+        if let Some((library, name)) = link.split_once(':') {
+            for id in ["definition.id", "lib_id"] {
+                item.set(&format!("{id}.library_nickname"), library)
+                    .set(&format!("{id}.entry_name"), name);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Placed {
+    /// Makes changed items fit to be sent. A symbol whose library symbol stays goes without it: KiCad 11.0.0-rc1 takes one
+    /// that comes along for another than the library's, and forgets the library of a part with a copy for itself.
+    ///
+    /// # Errors
+    /// When the change could crash KiCad, or would lose the library.
+    pub(in crate::live) fn ready(&self, items: &mut [Message]) -> Result<(), ApiError> {
+        let symbols = items.iter().filter(|i| i.kind() == SYMBOL);
+        let ids: BTreeSet<_> = symbols.map(item_id).collect();
+        if !ids.is_empty() && loses_units(self.schematic.client())? {
+            self.check_units(&ids)?;
+        }
+        let all = self.symbols.iter();
+        let before: HashMap<_, _> = all
+            .map(|(_, s)| (item_id(s), s.message("definition")))
+            .collect();
+        for item in items.iter_mut().filter(|i| i.kind() == SYMBOL) {
+            if before.get(item_id(item)) == Some(&item.message("definition")) {
+                item.clear("definition");
+            }
+        }
+        with_library_ids(&self.schematic, items)
+    }
+
+    /// Refuses a change of the symbols `ids` when one is a unit of a part that has others on the sheets, where
+    /// [`loses_units`]. Another unit may have been changed before, by anyone, and KiCad does not tell.
+    fn check_units(&self, ids: &BTreeSet<&str>) -> Result<(), ApiError> {
+        let unit = |s: &Message| s.int("unit.unit").max(1);
+        let mut units: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+        for (_, symbol) in &self.symbols {
+            units
+                .entry(field_text(symbol, "reference_field"))
+                .or_default()
+                .insert(unit(symbol));
+        }
+        let changed = self.symbols.iter().map(|(_, s)| s);
+        let changed = changed.filter(|s| ids.contains(item_id(s)));
+        let parts = changed.map(|s| field_text(s, "reference_field"));
+        let parts: BTreeSet<_> = parts.filter(|p| units[p].len() > 1).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let parts: Vec<_> = parts.into_iter().collect();
+        Err(invalid(format!(
+            "{} has several units, and KiCad {LOSES_UNITS} can crash and lose unsaved work when they are changed while the \
+             schematic is open. Nothing was sent. Save and close the schematic, and change its file",
+            parts.join(", ")
+        )))
+    }
+
     pub(in crate::live) fn read(schematic: Schematic) -> Result<Self, ApiError> {
         let sheets = schematic.sheets()?;
         let mut symbols = Vec::new();

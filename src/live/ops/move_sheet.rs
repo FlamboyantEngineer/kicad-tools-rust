@@ -9,7 +9,7 @@ use super::connect::{Connector, LabelKind, NetMark, NetStyle, label, shape_of, t
 use super::items::{field_text, types};
 use super::sheets::{NewSheet, SheetFiles, below, sheet_name, sheet_symbol, without_sheet};
 use super::step::{on_document, vector_nm};
-use super::symbols::{Direction, Pin, Placed, pins_of, reference};
+use super::symbols::{Direction, Pin, Placed, pins_of, reference, with_library_ids};
 use super::{Step, invalid};
 
 /// The distance between the pins of a new sheet.
@@ -445,6 +445,7 @@ pub fn move_to_sheet(
         );
     }
     let symbol = sheet_symbol(name, &file, [x, y], [25_400_000, height]).with_all("pins", pins);
+    with_library_ids(schematic, &mut inside)?;
     for item in &mut inside {
         item.clear("id");
         if item.kind() == "SchematicSymbolInstance" {

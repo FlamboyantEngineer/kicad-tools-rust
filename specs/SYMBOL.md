@@ -37,6 +37,8 @@ hold for the symbols embedded in a schematic.
 - **3.3** `Pin::stack` of that first pin has the list as written, without escapes, and how the sheet shows it:
   `number_display` and `stack_icon_on_name` (format 20261123), and whether the placed symbol is turned so that KiCad puts
   a column of numbers on the other side of the pin. An unknown display shows all numbers. A map leaves the list as it is.
+- **3.4** The `custom_property` entries of a pin are in `Pin::custom` as those of the library, on each pin of a stack. Those of the symbol are in
+  `SchSymbol::custom`; a derived symbol with some has them in place of its parent's.
 
 ## KT-SYMBOL-4 Pin maps
 

@@ -24,7 +24,9 @@
 | Code | Severity | Meaning |
 | --- | --- | --- |
 | `kicad.pcb.copper-layers-changed` | info | Copper layers were added or removed, so custom rules, plot settings and zones need a look |
-| `kicad.edit.shared-part` | info | Changed fields belong to several parts: their sheet is used more than once |
+| `kicad.edit.own-symbol` | info | A part got a copy of its library symbol for itself, for the values of its pins |
+| `kicad.edit.own-values-stay` | info | Parts with such a copy keep their values when those of the library symbol change |
+| `kicad.edit.shared-part` | info | Changed fields or properties belong to several parts: their sheet is used more than once |
 | `kicad.edit.values-in-root-sheet` | warning | The root sheet of a KiCad 6 schematic has values that go before the changed ones |
 | `kicad.edit.via-as-board-setup` | info | New vias without a finish have the mask or filling that the board setup gives them |
 | `kicad.edit.via-finish-not-written` | warning | New vias have another mask, filling or size of lands than planned |
@@ -57,6 +59,7 @@
 | `kicad.lib.unreadable-footprint` | error | A file of a footprint folder could not be read and is left out |
 | `kicad.lib.zero-margin-not-written` | info | A margin of zero, which overrides that of the board, is not in the written item |
 | `kicad.project.invalid-project-file` | warning | `.kicad_pro` cannot be read or is not valid JSON |
+| `kicad.live.in-library-copy` | info or warning | The value of a pin is in the schematic's copy of its library symbol and reads as the library's, or cannot be taken off there |
 | `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
 | `kicad.project.invalid-text` | warning | A file read from bytes is not all UTF-8; what is not was replaced |
 | `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
@@ -73,6 +76,7 @@
 | `kicad.sch.missing-parent` | warning | `extends` names a missing symbol |
 | `kicad.sch.missing-sheet` | warning | A child sheet was not found |
 | `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
+| `kicad.sch.pin-properties-dropped` | warning | Placed pins have custom properties that KiCad drops, since their library symbol in the file has others |
 | `kicad.sch.skipped` | info | Items the reader does not know |
 | `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
 | `kicad.sch.unknown-value` | warning | A pin of an unknown type, shape or direction, read as passive or a line |

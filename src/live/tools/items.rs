@@ -6,13 +6,14 @@ use serde_json::{Value as Json, json};
 
 use super::super::export::Kind;
 use super::super::ops::items::{depth, field_text, is_on, layer_codes, net_of, types, within};
+use super::super::ops::symbols::{Placed, SYMBOL};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry, item_id};
 use super::board::wanted_nets;
 use super::files::{inside, plain};
 use super::{
     Args, Effect, Entry, Scope, Toolbox, at, bytes, created, edit_step, existing, expect_revision,
-    fits, invalid, is_board, mm, page, revision, sheet, zones,
+    fits, invalid, is_board, mm, on_own_sheets, page, revision, sheet, zones,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -534,7 +535,7 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     // Everything is looked at before anything is sent.
     existing(&document, &delete)?;
     bytes::restore(&document, &mut update)?;
-    let updated = if update.is_empty() {
+    let mut updated = if update.is_empty() {
         Vec::new()
     } else {
         document.patched(&update)?
@@ -545,6 +546,10 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         Vec::new()
     };
+    if updated.iter().any(|i| i.kind() == SYMBOL) {
+        Placed::read(Schematic::new(&document))?.ready(&mut updated)?;
+    }
+    let updated = on_own_sheets(&document, updated)?;
     edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
         if !notes.is_empty() {
@@ -558,8 +563,12 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             out["deleted"] = json!(delete.len());
         }
         // Last: see [`super::update`] on dropping one.
-        if !updated.is_empty() {
-            out["updated"] = rows(&super::update(&document, args, updated)?);
+        let mut done = Vec::new();
+        for (sheet, items) in updated {
+            done.extend(super::update(&sheet, args, items)?);
+        }
+        if !done.is_empty() {
+            out["updated"] = rows(&done);
         }
         Ok(out)
     })
