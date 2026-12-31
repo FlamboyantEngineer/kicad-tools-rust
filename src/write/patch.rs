@@ -716,30 +716,18 @@ fn newly_lost(before: &Losses, after: &Losses) -> Result<(), LibraryError> {
     }
 }
 
-/// `after` with the texts of the fields whose property alone was changed or removed.
-fn with_field_texts(before: &Board, after: &Board) -> Board {
-    let mut after = after.clone();
+/// Update the texts of the fields whose property alone was changed or removed.
+fn follow_fields(before: &Board, after: &mut Board) {
     let (Some(old), Some(new)) = (before.components.first(), after.components.first_mut()) else {
-        return after;
+        return;
     };
     follow(&old.properties, &mut new.properties);
-    let mut used = Vec::new();
-    for (key, value) in &old.properties {
-        // The writer finds the text of a field in the same way.
-        if matches!(
-            key.as_str(),
-            "Reference" | "Value" | "description" | "datasheet" | "tags"
-        ) {
+    let mut used = vec![false; before.texts.len()];
+    for (key, value) in super::extra_fields(old) {
+        let Some((i, text)) = super::field_text(before, &used, value) else {
             continue;
-        }
-        let text = before.texts.iter().enumerate().find(|(i, t)| {
-            !used.contains(i)
-                && t.role == TextRole::Plain
-                && t.component == Some(0)
-                && t.text.text == *value
-        });
-        let Some((i, text)) = text else { continue };
-        used.push(i);
+        };
+        used[i] = true;
         let new = new.properties.get(key);
         if new == Some(value) {
             continue;
@@ -751,7 +739,6 @@ fn with_field_texts(before: &Board, after: &Board) -> Board {
             }
         }
     }
-    after
 }
 
 /// The footprint in `text` with only the designator and value of `after`.
@@ -854,11 +841,9 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     let (head, tail) = (&text[..range.start], &text[range.end..]);
     let mut entry = std::borrow::Cow::Borrowed(&text[range]);
     let mut after = after.clone();
-    let names = |b: &Board| {
-        let c = b.components.first();
-        c.map(|c| (c.designator.clone(), c.value.clone()))
-    };
-    if !after.components.is_empty() && names(&before) != names(&after) {
+    if let (Some(old), Some(new)) = (before.components.first(), after.components.first())
+        && (old.designator != new.designator || old.value != new.value)
+    {
         let renamed = with_names(&entry, &before, &after, &write)?;
         let new = read(&format!("{head}{renamed}{tail}"));
         let new = new.ok_or_else(|| Unmatched("footprint".to_owned()))?;
@@ -873,14 +858,15 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     after.outlines.retain(|c| !outlines.contains(c));
     after.cutouts.retain(|c| !cutouts.contains(c));
     let (b, lost_before) = written(&before)?;
-    let (a, lost_after) = written(&with_field_texts(&before, &after))?;
+    follow_fields(&before, &mut after);
+    let (a, lost_after) = written(&after)?;
     newly_lost(&lost_before, &lost_after)?;
     let new = patch(&entry, &b, &a)?;
     let new = format!("{head}{new}{tail}");
     let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
     if a != b {
         check(&write(&result)?, &a, || write(&read(&a)?).ok())?;
-        same_pads_stay(&before, &after, &result)?;
+        same_pads_stay(&before.pads, after.pads, &result.pads)?;
     } else if !same_pads(&before, &after) {
         return Err(LibraryError::Unsupported(
             "the file cannot hold what changed in a pad".to_owned(),
@@ -891,25 +877,38 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
 
 /// Fails unless the pads that `after` has from `before` are in `result` as they were. Two pads at
 /// one place can be written alike and differ in what this crate does not write.
-fn same_pads_stay(before: &Board, after: &Board, result: &Board) -> Result<(), LibraryError> {
-    // Of two pads that are alike but for their ids, either may be the one that goes.
-    let pads = |b: &Board| -> Vec<Pad> {
-        let pads = b.pads.iter().cloned();
-        pads.map(|pad| Pad { id: None, ..pad }).collect()
-    };
-    let (mut old, mut new) = (pads(before), pads(result));
-    for pad in pads(after) {
-        let Some(i) = old.iter().position(|p| *p == pad) else {
-            continue;
-        };
-        old.remove(i);
-        let Some(i) = new.iter().position(|p| *p == pad) else {
+fn same_pads_stay(before: &[Pad], after: Vec<Pad>, result: &[Pad]) -> Result<(), LibraryError> {
+    fn by_position(pads: &[Pad]) -> HashMap<Point, Vec<&Pad>> {
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for pad in pads {
+            groups.entry(pad.position).or_default().push(pad);
+        }
+        groups
+    }
+    fn take(groups: &mut HashMap<Point, Vec<&Pad>>, pad: &mut Pad) -> Option<()> {
+        let here = groups.get_mut(&pad.position)?;
+        let i = here.iter().position(|p| {
+            // Either copy may go if only their ids differ. Adjust the temporary
+            // pad's id for comparison instead of copying all three sets of geometry.
+            if pad.id != p.id {
+                pad.id.clone_from(&p.id);
+            }
+            **p == *pad
+        })?;
+        here.swap_remove(i);
+        Some(())
+    }
+    if after == result {
+        return Ok(());
+    }
+    let (mut old, mut new) = (by_position(before), by_position(result));
+    for mut pad in after {
+        if take(&mut old, &mut pad).is_some() && take(&mut new, &mut pad).is_none() {
             return Err(LibraryError::Unsupported(format!(
                 "pad {} cannot be told from another one at its place",
                 pad.number
             )));
-        };
-        new.remove(i);
+        }
     }
     Ok(())
 }
