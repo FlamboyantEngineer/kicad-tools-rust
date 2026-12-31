@@ -658,3 +658,55 @@ fn files_without_properties_read_as_before() {
     );
     assert!(first.labels.iter().all(|l| l.custom.is_empty()));
 }
+
+#[test]
+fn pins_of_one_number_keep_what_else_they_have() {
+    // KT-EM-2.4: the pins of two body styles have one number, and properties of others can differ.
+    let pin_text = |note: &str| {
+        format!(
+            "(pin input line (at 0 0 0) (length 2.54) (name \"IN\") (number \"1\") \
+             (custom_property \"em.v1.load_impedance_ohm\" \"50\") (custom_property \"note\" \"{note}\"))"
+        )
+    };
+    let text = format!(
+        "(kicad_symbol_lib (version 20261130) (symbol \"A\" (symbol \"A_1_1\" {}) (symbol \"A_1_2\" {})))",
+        pin_text("plain"),
+        pin_text("de morgan")
+    );
+    let owner = PropertyOwner::LibraryPin {
+        symbol: "A".into(),
+        pin: "1".into(),
+    };
+    let change = set(owner, Property::LoadImpedanceOhm, Value::Number(75.0));
+    let result = change_electrical(&text, &[change]).unwrap();
+    assert_eq!(result.text, text.replace("\"50\"", "\"75\""));
+}
+
+#[test]
+fn parts_of_one_library_symbol_each_get_their_own() {
+    // KT-EM-2.1: also in one step, and when two parts share a copy.
+    let rise = |symbol: &str, number: &str, time: f64| {
+        set(
+            on_pin(symbol, number),
+            Property::RiseTimeS,
+            Value::Number(time),
+        )
+    };
+    let changes = [rise("U1", "2", 1e-9), rise("U1", "4", 3e-9)];
+    let result = change_electrical(MAIN, &changes).unwrap();
+    let of = |text: &str, id: &str, number: &str| {
+        sides(pin(symbol(&sheet(text), id), number)).own["em.v1.rise_time_s"].clone()
+    };
+    let other = "00000000-0000-4000-8000-000000000302";
+    assert_eq!(of(&result.text, U1A, "2"), "1e-9");
+    assert_eq!(of(&result.text, other, "4"), "3e-9");
+    assert_eq!(sheet(&result.text).diagnostics, []);
+
+    let shared = result
+        .text
+        .replace("(lib_name \"BUF2_2\")", "(lib_name \"BUF2_1\")");
+    let result = change_electrical(&shared, &[rise(U1A, "2", 5e-9)]).unwrap();
+    assert_eq!(of(&result.text, U1A, "2"), "5e-9");
+    assert!(result.text.contains("(lib_name \"BUF2_1\")"));
+    assert!(result.text.contains("(lib_name \"BUF2_3\")"));
+}

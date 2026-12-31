@@ -1,8 +1,10 @@
 //! Electrical properties of the parts, pins and nets in schematics and symbol libraries.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use ecad_model::Diagnostic;
 use ecad_model::electrical::{Meta, Property, Value};
@@ -235,32 +237,73 @@ fn item_name(id: &str) -> &str {
     id.rsplit_once(':').map_or(id, |(_, name)| name)
 }
 
+/// The properties of a pin before and after its changes.
+struct Edited {
+    was: Texts,
+    now: Texts,
+}
+
+impl Edited {
+    /// The same changes for another pin of the number, such as that of the other body style. What else it has stays.
+    fn on(&self, mut texts: Texts) -> Texts {
+        texts.retain(|k, _| self.now.contains_key(k) || !self.was.contains_key(k));
+        let new = self.now.iter().filter(|(k, v)| self.was.get(*k) != Some(v));
+        texts.extend(new.map(|(k, v)| (k.clone(), v.clone())));
+        texts
+    }
+}
+
 /// Gives the pins of a library symbol new properties.
-fn with_pins(entry: &str, new: &HashMap<String, Texts>) -> Result<String, EditError> {
+fn with_pins(entry: &str, new: &HashMap<String, Edited>) -> Result<String, EditError> {
     let mut edits = Edits::default();
     for (range, pin, _) in pins_of(entry)? {
-        if let Some(texts) = pin.value("number").and_then(|n| new.get(n)) {
-            edits.put(
-                &range,
-                with_custom_properties(&entry[range.clone()], texts)?,
-            )?;
+        if let Some(edited) = pin.value("number").and_then(|n| new.get(n)) {
+            let texts = edited.on(custom_properties(&pin));
+            let pin = with_custom_properties(&entry[range.clone()], &texts)?;
+            edits.put(&range, pin)?;
         }
     }
     Ok(edits.apply(entry))
 }
 
+/// The pins of a library symbol: number, unit and properties.
+type Pins = Rc<[(String, u32, Texts)]>;
+
 /// The library symbols of a file by their names. The last of a name counts.
-struct Definitions<'t>(HashMap<String, (Range<usize>, Node<'t>)>);
+struct Definitions<'t> {
+    symbols: HashMap<String, (Range<usize>, Node<'t>)>,
+    /// Those that were asked for, since a large part can have a change for each of its pins.
+    pins: RefCell<HashMap<String, Pins>>,
+}
 
 impl<'t> Definitions<'t> {
     fn of(lists: Vec<(Range<usize>, Node<'t>)>) -> Self {
         let symbols = lists.into_iter().filter(|(_, n)| n.is("symbol"));
         let name = |n: &Node<'_>| Some(symbol_id(n.arg_str(0)?).into_owned());
-        Self(
-            symbols
+        Self {
+            symbols: symbols
                 .filter_map(|(r, n)| Some((name(&n)?, (r, n))))
                 .collect(),
-        )
+            pins: RefCell::default(),
+        }
+    }
+
+    fn pins(&self, text: &str, symbol: &str) -> Result<Option<Pins>, EditError> {
+        if let Some(known) = self.pins.borrow().get(symbol) {
+            return Ok(Some(known.clone()));
+        }
+        let Some((range, _)) = self.symbols.get(symbol) else {
+            return Ok(None);
+        };
+        let pins = pins_of(&text[range.clone()])?;
+        let pins = pins.iter().filter_map(|(_, n, unit)| {
+            let number = n.value("number")?.to_owned();
+            Some((number, *unit, custom_properties(n)))
+        });
+        let pins: Pins = pins.collect();
+        let mut all = self.pins.borrow_mut();
+        all.insert(symbol.to_owned(), pins.clone());
+        Ok(Some(pins))
     }
 
     /// The number of the pin `asked` as `symbol` writes it, with its properties, when one of `units` has it.
@@ -271,16 +314,12 @@ impl<'t> Definitions<'t> {
         asked: &str,
         units: impl Fn(u32) -> bool,
     ) -> Result<Option<(String, Texts)>, EditError> {
-        let Some((range, _)) = self.0.get(symbol) else {
+        let Some(pins) = self.pins(text, symbol)? else {
             return Ok(None);
         };
-        let pins = pins_of(&text[range.clone()])?;
-        let mut pins = pins.iter().filter(|(_, _, unit)| units(*unit));
-        let found = pins.find_map(|(_, n, _)| {
-            let number = n.value("number").filter(|n| is_pin(n, asked))?;
-            Some((number.to_owned(), custom_properties(n)))
-        });
-        Ok(found)
+        let mut pins = pins.iter();
+        let found = pins.find(|(number, unit, _)| units(*unit) && is_pin(number, asked));
+        Ok(found.map(|(number, _, texts)| (number.clone(), texts.clone())))
     }
 }
 
@@ -327,6 +366,8 @@ type Label = (Range<usize>, Texts);
 struct PinWork {
     /// What the file has at the placed pin.
     placed: Texts,
+    /// What the library symbol that the part uses has.
+    used: Texts,
     library: Texts,
     was: Texts,
     own: Texts,
@@ -338,6 +379,8 @@ struct PartWork<'t> {
     node: Node<'t>,
     was: Texts,
     own: Texts,
+    /// What the file has at the placed pins.
+    placed: HashMap<String, Texts>,
     pins: BTreeMap<String, PinWork>,
 }
 
@@ -345,11 +388,14 @@ impl<'t> PartWork<'t> {
     fn new(text: &'t str, range: Range<usize>) -> Result<Self, EditError> {
         let node = parse(&text[range.clone()])?;
         let own = custom_properties(&node);
+        let placed = placed_pin_properties(&node).into_iter();
+        let placed = placed.map(|(k, v)| (k.to_owned(), v)).collect();
         Ok(Self {
             range,
             node,
             was: own.clone(),
             own,
+            placed,
             pins: BTreeMap::new(),
         })
     }
@@ -367,8 +413,7 @@ impl<'t> PartWork<'t> {
             Entry::Vacant(place) => place,
         };
         let number = place.key().as_str();
-        let placed = placed_pin_properties(&self.node);
-        let placed = placed.get(number).cloned().unwrap_or_default();
+        let placed = self.placed.get(number).cloned().unwrap_or_default();
         let base = match own_definition(&self.node) {
             None => None,
             Some(base) => {
@@ -376,9 +421,10 @@ impl<'t> PartWork<'t> {
                 Some(pin.map(|(_, texts)| texts).unwrap_or_default())
             }
         };
-        let sides = pin_sides(&placed, used, base.as_ref());
+        let sides = pin_sides(&placed, used.clone(), base.as_ref());
         Ok(place.insert(PinWork {
             placed,
+            used,
             library: sides.library,
             was: sides.own.clone(),
             own: sides.own,
@@ -406,12 +452,14 @@ impl<'t> PartWork<'t> {
         let changed = || self.pins.iter().filter(|(_, p)| p.own != p.was);
         let mut new_name = None;
         if changed().next().is_some() {
-            let in_force = |(number, pin): (&String, &PinWork)| {
-                (number.clone(), in_force(&pin.library, &pin.own))
+            let edited = |(number, pin): (&String, &PinWork)| {
+                let now = in_force(&pin.library, &pin.own);
+                let was = pin.used.clone();
+                (number.clone(), Edited { was, now })
             };
-            let now: HashMap<String, Texts> = changed().map(in_force).collect();
+            let now: HashMap<String, Edited> = changed().map(edited).collect();
             let used = definition_of(&self.node);
-            let Some((range, _)) = definitions.0.get(&used) else {
+            let Some((range, _)) = definitions.symbols.get(&used) else {
                 return Err(EditError::NotAsPlanned);
             };
             let entry = with_pins(&text[range.clone()], &now)?;
@@ -434,7 +482,7 @@ impl<'t> PartWork<'t> {
                     continue;
                 };
                 if node.is("pin") {
-                    let mut texts = now.clone();
+                    let mut texts = now.now.clone();
                     texts.retain(|k, _| pin.placed.contains_key(k) || pin.own.contains_key(k));
                     let new = with_custom_properties(&symbol[range.clone()], &texts)?;
                     pins.put(&range, new)?;
@@ -539,15 +587,14 @@ impl<'a> Work<'a> {
 
     /// Changes the pins of library symbols, in a library or in a schematic.
     fn library(&mut self, text: &str) -> Result<String, EditError> {
-        let mut new: BTreeMap<String, HashMap<String, Texts>> = BTreeMap::new();
-        let mut old: HashMap<(String, String), Texts> = HashMap::new();
+        let mut new: BTreeMap<String, HashMap<String, Edited>> = BTreeMap::new();
         let definitions = definitions(text)?;
         for (i, change) in self.changes.iter().enumerate() {
             let PropertyOwner::LibraryPin { symbol, pin } = &change.owner else {
                 continue;
             };
             let symbol = symbol_id(symbol).into_owned();
-            let entry = definitions.0.get(&symbol);
+            let entry = definitions.symbols.get(&symbol);
             if let Some(parent) = entry.and_then(|(_, n)| n.value("extends")) {
                 let why = format!("its pins are those of {parent}: change them there");
                 return Err(self.refused(i, &why));
@@ -557,10 +604,16 @@ impl<'a> Work<'a> {
                 continue;
             };
             let known = new.get(&symbol).and_then(|pins| pins.get(&number));
-            let mut own = known.unwrap_or(&there).clone();
-            if self.take(i, &mut own, &Texts::new()) {
-                old.entry((symbol.clone(), number.clone())).or_insert(there);
-                new.entry(symbol).or_default().insert(number, own);
+            let mut now = known.map_or(&there, |known| &known.now).clone();
+            if self.take(i, &mut now, &Texts::new()) {
+                let pins = new.entry(symbol).or_default();
+                let was = there;
+                pins.entry(number)
+                    .or_insert_with(|| Edited {
+                        was,
+                        now: Texts::new(),
+                    })
+                    .now = now;
             }
         }
         if new.is_empty() {
@@ -568,7 +621,7 @@ impl<'a> Work<'a> {
         }
         let mut edits = Edits::default();
         for (symbol, pins) in &new {
-            if let Some((range, _)) = definitions.0.get(symbol) {
+            if let Some((range, _)) = definitions.symbols.get(symbol) {
                 edits.put(range, with_pins(&text[range.clone()], pins)?)?;
             }
         }
@@ -593,11 +646,10 @@ impl<'a> Work<'a> {
             // KiCad keeps a copy of the properties at each placed pin. An old copy would look like a value of its own.
             for (range, pin) in inside(text, range)?.lists {
                 let number = pin.arg_str(0).unwrap_or("");
-                let key = (used.clone(), number.to_owned());
                 if !pin.is("pin") {
                     continue;
                 }
-                if let Some((was, now)) = old.get(&key).zip(pins.get(number)) {
+                if let Some(Edited { was, now }) = pins.get(number) {
                     let texts = copied(custom_properties(&pin), was, now);
                     let new = with_custom_properties(&text[range.clone()], &texts)?;
                     edits.put(&range, new)?;
@@ -617,6 +669,7 @@ impl<'a> Work<'a> {
         let labels = labels(text, &root_lists(text)?)?;
         let mut parts: BTreeMap<usize, PartWork<'_>> = BTreeMap::new();
         let mut nets: BTreeMap<usize, Label> = BTreeMap::new();
+        let mut used_by: HashMap<usize, String> = HashMap::new();
         for (i, change) in self.changes.iter().enumerate() {
             let (name, pin) = match &change.owner {
                 PropertyOwner::Symbol { symbol } => (symbol, None),
@@ -644,8 +697,13 @@ impl<'a> Work<'a> {
                     Some(pin) => {
                         // A part lists the pins of all its units, and only one unit shows this one.
                         let shown = |unit| unit == 0 || part.unit.is_none_or(|u| u == unit);
-                        let used = definition_of(&parse(&text[part.range.clone()])?);
-                        let there = definitions.pin(text, &used, pin, shown)?;
+                        let used = match used_by.entry(part.index) {
+                            hash_map::Entry::Occupied(known) => known.into_mut(),
+                            hash_map::Entry::Vacant(place) => {
+                                place.insert(definition_of(&parse(&text[part.range.clone()])?))
+                            }
+                        };
+                        let there = definitions.pin(text, used, pin, shown)?;
                         if there.is_none() {
                             continue;
                         }
@@ -686,7 +744,7 @@ impl<'a> Work<'a> {
             edits.put(range, with_custom_properties(&text[range.clone()], texts)?)?;
         }
         let mut names = Names {
-            taken: definitions.0.keys().cloned().collect(),
+            taken: definitions.symbols.keys().cloned().collect(),
             users: HashMap::new(),
         };
         for (_, symbol) in root_lists(text)?
