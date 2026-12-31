@@ -266,6 +266,24 @@ impl Form {
     }
 }
 
+/// Fields with dedicated tokens or a standard text are handled separately.
+fn extra_fields(component: &Component) -> impl Iterator<Item = (&str, &String)> {
+    component
+        .properties
+        .iter()
+        .filter_map(|(key, value)| match key.as_str() {
+            "Reference" | "Value" | "description" | "datasheet" | "tags" => None,
+            key => Some((key, value)),
+        })
+}
+
+/// Several properties can have the same value. Each one gets its own text in file order.
+fn field_text<'a>(board: &'a Board, used: &[bool], value: &str) -> Option<(usize, &'a BoardText)> {
+    board.texts.iter().enumerate().find(|(i, t)| {
+        !used[*i] && t.role == TextRole::Plain && t.component == Some(0) && t.text.text == value
+    })
+}
+
 /// [`footprint`] in the given form.
 pub(crate) fn footprint_as(
     board: &Board,
@@ -377,23 +395,10 @@ pub(crate) fn footprint_as(
     let hidden = unplaced(Layer::Fabrication(comp.side), false);
     let placement = analysis_placement(comp, options, form);
     let place = placement.iter().map(|p| (PLACEMENT, p));
-    let others = comp
-        .properties
-        .iter()
-        .map(|(key, value)| (key.as_str(), value));
-    for (key, value) in others.chain(place.filter(|_| !comp.properties.contains_key(PLACEMENT))) {
-        if matches!(
-            key,
-            "Reference" | "Value" | "description" | "datasheet" | "tags"
-        ) {
-            continue;
-        }
-        let text = board.texts.iter().enumerate().find(|(i, t)| {
-            !used[*i]
-                && t.role == TextRole::Plain
-                && t.component == Some(0)
-                && t.text.text == *value
-        });
+    for (key, value) in
+        extra_fields(comp).chain(place.filter(|_| !comp.properties.contains_key(PLACEMENT)))
+    {
+        let text = field_text(board, &used, value);
         // The place of the models for analysis is a fact of the models: a property that was read
         // with others gives way to it.
         let value = if key == PLACEMENT && !comp.analysis_models.is_empty() {
@@ -1801,7 +1806,7 @@ fn write_models(
         // KiCad has no place for a model that it does not show, so the name tells it.
         let mut name = with_extension(name, m.format, data);
         if analysis_name(&name).is_none() {
-            let (stem, extension) = name.rsplit_once('.').unwrap_or((&name, "step"));
+            let (stem, extension) = ModelFormat::split_name(&name).unwrap_or((&name, "step"));
             name = format!("{stem}{ANALYSIS}.{extension}");
         }
         if primary.is_some_and(|first| place_of(first) != place_of(m)) {
@@ -1872,14 +1877,16 @@ fn with_extension(name: &str, format: ModelFormat, data: &[u8]) -> String {
         ModelFormat::Obj => "obj",
         ModelFormat::Extruded | ModelFormat::Unknown => return name.to_owned(),
     };
-    // Other names of STEP files are not known to KiCad.
-    let end = name.rsplit('.').next().unwrap_or_default();
-    let is_known = format != ModelFormat::Step
-        || ["step", "stp", "stpz", "gz"]
-            .iter()
-            .any(|known| end.eq_ignore_ascii_case(known));
-    // A name that is only an extension has none.
-    if name.contains('.') && is_known && ModelFormat::from_path(name) == format {
+    // KiCad unpacks STEP by name. A plain STEP suffix would also cause the
+    // writer to pad the compressed bytes with line ends.
+    let is_known = ModelFormat::split_name(name).is_some_and(|(_, end)| {
+        if format != ModelFormat::Step {
+            return ModelFormat::from_path(name) == format;
+        }
+        let is = |ext: &str| end.eq_ignore_ascii_case(ext);
+        is("stpz") || is("step.gz") || is("stp.gz") || !is_packed && (is("step") || is("stp"))
+    });
+    if is_known {
         name.to_owned()
     } else {
         format!("{name}.{extension}")

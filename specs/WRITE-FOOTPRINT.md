@@ -78,8 +78,9 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 - **5.2** Models without a path, and embedded ones that are not stored, take the next one of `FootprintOptions::model_paths`; without
   one they are left out and reported.
 - **5.3** An embedded model whose name does not have an extension that KiCad knows for its format gets it (`SOT23.step`, `R1.p21.step`, and
-  `.stpz` when a STEP file is compressed). One without data is left out and
-  reported.
+  `.stpz` when a STEP file is compressed). A ZIP or gzip model keeps `.stpz`, `.stp.gz` or `.step.gz`. Even a plain `.step`
+  or `.stp` name gets `.stpz` for compressed data so the bytes are stored without text padding.
+  A model without data is left out and reported.
 
 ## KT-WFOOT-6 Reports and errors
 

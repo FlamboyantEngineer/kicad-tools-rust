@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use ecad_model::board::ModelSource;
+use ecad_model::board::{ModelFormat, ModelSource};
 
 use crate::Error;
 use crate::embedded::EMBEDDED;
@@ -104,9 +104,12 @@ pub fn unpack_models(text: &str, folder: &str) -> Result<Unpacked, Error> {
                 Arc::ptr_eq(other, data) || other == data
             });
             let index = known.unwrap_or_else(|| {
-                let ending = name.rsplit_once('.').map_or("", |(_, e)| e);
-                let ending = ending.chars().filter(char::is_ascii_alphanumeric);
-                let ending: String = ending.collect();
+                // Only models of a known format are decoded. The full extension
+                // also identifies a compressed file, e.g. model-0.stp.gz.
+                let ending = ModelFormat::split_name(name)
+                    .map(|(_, e)| e)
+                    .filter(|e| e.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.'))
+                    .unwrap_or_default();
                 let index = models.len();
                 models.push(UnpackedModel {
                     uri: uri.to_owned(),

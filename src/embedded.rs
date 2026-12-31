@@ -24,27 +24,30 @@ pub(crate) const PLACEMENT: &str = "Analysis model placement";
 
 /// The parts of the name of a model for analysis, `<part>.analysis.<extension>`.
 pub(crate) fn analysis_name(name: &str) -> Option<(&str, &str)> {
-    let (stem, extension) = name.rsplit_once('.')?;
+    let (stem, extension) = ModelFormat::split_name(name)?;
     let at = stem.len().checked_sub(ANALYSIS.len())?;
     let (part, mark) = (stem.get(..at)?, stem.get(at..)?);
-    let model = ModelFormat::from_path(name) != ModelFormat::Unknown;
-    (model && mark.eq_ignore_ascii_case(ANALYSIS)).then_some((part, extension))
+    (mark.eq_ignore_ascii_case(ANALYSIS) && ModelFormat::from_path(name) != ModelFormat::Unknown)
+        .then_some((part, extension))
 }
 
 /// Finds a free filename without losing the analysis marker or the format.
 pub(crate) fn available_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let (stem, extension) = match (analysis_name(name), name.rsplit_once('.')) {
-        (Some((stem, extension)), _) => (stem, format!("{ANALYSIS}.{extension}")),
-        (None, Some((stem, extension))) => (stem, format!(".{extension}")),
-        (None, None) => (name, String::new()),
-    };
-    let mut unique = name.to_owned();
-    let mut n = 1;
-    while taken(&unique) {
-        n += 1;
-        unique = format!("{stem}_{n}{extension}");
+    if !taken(name) {
+        return name.to_owned();
     }
-    unique
+    let stem = analysis_name(name)
+        .or_else(|| ModelFormat::split_name(name))
+        .map_or(name, |(stem, _)| stem);
+    let suffix = &name[stem.len()..];
+    let mut n = 2;
+    loop {
+        let unique = format!("{stem}_{n}{suffix}");
+        if !taken(&unique) {
+            return unique;
+        }
+        n += 1;
+    }
 }
 
 /// Reads a [`PLACEMENT`]: `offset x y z rotate x y z scale x y z`, each as in the `(model …)` of a
@@ -70,12 +73,12 @@ fn place(model: &mut Model3d, placement: &str) -> Option<()> {
 }
 
 /// The designator of a component, or its footprint's name when it has none.
-fn part_name(component: &Component) -> &str {
-    let names = [&component.designator, &component.footprint];
-    names
-        .into_iter()
-        .find(|n| !n.is_empty())
-        .map_or("", String::as_str)
+fn part_name<'a>(designator: &'a str, footprint: &'a str) -> &'a str {
+    if designator.is_empty() {
+        footprint
+    } else {
+        designator
+    }
 }
 
 /// Adds the models for analysis that the store of `footprint` names. On a board, KiCad keeps the
@@ -122,7 +125,7 @@ fn add_analysis(footprint: &Node, component: &mut Component, diagnostics: &mut V
                         component.footprint
                     ),
                 )
-                .about(part_name(component)),
+                .about(part_name(&component.designator, &component.footprint)),
             );
         }
         for model in others {
@@ -221,13 +224,36 @@ impl<'n> ModelFiles<'n> {
     }
 }
 
+enum Payload {
+    Data(Arc<[u8]>),
+    Damaged,
+    Needs(usize),
+}
+
+impl Payload {
+    fn read(record: &Node, budget: &mut usize) -> Self {
+        let Some(frame) = frame(record) else {
+            return Self::Damaged;
+        };
+        let Some(size) = checked_size(&frame) else {
+            return Self::Damaged;
+        };
+        // Charged before decoding, since a damaged frame costs the same work.
+        let Some(left) = budget.checked_sub(size) else {
+            return Self::Needs(size);
+        };
+        *budget = left;
+        decode(&frame, size).map_or(Self::Damaged, |bytes| Self::Data(bytes.into()))
+    }
+}
+
 /// Decoded payloads shared by every model that names the same record, with the total budget
 /// charged once per distinct record, whether or not its frame turns out to be damaged.
 struct Payloads<'n, 'd> {
     /// Left for the models for rendering and for those for analysis, so that no detailed model
     /// takes the place of one to show.
     budgets: [usize; 2],
-    cache: HashMap<*const Node<'n>, Option<Arc<[u8]>>>,
+    cache: HashMap<*const Node<'n>, Payload>,
     diagnostics: &'d mut Vec<Diagnostic>,
     /// The models already reported.
     reported: HashSet<String>,
@@ -257,45 +283,43 @@ impl<'n, 'd> Payloads<'n, 'd> {
 
     /// Resolve each model in the scope of the footprint that requested it.
     fn apply(&mut self, component: &mut Component, find: impl Fn(&str) -> Option<&'n Node<'n>>) {
-        let [shown, detailed] = [component.models.len(), component.analysis_models.len()];
-        if shown == 0 && detailed == 0 {
-            return;
-        }
-        let part = part_name(component).to_owned();
-        let sets = std::iter::repeat_n(0, shown).chain(std::iter::repeat_n(1, detailed));
-        for (model, set) in component.all_models_mut().zip(sets) {
-            let ModelSource::Path { path } = &model.source else {
-                continue;
-            };
-            let Some(name) = path.strip_prefix(EMBEDDED) else {
-                continue;
-            };
-            if model.format == ModelFormat::Unknown || !model.visible {
-                continue;
+        let part = part_name(&component.designator, &component.footprint);
+        let sets = [&mut component.models, &mut component.analysis_models];
+        for (set, models) in sets.into_iter().enumerate() {
+            for model in models {
+                let ModelSource::Path { path } = &model.source else {
+                    continue;
+                };
+                let Some(name) = path.strip_prefix(EMBEDDED) else {
+                    continue;
+                };
+                if model.format == ModelFormat::Unknown || !model.visible {
+                    continue;
+                }
+                let Some(record) = find(name) else {
+                    self.report(part, name, "is not in the file");
+                    continue;
+                };
+                let budget = &mut self.budgets[set];
+                let payload = self
+                    .cache
+                    .entry(std::ptr::from_ref(record))
+                    .or_insert_with(|| Payload::read(record, budget));
+                // A file that did not fit in one set may fit in the other.
+                if let Payload::Needs(size) = payload
+                    && *size <= *budget
+                {
+                    *payload = Payload::read(record, budget);
+                }
+                let Payload::Data(bytes) = payload else {
+                    self.report(part, name, "is damaged or too large");
+                    continue;
+                };
+                model.source = ModelSource::Embedded {
+                    name: name.to_owned(),
+                    data: bytes.clone(),
+                };
             }
-            let Some(record) = find(name) else {
-                self.report(&part, name, "is not in the file");
-                continue;
-            };
-            let Some(budget) = self.budgets.get_mut(set) else {
-                continue;
-            };
-            let bytes = self
-                .cache
-                .entry(std::ptr::from_ref(record))
-                .or_insert_with(|| {
-                    let frame = frame(record)?;
-                    let size = checked_size(&frame)?;
-                    // Charged before decoding: a damaged frame costs the same work.
-                    *budget = budget.checked_sub(size)?;
-                    Some(Arc::from(decode(&frame, size)?))
-                });
-            let Some(bytes) = bytes.clone() else {
-                self.report(&part, name, "is damaged or too large");
-                continue;
-            };
-            let name = name.to_owned();
-            model.source = ModelSource::Embedded { name, data: bytes };
         }
     }
 }
@@ -384,4 +408,40 @@ fn checked_size(frame: &[u8]) -> Option<usize> {
     raw[..width].copy_from_slice(frame.get(offset..offset + width)?);
     let size = u64::from_le_bytes(raw) + if width == 2 { 256 } else { 0 };
     (size > 0 && size <= MAX_BYTES as u64).then_some(size as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exhausted_analysis_budget_cannot_hide_a_display_model() {
+        // One raw Zstandard block of five bytes.
+        let record = crate::sexpr::parse("(data |KLUv/SAFKQAAc29saWQ=|)").unwrap();
+        let mut notes = Vec::new();
+        let mut payloads = Payloads::new(&mut notes);
+        payloads.budgets = [5, 4];
+        let model = Model3d::from_path("kicad-embed://A.analysis.step");
+        let mut first = Component {
+            analysis_models: vec![model.clone()],
+            ..Component::default()
+        };
+        let mut second = Component {
+            models: vec![model.clone(), model.clone()],
+            ..Component::default()
+        };
+        payloads.apply(&mut first, |_| Some(&record));
+        payloads.apply(&mut second, |_| Some(&record));
+        assert_eq!(payloads.budgets, [0, 4]);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(first.analysis_models, [model]);
+        let [a, b] = [0, 1].map(|i| &second.models[i].source);
+        let (ModelSource::Embedded { data, .. }, ModelSource::Embedded { data: other, .. }) =
+            (a, b)
+        else {
+            panic!("both displayed copies should share the stored model");
+        };
+        assert_eq!(&**data, b"solid");
+        assert!(Arc::ptr_eq(data, other));
+    }
 }

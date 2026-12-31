@@ -17,7 +17,7 @@
   `kicad.pcb.embedded-model`, once for each name.
 
 - **1.7** The models for analysis (KT-EMBED-3) have a limit of 128 MiB of their own, so that they never take the place of a model
-  to show.
+  to show. When a file exceeds the remaining space for one use, the reader can still load it for the other.
 - **1.8** With `ReadOptions::without_embedded_models` nothing is decoded: every model keeps its path, and nothing is reported.
 
 ## KT-EMBED-2 Writing
@@ -27,7 +27,8 @@
 - **2.2** The checksum is MurmurHash3 (x64, 128 bits, seed `0xABBA2345`) in upper-case hexadecimal.
 - **2.3** STEP and VRML text is filled up with line ends to a multiple of 16 bytes, because KiCad 9 and later versions hash
   an incomplete last block differently, and KiCad drops a file whose checksum is not its own.
-- **2.4** Two models of one name with different data get different names (`name_2.step`).
+- **2.4** Two models of one name with different data get different names (`name_2.step`). A compression suffix stays with
+  the format extension when adding a number or an analysis marker, as in `name_2.analysis.stp.gz`.
 - **2.5** Data that cannot be compressed gives `WriteError::Model`.
 - **2.6** A name without the extension of the model's format gets it, and a model without data is not stored but reported.
 
@@ -57,4 +58,4 @@ with KiCad 9.0.8: saving a library and a board twice kept both files, and the ST
 - **4.1** `models::unpack_models` gives a board or footprint with paths of files in place of its visible embedded models, and what each
   file has to hold. The caller names the folder and writes the files. The names are numbered, so that none of the design is used as a
   path. Parts with the same model share its file. A model that is hidden, missing or damaged keeps its path,
-  even when a visible model names the same file. All other text stays.
+  even when a visible model names the same file. A compound extension stays intact, as in `model-0.stp.gz`. All other text stays.

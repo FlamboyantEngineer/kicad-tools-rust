@@ -246,17 +246,21 @@ fn a_change_of_a_pad_that_has_no_form_is_an_error() {
     assert!(update_footprint(&text, &b).is_err());
 }
 
+fn embedded(name: &str, format: ModelFormat, data: &[u8]) -> Model3d {
+    Model3d {
+        source: ModelSource::Embedded {
+            name: name.into(),
+            data: data.into(),
+        },
+        format,
+        ..Model3d::from_path("")
+    }
+}
+
 #[test]
 fn one_table_holds_all_embedded_files() {
     let font = "(file (name \"f.ttf\") (type font) (data |AAAA|) (checksum \"0\"))";
-    let model = |name: &str, fill: u8| Model3d {
-        source: ModelSource::Embedded {
-            name: name.into(),
-            data: vec![fill; 32].into(),
-        },
-        format: ModelFormat::Step,
-        ..Model3d::from_path("")
-    };
+    let model = |name: &str, fill| embedded(name, ModelFormat::Step, &[fill; 32]);
     let table = format!("\t(embedded_files\n\t\t{font}\n\t)");
     let text = file(&table);
     let mut b = read(&text);
@@ -265,23 +269,19 @@ fn one_table_holds_all_embedded_files() {
     assert_eq!(one.matches("(embedded_files").count(), 1, "{one}");
 
     // Also in a file that has two tables already, with the model in either.
-    let model_table = {
-        let start = one.find("(file").unwrap();
-        assert!(one[start..].starts_with(font), "{one}");
-        let end = one.rfind("\n\t)").unwrap();
-        let rest = &one[start + font.len()..end];
-        let end = rest.find("(model").unwrap_or(rest.len());
-        format!("\t(embedded_files {}\n", rest[..end].trim_end())
-    };
-    let placed = |text: &str| text.contains(font) && text.contains("a.step");
-    assert!(placed(&one));
-    let mut files = vec![one.clone()];
-    if model_table.contains("(checksum") {
-        let start = one.find("\t(embedded_files").unwrap();
-        files.push(format!("{}{table}\n{}", &one[..start], &one[start..]));
-    }
-    for text in files {
-        let tables = text.matches("(embedded_files").count();
+    let start = one.find("(file").unwrap();
+    assert!(
+        one[start..].starts_with(font) && one.contains("a.step"),
+        "{one}"
+    );
+    let before = one.replacen(
+        "\t(embedded_files",
+        &format!("{table}\n\t(embedded_files"),
+        1,
+    );
+    let after = format!("{}\n{table}\n)\n", one.strip_suffix("\n)\n").unwrap());
+    for (text, tables) in [(one, 1), (before, 2), (after, 2)] {
+        assert_eq!(text.matches("(embedded_files").count(), tables);
         let mut b = read(&text);
         assert_eq!(b.components[0].models.len(), 1, "{text}");
         b.components[0].models.push(model("b.step", 2));
@@ -301,14 +301,7 @@ fn one_table_holds_all_embedded_files() {
 fn an_embedded_model_reads_back() {
     let with = |name: &str, format, data: &[u8]| {
         let mut b = board();
-        b.components[0].models.push(Model3d {
-            source: ModelSource::Embedded {
-                name: name.into(),
-                data: data.to_vec().into(),
-            },
-            format,
-            ..Model3d::from_path("")
-        });
+        b.components[0].models.push(embedded(name, format, data));
         b
     };
     for (name, format, stored) in [
@@ -332,8 +325,20 @@ fn an_embedded_model_reads_back() {
         assert_eq!((name.as_str(), &data[..]), (stored, &[1; 32][..]));
     }
     // KiCad unpacks a file only by its name.
-    let w = write(&with("a.stepz", ModelFormat::Step, b"PK\x03\x04"));
-    assert!(w.text.contains("a.stepz.stpz"), "{}", w.text);
+    for (name, stored) in [
+        ("a.stepz", "a.stepz.stpz"),
+        ("a.stp", "a.stp.stpz"),
+        ("a.step", "a.step.stpz"),
+        ("a.p21.gz", "a.p21.gz.stpz"),
+    ] {
+        let data = b"PK\x03\x04";
+        let w = write(&with(name, ModelFormat::Step, data));
+        assert!(w.text.contains(stored), "{}", w.text);
+        assert_eq!(
+            read(&w.text).components[0].models,
+            [embedded(stored, ModelFormat::Step, data)]
+        );
+    }
     let w = write(&with("empty.step", ModelFormat::Step, &[]));
     assert!(!w.text.contains("embed"), "{}", w.text);
     assert!(
@@ -341,6 +346,34 @@ fn an_embedded_model_reads_back() {
         "{:?}",
         w.diagnostics
     );
+}
+
+#[test]
+fn compressed_model_names_survive_collisions_analysis_and_unpacking() {
+    let mut b = board();
+    let model = |name: &str, fill| embedded(name, ModelFormat::Step, &[0x1f, 0x8b, fill]);
+    let first = model("µ.A.STP.Gz", 1);
+    let second = model("µ.A.STP.Gz", 2);
+    b.components[0].models = vec![first.clone(), second.clone()];
+    b.components[0].analysis_models = vec![first.clone(), second];
+    let written = write(&b);
+    assert!(written.diagnostics.is_empty(), "{:?}", written.diagnostics);
+    let back = read(&written.text);
+    assert_eq!(back.components[0].models, [first, model("µ.A_2.STP.Gz", 2)]);
+    assert_eq!(
+        back.components[0].analysis_models,
+        [
+            model("µ.A.analysis.STP.Gz", 1),
+            model("µ.A_2.analysis.STP.Gz", 2)
+        ]
+    );
+    assert_eq!(write(&back).text, written.text);
+    let unpacked = kicad_tools::models::unpack_models(&written.text, "/tmp").unwrap();
+    assert_eq!(unpacked.models.len(), 2);
+    for (i, file) in unpacked.models.iter().enumerate() {
+        assert_eq!(file.path, format!("/tmp/model-{i}.STP.Gz"));
+        assert!(unpacked.text.contains(&file.path));
+    }
 }
 
 #[test]
