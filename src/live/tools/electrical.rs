@@ -331,23 +331,23 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 mod tests {
     use super::*;
 
+    fn change_schema() -> Json {
+        let tool = super::super::tools();
+        let tool = tool.iter().find(|t| t.name == "edit_electrical_properties");
+        tool.unwrap().schema["properties"]["changes"]["items"]["properties"].clone()
+    }
+
     /// KT-EM-3.3: the tool knows the properties of the model, in its order.
     #[test]
     fn the_schema_lists_every_property() {
-        let tool = super::super::tools();
-        let tool = tool.iter().find(|t| t.name == "edit_electrical_properties");
-        let change = &tool.unwrap().schema["properties"]["changes"]["items"];
         let names = Property::ALL.map(Property::name);
-        assert_eq!(change["properties"]["property"]["enum"], json!(names));
+        assert_eq!(change_schema()["property"]["enum"], json!(names));
     }
 
     /// KT-EM-1.3: the schema lets through every kind of value, also supplies by name.
     #[test]
     fn supplies_by_name_can_be_set() {
-        let tool = super::super::tools();
-        let tool = tool.iter().find(|t| t.name == "edit_electrical_properties");
-        let change = &tool.unwrap().schema["properties"]["changes"]["items"];
-        let types = &change["properties"]["value"]["type"];
+        let types = &change_schema()["value"]["type"];
         assert_eq!(*types, json!(["number", "string", "array", "object"]));
         let given = json!({"reference": "U1", "property": "supply_rails_v",
             "value": {"VDD": 1.8, "VEE": -5}});

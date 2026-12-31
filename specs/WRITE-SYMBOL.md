@@ -65,7 +65,7 @@ KiCad refuses a library with a token it does not know, so each form is written f
   written, and it is reported.
 - **3.8** The custom properties of library pins are written from version 20261106 on, in the order of their keys. A symbol taken from a sheet has those of its library. Reported
   as left out: those of pins in an older version, the values that a placed pin has for itself, and those of the symbol itself, for which KiCad has no place (KT-EM-4.2).
-- **3.9** A pin without any keeps those of the pin that it replaces or changes.
+- **3.9** A pin with no library properties keeps those of the matching old pin, both when replacing a symbol and when updating it in place.
 
 ## KT-WSYM-4 Replacing
 

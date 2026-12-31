@@ -26,6 +26,9 @@ const CHANNEL: &str = include_str!("fixtures/electrical/channel.kicad_sch");
 const LIBRARY: &str = include_str!("fixtures/electrical/demo.kicad_sym");
 /// The id of unit 1 of U1.
 const U1A: &str = "00000000-0000-4000-8000-000000000301";
+const U1B: &str = "00000000-0000-4000-8000-000000000302";
+const U1C: &str = "00000000-0000-4000-8000-000000000303";
+const SHEET_PIN: &str = "00000000-0000-4000-8000-000000000411";
 const LABEL: &str = "00000000-0000-4000-8000-000000000101";
 const DIRECTIVE: &str = "00000000-0000-4000-8000-000000000102";
 /// The label whose properties are wrong on purpose.
@@ -69,6 +72,13 @@ fn on_pin(symbol: &str, pin: &str) -> PropertyOwner {
     }
 }
 
+fn library_pin(symbol: &str, pin: &str) -> PropertyOwner {
+    PropertyOwner::LibraryPin {
+        symbol: symbol.into(),
+        pin: pin.into(),
+    }
+}
+
 fn on_label(id: &str) -> PropertyOwner {
     PropertyOwner::Label { id: id.into() }
 }
@@ -81,11 +91,8 @@ fn on_symbol(symbol: &str) -> PropertyOwner {
 
 fn set(owner: PropertyOwner, property: Property, value: Value) -> ElectricalChange {
     ElectricalChange {
-        owner,
-        property,
         value: Some(value),
-        meta: None,
-        was: None,
+        ..reset(owner, property)
     }
 }
 
@@ -135,7 +142,7 @@ fn library_defaults_and_own_values_are_told_apart() {
     assert_eq!(pin(u1, "1").name, "OE");
 
     // Each unit has its own pins, and both numbers of a stacked pin have what it states.
-    let power = symbol(&design, "00000000-0000-4000-8000-000000000303");
+    let power = symbol(&design, U1C);
     for number in ["5", "6"] {
         assert_eq!(sides(pin(power, number)).library["em.v1.role"], "\"power\"");
     }
@@ -177,10 +184,7 @@ fn labels_directives_and_sheet_pins_have_ids_and_properties() {
     assert_eq!(directive.parameters["Netclass"], "HighSpeed");
     assert_eq!(directive.custom["em.v1.target_impedance_ohm"], "50");
     let pins = &schematic(&design).sheets[0].sheet_symbols[0].pins;
-    assert_eq!(
-        pins[0].uid.as_deref(),
-        Some("00000000-0000-4000-8000-000000000411")
-    );
+    assert_eq!(pins[0].uid.as_deref(), Some(SHEET_PIN));
 
     // KT-EM-1.5, KT-EM-3.1: zero is a value, and the rest is told and kept.
     let bad = Annotations::read(&label(&design, BAD).custom);
@@ -251,7 +255,7 @@ fn a_pin_with_a_value_of_its_own_gets_a_symbol_of_its_own() {
     assert_eq!(output.own, BTreeMap::from(own));
     assert_eq!(output.library["em.v1.rise_time_s"], "2e-9");
     // The other parts of the library symbol stay, and so does the library link.
-    let other = symbol(&design, "00000000-0000-4000-8000-000000000302");
+    let other = symbol(&design, U1B);
     assert!(sides(pin(other, "4")).own.is_empty());
     assert_eq!(symbol(&design, U1A).lib_id, "demo:BUF2");
 
@@ -281,6 +285,32 @@ fn a_pin_with_a_value_of_its_own_gets_a_symbol_of_its_own() {
     let output = sides(pin(symbol(&design, U1A), "2"));
     assert!(output.own.is_empty(), "{:?}", output.own);
     assert_eq!(output.library["em.v1.rise_time_s"], "2e-9");
+}
+
+#[test]
+fn an_override_without_evidence_can_restore_the_library_source() {
+    let output = |text: &str| sides(pin(symbol(&sheet(text), U1A), "2"));
+    let original = output(MAIN);
+    let field = Property::RiseTimeS;
+    assert!(original.library.contains_key(&field.meta_key()));
+    // The evidence alone can distinguish two measurements of the same value.
+    for time in [1e-9, 2e-9] {
+        let change = set(on_pin(U1A, "2"), field, Value::Number(time));
+        let changed = change_electrical(MAIN, &[change]).unwrap();
+        let custom = output(&changed.text);
+        assert_eq!(custom.library, original.library);
+        assert_eq!(
+            custom.own,
+            BTreeMap::from([(field.key(), Value::Number(time).text())])
+        );
+        let back = change_electrical(&changed.text, &[reset(on_pin(U1A, "2"), field)]).unwrap();
+        assert_eq!(back.changed, [0]);
+        assert_eq!(output(&back.text), original);
+        assert_eq!(
+            back.text.matches("rise_time_s__meta").count(),
+            changed.text.matches("rise_time_s__meta").count() + 2
+        );
+    }
 }
 
 #[test]
@@ -329,6 +359,29 @@ fn only_what_changes_is_written() {
 }
 
 #[test]
+fn reset_removes_shadowed_values_and_evidence_together() {
+    let before = r#"(kicad_sch (version 20261130)
+  (label "CLK" (uuid "clock")
+    (custom_property "em.v1.allowable_noise_v" "0.1")
+    (custom_property "em.v1.allowable_noise_v__meta" "{}")
+    (custom_property "vendor.other" "untouched")
+    (custom_property "em.v1.allowable_noise_v" "0.2")
+    (custom_property "em.v1.allowable_noise_v__meta" "{}")))"#;
+    let change = ElectricalChange {
+        was: Some("0.2".into()),
+        ..reset(on_label("clock"), Property::AllowableNoiseV)
+    };
+    let result = change_electrical(before, &[change]).unwrap();
+    assert_eq!(result.changed, [0]);
+    assert_eq!(
+        result.text,
+        r#"(kicad_sch (version 20261130)
+  (label "CLK" (uuid "clock")
+    (custom_property "vendor.other" "untouched")))"#
+    );
+}
+
+#[test]
 fn every_property_survives_a_round_trip() {
     // KT-EM-1.2, KT-EM-3.3: all kinds of values, on a pin.
     let value = |p: Property| {
@@ -350,7 +403,7 @@ fn every_property_survives_a_round_trip() {
     let result = change_electrical(MAIN, &changes).unwrap();
     assert_eq!(result.changed.len(), changes.len());
     let design = sheet(&result.text);
-    let part = symbol(&design, "00000000-0000-4000-8000-000000000302");
+    let part = symbol(&design, U1B);
     let read = Annotations::read(&sides(pin(part, "4")).own);
     for p in Property::ALL {
         assert_eq!(read.values[&p].value, value(p), "{p}");
@@ -397,18 +450,14 @@ fn library_pins_change_with_the_copies_that_kicad_keeps() {
     // KT-EM-2.4: values of single parts stay.
     let own = set(on_pin(U1A, "2"), Property::RiseTimeS, Value::Number(1e-9));
     let text = change_electrical(MAIN, &[own]).unwrap().text;
-    let library = |symbol: &str, pin: &str| PropertyOwner::LibraryPin {
-        symbol: symbol.into(),
-        pin: pin.into(),
-    };
     let changes = [
         set(
-            library("demo:BUF2", "2"),
+            library_pin("demo:BUF2", "2"),
             Property::RiseTimeS,
             Value::Number(3e-9),
         ),
         set(
-            library("demo:BUF2", "4"),
+            library_pin("demo:BUF2", "4"),
             Property::RiseTimeS,
             Value::Number(3e-9),
         ),
@@ -423,16 +472,13 @@ fn library_pins_change_with_the_copies_that_kicad_keeps() {
     let first = sides(pin(symbol(&design, U1A), "2"));
     assert_eq!(first.own["em.v1.rise_time_s"], "1e-9");
     assert_eq!(first.library["em.v1.rise_time_s"], "3e-9");
-    let second = sides(pin(
-        symbol(&design, "00000000-0000-4000-8000-000000000302"),
-        "4",
-    ));
+    let second = sides(pin(symbol(&design, U1B), "4"));
     assert_eq!(second.library["em.v1.rise_time_s"], "3e-9");
     assert!(second.own.is_empty(), "{:?}", second.own);
 
     // In a library there is only the symbol.
     let change = set(
-        library("BUF2", "5"),
+        library_pin("BUF2", "5"),
         Property::SupplyVoltageV,
         Value::Number(5.0),
     );
@@ -443,6 +489,31 @@ fn library_pins_change_with_the_copies_that_kicad_keeps() {
         gone,
         [r#"(custom_property "em.v1.supply_voltage_v" "3.3")"#]
     );
+}
+
+#[test]
+fn a_new_default_reaches_every_placed_copy_with_its_evidence() {
+    let owner = library_pin("demo:BUF2", "7");
+    let field = Property::VoltageLowV;
+    let change = ElectricalChange {
+        meta: Some(Meta {
+            source_kind: Some(SourceKind::Datasheet),
+            ..Meta::default()
+        }),
+        ..set(owner.clone(), field, Value::Number(0.0))
+    };
+    let result = change_electrical(MAIN, &[change]).unwrap();
+    // One definition and a placed pin for each of the three units.
+    for key in [field.key(), field.meta_key()] {
+        assert_eq!(result.text.matches(&format!(r#""{key}""#)).count(), 4);
+    }
+    let design = sheet(&result.text);
+    assert!(design.diagnostics.is_empty(), "{:?}", design.diagnostics);
+    let custom = sides(pin(symbol(&design, U1C), "7"));
+    assert_eq!(custom.library[&field.key()], "0");
+    assert!(custom.own.is_empty());
+    let back = change_electrical(&result.text, &[reset(owner, field)]).unwrap();
+    assert_eq!(back.text, MAIN);
 }
 
 #[test]
@@ -483,11 +554,20 @@ fn what_kicad_cannot_keep_is_refused() {
             .changed,
         [0]
     );
-    let result = change_electrical(&between, std::slice::from_ref(&end));
-    let Err(EditError::TooOld { version, needed }) = result else {
-        panic!("{result:?}");
-    };
-    assert_eq!((version, needed), (20_260_830, 20_261_106));
+    let sheet_pin = set(
+        on_label(SHEET_PIN),
+        Property::RoutingPriority,
+        Value::Number(3.0),
+    );
+    let first = MAIN.replace("(version 20261130)", "(version 20261106)");
+    for pin in [end, sheet_pin] {
+        let result = change_electrical(&between, std::slice::from_ref(&pin));
+        let Err(EditError::TooOld { version, needed }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((version, needed), (20_260_830, 20_261_106));
+        assert_eq!(change_electrical(&first, &[pin]).unwrap().changed, [0]);
+    }
     let old = include_str!("../docs/samples/sensor-module.kicad_sch");
     let e = change_electrical(old, &[net]).unwrap_err();
     assert!(e.to_string().contains("save it in KiCad 11"), "{e}");
@@ -573,10 +653,7 @@ fn files_are_replaced_only_when_no_kicad_has_them() {
     fs::write(&library, LIBRARY).unwrap();
     fs::write(dir.join("main.kicad_pro"), "{}").unwrap();
     fs::write(&lock, "{}").unwrap();
-    let pin = PropertyOwner::LibraryPin {
-        symbol: "BUF2".into(),
-        pin: "2".into(),
-    };
+    let pin = library_pin("BUF2", "2");
     let change = set(pin, Property::SourceImpedanceOhm, Value::Number(30.0));
     let result = change_electrical_in_file(&library, &[change], Keep::Nothing).unwrap();
     assert_eq!(result.changed, [0]);
@@ -626,6 +703,8 @@ fn whole_symbols_take_their_pin_properties_along() {
     }
     let replaced = put_symbol(Some(LIBRARY), &plain, true).unwrap();
     assert_eq!(pin(&replaced.item, "2").custom, pin(buffer, "2").custom);
+    let unchanged = update_symbol(LIBRARY, "BUF2", &plain).unwrap();
+    assert_eq!(unchanged.text, LIBRARY);
 
     // A change in place writes one line.
     let mut changed = buffer.clone();
@@ -673,10 +752,7 @@ fn pins_of_one_number_keep_what_else_they_have() {
         pin_text("plain"),
         pin_text("de morgan")
     );
-    let owner = PropertyOwner::LibraryPin {
-        symbol: "A".into(),
-        pin: "1".into(),
-    };
+    let owner = library_pin("A", "1");
     let change = set(owner, Property::LoadImpedanceOhm, Value::Number(75.0));
     let result = change_electrical(&text, &[change]).unwrap();
     assert_eq!(result.text, text.replace("\"50\"", "\"75\""));
@@ -697,9 +773,8 @@ fn parts_of_one_library_symbol_each_get_their_own() {
     let of = |text: &str, id: &str, number: &str| {
         sides(pin(symbol(&sheet(text), id), number)).own["em.v1.rise_time_s"].clone()
     };
-    let other = "00000000-0000-4000-8000-000000000302";
     assert_eq!(of(&result.text, U1A, "2"), "1e-9");
-    assert_eq!(of(&result.text, other, "4"), "3e-9");
+    assert_eq!(of(&result.text, U1B, "4"), "3e-9");
     assert_eq!(sheet(&result.text).diagnostics, []);
 
     let shared = result

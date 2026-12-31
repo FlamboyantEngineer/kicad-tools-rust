@@ -15,6 +15,7 @@ use serde_json::{Value as Json, json};
 
 const MAIN: &str = include_str!("fixtures/electrical/main.kicad_sch");
 const LABEL: &str = "00000000-0000-4000-8000-000000000101";
+const SECOND: &str = "00000000-0000-4000-8000-000000000105";
 const SHEET_PIN: &str = "00000000-0000-4000-8000-000000000411";
 
 /// The ids of the units of U1, without their last figure.
@@ -26,6 +27,8 @@ enum Kind {
     Plain,
     /// Says yes to every change and keeps no properties.
     Forgets,
+    /// Replies to the first update twice instead of acknowledging the second.
+    Repeats,
     /// Has only the first unit of the part, with a copy of the library symbol for itself.
     OwnCopy,
 }
@@ -39,18 +42,16 @@ struct Fake {
     _root: scratch::Project,
 }
 
-/// The first unit as 11.0.0-rc1 tells it when the part has a copy for itself: with the name of the copy and no library.
-fn own_copy() -> Message {
+/// One definition for every unit, with only the output of the first unit.
+fn unit_of_buffer(unit: i64) -> Message {
     let pin = Message::new("schematic.types.SchematicPin").with("number", "2");
     let child = Message::new("schematic.types.SchematicSymbolChild")
         .with("unit.unit", 1)
         .with("item", pin.pack());
     Message::new("schematic.types.SchematicSymbolInstance")
-        .with("id.value", format!("{UNIT}1"))
-        .with("unit.unit", 1)
+        .with("id.value", format!("{UNIT}{unit}"))
+        .with("unit.unit", unit)
         .with("reference_field.text.text", "U1")
-        .with("lib_id.entry_name", "BUF2_1")
-        .with("definition.id.entry_name", "BUF2_1")
         .with("definition.items", child)
 }
 
@@ -85,9 +86,13 @@ fn reply(command: &Message, kicad: Kind) -> Message {
         }
         "GetSchematicNetlist" => Message::new("schematic.commands.SchematicNetlistResponse"),
         "GetItems" | "GetItemsById" if kicad == Kind::OwnCopy => {
+            // 11.0.0-rc1 gives the name of the copy and no library.
+            let copy = unit_of_buffer(1)
+                .with("lib_id.entry_name", "BUF2_1")
+                .with("definition.id.entry_name", "BUF2_1");
             Message::new("common.commands.GetItemsResponse")
                 .with("status", "IRS_OK")
-                .with("items", own_copy().pack())
+                .with("items", copy.pack())
         }
         "GetItems" => {
             let old = Message::new("common.types.CustomProperty")
@@ -97,20 +102,15 @@ fn reply(command: &Message, kicad: Kind) -> Message {
                 .with("id.value", LABEL)
                 .with("text.text", "CLK")
                 .with("custom_properties", old);
+            let other = Message::new("schematic.types.LocalLabel").with("id.value", SECOND);
             let labels = command.enums("types").iter().any(|t| t == "KOT_SCH_LABEL");
-            let units = (1..=3).map(|unit| {
-                Message::new("schematic.types.SchematicSymbolInstance")
-                    .with("id.value", format!("{UNIT}{unit}"))
-                    .with("unit.unit", unit)
-                    .with("reference_field.text.text", "U1")
-                    .pack()
-            });
+            let units = (1..=3).map(|unit| unit_of_buffer(unit).pack());
             Message::new("common.commands.GetItemsResponse")
                 .with("status", "IRS_OK")
                 .with_all(
                     "items",
                     if labels {
-                        units.chain([label.pack()]).collect()
+                        units.chain([label.pack(), other.pack()]).collect()
                     } else {
                         units.collect::<Vec<_>>()
                     },
@@ -121,7 +121,9 @@ fn reply(command: &Message, kicad: Kind) -> Message {
         }
         "EndCommit" => Message::new("common.commands.EndCommitResponse"),
         "UpdateItems" => {
+            let first = command.messages("items").next().unwrap();
             let results = command.messages("items").map(|item| {
+                let item = if kicad == Kind::Repeats { first } else { item };
                 let mut item = item.unpack().unwrap();
                 if kicad == Kind::Forgets {
                     item.clear("custom_properties");
@@ -201,13 +203,23 @@ fn a_change_is_one_step_and_a_dry_run_is_none() {
 
 #[test]
 fn what_kicad_does_not_keep_is_an_error_and_drops_the_step() {
-    let kicad = Fake::new(Kind::Forgets);
-    let error = kicad.edit(&json!({})).unwrap_err().to_string();
-    assert!(error.contains("did not keep"), "{error}");
-    assert_eq!(
-        kicad.changes(),
-        ["BeginCommit", "UpdateItems", "EndCommit CMA_DROP"]
-    );
+    let changes = [LABEL, SECOND].map(|label| {
+        json!({
+            "label": label, "property": "allowable_noise_v", "value": 0.15
+        })
+    });
+    for (kind, args) in [
+        (Kind::Forgets, json!({})),
+        (Kind::Repeats, json!({"changes": changes})),
+    ] {
+        let kicad = Fake::new(kind);
+        let error = kicad.edit(&args).unwrap_err().to_string();
+        assert!(error.contains("did not keep"), "{error}");
+        assert_eq!(
+            kicad.changes(),
+            ["BeginCommit", "UpdateItems", "EndCommit CMA_DROP"]
+        );
+    }
 }
 
 #[test]
@@ -267,6 +279,23 @@ fn a_part_with_several_units_is_refused_before_anything_is_sent() {
         }
     }
     assert_eq!(kicad.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_missing_pin_in_the_live_definition_stops_the_whole_change() {
+    let kicad = Fake::new(Kind::OwnCopy);
+    let changes = ["2", "1"].map(|pin| {
+        json!({
+            "reference": format!("{UNIT}1"), "pin": pin, "property": "voltage_swing_v", "value": 0.5
+        })
+    });
+    for dry_run in [true, false] {
+        let error = kicad
+            .edit(&json!({"changes": changes, "dry_run": dry_run}))
+            .unwrap_err();
+        assert!(error.to_string().contains("pin 1"), "{error}");
+    }
+    assert_eq!(kicad.changes(), [""; 0]);
 }
 
 #[test]

@@ -32,7 +32,8 @@ and give the reports as JSON; what an operation does with a design is a requirem
 - **3.5** `reuse_sheet` gives the files it changes and the name of their backup (KT-TOOLS-4.9).
 - **3.6** `layout_problems` gives each problem with its place, its items and a `LayoutProblemKind`: `off-grid`, `wire-through-symbol`,
   `label-on-label`, `symbol-on-symbol` or `label-on-symbol` (KT-TOOLS-4.8).
-- **3.7** `change_electrical` makes the changes of KT-EDIT-6 in the open schematic, with the same refusals and conflicts, in one undo step. KiCad's answer has to have every property, else the
-  step is dropped and it is an error. Library symbols and the pins of sheets are refused: the API has no place for them (KT-EM-4.7). A pin whose value went into the copy that
+- **3.7** `change_electrical` makes the changes of KT-EDIT-6 in the open schematic, with the same refusals and conflicts, in one undo step. A requested pin missing from the live definition
+  stops the change before anything is sent, including in a dry run. KiCad must acknowledge each changed item exactly once with every property, or the step is dropped.
+  Library symbols and the pins of sheets are refused because the API has no place for them (KT-EM-4.7). A pin whose value went into the copy that
   the schematic has of the library symbol is in `kicad.live.in-library-copy`. Taking such a value off gives it what the library has; when KiCad does not have the library, the value
   stays, with the same code.
