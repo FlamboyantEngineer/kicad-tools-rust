@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::geometry::point;
 use super::super::proto::Message;
-use super::super::{ApiError, LibraryType, Schematic, Sheet, item_id, to_mm};
+use super::super::{ApiError, Client, LibraryType, Schematic, Sheet, item_id, to_mm};
 use super::items::field_text;
 use super::step::{library_id, load_libraries, sheet, tried};
 use super::{invalid, names};
@@ -220,7 +220,41 @@ pub(in crate::live) struct Placed {
     pub(in crate::live) symbols: Vec<(usize, Message)>,
 }
 
+/// This one crashes when a second unit of a part is changed through its API, and what the user did not save is lost.
+const LOSES_UNITS: &str = "11.0.0-rc1";
+
+/// Whether the KiCad of this client may crash when units of a part are changed.
+pub(in crate::live) fn loses_units(client: &Client) -> Result<bool, ApiError> {
+    Ok(client.version()?.full.contains(LOSES_UNITS))
+}
+
 impl Placed {
+    /// Refuses a change of the symbols `ids` when one is a unit of a part that has others on the sheets, where
+    /// [`loses_units`]. Another unit may have been changed before, by anyone, and KiCad does not tell.
+    pub(in crate::live) fn check_units(&self, ids: &BTreeSet<&str>) -> Result<(), ApiError> {
+        let unit = |s: &Message| s.int("unit.unit").max(1);
+        let mut units: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+        for (_, symbol) in &self.symbols {
+            units
+                .entry(field_text(symbol, "reference_field"))
+                .or_default()
+                .insert(unit(symbol));
+        }
+        let changed = self.symbols.iter().map(|(_, s)| s);
+        let changed = changed.filter(|s| ids.contains(item_id(s)));
+        let parts = changed.map(|s| field_text(s, "reference_field"));
+        let parts: BTreeSet<_> = parts.filter(|p| units[p].len() > 1).collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let parts: Vec<_> = parts.into_iter().collect();
+        Err(invalid(format!(
+            "{} has several units, and KiCad {LOSES_UNITS} can crash and lose unsaved work when they are changed while the \
+             schematic is open. Nothing was sent. Save and close the schematic, and change its file",
+            parts.join(", ")
+        )))
+    }
+
     pub(in crate::live) fn read(schematic: Schematic) -> Result<Self, ApiError> {
         let sheets = schematic.sheets()?;
         let mut symbols = Vec::new();

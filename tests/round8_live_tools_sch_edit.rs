@@ -135,6 +135,7 @@ fn net(name: &str, path: &str, ids: &[&str]) -> Message {
 
 #[derive(Clone, Default)]
 struct World {
+    version: &'static str,
     docs: Vec<Message>,
     top: Vec<Message>,
     items: BTreeMap<String, Vec<Message>>,
@@ -191,7 +192,9 @@ fn answer(w: &mut World, c: &Message) -> Result<Message, &'static str> {
         .flatten()
         .unwrap_or_default();
     Ok(match c.kind() {
-        "GetVersion" => m("common.commands.GetVersionResponse").with("version.major", 11),
+        "GetVersion" => m("common.commands.GetVersionResponse")
+            .with("version.major", 11)
+            .with("version.full_version", w.version),
         "GetOpenDocuments" => {
             let kind = c.enumeration("type");
             if w.board_busy && kind == "DOCTYPE_PCB" {
@@ -1918,4 +1921,52 @@ fn a_symbol_that_stays_after_a_look_is_told() {
         "{error}"
     );
     assert!(error.is_uncertain());
+}
+
+#[test]
+fn units_that_can_crash_kicad_are_refused_before_anything_is_sent() {
+    // KT-LIVE-4.4: also when only one of them is to change, since another may have been changed before.
+    let world = |version| {
+        let mut second = part("U1", "b", 50.8, 0.0);
+        second.set("unit.unit", 2);
+        let items = vec![
+            part("U1", "a", 0.0, 0.0),
+            second,
+            part("R1", "r", 0.0, 50.8),
+        ];
+        World {
+            version,
+            ..one_sheet(items, Vec::new())
+        }
+    };
+    let locked =
+        |id: &str| json!({"document": "schematic", "update": [{"id": id, "locked": "LS_LOCKED"}]});
+    let moved = |reference: &str| json!({"changes": [{"reference": reference, "dx": 2.54}]});
+    let calls = |named: &str, id: &str| {
+        [
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": named, "value": "new"}]}),
+            ),
+            ("edit_symbols", moved(id)),
+            ("edit_items", locked(id)),
+        ]
+    };
+    let (session, w) = kicad(world("11.0.0-rc1"));
+    for (tool, args) in calls("U1", "b") {
+        let error = text(&session.tools.call(tool, &args));
+        assert!(error.contains("U1 has several units"), "{tool}: {error}");
+        assert!(error.contains("Save and close"), "{tool}: {error}");
+    }
+    assert!(!has(&w, "BeginCommit") && !has(&w, "UpdateItems"));
+    for (tool, args) in calls("R1", "r") {
+        session.tools.call(tool, &args).unwrap();
+    }
+    // A newer KiCad is tried again.
+    let (session, w) = kicad(world("11.0.0"));
+    session
+        .tools
+        .call("edit_symbols", &calls("U1", "b")[0].1)
+        .unwrap();
+    assert_eq!(updated(&w).len(), 2);
 }

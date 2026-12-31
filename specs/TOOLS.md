@@ -110,6 +110,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **4.5** `edit_symbols` gives values, fields and a new library symbol to every unit of a part, and says which pins moved.
   Parts without a number are changed one by one. A new reference is not one that another part has after all changes of the call, so two parts
   can swap theirs. A turn takes the fields along. A symbol on a sheet file that is used twice moves in all places; the reply names them.
+  KiCad 11.0.0-rc1 can crash on parts with several units, so they are refused there, as in `edit_items` and `edit_electrical_properties` (KT-LIVE-4.4).
 - **4.6** A new sheet needs a file that does not exist. KiCad would give a sheet with a file in use an empty page, and overwrite the file
   with it. `reuse_sheet` is for that. The file is named from the project's folder and written into the sheet from its parent's folder. It is
   compared with the files of all sheets, saved or not, by where the names lead and without case, and with what is on disk. When the parent's
@@ -138,7 +139,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   schematic. `own` and `library` have the texts. `effective` has what `ecad_model::electrical::resolve` makes of this one object with its symbol and library, each value with its
   origin and what it replaces, and `faults` what is wrong. What labels say about the net of a pin is not joined.
 - **4.15** `edit_electrical_properties` makes the changes of KT-OPS-3.7. `objects` has the changed ones as they are afterwards, in a dry run as they would be. Conflicts are listed
-  by the place of their change.
+  by the place of their change. `value` takes a number, a text, a list of ranges, or an object with volts by name for `supply_rails_v`.
 
 ## KT-TOOLS-5 Exports and settings
 

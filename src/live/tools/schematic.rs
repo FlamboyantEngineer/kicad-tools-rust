@@ -9,8 +9,8 @@ use super::super::geometry::point;
 use super::super::ops::connect::shape_of;
 use super::super::ops::sheets::{MAX_OFFSET, SheetFiles, sheet_name, sheet_symbol};
 use super::super::ops::symbols::{
-    Placed, check_fields, check_reference, find_pin, mirror, move_fields, pin_nets, pins_of,
-    quarters, reference, set_field, split_reference,
+    Placed, check_fields, check_reference, find_pin, loses_units, mirror, move_fields, pin_nets,
+    pins_of, quarters, reference, set_field, split_reference,
 };
 use super::super::ops::{
     self, Connections, CopyOptions, LabelKind, Mirror, NetMark, NetStyle, NewSymbol, Pin, PinName,
@@ -617,6 +617,9 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     check_renamed(&placed, &changed)?;
     if sent.is_empty() {
         return Err(invalid("there is nothing to change"));
+    }
+    if loses_units(placed.schematic.client())? {
+        placed.check_units(&sent.iter().map(|at| id_of(*at)).collect())?;
     }
     // KiCad 11.0.0-rc1 finds a symbol only through its own sheet.
     let mut items: BTreeMap<usize, Vec<Message>> = BTreeMap::new();

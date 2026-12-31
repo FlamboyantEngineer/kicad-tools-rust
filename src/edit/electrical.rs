@@ -238,14 +238,15 @@ fn item_name(id: &str) -> &str {
 }
 
 /// The properties of a pin before and after its changes.
-struct Edited {
-    was: Texts,
-    now: Texts,
+#[derive(Debug, Clone)]
+pub(crate) struct Edited {
+    pub was: Texts,
+    pub now: Texts,
 }
 
 impl Edited {
     /// The same changes for another pin of the number, such as that of the other body style. What else it has stays.
-    fn on(&self, mut texts: Texts) -> Texts {
+    pub fn on(&self, mut texts: Texts) -> Texts {
         texts.retain(|k, _| self.now.contains_key(k) || !self.was.contains_key(k));
         let new = self.now.iter().filter(|(k, v)| self.was.get(*k) != Some(v));
         texts.extend(new.map(|(k, v)| (k.clone(), v.clone())));

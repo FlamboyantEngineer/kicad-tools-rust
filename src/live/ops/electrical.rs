@@ -10,7 +10,8 @@ use super::super::proto::Message;
 use super::super::{ApiError, LibraryType, Schematic, item_id};
 use super::invalid;
 use super::step::{Step, library_id, load_libraries};
-use crate::edit::electrical::{self as edit, in_force, is_pin};
+use super::symbols::{Placed, loses_units};
+use crate::edit::electrical::{self as edit, Edited, in_force, is_pin};
 use crate::edit::{ElectricalChange, ElectricalConflict, PropertyOwner};
 
 /// Diagnostic code for a value that KiCad keeps in the schematic's copy of a library symbol.
@@ -94,6 +95,8 @@ fn first_of_stack(pins: &[Pin], at: usize) -> usize {
 /// The properties of one pin.
 #[derive(Clone)]
 struct PinTexts {
+    /// Those in force before the changes.
+    was: Texts,
     library: Texts,
     own: Texts,
 }
@@ -185,21 +188,31 @@ impl New {
             };
             let mut new = self.pins.iter();
             if let Some((_, texts)) = new.find(|(n, _)| is_pin(pin.text("number"), n)) {
-                set_texts(&mut pin, &in_force(&texts.library, &texts.own));
+                let edited = Edited {
+                    was: texts.was.clone(),
+                    now: in_force(&texts.library, &texts.own),
+                };
+                let new = edited.on(texts_of(&pin));
+                set_texts(&mut pin, &new);
                 child.set("item", pin.pack());
             }
         }
     }
+}
 
-    /// Whether KiCad's answer has them.
-    fn is_in(&self, item: &Message) -> bool {
-        let pins = self.pins.iter().all(|(number, texts)| {
-            let there = library_pins(item.messages("definition.items"), number);
-            let wanted = in_force(&texts.library, &texts.own);
-            !there.is_empty() && there.iter().all(|p| texts_of(p) == wanted)
-        });
-        pins && self.own.as_ref().is_none_or(|own| texts_of(item) == *own)
-    }
+/// All properties of an item and of its pins by number, to see whether KiCad kept them.
+fn stated_in(item: &Message) -> (Texts, Vec<(String, Texts)>) {
+    // A label has no pins.
+    let has_pins = item.has_field("definition");
+    let children = has_pins.then(|| item.messages("definition.items"));
+    let children = children.into_iter().flatten();
+    let pins = children.filter_map(|child| child.message("item")?.unpack());
+    let pins = pins.filter(|p| p.kind() == "SchematicPin");
+    let mut pins: Vec<_> = pins
+        .map(|p| (p.text("number").to_owned(), texts_of(&p)))
+        .collect();
+    pins.sort();
+    (texts_of(item), pins)
 }
 
 /// The changes against what the schematic has.
@@ -290,6 +303,7 @@ impl Work<'_> {
         let mut texts = known.unwrap_or_else(|| {
             let custom = pin.custom.as_deref().cloned().unwrap_or_default();
             PinTexts {
+                was: in_force(&custom.library, &custom.own),
                 library: custom.library,
                 own: custom.own,
             }
@@ -387,12 +401,12 @@ fn stated(texts: &Texts, property: Property) -> bool {
 /// library; a diagnostic says so.
 ///
 /// After any change of a symbol through its API, KiCad 11.0.0-rc1 takes that symbol for another than the library's, and its
-/// electrical rule check warns of `lib_symbol_mismatch`. It can also crash when a second unit of the same part is changed, in this
-/// step or a later one. The change of a file has neither effect.
+/// electrical rule check warns of `lib_symbol_mismatch`. It can also crash when a second unit of a part is changed, so there
+/// a part with several units is refused before anything is sent. The change of a file has neither effect.
 ///
 /// # Errors
 /// [`ApiError::Invalid`] when a value is none of its property, the property cannot be on its object, or KiCad's API has no
-/// place for it: library symbols with their pins, and the pins of sheets. Nothing is changed then. Or when KiCad refuses a
+/// place for it: library symbols with their pins, and the pins of sheets; or when it could crash KiCad. Nothing is changed then. Or when KiCad refuses a
 /// change or does not keep it, which drops the whole step.
 ///
 /// # Examples
@@ -453,12 +467,20 @@ pub(in crate::live) fn change(
     if new.is_empty() {
         return Ok((out, design));
     }
+    if new.keys().any(|id| symbols(&design, id).next().is_some())
+        && loses_units(schematic.client())?
+    {
+        let ids = new.keys().map(String::as_str).collect();
+        Placed::read(schematic.clone())?.check_units(&ids)?;
+    }
     let items = on_sheets(schematic, &new)?;
     step.send(schematic, "Change electrical properties", || {
         for (sheet, items) in items {
+            let sent = items.iter().map(|i| (item_id(i).to_owned(), stated_in(i)));
+            let sent: BTreeMap<_, _> = sent.collect();
             for item in step.update(&sheet, items)? {
                 let id = item_id(&item);
-                if !new.get(id).is_some_and(|new| new.is_in(&item)) {
+                if sent.get(id) != Some(&stated_in(&item)) {
                     return Err(ApiError::UnexpectedAnswer(format!(
                         "KiCad did not keep the properties of {id}"
                     )));
@@ -531,4 +553,37 @@ fn in_library_copy(design: &Design, new: &BTreeMap<String, New>) -> Option<Diagn
         told.items = pins;
         told
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-EM-2.4: the pins of two body styles have one number, and what others keep there can differ.
+    #[test]
+    fn pins_of_one_number_keep_what_else_they_have() {
+        let texts = |volts: &str, note: &str| {
+            let all = [("em.v1.voltage_swing_v", volts), ("note", note)];
+            Texts::from(all.map(|(k, v)| (k.to_owned(), v.to_owned())))
+        };
+        let mut item = Message::new("schematic.types.SchematicSymbolInstance");
+        for note in ["plain", "de morgan"] {
+            let mut pin = Message::new("schematic.types.SchematicPin").with("number", "1");
+            set_texts(&mut pin, &texts("3", note));
+            let child = Message::new("schematic.types.SchematicSymbolChild");
+            item.push("definition.items", child.with("item", pin.pack()));
+        }
+        let pin = PinTexts {
+            was: texts("3", "plain"),
+            library: texts("3", "plain"),
+            own: Texts::from([("em.v1.voltage_swing_v".to_owned(), "5".to_owned())]),
+        };
+        let new = New {
+            own: None,
+            pins: BTreeMap::from([("1".to_owned(), pin)]),
+        };
+        new.put(&mut item);
+        let expected = ["de morgan", "plain"].map(|note| ("1".to_owned(), texts("5", note)));
+        assert_eq!(stated_in(&item).1, expected);
+    }
 }

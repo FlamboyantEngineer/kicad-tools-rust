@@ -5,7 +5,7 @@
 mod scratch;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
@@ -1106,6 +1106,66 @@ fn custom_properties(design: &ecad_model::Design) -> BTreeMap<String, String> {
     out
 }
 
+/// Makes units 2 and 3 of U1 the parts U4 and U5, since KiCad 11.0.0-rc1 can crash on a part with several.
+fn units_as_parts(file: &Path) {
+    let text = std::fs::read_to_string(file).unwrap();
+    let mut parts = text.split("\n\t(symbol\n").map(str::to_owned);
+    let mut out = parts.next().unwrap();
+    for part in parts {
+        let name = ["U1", "U4", "U5"][(1..=3)
+            .position(|u| part.contains(&format!("\n\t\t(unit {u})")))
+            .unwrap()];
+        out += "\n\t(symbol\n";
+        out += &part.replace("\"U1\"", &format!("\"{name}\""));
+    }
+    std::fs::write(file, out).unwrap();
+}
+
+/// KT-LIVE-4.4: what crashes KiCad 11.0.0-rc1 is refused, and it goes on.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn units_of_a_part_do_not_crash_kicad() {
+    let dir = electrical_sample("units");
+    let server = Server::start(&kicad_cli(), Some(&dir.join("main.kicad_sch"))).unwrap();
+    let kicad = Toolbox::new(vec![server.client().clone()]);
+    let before = kicad.schematic().unwrap().design().unwrap();
+    for id in ["301", "302"].map(|n| format!("00000000-0000-4000-8000-000000000{n}")) {
+        let electrical = json!({"reference": id, "property": "operating_mode", "value": "x"});
+        let locked = json!({"id": id, "locked": "LS_LOCKED"});
+        for (tool, args) in [
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": "U1", "value": "NEW"}]}),
+            ),
+            (
+                "edit_symbols",
+                json!({"changes": [{"reference": id, "dx": 2.54}]}),
+            ),
+            (
+                "edit_items",
+                json!({"document": "schematic", "update": [locked]}),
+            ),
+            (
+                "edit_electrical_properties",
+                json!({"changes": [electrical]}),
+            ),
+        ] {
+            let error = kicad.call(tool, &args).unwrap_err().to_string();
+            assert!(error.contains("U1 has several units"), "{tool}: {error}");
+        }
+    }
+    let after = kicad.schematic().unwrap().design().unwrap();
+    assert_eq!(after.schematic, before.schematic);
+    // Parts with one unit can have what the schema offers, such as supplies by name.
+    let rails = json!({"reference": "U2", "property": "supply_rails_v", "value": {"VDD": 1.8}});
+    let done = tool(
+        &kicad,
+        "edit_electrical_properties",
+        &json!({"changes": [rails]}),
+    );
+    assert_eq!(done["changed"], json!([0]));
+}
+
 /// KT-EM-2.1, KT-EM-2.4, KT-EM-3.2: the open schematic keeps what the tools set, also in its file.
 #[test]
 #[ignore = "needs KiCad 11"]
@@ -1114,6 +1174,7 @@ fn electrical_properties() {
     const FLAG: &str = "00000000-0000-4000-8000-000000000102";
     let dir = electrical_sample("electrical");
     let file = dir.join("main.kicad_sch");
+    units_as_parts(&file);
     let server = Server::start(&kicad_cli(), Some(&file)).unwrap();
     let kicad = Toolbox::new(vec![server.client().clone()]);
     let run = |name: &str, args: Json| tool(&kicad, name, &args);
@@ -1164,7 +1225,7 @@ fn electrical_properties() {
     assert_eq!(rise(&pin), json!(8e-10));
     assert_eq!(pin["library"]["em.v1.rise_time_s"], json!("2e-9"));
     // The other units and parts keep the library's.
-    assert_eq!(rise(&read("U1", "4")), json!(2e-9));
+    assert_eq!(rise(&read("U4", "4")), json!(2e-9));
     assert_eq!(rise(&read("U2", "2")), json!(2e-9));
     let stale = kicad.call("edit_electrical_properties", &args(false));
     assert!(
@@ -1286,6 +1347,7 @@ fn items_of_a_child_sheet_can_be_changed() {
     const PART: &str = "00000000-0000-4000-8000-000000000304";
     const ON_ROOT: &str = "00000000-0000-4000-8000-000000000303";
     let dir = electrical_sample("child-sheet");
+    units_as_parts(&dir.join("main.kicad_sch"));
     let server = Server::start(&kicad_cli(), Some(&dir.join("main.kicad_sch"))).unwrap();
     let kicad = Toolbox::new(vec![server.client().clone()]);
     let run = |name: &str, args: Json| tool(&kicad, name, &args);

@@ -74,6 +74,9 @@ candidate running without a window.
 - **4.4** Two faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
   window it stops answering when a second unit of a part placed in the same session is changed. After opening the file again it does not for some parts, and does for U1 of
   `tests/fixtures/electrical`, with and without properties at its pins.
+  So with this version `edit_symbols`, `edit_items` and `change_electrical` refuse to change a symbol of a part that has other units on the sheets,
+  before anything is sent and also in a dry run. The error says to save, close and change the file. One unit alone is refused too, since KiCad
+  does not tell whether another was changed before. `send_command` and `Document::update` do not look.
 
 ## KT-LIVE-5 Footprints and the schematic
 

@@ -32,7 +32,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "edit_electrical_properties",
-        description: "Set or reset electrical properties of placed symbols, single pins, labels and directives in the open schematic, in one undo step. Each change is for one property of one object. A change whose was does not hold any more is left out and listed in conflicts, and the others are made. objects has the values in force afterwards, also in a dry run. Defaults of library symbols are changed in the library, not here. KiCad 11.0.0-rc1 can crash when a second unit of one part is changed while the schematic is open, so change one unit only, or the closed file.",
+        description: "Set or reset electrical properties of placed symbols, single pins, labels and directives in the open schematic, in one undo step. Each change is for one property of one object. A change whose was does not hold any more is left out and listed in conflicts, and the others are made. objects has the values in force afterwards, also in a dry run. Defaults of library symbols are changed in the library, not here. Parts with several units are refused in KiCad 11.0.0-rc1, which can crash on them: change the closed file.",
         effect: Effect::Edits,
         scope: Scope::Schematic,
         properties: r#"
@@ -41,7 +41,7 @@ pub(super) const TOOLS: &[Entry] = &[
                 "pin": {"type": "string", "description": "The number of a pin of it, for a value of this pin."},
                 "label": {"type": "string", "description": "In place of a reference: the id of a label or directive, for a value of its net."},
                 "property": {"enum": ["spectrum", "susceptibility_spectrum", "repetition_frequency_hz", "rise_time_s", "fall_time_s", "edge_time_basis", "voltage_low_v", "voltage_high_v", "voltage_swing_v", "current_swing_a", "supply_voltage_v", "supply_rails_v", "source_impedance_ohm", "load_impedance_ohm", "input_capacitance_f", "output_capacitance_f", "receiver_vil_max_v", "receiver_vih_min_v", "allowable_noise_v", "target_impedance_ohm", "target_diff_impedance_ohm", "operating_mode", "drive_setting", "slew_setting", "ibis_file", "ibis_component", "ibis_model", "ibis_pin", "role", "aggressiveness", "susceptibility", "routing_priority"]},
-                "value": {"type": ["number", "string", "array"], "items": {"type": "object"}, "description": "In SI units, such as 1e-9 for a rise time of 1 ns. A spectrum is a list of {\"f_min_hz\", \"f_max_hz\", \"level\", \"kind\"}."},
+                "value": {"type": ["number", "string", "array", "object"], "items": {"type": "object"}, "description": "In SI units, such as 1e-9 for a rise time of 1 ns. supply_rails_v has volts by name, such as {\"VDD\": 1.8}. A spectrum is a list of {\"f_min_hz\", \"f_max_hz\", \"level\", \"kind\"}."},
                 "reset": {"type": "boolean", "description": "In place of a value: take the property off this object, with its evidence, so that the library's counts again."},
                 "evidence": {"type": "object", "description": "Where the value comes from. Give it whenever it is known.", "properties": {
                     "source_kind": {"enum": ["datasheet", "ibis", "measurement", "user", "estimate", "derived"]},
@@ -339,5 +339,20 @@ mod tests {
         let change = &tool.unwrap().schema["properties"]["changes"]["items"];
         let names = Property::ALL.map(Property::name);
         assert_eq!(change["properties"]["property"]["enum"], json!(names));
+    }
+
+    /// KT-EM-1.3: the schema lets through every kind of value, also supplies by name.
+    #[test]
+    fn supplies_by_name_can_be_set() {
+        let tool = super::super::tools();
+        let tool = tool.iter().find(|t| t.name == "edit_electrical_properties");
+        let change = &tool.unwrap().schema["properties"]["changes"]["items"];
+        let types = &change["properties"]["value"]["type"];
+        assert_eq!(*types, json!(["number", "string", "array", "object"]));
+        let given = json!({"reference": "U1", "property": "supply_rails_v",
+            "value": {"VDD": 1.8, "VEE": -5}});
+        let change = change_of(&Args(given.as_object().unwrap())).unwrap();
+        let rails = [("VDD".to_owned(), 1.8), ("VEE".to_owned(), -5.0)];
+        assert_eq!(change.value, Some(Value::Rails(rails.into())));
     }
 }

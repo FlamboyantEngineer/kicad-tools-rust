@@ -17,7 +17,10 @@ const MAIN: &str = include_str!("fixtures/electrical/main.kicad_sch");
 const LABEL: &str = "00000000-0000-4000-8000-000000000101";
 const SHEET_PIN: &str = "00000000-0000-4000-8000-000000000411";
 
-/// A KiCad that has the label of the fixture. One that `forgets` says yes to every change and keeps no properties.
+/// The ids of the units of U1, without their last figure.
+const UNIT: &str = "00000000-0000-4000-8000-00000000030";
+
+/// A KiCad that has the label and the part of the fixture. One that `forgets` says yes to every change and keeps no properties.
 struct Fake {
     tools: Toolbox,
     changes: Arc<Mutex<Vec<String>>>,
@@ -30,9 +33,9 @@ fn reply(command: &Message, forgets: bool) -> Message {
         Message::new("common.types.KIID").with("value", "root"),
     );
     match command.kind() {
-        "GetVersion" => {
-            Message::new("common.commands.GetVersionResponse").with("version.major", 11)
-        }
+        "GetVersion" => Message::new("common.commands.GetVersionResponse")
+            .with("version.major", 11)
+            .with("version.full_version", "11.0.0-rc1"),
         "GetOpenDocuments" => {
             let mut reply = Message::new("common.commands.GetOpenDocumentsResponse");
             if command.enumeration("type") == "DOCTYPE_SCHEMATIC" {
@@ -61,9 +64,24 @@ fn reply(command: &Message, forgets: bool) -> Message {
                 .with("id.value", LABEL)
                 .with("text.text", "CLK")
                 .with("custom_properties", old);
+            let labels = command.enums("types").iter().any(|t| t == "KOT_SCH_LABEL");
+            let units = (1..=3).map(|unit| {
+                Message::new("schematic.types.SchematicSymbolInstance")
+                    .with("id.value", format!("{UNIT}{unit}"))
+                    .with("unit.unit", unit)
+                    .with("reference_field.text.text", "U1")
+                    .pack()
+            });
             Message::new("common.commands.GetItemsResponse")
                 .with("status", "IRS_OK")
-                .with("items", label.pack())
+                .with_all(
+                    "items",
+                    if labels {
+                        units.chain([label.pack()]).collect()
+                    } else {
+                        units.collect::<Vec<_>>()
+                    },
+                )
         }
         "BeginCommit" => {
             Message::new("common.commands.BeginCommitResponse").with("id.value", "step")
@@ -189,5 +207,24 @@ fn what_does_not_fit_is_refused_before_anything_is_sent() {
         left["conflicts"][0]["why"],
         json!("it was changed meanwhile to 0.2")
     );
+    assert_eq!(kicad.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_part_with_several_units_is_refused_before_anything_is_sent() {
+    // KT-LIVE-4.4: 11.0.0-rc1 can crash, and what the user did not save would be lost.
+    let kicad = Fake::new(false);
+    let part = format!("{UNIT}1");
+    for change in [
+        json!({"reference": part, "property": "supply_rails_v", "value": {"VDD": 1.8}}),
+        json!({"reference": part, "pin": "2", "property": "rise_time_s", "value": 1e-9}),
+    ] {
+        for dry_run in [false, true] {
+            let label = json!({"label": LABEL, "property": "routing_priority", "value": 2});
+            let args = json!({"dry_run": dry_run, "changes": [label, change]});
+            let error = kicad.edit(&args).unwrap_err().to_string();
+            assert!(error.contains("U1 has several units"), "{error}");
+        }
+    }
     assert_eq!(kicad.changes(), Vec::<String>::new());
 }
