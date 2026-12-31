@@ -73,6 +73,7 @@ sheets ([PROJECT.md](PROJECT.md)).
 - **4.8** Each `custom_property` of a symbol, a pin, a label, a directive or a sheet pin is kept by its key, unchanged; of two with one key the last counts. For a pin,
   `library` has those of the library symbol. A part with a copy of the symbol for itself (`lib_name` other than `lib_id`) has in `library` those of the
   symbol that `lib_id` names, and in `own` what its copy has instead. When the schematic no longer has that symbol, all are its own. An `__meta` goes with its value.
+  A pin can override a library value without its evidence. The library's evidence stays in `library` even when the values themselves agree.
   Placed pins with other properties than the library symbol that the part uses give `kicad.sch.pin-properties-dropped`, since KiCad drops them.
 - **4.9** `NetLabel::uid` is the `uuid` of a label, directive or sheet pin.
 

@@ -1717,6 +1717,11 @@ impl<'s> SheetReader<'_, 's> {
                 );
                 Rc::default()
             });
+        // Every placement copies its body, so a small file can describe a huge sheet. Past the
+        // budget a symbol keeps its own fields and properties only.
+        let full = *self.placed < MAX_PLACED_ITEMS;
+        let empty = BTreeMap::new();
+        let library = if full { def.custom.as_ref() } else { &empty };
         let power = def.power;
         let mut sym = SchSymbol {
             lib_id,
@@ -1737,7 +1742,7 @@ impl<'s> SheetReader<'_, 's> {
             do_not_populate: n.flag("dnp"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
-            custom: with_library(custom_properties(n), &def.custom),
+            custom: with_library(custom_properties(n), library),
             ..SchSymbol::default()
         };
         let mut selection = self.pin_selection(&def, n);
@@ -1746,9 +1751,6 @@ impl<'s> SheetReader<'_, 's> {
             selection.base = Some(base.map(|def| def.pin_custom.clone()).unwrap_or_default());
         }
         self.note_pin_properties(&def, &selection, n);
-        // Every placement copies its body, so a small file can describe a huge sheet. Past the
-        // budget a symbol keeps its own fields only.
-        let full = *self.placed < MAX_PLACED_ITEMS;
         if full {
             self.instantiate(&def, &mut sym, xf, unit, style, &selection);
             let texts = sym.fields.iter().map(|f| &f.text);
@@ -2184,7 +2186,8 @@ impl SheetReader<'_, '_> {
         mut pin: Pin,
         pads: &HashMap<&str, &str>,
     ) {
-        self.expanded = self.expanded.saturating_add(1);
+        let each = 1 + custom_items(pin.custom.as_deref());
+        self.expanded = self.expanded.saturating_add(each);
         let numbers = expand_stacked_pin_number(&pin.number);
         // Look up the complete logical number before expanding stacks. A mapped
         // stack is one drawn pin driving several physical pads.
@@ -2230,12 +2233,8 @@ impl SheetReader<'_, '_> {
             return;
         };
         // The file's budget bounds the expansion over all pins and placements.
-        let each = 1 + custom_items(pin.custom.as_deref());
-        if self
-            .expanded
-            .saturating_add(numbers.len().saturating_mul(each))
-            > MAX_EXPANDED_ITEMS
-        {
+        let extra = numbers.len().saturating_sub(1).saturating_mul(each);
+        if self.expanded.saturating_add(extra) > MAX_EXPANDED_ITEMS {
             self.note(UNSUPPORTED, EXPANSION_BUDGET, node);
             pin.stack = None;
             sym.pins.push(pin);
@@ -2245,7 +2244,7 @@ impl SheetReader<'_, '_> {
         if let Some(stack) = &mut stack {
             set_numbers(stack, &pin.number, &numbers);
         }
-        self.expanded += (numbers.len() * each).saturating_sub(1);
+        self.expanded += extra;
         // The complete list can be thousands of characters. Cloning it with
         // every generated pin just to overwrite it would be quadratic.
         pin.number.clear();
@@ -2387,21 +2386,41 @@ pub(crate) fn pin_sides(
     used: BTreeMap<String, String>,
     base: Option<&BTreeMap<String, String>>,
 ) -> CustomProperties {
+    fn subject(k: &str) -> &str {
+        k.strip_suffix(EVIDENCE).unwrap_or(k)
+    }
+
+    if base.is_none() && (placed.is_empty() || *placed == used) {
+        return CustomProperties {
+            own: BTreeMap::new(),
+            library: used,
+        };
+    }
     let library = match base {
         None => used.clone(),
-        // One that the copy does not have was taken off this part.
+        // A missing value was taken off this part. Its evidence, however, can be absent just
+        // because the part overrides the value. A reset needs the library's evidence too.
         Some(base) => {
-            let base = base.iter().filter(|(k, _)| used.contains_key(*k));
+            let base = base.iter().filter(|(k, _)| {
+                used.contains_key(*k)
+                    || k.strip_suffix(EVIDENCE)
+                        .is_some_and(|v| used.contains_key(v))
+            });
             base.map(|(k, v)| (k.clone(), v.clone())).collect()
         }
     };
     let mut all = used;
-    all.extend(placed.iter().map(|(k, v)| (k.clone(), v.clone())));
+    for (k, v) in placed {
+        if all.get(k) != Some(v) {
+            all.insert(k.clone(), v.clone());
+        }
+    }
     // A value and its evidence stay together.
-    let subject = |k: &str| k.strip_suffix(EVIDENCE).unwrap_or(k).to_owned();
     let differ = all.iter().filter(|(k, v)| library.get(*k) != Some(v));
-    let own: BTreeSet<String> = differ.map(|(k, _)| subject(k)).collect();
-    all.retain(|k, _| own.contains(&subject(k)));
+    let absent = library.keys().filter(|k| !all.contains_key(*k));
+    let keys = differ.map(|(k, _)| k).chain(absent);
+    let own: BTreeSet<_> = keys.map(|k| subject(k).to_owned()).collect();
+    all.retain(|k, _| own.contains(subject(k)));
     CustomProperties { own: all, library }
 }
 
@@ -4121,6 +4140,28 @@ mod tests {
         assert_eq!(p1.position, Point::from_mm(116.19, -50.0));
         assert_eq!(r1.graphics.len(), 1);
         assert_eq!(sheet.labels[0].text.text, "SIG");
+    }
+
+    #[test]
+    fn a_placement_past_the_budget_keeps_only_its_own_properties() {
+        let text = r#"(kicad_sch (version 20261130)
+            (lib_symbols (symbol "L:S" (custom_property "library" "large")))
+            (symbol (lib_id "L:S") (custom_property "local" "first"))
+            (symbol (lib_id "L:S") (custom_property "local" "second")))"#;
+        let mut placed = MAX_PLACED_ITEMS - 1;
+        let read = read_sheet_raw(
+            "root.kicad_sch",
+            text,
+            &mut Vec::new(),
+            &HashMap::new(),
+            &mut placed,
+        )
+        .unwrap();
+        let first = read.sheet.symbols[0].custom.as_ref().unwrap();
+        let second = read.sheet.symbols[1].custom.as_ref().unwrap();
+        assert_eq!(first.library["library"], "large");
+        assert!(second.library.is_empty());
+        assert_eq!(second.own["local"], "second");
     }
 
     #[test]

@@ -99,10 +99,10 @@
 | Expanded texts of one board or footprint file | 64 MiB in all (`MAX_EXPANDED_TOTAL`) | Further texts stay as written, `kicad.pcb.unsupported` |
 | Work of expanding the texts of one document | 512 MiB written, 64 bytes counted for a variable (`MAX_EXPANSION_WORK`) | Further texts stay as written, `kicad.pcb.unsupported` or `kicad.sch.unsupported` |
 | One stacked pin number | 4,096 pins (`MAX_STACKED_PINS`) | Number stays as written |
-| Pins and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out; in a library further symbols have fields only |
+| Pins, their custom properties and unit bodies of one file | 524,288 items (`MAX_EXPANDED_ITEMS`) | Stacks stay as written, unit bodies are left out. Further library symbols keep only their own fields and properties |
 | Pins that are written for the pads of the pins of one symbol | 524,288 (`MAX_EXPANDED_ITEMS`) | Pins keep their own numbers, `kicad.lib.copper-not-written` |
 | Fields of the derived symbols of a library, inherited ones included | 524,288 (`MAX_EXPANDED_ITEMS`) | Further derived symbols keep their own fields only, `kicad.sch.unsupported` |
-| Bodies of placed symbols, all sheets of a schematic | 2,097,152 points, pins, pads and texts (`MAX_PLACED_ITEMS`) | Further symbols have fields only, `kicad.sch.unsupported` |
+| Bodies of placed symbols, all sheets of a schematic | 2,097,152 points, pins, pads, texts and custom properties (`MAX_PLACED_ITEMS`) | Further symbols keep only their own fields and properties, `kicad.sch.unsupported` |
 | Embedded file | 32 MiB, 128 MiB in all | Model path stays, `kicad.pcb.embedded-model` |
 | Sheet instances | 65,536, and 64 MiB of paths and names | Each sheet listed once |
 | Sheet names in page paths | 16 MiB | Further display paths are empty |
@@ -125,7 +125,7 @@
 
 - **4.1** Files before KiCad 5 in the S-expression format are read as far as they fit; legacy `.sch`, `.lib` and `.dcm` files are not read.
 - **4.2** New boards, schematics and projects are not written. Files that exist are changed in place: tracks, arcs, vias and
-  the places of footprints ([EDIT.md](EDIT.md)), the stack-up (KT-BOARD-10), and fields of placed symbols. All else on a board or a sheet cannot be
+  the places of footprints ([EDIT.md](EDIT.md)), the stack-up (KT-BOARD-10), fields of placed symbols and electrical properties (KT-EDIT-6). All else on a board or a sheet cannot be
   changed without KiCad.
 - **4.3** Design rule and electrical rule checks, zone filling and netlists are not done here.
 - **4.4** Worksheets (`.kicad_wks`) are not read.

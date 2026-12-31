@@ -13,6 +13,7 @@ use super::step::{Step, library_id, load_libraries};
 use super::symbols::Placed;
 use crate::edit::electrical::{self as edit, Edited, in_force, is_pin};
 use crate::edit::{ElectricalChange, ElectricalConflict, PropertyOwner};
+use crate::sch::expand_stacked_pin_number;
 
 /// Diagnostic code for a value that KiCad keeps in the schematic's copy of a library symbol.
 const IN_LIBRARY_COPY: &str = "kicad.live.in-library-copy";
@@ -71,25 +72,24 @@ pub(in crate::live) fn labels(design: &Design) -> impl Iterator<Item = (&str, &N
 /// The pin of a placed symbol that `number` stands for, one of those that it shows. The numbers of a stacked pin give the
 /// first of them.
 fn pin_of<'s>(symbol: &'s SchSymbol, number: &str) -> Option<&'s Pin> {
-    let at = symbol.pins.iter().position(|p| p.number == number)?;
-    symbol.pins.get(first_of_stack(&symbol.pins, at))
+    let mut pins = symbol.pins.as_slice();
+    while let Some(first) = pins.first() {
+        let (stack, rest) = pins.split_at(stack_len(first, pins.len()));
+        if stack.iter().any(|p| p.number == number) {
+            return Some(first);
+        }
+        pins = rest;
+    }
+    None
 }
 
-/// The place of the pin that is drawn for the one at `at`.
-fn first_of_stack(pins: &[Pin], at: usize) -> usize {
-    let upto = pins.iter().enumerate().take(at + 1);
-    let stack = upto.rev().find_map(|(i, p)| {
-        let stack = p.stack.as_ref()?;
-        // One whose numbers are mapped to pads stays one pin.
-        let count = if p.number.starts_with('[') {
-            1
-        } else {
-            stack.count
-        };
-        Some((i, count))
-    });
-    let stack = stack.filter(|(first, count)| at < first + count);
-    stack.map_or(at, |(first, _)| first)
+/// A stacked number mapped to pads stays one pin.
+fn stack_len(first: &Pin, left: usize) -> usize {
+    first
+        .stack
+        .as_ref()
+        .filter(|_| !first.number.starts_with('['))
+        .map_or(1, |s| s.count.clamp(1, left))
 }
 
 /// The properties of one pin.
@@ -159,35 +159,49 @@ impl New {
                 if let Some(own) = &self.own {
                     symbol.custom.get_or_insert_default().own.clone_from(own);
                 }
-                for at in 0..symbol.pins.len() {
-                    let drawn = symbol.pins.get(first_of_stack(&symbol.pins, at));
-                    let texts = drawn.and_then(|p| self.pins.get(&p.number));
-                    if let Some((texts, pin)) = texts.zip(symbol.pins.get_mut(at)) {
-                        pin.custom = Some(Box::new(CustomProperties {
-                            own: texts.own.clone(),
-                            library: texts.library.clone(),
-                        }));
+                if self.pins.is_empty() {
+                    continue;
+                }
+                let mut pins = symbol.pins.as_mut_slice();
+                while let Some(first) = pins.first() {
+                    let count = stack_len(first, pins.len());
+                    let texts = self.pins.get(&first.number);
+                    let (stack, rest) = pins.split_at_mut(count);
+                    if let Some(texts) = texts {
+                        for pin in stack {
+                            pin.custom = Some(Box::new(CustomProperties {
+                                own: texts.own.clone(),
+                                library: texts.library.clone(),
+                            }));
+                        }
                     }
+                    pins = rest;
                 }
             }
         }
     }
 
     /// Puts the properties into the item that KiCad gave.
-    fn put(&self, item: &mut Message) {
+    fn put(&self, item: &mut Message) -> Result<(), ApiError> {
         if let Some(own) = &self.own {
             set_texts(item, own);
         }
         if self.pins.is_empty() {
-            return;
+            return Ok(());
         }
+        let mut missing: BTreeSet<_> = self.pins.keys().collect();
         for child in item.messages_mut("definition.items") {
             let pin = child.message("item").and_then(Message::unpack);
             let Some(mut pin) = pin.filter(|p| p.kind() == "SchematicPin") else {
                 continue;
             };
-            let mut new = self.pins.iter();
-            if let Some((_, texts)) = new.find(|(n, _)| is_pin(pin.text("number"), n)) {
+            let number = pin.text("number");
+            let found = self.pins.get_key_value(number).or_else(|| {
+                let stack = expand_stacked_pin_number(number)?;
+                stack.iter().find_map(|n| self.pins.get_key_value(n))
+            });
+            if let Some((number, texts)) = found {
+                missing.remove(number);
                 let edited = Edited {
                     was: texts.was.clone(),
                     now: in_force(&texts.library, &texts.own),
@@ -197,6 +211,13 @@ impl New {
                 child.set("item", pin.pack());
             }
         }
+        if let Some(number) = missing.first() {
+            return Err(ApiError::UnexpectedAnswer(format!(
+                "KiCad did not give pin {number} of {} in its definition",
+                item_id(item)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -477,7 +498,7 @@ pub(in crate::live) fn change(
     step.send(schematic, "Change electrical properties", || {
         for (sheet, items) in items {
             let sent = items.iter();
-            let sent: BTreeMap<_, _> = sent
+            let mut sent: BTreeMap<_, _> = sent
                 .map(|i| (item_id(i).to_owned(), (texts_of(i), pins_in(i))))
                 .collect();
             for item in step.update(&sheet, items)? {
@@ -486,7 +507,7 @@ pub(in crate::live) fn change(
                     // Without a change of its pins a symbol goes without them.
                     *own == texts_of(&item) && (pins.is_empty() || *pins == pins_in(&item))
                 };
-                if !sent.get(id).is_some_and(kept) {
+                if !sent.remove(id).as_ref().is_some_and(kept) {
                     return Err(ApiError::UnexpectedAnswer(format!(
                         "KiCad did not keep the properties of {id}"
                     )));
@@ -525,7 +546,7 @@ fn on_sheets(
         items.retain(|item| missing.remove(item_id(item)));
         for item in &mut items {
             if let Some(new) = new.get(item_id(item)) {
-                new.put(item);
+                new.put(item)?;
             }
         }
         if !items.is_empty() {
@@ -588,7 +609,7 @@ mod tests {
             own: None,
             pins: BTreeMap::from([("1".to_owned(), pin)]),
         };
-        new.put(&mut item);
+        new.put(&mut item).unwrap();
         let expected = ["de morgan", "plain"].map(|note| ("1".to_owned(), texts("5", note)));
         assert_eq!(pins_in(&item), expected);
     }

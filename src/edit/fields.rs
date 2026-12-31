@@ -9,7 +9,7 @@ use super::editor::{header, inside};
 use super::{EditError, FieldChange, FieldConflict, FieldsChanged};
 use crate::Error;
 use crate::sch::{field_value, file_version, property_parts, symbol_id};
-use crate::sexpr::{Node, root_lists};
+use crate::sexpr::{Node, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after};
 use crate::write::{hidden_field, quote};
 
@@ -73,8 +73,7 @@ fn unit(node: &Node<'_>) -> Option<u32> {
 }
 
 impl<'t> Sheet<'t> {
-    pub(super) fn new(text: &'t str) -> Result<Self, EditError> {
-        let root = root_lists(text)?;
+    pub(super) fn new(text: &'t str, root: &RootLists<'_>) -> Result<Self, EditError> {
         let head = root.atoms.first().and_then(|(_, n)| n.as_str());
         if head != Some("kicad_sch") {
             let found = head.unwrap_or("").to_owned();
@@ -83,7 +82,7 @@ impl<'t> Sheet<'t> {
                 found,
             }));
         }
-        let version = file_version(&header(&root, &["version"]));
+        let version = file_version(&header(root, &["version"]));
         let mut out = Self {
             text,
             version,
@@ -428,7 +427,7 @@ impl<'t> Sheet<'t> {
 /// When the text is not a KiCad schematic, a field has no name, or a name or a text has a line break, a NUL
 /// character, or something that KiCad reads as another character, such as `{slash}`.
 pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChanged, EditError> {
-    let mut sheet = Sheet::new(text)?;
+    let mut sheet = Sheet::new(text, &root_lists(text)?)?;
     let whole = |t: &str| !t.contains(['\0', '\r', '\n']);
     let bad = changes.iter().enumerate().filter(|(_, c)| {
         !whole(&c.field) || !whole(&c.text) || sheet.read(&c.field, &c.text) != c.text

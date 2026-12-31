@@ -378,15 +378,11 @@ pub(crate) fn with_custom_properties(
         let texts = properties.iter().map(|(k, v)| super::custom_property(k, v));
         format!("(x {})", texts.collect::<Vec<_>>().join(" "))
     };
-    let mut out = original.to_owned();
-    // The last of two with one key counts. When it goes, the one before it is to go too.
-    loop {
-        let old = custom_properties(&crate::sexpr::parse(&out)?);
-        if old == *new {
-            return Ok(out);
-        }
-        out = patch(&out, &list(&old), &list(new))?;
+    let old = custom_properties(&crate::sexpr::parse(original)?);
+    if old == *new {
+        return Ok(original.to_owned());
     }
+    patch(original, &list(&old), &list(new))
 }
 
 /// Applies to the list `original` what changed from `before` to `after`.
@@ -463,6 +459,17 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
         for (i, j) in changes {
             let new = j.map(|j| &after[as_[j].0.clone()]);
             let old = i.map(|i| &before[bs[i].0.clone()]);
+            if h == CUSTOM_PROPERTY
+                && j.is_none()
+                && let Some(i) = i
+            {
+                // Removing just the last occurrence would bring an earlier value back.
+                let key = name_of(&bs[i].1);
+                for (r, _) in os.iter().filter(|(_, n)| name_of(n) == key) {
+                    edits.put(&with_line(original, r), String::new())?;
+                }
+                continue;
+            }
             let at_original = match i {
                 // What the reader leaves out can be in the file all the same.
                 None if h == "attr" => {
@@ -963,6 +970,42 @@ fn units(s: &SchSymbol) -> Vec<(u32, &[Pin], &[SchGraphic])> {
     out
 }
 
+/// Two pins that exchange their numbers stay the pins they are.
+fn pin_changes(before: &[Pin], after: &[Pin]) -> Vec<(Option<usize>, Option<usize>)> {
+    align(
+        before,
+        after,
+        |a, b| a == b,
+        &[
+            &|a, b| a.number == b.number && a.name == b.name,
+            &|a, b| a.position == b.position && a.name == b.name,
+            &|a, b| a.number == b.number,
+            &|a, b| a.position == b.position,
+        ],
+    )
+}
+
+/// A caller editing a pin's drawing need not supply the pin's library properties.
+fn keep_pin_properties(before: &SchSymbol, after: &mut SchSymbol) {
+    let updated =
+        std::iter::once(&mut after.pins).chain(after.other_units.iter_mut().map(|u| &mut u.pins));
+    for ((_, old, _), new) in units(before).into_iter().zip(updated) {
+        if !old.iter().any(|p| p.custom.is_some()) || old == new.as_slice() {
+            continue;
+        }
+        for (i, j) in pin_changes(old, new) {
+            let Some(source) = i.and_then(|i| old[i].custom.as_deref()) else {
+                continue;
+            };
+            let Some(j) = j else { continue };
+            let target = new[j].custom.get_or_insert_default();
+            if target.library.is_empty() {
+                target.library.clone_from(&source.library);
+            }
+        }
+    }
+}
+
 /// Changes the drawings of a unit from `old` to `new`. `shown` holds the items of `entry` that they
 /// were read from, with the unit of each, 0 for all units, and `body` is the place of the unit's own
 /// items. Gives the new drawings of a unit without such a place.
@@ -1172,6 +1215,7 @@ pub(crate) fn symbol(
     let mut after = after.clone();
     super::symbol::number_by_pads(&mut after, &mut told);
     reconcile(before, &mut after);
+    keep_pin_properties(before, &mut after);
     let after = &after;
     let nothing = Unmodelled::default();
     let written = |s: &SchSymbol, name: &str| super::symbol::entry(s, name, version, &nothing);
@@ -1219,17 +1263,8 @@ pub(crate) fn symbol(
         let shown = || inside.iter().filter(|(_, _, u)| *u == 0 || *u == old.0);
         let write =
             |p: &Pin, exact: bool| with_line_ends(super::symbol::pin(p, version, exact), line_end);
-        let number = |a: &Pin, b: &Pin| a.number == b.number;
-        let place = |a: &Pin, b: &Pin| a.position == b.position;
-        // Two pins that exchange their numbers stay the pins they are.
-        let tests: [Same<'_, Pin>; 4] = [
-            &|a, b| a.number == b.number && a.name == b.name,
-            &|a, b| a.position == b.position && a.name == b.name,
-            &number,
-            &place,
-        ];
         let mut new_unit = String::new();
-        for (i, j) in align(old.1, new.1, |a, b| a == b, &tests) {
+        for (i, j) in pin_changes(old.1, new.1) {
             let Some(i) = i else {
                 let pin = &new.1[j.unwrap_or_default()];
                 // One that moved and changed its number is still not one without text sizes.
