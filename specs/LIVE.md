@@ -60,7 +60,8 @@ candidate running without a window.
 - **3.2** `Board::design` and `Schematic::design` give the open document with its unsaved changes as `read_board` and `read_project`
   give a file. The schematic's sheets come from KiCad, the project's settings from disk. Sheets may be named from their parent's
   folder, from `${KIPRJMOD}` or by a full path. One that KiCad does not give is missing with a diagnostic, never read from disk.
-- **3.3** `Schematic` commands reach all sheets. After `on(sheet)` they are limited to that sheet, and new items go there.
+- **3.3** `Schematic` commands reach all sheets. After `on(sheet)` they are limited to that sheet, and new items go there. KiCad 11.0.0-rc1 changes an item of
+  another sheet than the root only after `on` its sheet.
 
 ## KT-LIVE-4 Changing
 

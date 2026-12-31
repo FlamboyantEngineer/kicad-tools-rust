@@ -63,6 +63,9 @@ KiCad refuses a library with a token it does not know, so each form is written f
   symbol go then, reported. Beyond `MAX_EXPANDED_ITEMS` the pins stay as they are, and the pads are reported.
 - **3.7** Question marks at the end of a reference are left out. `*` as a reference or value stands for none: `U` or the name of the symbol is
   written, and it is reported.
+- **3.8** The custom properties of library pins are written from version 20261106 on, in the order of their keys. A symbol taken from a sheet has those of its library. Reported
+  as left out: those of pins in an older version, the values that a placed pin has for itself, and those of the symbol itself, for which KiCad has no place (KT-EM-4.2).
+- **3.9** A pin without any keeps those of the pin that it replaces or changes.
 
 ## KT-WSYM-4 Replacing
 

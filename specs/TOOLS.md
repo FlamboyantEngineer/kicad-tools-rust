@@ -9,7 +9,7 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 | Any document | `get_session`, `list_items`, `get_items`, `get_item_schema`, `edit_items`, `get_selection`, `select_items`, `run_design_checks`, `get_design_changes`, `save_document`, `revert_document`, `export_file`, `send_command` |
 | Board | `list_nets`, `get_footprint_pads`, `edit_footprints`, `add_footprints`, `add_tracks`, `edit_tracks`, `create_groups`, `create_placement_areas`, `repeat_layout`, `check_connectivity`, `list_track_corners`, `fillet_tracks`, `snap_to_grid`, `refresh_footprints`, `update_pcb_from_schematic` |
 | Zones | `list_zones`, `add_zones`, `edit_zones`, `reorder_zones`, `merge_zones`, `refill_zones` |
-| Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb` |
+| Schematic | `list_schematic_nets`, `get_symbol_pins`, `place_symbols`, `connect_pins`, `edit_symbols`, `add_sheets`, `copy_sheet`, `reuse_sheet`, `move_to_sheet`, `check_schematic_layout`, `update_schematic_from_pcb`, `get_electrical_properties`, `edit_electrical_properties` |
 | Settings | `get_settings`, `update_settings`, `update_net_classes` |
 | Libraries | `list_libraries`, `find_library_items`, `get_library_item`, `reload_libraries`, `open_footprint`, `find_library_uses`, `manage_library`, `manage_library_items`, `extract_library_items`, `restore_library_backup`, `compare_footprints` |
 | Pictures and models | `capture_image`, `measure_3d_models` |
@@ -134,6 +134,11 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **4.13** Symbols are named as footprints are (3.1): by reference or id, and only when none has that name by a pattern, so `R?` is the part
   without a number while there is one. A `reference` that names one part, for a change, a connection or the end of a wire, is an error when it
   fits several. The units of a part with a number are one part; several parts called `R?` are told apart by their ids.
+- **4.14** `get_electrical_properties` gives the properties of [EM-AWARE.md](EM-AWARE.md) of symbols, pins, labels and directives with the version of the schema and the revision of the
+  schematic. `own` and `library` have the texts. `effective` has what `ecad_model::electrical::resolve` makes of this one object with its symbol and library, each value with its
+  origin and what it replaces, and `faults` what is wrong. What labels say about the net of a pin is not joined.
+- **4.15** `edit_electrical_properties` makes the changes of KT-OPS-3.7. `objects` has the changed ones as they are afterwards, in a dry run as they would be. Conflicts are listed
+  by the place of their change.
 
 ## KT-TOOLS-5 Exports and settings
 

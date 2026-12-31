@@ -1,6 +1,6 @@
 # EM-aware autorouter: native electrical metadata and interoperability
 
-Status: proposed requirements, 2026-12-30. KiCad 11+ only for native metadata authoring. Existing older file import remains backward compatible. CAD-independent schema is owned by ecad-model in pcb-viewer-rust; this document defines the normative KiCad property encoding. No Altium work in this phase.
+Status: requirements of 2026-12-30. What this library has of them, and what KiCad 11.0.0-rc1 does, is in KT-EM-4 and KT-EM-5 below. KiCad 11+ only for native metadata authoring. Existing older file import remains backward compatible. CAD-independent schema is owned by ecad-model in pcb-viewer-rust; this document defines the normative KiCad property encoding. No Altium work in this phase.
 
 ## Existing surfaces
 
@@ -81,3 +81,44 @@ Higher supplied valid field replaces lower field only; missing inherits; provena
 **KT-EM-3.2** For KiCad 11+ actual supported build, verify file read/write -> native open/save -> reread and live create/update/read/save/reload where supported. Assert keys/values, scope, identities, unknown properties, effective quantities and sources; verify existing net connectivity/ERC metadata unchanged. Use fabricated temporary fixtures; preserve original sources and native formatting where existing writers can patch. Capture build/version, commands and pass/fail evidence. Unsupported native behavior must surface diagnostic, not pretend success.
 
 **KT-EM-3.3** Test unchanged behavior when no EM properties or older files are read, arbitrary property round trips, copy/replace/export with pinned model, live revision conflict and cancelled write, all raw and typed round trips. Shared model golden fixture consumed by router and app must produce identical resolved values and diagnostics. Implement applicable tests and update existing specs/index in implementation PR. No change to routing algorithm in this library.
+
+## KT-EM-4 What KiCad 11.0.0-rc1 does
+
+Found on 2026-12-31 with the image `kicad/kicad:11.0.0-rc1` (release build of Dec 18 2026 23:51:26, Debian 13; `kicad-cli version` prints
+`11.0.0`), which writes schematics and symbol libraries of version 20261130. The commands were `kicad-cli sch upgrade --force`,
+`kicad-cli sym upgrade --force`, `kicad-cli sch erc`, `kicad-cli sch export netlist`, and `kicad-cli api-server --socket <socket> <file>` with
+`GetItems`, `GetItemsById`, `UpdateItems`, `PlaceSymbolFromLibrary` and `SaveDocument`. The tests `electrical_properties` and
+`electrical_properties_in_files` in `tests/live.rs` repeat what this library relies on. The editor with a window was not tried.
+
+- **4.1** `(custom_property "key" "value")` stays through open and save on local, global and hierarchical labels, directives (`netclass_flag`), placed
+  symbols, sheets, sheet pins, wires, and pins of library symbols, in a library and in `lib_symbols`. KiCad writes them sorted by key, after the
+  `uuid` and the fields; on a library pin after `alternate`, on a placed symbol before `instances`.
+- **4.2** A library symbol itself has none. KiCad refuses the whole file when one is there or on a unit of it: "Failed to load schematic", "Unable
+  to load library". Its API has no place for them either. So there are no defaults for a whole symbol, only for its pins.
+- **4.3** A placed pin has no properties of its own. At load KiCad gives it those of the pin in the library symbol that the part uses, and drops others without
+  a word. A part whose pin differs uses a library symbol of its own in the schematic: `BUF2_1` in `lib_symbols`, `(lib_name "BUF2_1")`
+  beside an unchanged `lib_id`. A file in this form is kept, also the unused first symbol.
+- **4.4** The text is escaped as other texts are: `\"`, `\\`, `\n`, `\r`. A tab stays. `{slash}`, `${VAR}`, `~`, blanks at the ends and an empty value stay as they are.
+  Of two with one key the last stays.
+- **4.5** KiCad's list of file versions has custom properties from 20260830 and those of pins and sheet pins from 20261106. rc1 also takes them in files of older
+  versions, back to 20211123, and refuses files of versions after its own.
+- **4.6** Placing a symbol copies the properties of its library pins into the schematic. A copy there does not follow the library, and the rule
+  check does not tell when only these properties differ. A netlist does not have them.
+- **4.7** Through the API, labels, directives and symbols take `custom_properties`, and pins take them in the `definition` of their symbol. When another symbol on the
+  sheet uses the same library symbol, KiCad makes the copy of 4.3. When none does, it changes the one that is there, and the value then reads as the
+  library's. A pin alone cannot be read or changed ("SCH_PIN_T is not supported"), and pins of sheets come without properties. An item is changed through its own
+  sheet only; through the root sheet it "does not exist".
+- **4.8** After any `UpdateItems` of a symbol, also one that changes nothing, the rule check warns of `lib_symbol_mismatch` for it, and the pins of its
+  other units get new ids. The change of a file has neither effect.
+
+## KT-EM-5 What this library does
+
+- **5.1** Reading gives `SchSymbol::custom`, `Pin::custom`, `NetLabel::custom` and `NetLabel::uid`, with every key as written. `library` has the properties of the library pin,
+  `own` those that the part has instead (KT-SCH-4.8). Properties of a placed pin that KiCad would drop (4.3) are read and give
+  `kicad.sch.pin-properties-dropped`.
+- **5.2** Files are changed as in KT-EDIT-6, the open schematic as in KT-OPS-3.7, and agents have the tools of KT-TOOLS-4.14 and 4.15. All use `Value`, `Meta` and
+  `resolve` of `ecad_model::electrical` and have no rules of their own.
+- **5.3** Properties of a library symbol itself are read where a file has them and never written: `fault` of the change, and a loss that
+  `write::symbol` reports.
+- **5.4** Values of whole nets are not joined here: buses, repeated sheets, variants, pads without a pin and conflicting labels belong to `ecad-project`.
+  Whether a library has other values than its copy in the schematic is not reported.

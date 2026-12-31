@@ -14,7 +14,9 @@ use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 use super::symbol::NEWEST;
 use super::{FootprintOptions, Form, Losses, Unmodelled, quote};
 use crate::library::{Changed, LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
-use crate::sch::{CUSTOM_PROPERTY, custom_properties, symbol_id};
+#[cfg(feature = "edit")]
+use crate::sch::custom_properties;
+use crate::sch::{CUSTOM_PROPERTY, symbol_id};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -367,6 +369,7 @@ fn in_place_of(arc: &str, circle: &str) -> Result<String, ParseError> {
 }
 
 /// Gives the item `original` the custom properties `new` in place of all it has.
+#[cfg(feature = "edit")]
 pub(crate) fn with_custom_properties(
     original: &str,
     new: &BTreeMap<String, String>,
