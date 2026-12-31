@@ -197,7 +197,7 @@ impl ElectricalChange {
 }
 
 /// The properties in force on a pin. A value of its own comes with its own evidence.
-fn in_force(library: &Texts, own: &Texts) -> Texts {
+pub(crate) fn in_force(library: &Texts, own: &Texts) -> Texts {
     let mut out = library.clone();
     out.retain(|k, _| {
         let subject = k.strip_suffix(EVIDENCE).unwrap_or(k);
@@ -207,7 +207,7 @@ fn in_force(library: &Texts, own: &Texts) -> Texts {
     out
 }
 
-fn is_pin(number: &str, asked: &str) -> bool {
+pub(crate) fn is_pin(number: &str, asked: &str) -> bool {
     number == asked
         || expand_stacked_pin_number(number).is_some_and(|all| all.iter().any(|n| n == asked))
 }

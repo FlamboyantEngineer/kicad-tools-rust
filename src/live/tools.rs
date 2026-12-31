@@ -20,6 +20,7 @@
 mod arguments;
 mod board;
 mod bytes;
+mod electrical;
 mod items;
 mod librarian;
 mod library;
@@ -109,11 +110,12 @@ struct Entry {
 /// The kinds of documents the tools work on.
 const KINDS: [&str; 2] = ["DOCTYPE_PCB", "DOCTYPE_SCHEMATIC"];
 
-const GROUPS: [&[Entry]; 13] = [
+const GROUPS: [&[Entry]; 14] = [
     items::TOOLS,
     board::TOOLS,
     zones::TOOLS,
     schematic::TOOLS,
+    electrical::TOOLS,
     settings::TOOLS,
     library::TOOLS,
     librarian::TOOLS,

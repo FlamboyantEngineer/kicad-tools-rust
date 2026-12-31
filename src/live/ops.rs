@@ -18,6 +18,7 @@
 
 pub(super) mod connect;
 mod connectivity;
+pub(super) mod electrical;
 pub(super) mod fillet;
 pub(super) mod items;
 pub(super) mod layout;
@@ -34,6 +35,7 @@ pub use connect::{
     Connected, Connections, LabelKind, NetMark, NetStyle, PinName, PinNet, WireEnd, connect_pins,
 };
 pub use connectivity::{OpenNet, connectivity};
+pub use electrical::{ElectricalReport, change_electrical};
 pub use fillet::{
     Corner, FilletOptions, FilletReport, NotRounded, SkippedCorner, fillet, sharp_corners,
 };

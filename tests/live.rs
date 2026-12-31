@@ -1062,3 +1062,219 @@ fn zones_keep_what_they_are_given() {
     assert!(!text().contains("Dots"));
     kicad.board().unwrap().save().unwrap();
 }
+
+/// The invented design with electrical properties, and its library.
+fn electrical_sample(name: &str) -> scratch::Project {
+    let dir = scratch::Project::new(name);
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/electrical");
+    for file in [
+        "main.kicad_sch",
+        "channel.kicad_sch",
+        "demo.kicad_sym",
+        "main.kicad_pro",
+    ] {
+        std::fs::copy(from.join(file), dir.join(file)).unwrap();
+    }
+    let table = table("sym_lib_table", "demo.kicad_sym").replace("\"parts\"", "\"demo\"");
+    std::fs::write(dir.join("sym-lib-table"), table).unwrap();
+    dir
+}
+
+fn kicad_cli() -> PathBuf {
+    let cli = std::env::var_os("KICAD_CLI").map(PathBuf::from);
+    cli.or_else(find_cli).expect("KICAD_CLI names a kicad-cli")
+}
+
+/// All custom properties of a design: by symbol or label, and by pin.
+fn custom_properties(design: &ecad_model::Design) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for sheet in &design.schematic.as_ref().unwrap().sheets {
+        for symbol in &sheet.symbols {
+            let id = symbol.uid.as_deref().unwrap();
+            out.insert(id.to_owned(), format!("{:?}", symbol.custom));
+            for pin in &symbol.pins {
+                out.insert(format!("{id} {}", pin.number), format!("{:?}", pin.custom));
+            }
+        }
+        let pins = sheet.sheet_symbols.iter().flat_map(|s| &s.pins);
+        for label in sheet.labels.iter().chain(pins) {
+            if let Some(id) = &label.uid {
+                out.insert(id.clone(), format!("{:?}", label.custom));
+            }
+        }
+    }
+    out
+}
+
+/// KT-EM-2.1, KT-EM-2.4, KT-EM-3.2: the open schematic keeps what the tools set, also in its file.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn electrical_properties() {
+    const CLOCK: &str = "00000000-0000-4000-8000-000000000101";
+    const FLAG: &str = "00000000-0000-4000-8000-000000000102";
+    let dir = electrical_sample("electrical");
+    let file = dir.join("main.kicad_sch");
+    let server = Server::start(&kicad_cli(), Some(&file)).unwrap();
+    let kicad = Toolbox::new(vec![server.client().clone()]);
+    let run = |name: &str, args: Json| tool(&kicad, name, &args);
+    let nets = || run("list_schematic_nets", json!({}));
+    let findings = || {
+        let found = kicad.schematic().unwrap().check().unwrap().findings;
+        let told = found
+            .into_iter()
+            .map(|f| (f.diagnostic.code, f.diagnostic.items));
+        // KiCad 11.0.0-rc1 gives this one to every symbol that its API updates, also with nothing changed.
+        told.filter(|(code, _)| code != "lib_symbol_mismatch")
+            .collect::<BTreeSet<_>>()
+    };
+    let read = |reference: &str, number: &str| {
+        let found = run(
+            "get_electrical_properties",
+            json!({"references": [reference]}),
+        );
+        let rows = found["objects"].as_array().unwrap().clone();
+        let mut pins = rows.iter().flat_map(|r| r["pins"].as_array().unwrap());
+        pins.find(|p| p["number"] == number).unwrap().clone()
+    };
+    let (nets_before, findings_before) = (nets(), findings());
+    let found = run("get_electrical_properties", json!({}));
+    assert_eq!(found["schema_version"], json!(1));
+    let revision = found["revision"].clone();
+    let rise = |pin: &Json| pin["effective"]["rise_time_s"]["value"]["value"].clone();
+    assert_eq!(rise(&read("U1", "2")), json!(2e-9));
+
+    // One pin of one part, a label, a directive and a symbol, in one step.
+    let args = |dry_run: bool| {
+        json!({"dry_run": dry_run, "expected_revision": revision, "changes": [
+            {"reference": "U1", "pin": "2", "property": "rise_time_s", "value": 8e-10, "was": "2e-9",
+             "evidence": {"source_kind": "measurement", "confidence": "medium", "note": "Ω \"scope\""}},
+            {"label": CLOCK, "property": "allowable_noise_v", "value": 0.15},
+            {"label": FLAG, "property": "target_impedance_ohm", "reset": true},
+            {"reference": "R1", "property": "operating_mode", "value": "slow"},
+            {"label": CLOCK, "property": "routing_priority", "value": 4, "was": "9"}]})
+    };
+    let planned = run("edit_electrical_properties", args(true));
+    assert_eq!(planned["applied"], json!(false));
+    assert_eq!(rise(&read("U1", "2")), json!(2e-9));
+    let made = run("edit_electrical_properties", args(false));
+    assert_eq!(made["changed"], json!([0, 1, 2, 3]));
+    assert_eq!(made["conflicts"][0]["change"], json!(4));
+    assert_eq!(made["objects"], planned["objects"]);
+    let pin = read("U1", "2");
+    assert_eq!(rise(&pin), json!(8e-10));
+    assert_eq!(pin["library"]["em.v1.rise_time_s"], json!("2e-9"));
+    // The other units and parts keep the library's.
+    assert_eq!(rise(&read("U1", "4")), json!(2e-9));
+    assert_eq!(rise(&read("U2", "2")), json!(2e-9));
+    let stale = kicad.call("edit_electrical_properties", &args(false));
+    assert!(
+        matches!(stale, Err(ApiError::Changed { .. })),
+        "the revision is another: {stale:?}"
+    );
+
+    // U2 is the only part with this symbol on its sheet, so KiCad changes the copy.
+    let one = |change: Json| run("edit_electrical_properties", json!({"changes": [change]}));
+    let swing = |more: Json| {
+        let mut change = json!({"reference": "U2", "pin": "2", "property": "voltage_swing_v"});
+        change
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        change
+    };
+    let done = one(swing(json!({"value": 1.8})));
+    assert_eq!(
+        done["notes"][0]["code"],
+        json!("kicad.live.in-library-copy")
+    );
+    let volts = || read("U2", "2")["effective"]["voltage_swing_v"]["value"]["value"].clone();
+    assert_eq!(volts(), json!(1.8));
+    assert_eq!(one(swing(json!({"reset": true})))["changed"], json!([0]));
+    assert_eq!(volts(), json!(3.3));
+
+    // Nothing else has changed, and the file has it all.
+    assert_eq!(nets(), nets_before);
+    assert_eq!(findings(), findings_before);
+    let open = kicad.schematic().unwrap().design().unwrap();
+    run("save_document", json!({"document": "schematic"}));
+    drop(server);
+    let saved = kicad_tools::read_project(&dir.join("main.kicad_pro")).unwrap();
+    assert_eq!(custom_properties(&saved), custom_properties(&open));
+    let server = Server::start(&kicad_cli(), Some(&file)).unwrap();
+    let again = server.client().schematic().unwrap().design().unwrap();
+    assert_eq!(custom_properties(&again), custom_properties(&open));
+}
+
+/// KT-EM-2.1, KT-EM-3.2: KiCad reads and saves again what this library writes into closed files.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn electrical_properties_in_files() {
+    use ecad_model::electrical::{Property, Value};
+    use kicad_tools::edit::{ElectricalChange, Keep, PropertyOwner, change_electrical_in_file};
+
+    let dir = electrical_sample("electrical-files");
+    let set = |owner: PropertyOwner, property: Property, value: f64| ElectricalChange {
+        owner,
+        property,
+        value: Some(Value::Number(value)),
+        meta: None,
+        was: None,
+    };
+    let pin = |symbol: &str, pin: &str| PropertyOwner::Pin {
+        symbol: symbol.into(),
+        pin: pin.into(),
+    };
+    let read = || kicad_tools::read_project(&dir.join("main.kicad_pro")).unwrap();
+    let upgrade = |kind: &str, file: &str| {
+        let mut command = std::process::Command::new(kicad_cli());
+        let command = command.args([kind, "upgrade", "--force"]);
+        assert!(command.arg(dir.join(file)).status().unwrap().success());
+    };
+    let part = PropertyOwner::Symbol {
+        symbol: "00000000-0000-4000-8000-000000000301".into(),
+    };
+    let sheet_pin = PropertyOwner::Label {
+        id: "00000000-0000-4000-8000-000000000411".into(),
+    };
+    let default = PropertyOwner::LibraryPin {
+        symbol: "BUF2".into(),
+        pin: "2".into(),
+    };
+    let work = [
+        (
+            "main.kicad_sch",
+            vec![
+                set(pin("U1", "2"), Property::RiseTimeS, 8e-10),
+                set(pin("U1", "3"), Property::AllowableNoiseV, 0.3),
+                set(part, Property::SupplyVoltageV, 1.8),
+                set(sheet_pin, Property::RoutingPriority, 3.0),
+            ],
+        ),
+        (
+            "channel.kicad_sch",
+            vec![set(pin("U3", "2"), Property::VoltageSwingV, 1.8)],
+        ),
+        (
+            "demo.kicad_sym",
+            vec![set(default, Property::SourceImpedanceOhm, 30.0)],
+        ),
+    ];
+    for (file, changes) in &work {
+        let done = change_electrical_in_file(&dir.join(file), changes, Keep::Nothing).unwrap();
+        assert_eq!(done.changed.len(), changes.len());
+    }
+    let written = custom_properties(&read());
+    let library = || {
+        let text = std::fs::read_to_string(dir.join("demo.kicad_sym")).unwrap();
+        kicad_tools::read_symbol_library("demo.kicad_sym", &text).unwrap()
+    };
+    let default = format!("{:?}", library());
+    upgrade("sch", "main.kicad_sch");
+    upgrade("sch", "channel.kicad_sch");
+    upgrade("sym", "demo.kicad_sym");
+    let saved = custom_properties(&read());
+    for (object, properties) in &written {
+        assert_eq!(saved.get(object), Some(properties), "{object}");
+    }
+    assert_eq!(format!("{:?}", library()), default);
+}
