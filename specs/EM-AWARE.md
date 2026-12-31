@@ -108,9 +108,11 @@ Found on 2026-12-31 with the image `kicad/kicad:11.0.0-rc1` (release build of De
   sheet uses the same library symbol, KiCad makes the copy of 4.3. When none does, it changes the one that is there, and the value then reads as the
   library's. A pin alone cannot be read or changed ("SCH_PIN_T is not supported"), and pins of sheets come without properties. An item is changed through its own
   sheet only; through the root sheet it "does not exist".
-- **4.8** After any `UpdateItems` of a symbol, also one that changes nothing, the rule check warns of `lib_symbol_mismatch` for it, and the pins of its
+- **4.8** After any `UpdateItems` of a symbol with its `definition`, also one that changes nothing, the rule check warns of `lib_symbol_mismatch` for it, and the pins of its
   other units get new ids. An `UpdateItems` of a second unit of the same part can crash KiCad (KT-LIVE-4.4), in the same step or a later one, also
-  when nothing is changed. The change of a file has none of these effects.
+  when nothing is changed. For a part with a copy as in 4.3 the `definition` comes without the library, which is lost when it is sent back so. Without
+  its `definition` a symbol keeps its library and gets no warning; only a change of pin properties needs it (KT-LIVE-4.4). The change of a file has none of
+  these effects.
 
 ## KT-EM-5 What this library does
 

@@ -20,14 +20,41 @@ const SHEET_PIN: &str = "00000000-0000-4000-8000-000000000411";
 /// The ids of the units of U1, without their last figure.
 const UNIT: &str = "00000000-0000-4000-8000-00000000030";
 
-/// A KiCad that has the label and the part of the fixture. One that `forgets` says yes to every change and keeps no properties.
+/// What is different in a KiCad.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    /// Says yes to every change and keeps no properties.
+    Forgets,
+    /// Has only the first unit of the part, with a copy of the library symbol for itself.
+    OwnCopy,
+}
+
+/// A KiCad that has the label and the part of the fixture.
 struct Fake {
     tools: Toolbox,
     changes: Arc<Mutex<Vec<String>>>,
+    /// The items of all updates.
+    sent: Arc<Mutex<Vec<Message>>>,
     _root: scratch::Project,
 }
 
-fn reply(command: &Message, forgets: bool) -> Message {
+/// The first unit as 11.0.0-rc1 tells it when the part has a copy for itself: with the name of the copy and no library.
+fn own_copy() -> Message {
+    let pin = Message::new("schematic.types.SchematicPin").with("number", "2");
+    let child = Message::new("schematic.types.SchematicSymbolChild")
+        .with("unit.unit", 1)
+        .with("item", pin.pack());
+    Message::new("schematic.types.SchematicSymbolInstance")
+        .with("id.value", format!("{UNIT}1"))
+        .with("unit.unit", 1)
+        .with("reference_field.text.text", "U1")
+        .with("lib_id.entry_name", "BUF2_1")
+        .with("definition.id.entry_name", "BUF2_1")
+        .with("definition.items", child)
+}
+
+fn reply(command: &Message, kicad: Kind) -> Message {
     let path = Message::new("common.types.SheetPath").with(
         "path",
         Message::new("common.types.KIID").with("value", "root"),
@@ -55,6 +82,12 @@ fn reply(command: &Message, forgets: bool) -> Message {
         }
         "SaveDocumentToString" => {
             Message::new("common.commands.SavedDocumentResponse").with("contents", MAIN)
+        }
+        "GetSchematicNetlist" => Message::new("schematic.commands.SchematicNetlistResponse"),
+        "GetItems" | "GetItemsById" if kicad == Kind::OwnCopy => {
+            Message::new("common.commands.GetItemsResponse")
+                .with("status", "IRS_OK")
+                .with("items", own_copy().pack())
         }
         "GetItems" => {
             let old = Message::new("common.types.CustomProperty")
@@ -90,7 +123,7 @@ fn reply(command: &Message, forgets: bool) -> Message {
         "UpdateItems" => {
             let results = command.messages("items").map(|item| {
                 let mut item = item.unpack().unwrap();
-                if forgets {
+                if kicad == Kind::Forgets {
                     item.clear("custom_properties");
                 }
                 Message::new("common.commands.ItemUpdateResult")
@@ -106,11 +139,13 @@ fn reply(command: &Message, forgets: bool) -> Message {
 }
 
 impl Fake {
-    fn new(forgets: bool) -> Self {
+    fn new(kicad: Kind) -> Self {
         let root = scratch::Project::new("live-electrical");
         let path = root.join("api");
         let changes = Arc::new(Mutex::new(Vec::new()));
         let seen = changes.clone();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let items = sent.clone();
         live_server::start(&path, move |_, command| {
             let kind = command.kind();
             if !kind.starts_with("Get") && kind != "SaveDocumentToString" {
@@ -120,12 +155,17 @@ impl Fake {
                 let what = [kind.to_owned(), action.unwrap_or_default()].join(" ");
                 seen.lock().unwrap().push(what.trim_end().to_owned());
             }
-            Answer::Give(reply(command, forgets))
+            if kind == "UpdateItems" {
+                let updated = command.messages("items").map(|i| i.unpack().unwrap());
+                items.lock().unwrap().extend(updated);
+            }
+            Answer::Give(reply(command, kicad))
         });
         let client = Client::open(&path, Options::default()).unwrap();
         Self {
             tools: Toolbox::new(vec![client]),
             changes,
+            sent,
             _root: root,
         }
     }
@@ -145,7 +185,7 @@ impl Fake {
 
 #[test]
 fn a_change_is_one_step_and_a_dry_run_is_none() {
-    let kicad = Fake::new(false);
+    let kicad = Fake::new(Kind::Plain);
     let planned = kicad.edit(&json!({"dry_run": true})).unwrap();
     assert_eq!(kicad.changes(), Vec::<String>::new());
     let volts = &planned["objects"][0]["effective"]["allowable_noise_v"]["value"]["value"];
@@ -161,7 +201,7 @@ fn a_change_is_one_step_and_a_dry_run_is_none() {
 
 #[test]
 fn what_kicad_does_not_keep_is_an_error_and_drops_the_step() {
-    let kicad = Fake::new(true);
+    let kicad = Fake::new(Kind::Forgets);
     let error = kicad.edit(&json!({})).unwrap_err().to_string();
     assert!(error.contains("did not keep"), "{error}");
     assert_eq!(
@@ -172,7 +212,7 @@ fn what_kicad_does_not_keep_is_an_error_and_drops_the_step() {
 
 #[test]
 fn what_does_not_fit_is_refused_before_anything_is_sent() {
-    let kicad = Fake::new(false);
+    let kicad = Fake::new(Kind::Plain);
     let one = |change: Json| kicad.edit(&json!({"changes": [change]}));
     let label =
         |property: &str, value: Json| json!({"label": LABEL, "property": property, "value": value});
@@ -213,7 +253,7 @@ fn what_does_not_fit_is_refused_before_anything_is_sent() {
 #[test]
 fn a_part_with_several_units_is_refused_before_anything_is_sent() {
     // KT-LIVE-4.4: 11.0.0-rc1 can crash, and what the user did not save would be lost.
-    let kicad = Fake::new(false);
+    let kicad = Fake::new(Kind::Plain);
     let part = format!("{UNIT}1");
     for change in [
         json!({"reference": part, "property": "supply_rails_v", "value": {"VDD": 1.8}}),
@@ -227,4 +267,44 @@ fn a_part_with_several_units_is_refused_before_anything_is_sent() {
         }
     }
     assert_eq!(kicad.changes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_part_with_its_own_copy_keeps_its_library() {
+    // KT-LIVE-4.4: 11.0.0-rc1 would write the name of the copy as the library link.
+    let kicad = Fake::new(Kind::OwnCopy);
+    let id = format!("{UNIT}1");
+    let electrical = |more: Json| {
+        let mut change = json!({"reference": id});
+        let fields = change.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        json!({ "changes": [change] })
+    };
+    let last = |tool: &str, args: Json| {
+        kicad.tools.call(tool, &args).unwrap();
+        kicad.sent.lock().unwrap().pop().unwrap()
+    };
+    // What does not change the library symbol goes without it.
+    for (tool, args) in [
+        (
+            "edit_symbols",
+            json!({"changes": [{"reference": "U1", "value": "new"}]}),
+        ),
+        (
+            "edit_items",
+            json!({"document": "schematic", "update": [{"id": id, "locked": "LS_LOCKED"}]}),
+        ),
+        (
+            "edit_electrical_properties",
+            electrical(json!({"property": "operating_mode", "value": "fast"})),
+        ),
+    ] {
+        assert!(last(tool, args).message("definition").is_none(), "{tool}");
+    }
+    let pin = json!({"pin": "2", "property": "rise_time_s", "value": 1e-9});
+    let sent = last("edit_electrical_properties", electrical(pin));
+    for link in ["definition.id", "lib_id"] {
+        assert_eq!(sent.text(&format!("{link}.library_nickname")), "demo");
+        assert_eq!(sent.text(&format!("{link}.entry_name")), "BUF2");
+    }
 }

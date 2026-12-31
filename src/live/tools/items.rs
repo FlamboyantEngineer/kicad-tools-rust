@@ -1,13 +1,12 @@
 //! Tools for either editor: what is open, items of any kind, selection, checks, saving and exports.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
 use super::super::export::Kind;
 use super::super::ops::items::{depth, field_text, is_on, layer_codes, net_of, types, within};
-use super::super::ops::symbols::{Placed, loses_units};
+use super::super::ops::symbols::{Placed, SYMBOL};
 use super::super::proto::Message;
 use super::super::{ApiError, Board, Document, DocumentKind, Schematic, geometry, item_id};
 use super::board::wanted_nets;
@@ -536,7 +535,7 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     // Everything is looked at before anything is sent.
     existing(&document, &delete)?;
     bytes::restore(&document, &mut update)?;
-    let updated = if update.is_empty() {
+    let mut updated = if update.is_empty() {
         Vec::new()
     } else {
         document.patched(&update)?
@@ -547,11 +546,8 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         Vec::new()
     };
-    let symbols = updated.iter();
-    let symbols = symbols.filter(|i| i.kind() == "SchematicSymbolInstance");
-    let symbols: BTreeSet<_> = symbols.map(item_id).collect();
-    if !symbols.is_empty() && loses_units(document.client())? {
-        Placed::read(Schematic::new(&document))?.check_units(&symbols)?;
+    if updated.iter().any(|i| i.kind() == SYMBOL) {
+        Placed::read(Schematic::new(&document))?.ready(&mut updated)?;
     }
     let updated = on_own_sheets(&document, updated)?;
     edit_step(&document, args, "Edit items", || {

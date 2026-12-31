@@ -71,12 +71,16 @@ candidate running without a window.
   `StepOpen` with both reasons: changes may be left. After a panic nobody is told.
 - **4.3** An item KiCad does not take gives `Rejected` with its place in the list. `patch` checks every item before it sends any.
   Several changes of one item add up, and the item is sent and returned once. Identifiers compare without case.
-- **4.4** Two faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
+- **4.4** Three faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
   window it stops answering when a second unit of a part placed in the same session is changed. After opening the file again it does not for some parts, and does for U1 of
   `tests/fixtures/electrical`, with and without properties at its pins.
   So with this version `edit_symbols`, `edit_items` and `change_electrical` refuse to change a symbol of a part that has other units on the sheets,
   before anything is sent and also in a dry run. The error says to save, close and change the file. One unit alone is refused too, since KiCad
   does not tell whether another was changed before. `send_command` and `Document::update` do not look.
+  For a part with a copy of its library symbol for itself (`lib_name` in the file), `lib_id` and `definition.id` have the name of the copy and no
+  library. A `definition` sent back like that makes KiCad save the copy's name as `lib_id`, and the link to the library is lost. So the tools and
+  functions here send a symbol without its `definition` when that does not change, which KiCad keeps as it is. Else, and for symbols that go to another
+  sheet, they fill in the library from the text of the schematic. When that does not have the symbol, the change is refused before anything is sent.
 
 ## KT-LIVE-5 Footprints and the schematic
 

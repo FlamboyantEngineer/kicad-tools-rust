@@ -1166,6 +1166,83 @@ fn units_of_a_part_do_not_crash_kicad() {
     assert_eq!(done["changed"], json!([0]));
 }
 
+/// KT-LIVE-4.4: a part with a copy of its library symbol for itself keeps the library through changes of any kind.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn a_part_with_its_own_copy_keeps_its_library() {
+    let dir = electrical_sample("own-copy");
+    let file = dir.join("main.kicad_sch");
+    units_as_parts(&file);
+    let links = || {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut parts = text.split("\n\t(symbol\n");
+        let part = parts.find(|p| p.contains("\"Reference\" \"U1\"")).unwrap();
+        let lines = part.lines().map(str::trim);
+        let links = lines.filter(|l| l.starts_with("(lib_"));
+        links.map(str::to_owned).collect::<Vec<_>>()
+    };
+    let kicad = |file: &Path| Server::start(&kicad_cli(), Some(file)).unwrap();
+    let pin = |time: f64| json!({"changes": [{"reference": "U1", "pin": "2", "property": "rise_time_s", "value": time}]});
+    {
+        // The part gets its copy, and the file is read again.
+        let server = kicad(&file);
+        let tools = Toolbox::new(vec![server.client().clone()]);
+        tool(&tools, "edit_electrical_properties", &pin(1e-9));
+        tool(&tools, "save_document", &json!({"document": "schematic"}));
+    }
+    let own = [r#"(lib_name "BUF2_1")"#, r#"(lib_id "demo:BUF2")"#];
+    assert_eq!(links(), own);
+    let id = "00000000-0000-4000-8000-000000000301";
+    let locked = json!([{"id": id, "locked": "LS_LOCKED"}]);
+    let mode = json!([{"reference": "U1", "property": "operating_mode", "value": "fast"}]);
+    let mismatches = |tools: &Toolbox| {
+        let found = tools.schematic().unwrap().check().unwrap().findings;
+        let codes = found.into_iter().map(|f| f.diagnostic.code);
+        codes.filter(|c| c.starts_with("lib_symbol")).count()
+    };
+    for (name, args) in [
+        (
+            "edit_symbols",
+            json!({"changes": [{"reference": "U1", "fields": {"MPN": "X1"}}]}),
+        ),
+        (
+            "edit_items",
+            json!({"document": "schematic", "update": locked}),
+        ),
+        ("edit_electrical_properties", json!({ "changes": mode })),
+        ("edit_electrical_properties", pin(3e-9)),
+    ] {
+        let server = kicad(&file);
+        let tools = Toolbox::new(vec![server.client().clone()]);
+        let before = mismatches(&tools);
+        tool(&tools, name, &args);
+        if args != pin(3e-9) {
+            assert_eq!(mismatches(&tools), before, "{name}");
+        }
+        tool(&tools, "save_document", &json!({"document": "schematic"}));
+        assert_eq!(links()[1], own[1], "{name} {args}");
+        assert!(links()[0].starts_with("(lib_name \"BUF2_"), "{name}");
+    }
+    let saved = std::fs::read_to_string(&file).unwrap();
+    for text in ["\"X1\"", "\"fast\"", "\"3e-9\""] {
+        assert!(saved.contains(text), "{text}");
+    }
+
+    // On another sheet it is still a part of the library.
+    let server = kicad(&file);
+    let tools = Toolbox::new(vec![server.client().clone()]);
+    let args =
+        json!({"references": ["U1"], "name": "New", "file": "new.kicad_sch", "x": 200, "y": 100});
+    tool(&tools, "move_to_sheet", &args);
+    tool(&tools, "save_document", &json!({"document": "schematic"}));
+    let moved = std::fs::read_to_string(dir.join("new.kicad_sch")).unwrap();
+    assert!(
+        moved.contains(own[1]) && !moved.contains(r#"(lib_id "BUF2"#),
+        "{moved}"
+    );
+    assert!(moved.contains("\"3e-9\""));
+}
+
 /// KT-EM-2.1, KT-EM-2.4, KT-EM-3.2: the open schematic keeps what the tools set, also in its file.
 #[test]
 #[ignore = "needs KiCad 11"]
@@ -1184,7 +1261,7 @@ fn electrical_properties() {
         let told = found
             .into_iter()
             .map(|f| (f.diagnostic.code, f.diagnostic.items));
-        // KiCad 11.0.0-rc1 gives this one to every symbol that its API updates, also with nothing changed.
+        // KiCad 11.0.0-rc1 gives this one to every symbol whose pins its API updates.
         told.filter(|(code, _)| code != "lib_symbol_mismatch")
             .collect::<BTreeSet<_>>()
     };

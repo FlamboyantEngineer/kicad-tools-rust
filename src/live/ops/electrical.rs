@@ -10,7 +10,7 @@ use super::super::proto::Message;
 use super::super::{ApiError, LibraryType, Schematic, item_id};
 use super::invalid;
 use super::step::{Step, library_id, load_libraries};
-use super::symbols::{Placed, loses_units};
+use super::symbols::Placed;
 use crate::edit::electrical::{self as edit, Edited, in_force, is_pin};
 use crate::edit::{ElectricalChange, ElectricalConflict, PropertyOwner};
 
@@ -200,8 +200,8 @@ impl New {
     }
 }
 
-/// All properties of an item and of its pins by number, to see whether KiCad kept them.
-fn stated_in(item: &Message) -> (Texts, Vec<(String, Texts)>) {
+/// The properties of the pins of an item by number, to see whether KiCad kept them.
+fn pins_in(item: &Message) -> Vec<(String, Texts)> {
     // A label has no pins.
     let has_pins = item.has_field("definition");
     let children = has_pins.then(|| item.messages("definition.items"));
@@ -212,7 +212,7 @@ fn stated_in(item: &Message) -> (Texts, Vec<(String, Texts)>) {
         .map(|p| (p.text("number").to_owned(), texts_of(&p)))
         .collect();
     pins.sort();
-    (texts_of(item), pins)
+    pins
 }
 
 /// The changes against what the schematic has.
@@ -400,7 +400,7 @@ fn stated(texts: &Texts, property: Property) -> bool {
 /// copy, KiCad makes one for the changed part. When none does, KiCad changes the copy, so that the value reads as one of the
 /// library; a diagnostic says so.
 ///
-/// After any change of a symbol through its API, KiCad 11.0.0-rc1 takes that symbol for another than the library's, and its
+/// After any change of a pin through its API, KiCad 11.0.0-rc1 takes the symbol for another than the library's, and its
 /// electrical rule check warns of `lib_symbol_mismatch`. It can also crash when a second unit of a part is changed, so there
 /// a part with several units is refused before anything is sent. The change of a file has neither effect.
 ///
@@ -467,20 +467,26 @@ pub(in crate::live) fn change(
     if new.is_empty() {
         return Ok((out, design));
     }
-    if new.keys().any(|id| symbols(&design, id).next().is_some())
-        && loses_units(schematic.client())?
-    {
-        let ids = new.keys().map(String::as_str).collect();
-        Placed::read(schematic.clone())?.check_units(&ids)?;
+    let mut items = on_sheets(schematic, &new)?;
+    if new.keys().any(|id| symbols(&design, id).next().is_some()) {
+        let placed = Placed::read(schematic.clone())?;
+        for (_, items) in &mut items {
+            placed.ready(items)?;
+        }
     }
-    let items = on_sheets(schematic, &new)?;
     step.send(schematic, "Change electrical properties", || {
         for (sheet, items) in items {
-            let sent = items.iter().map(|i| (item_id(i).to_owned(), stated_in(i)));
-            let sent: BTreeMap<_, _> = sent.collect();
+            let sent = items.iter();
+            let sent: BTreeMap<_, _> = sent
+                .map(|i| (item_id(i).to_owned(), (texts_of(i), pins_in(i))))
+                .collect();
             for item in step.update(&sheet, items)? {
                 let id = item_id(&item);
-                if sent.get(id) != Some(&stated_in(&item)) {
+                let kept = |(own, pins): &(Texts, Vec<_>)| {
+                    // Without a change of its pins a symbol goes without them.
+                    *own == texts_of(&item) && (pins.is_empty() || *pins == pins_in(&item))
+                };
+                if !sent.get(id).is_some_and(kept) {
                     return Err(ApiError::UnexpectedAnswer(format!(
                         "KiCad did not keep the properties of {id}"
                     )));
@@ -584,6 +590,6 @@ mod tests {
         };
         new.put(&mut item);
         let expected = ["de morgan", "plain"].map(|note| ("1".to_owned(), texts("5", note)));
-        assert_eq!(stated_in(&item).1, expected);
+        assert_eq!(pins_in(&item), expected);
     }
 }
