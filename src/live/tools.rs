@@ -34,6 +34,7 @@ mod settings;
 mod sheets;
 mod zones;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -541,6 +542,45 @@ fn update(document: &Document, args: &Args, items: Vec<Message>) -> Result<Vec<M
     step_of(args)?.update(document, items)
 }
 
+/// Items with the document that takes changes of them: for a schematic the sheet they are on, since KiCad 11.0.0-rc1 finds
+/// an item only through its own. The order on each sheet stays.
+fn on_own_sheets(
+    document: &Document,
+    items: Vec<Message>,
+) -> Result<Vec<(Document, Vec<Message>)>, ApiError> {
+    if is_board(document) || items.is_empty() {
+        return Ok(vec![(document.clone(), items)]);
+    }
+    let schematic = Schematic::new(document);
+    let mut left = items;
+    let mut out = Vec::new();
+    for sheet in schematic.sheets()? {
+        if left.is_empty() {
+            break;
+        }
+        let on = (*schematic.on(&sheet)).clone();
+        let ids: Vec<_> = left.iter().map(super::item_id).collect();
+        let found = match on.items_by_id(&ids) {
+            // KiCad's answer when none of them is on the sheet.
+            Err(ApiError::Refused { status, .. }) if status == "AS_BAD_REQUEST" => continue,
+            found => found?,
+        };
+        let found: BTreeSet<_> = found.iter().map(super::item_id).collect();
+        let (here, others): (Vec<_>, Vec<_>) = left
+            .into_iter()
+            .partition(|item| found.contains(super::item_id(item)));
+        left = others;
+        if !here.is_empty() {
+            out.push((on, here));
+        }
+    }
+    if !left.is_empty() {
+        // KiCad says why it does not take them.
+        out.push((document.clone(), left));
+    }
+    Ok(out)
+}
+
 /// The items with these ids. One that is not there is an error.
 fn existing(document: &Document, ids: &[&str]) -> Result<Vec<Message>, ApiError> {
     let mut ids = ids.to_vec();
@@ -745,7 +785,7 @@ mod tests {
     #[test]
     fn every_tool_has_a_name_of_its_own_and_a_schema() {
         let all = tools();
-        let names: std::collections::BTreeSet<_> = all.iter().map(|t| t.name).collect();
+        let names: BTreeSet<_> = all.iter().map(|t| t.name).collect();
         assert_eq!(names.len(), all.len());
         for tool in all {
             let properties = tool.schema["properties"].as_object().unwrap();

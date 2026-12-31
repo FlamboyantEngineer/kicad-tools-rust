@@ -387,7 +387,8 @@ fn stated(texts: &Texts, property: Property) -> bool {
 /// library; a diagnostic says so.
 ///
 /// After any change of a symbol through its API, KiCad 11.0.0-rc1 takes that symbol for another than the library's, and its
-/// electrical rule check warns of `lib_symbol_mismatch`. The change of a file has no such effect.
+/// electrical rule check warns of `lib_symbol_mismatch`. It can also crash when a second unit of the same part is changed, in this
+/// step or a later one. The change of a file has neither effect.
 ///
 /// # Errors
 /// [`ApiError::Invalid`] when a value is none of its property, the property cannot be on its object, or KiCad's API has no

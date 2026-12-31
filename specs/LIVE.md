@@ -61,7 +61,7 @@ candidate running without a window.
   give a file. The schematic's sheets come from KiCad, the project's settings from disk. Sheets may be named from their parent's
   folder, from `${KIPRJMOD}` or by a full path. One that KiCad does not give is missing with a diagnostic, never read from disk.
 - **3.3** `Schematic` commands reach all sheets. After `on(sheet)` they are limited to that sheet, and new items go there. KiCad 11.0.0-rc1 changes an item of
-  another sheet than the root only after `on` its sheet.
+  another sheet than the root only after `on` its sheet. The tools that change items find the sheet of each.
 
 ## KT-LIVE-4 Changing
 
@@ -72,7 +72,8 @@ candidate running without a window.
 - **4.3** An item KiCad does not take gives `Rejected` with its place in the list. `patch` checks every item before it sends any.
   Several changes of one item add up, and the item is sent and returned once. Identifiers compare without case.
 - **4.4** Two faults of 11.0.0-rc1 to know of. After a dropped change of a footprint in a group it crashes at the next save. Without a
-  window it stops answering when a second unit of a part placed in the same session is changed; after opening the file again it does not.
+  window it stops answering when a second unit of a part placed in the same session is changed. After opening the file again it does not for some parts, and does for U1 of
+  `tests/fixtures/electrical`, with and without properties at its pins.
 
 ## KT-LIVE-5 Footprints and the schematic
 

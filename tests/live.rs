@@ -1278,3 +1278,49 @@ fn electrical_properties_in_files() {
     }
     assert_eq!(format!("{:?}", library()), default);
 }
+
+/// KT-LIVE-3.3: KiCad 11.0.0-rc1 changes an item only through its own sheet, so the tools have to go there.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn items_of_a_child_sheet_can_be_changed() {
+    const PART: &str = "00000000-0000-4000-8000-000000000304";
+    const ON_ROOT: &str = "00000000-0000-4000-8000-000000000303";
+    let dir = electrical_sample("child-sheet");
+    let server = Server::start(&kicad_cli(), Some(&dir.join("main.kicad_sch"))).unwrap();
+    let kicad = Toolbox::new(vec![server.client().clone()]);
+    let run = |name: &str, args: Json| tool(&kicad, name, &args);
+    let sheet = |name: &str| {
+        let design = kicad.schematic().unwrap().design().unwrap();
+        let mut sheets = design.schematic.unwrap().sheets.into_iter();
+        sheets.find(|s| s.file_name.ends_with(name)).unwrap()
+    };
+    let symbol = |file: &str, id: &str| {
+        let mut symbols = sheet(file).symbols.into_iter();
+        symbols.find(|s| s.uid.as_deref() == Some(id)).unwrap()
+    };
+    let before = symbol("main.kicad_sch", ON_ROOT).position;
+    // A part of each sheet in one step.
+    let changes = json!([{"reference": PART, "value": "4k7"}, {"reference": ON_ROOT, "dy": 2.54}]);
+    let done = run("edit_symbols", json!({ "changes": changes }));
+    // The sheet is used twice, and each use has its row.
+    assert_eq!(done["symbols"].as_array().unwrap().len(), 3);
+    assert_eq!(symbol("channel.kicad_sch", PART).value, "4k7");
+    assert_ne!(symbol("main.kicad_sch", ON_ROOT).position, before);
+
+    let labels = || sheet("channel.kicad_sch").labels;
+    let port = labels().into_iter().find_map(|l| l.uid).unwrap();
+    let update =
+        json!([{"id": port, "text": {"text": "RENAMED"}}, {"id": PART, "locked": "LS_LOCKED"}]);
+    let done = run(
+        "edit_items",
+        json!({"document": "schematic", "update": update}),
+    );
+    assert_eq!(done["updated"].as_array().unwrap().len(), 2);
+    let named = labels().into_iter().find(|l| l.uid.as_ref() == Some(&port));
+    assert_eq!(named.unwrap().text.text, "RENAMED");
+    run(
+        "edit_items",
+        json!({"document": "schematic", "delete": [port]}),
+    );
+    assert!(labels().iter().all(|l| l.uid.as_ref() != Some(&port)));
+}

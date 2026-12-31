@@ -618,13 +618,17 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     if sent.is_empty() {
         return Err(invalid("there is nothing to change"));
     }
-    let items: Vec<_> = changed
-        .into_iter()
-        .filter(|(at, _)| sent.contains(at))
-        .map(|(_, symbol)| symbol)
-        .collect();
+    // KiCad 11.0.0-rc1 finds a symbol only through its own sheet.
+    let mut items: BTreeMap<usize, Vec<Message>> = BTreeMap::new();
+    for (at, symbol) in changed.into_iter().filter(|(at, _)| sent.contains(at)) {
+        items.entry(placed.symbols[at].0).or_default().push(symbol);
+    }
     step(&placed.schematic, args, "Edit symbols", || {
-        let done = update(&placed.schematic, args, items)?;
+        let mut done = Vec::new();
+        for (sheet, symbols) in items {
+            let sheet = placed.schematic.on(&placed.sheets[sheet]);
+            done.extend(update(&sheet, args, symbols)?);
+        }
         let mut out = json!({ "symbols": rows(&done) });
         if !moved_pins.is_empty() {
             out["moved_pins"] = json!(moved_pins);

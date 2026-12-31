@@ -12,7 +12,7 @@ use super::board::wanted_nets;
 use super::files::{inside, plain};
 use super::{
     Args, Effect, Entry, Scope, Toolbox, at, bytes, created, edit_step, existing, expect_revision,
-    fits, invalid, is_board, mm, page, revision, sheet, zones,
+    fits, invalid, is_board, mm, on_own_sheets, page, revision, sheet, zones,
 };
 
 pub(super) const TOOLS: &[Entry] = &[
@@ -545,6 +545,7 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     } else {
         Vec::new()
     };
+    let updated = on_own_sheets(&document, updated)?;
     edit_step(&document, args, "Edit items", || {
         let mut out = json!({});
         if !notes.is_empty() {
@@ -558,8 +559,12 @@ fn edit(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             out["deleted"] = json!(delete.len());
         }
         // Last: see [`super::update`] on dropping one.
-        if !updated.is_empty() {
-            out["updated"] = rows(&super::update(&document, args, updated)?);
+        let mut done = Vec::new();
+        for (sheet, items) in updated {
+            done.extend(super::update(&sheet, args, items)?);
+        }
+        if !done.is_empty() {
+            out["updated"] = rows(&done);
         }
         Ok(out)
     })

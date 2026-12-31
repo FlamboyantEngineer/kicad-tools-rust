@@ -32,7 +32,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "edit_electrical_properties",
-        description: "Set or reset electrical properties of placed symbols, single pins, labels and directives in the open schematic, in one undo step. Each change is for one property of one object. A change whose was does not hold any more is left out and listed in conflicts, and the others are made. objects has the values in force afterwards, also in a dry run. Defaults of library symbols are changed in the library, not here.",
+        description: "Set or reset electrical properties of placed symbols, single pins, labels and directives in the open schematic, in one undo step. Each change is for one property of one object. A change whose was does not hold any more is left out and listed in conflicts, and the others are made. objects has the values in force afterwards, also in a dry run. Defaults of library symbols are changed in the library, not here. KiCad 11.0.0-rc1 can crash when a second unit of one part is changed while the schematic is open, so change one unit only, or the closed file.",
         effect: Effect::Edits,
         scope: Scope::Schematic,
         properties: r#"
