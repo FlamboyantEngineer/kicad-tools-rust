@@ -1,4 +1,4 @@
-# EM-aware autorouter — native electrical metadata and interoperability
+# EM-aware autorouter: native electrical metadata and interoperability
 
 Status: proposed requirements, 2026-12-30. KiCad 11+ only for native metadata authoring. Existing older file import remains backward compatible. CAD-independent schema is owned by ecad-model in pcb-viewer-rust; this document defines the normative KiCad property encoding. No Altium work in this phase.
 

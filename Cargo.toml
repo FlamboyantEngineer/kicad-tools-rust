@@ -41,7 +41,7 @@ live = ["ipc", "edit", "dep:serde_json"]
 # Offers all this to agents as tools with JSON in and out. Adds i_overlay.
 live-tools = ["live", "dep:i_overlay"]
 # Changes boards and fields of schematics that are not open in KiCad (`edit`). Also for WebAssembly.
-edit = ["dep:ecad-edit"]
+edit = ["dep:ecad-edit", "ecad-model/electrical"]
 
 [profile.dev]
 debug = 0

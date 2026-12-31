@@ -1,0 +1,25 @@
+{
+  "meta": {
+    "filename": "main.kicad_pro",
+    "version": 3
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default"
+      },
+      {
+        "name": "HighSpeed",
+        "priority": 0,
+        "track_width": 0.2,
+        "clearance": 0.2
+      }
+    ],
+    "meta": {
+      "version": 5
+    }
+  },
+  "schematic": {
+    "top_level_sheets": []
+  }
+}

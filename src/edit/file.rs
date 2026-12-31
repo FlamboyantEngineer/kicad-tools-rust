@@ -11,7 +11,10 @@ use ecad_model::stackup::Stackup;
 
 use super::editor::Editor;
 use super::via::differences;
-use super::{EditError, FieldChange, FieldsChanged, any_gone, as_planned, change_fields, read};
+use super::{
+    EditError, ElectricalChange, ElectricalChanged, FieldChange, FieldsChanged, any_gone,
+    as_planned, change_electrical, change_fields, read,
+};
 use crate::files::{lock_file, schematic_lock};
 use crate::pcb::{StackupChanged, change_stackup};
 
@@ -181,20 +184,59 @@ pub fn change_fields_in_file(
     changes: &[FieldChange],
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
+    let make = |text: &str| change_fields(text, changes);
+    let (mut result, backup) = rewrite(path, keep, make, |made| {
+        (!made.changed.is_empty()).then_some(&made.bytes)
+    })?;
+    result.backup = backup;
+    Ok(result)
+}
+
+/// [`change_electrical`] on a `.kicad_sch` or `.kicad_sym` file that no KiCad has open, with `keep` and conflicts as in
+/// [`change_fields_in_file`]. A library that is open in KiCad's symbol editor has no lock file: save and close it first.
+///
+/// # Errors
+/// As [`change_electrical`] and [`change_fields_in_file`].
+pub fn change_electrical_in_file(
+    path: &Path,
+    changes: &[ElectricalChange],
+    keep: Keep,
+) -> Result<ElectricalChanged, EditError> {
+    let make = |text: &str| change_electrical(text, changes);
+    let (mut result, backup) = rewrite(path, keep, make, |made| {
+        (!made.changed.is_empty()).then_some(made.text.as_bytes())
+    })?;
+    result.backup = backup;
+    Ok(result)
+}
+
+/// Writes what `make` makes of the text of the schematic or library at `path`. `bytes` are those to write, if any.
+fn rewrite<T>(
+    path: &Path,
+    keep: Keep,
+    make: impl Fn(&str) -> Result<T, EditError>,
+    bytes: impl Fn(&T) -> Option<&[u8]>,
+) -> Result<(T, Option<PathBuf>), EditError> {
     let mut tries = 0;
     loop {
         let text = text_of(path)?;
-        let mut result = change_fields(&text, changes)?;
-        if result.changed.is_empty() {
-            return Ok(result);
-        }
+        let made = make(&text)?;
+        let Some(new) = bytes(&made) else {
+            return Ok((made, None));
+        };
         tries += 1;
-        let lock = |path: &Path| Some(schematic_lock(path));
-        match replace(path, text.as_bytes(), &result.bytes, keep, lock) {
-            Ok(backup) => {
-                result.backup = backup;
-                return Ok(result);
-            }
+        let is_library = path.extension().is_some_and(|e| e == "kicad_sym");
+        let lock = |path: &Path| {
+            // An open schematic does not keep its libraries open.
+            let lock = if is_library {
+                lock_file
+            } else {
+                schematic_lock
+            };
+            Some(lock(path))
+        };
+        match replace(path, text.as_bytes(), new, keep, lock) {
+            Ok(backup) => return Ok((made, backup)),
             Err(ReplaceError::Changed(_)) if tries < TRIES => {}
             Err(e) => return Err(e.into()),
         }

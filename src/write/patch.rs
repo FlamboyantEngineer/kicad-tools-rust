@@ -14,7 +14,7 @@ use ecad_model::schematic::{Pin, SchGraphic, SchSymbol};
 use super::symbol::NEWEST;
 use super::{FootprintOptions, Form, Losses, Unmodelled, quote};
 use crate::library::{Changed, LibraryError, read_root, read_symbol, read_symbol_of, wrong_file};
-use crate::sch::symbol_id;
+use crate::sch::{CUSTOM_PROPERTY, custom_properties, symbol_id};
 use crate::sexpr::{Node, ParseError, RootLists, root_lists};
 
 /// A change the original text has no counterpart for; holds the keyword.
@@ -366,6 +366,26 @@ fn in_place_of(arc: &str, circle: &str) -> Result<String, ParseError> {
     Ok(out + ")")
 }
 
+/// Gives the item `original` the custom properties `new` in place of all it has.
+pub(crate) fn with_custom_properties(
+    original: &str,
+    new: &BTreeMap<String, String>,
+) -> Result<String, LibraryError> {
+    let list = |properties: &BTreeMap<String, String>| {
+        let texts = properties.iter().map(|(k, v)| super::custom_property(k, v));
+        format!("(x {})", texts.collect::<Vec<_>>().join(" "))
+    };
+    let mut out = original.to_owned();
+    // The last of two with one key counts. When it goes, the one before it is to go too.
+    loop {
+        let old = custom_properties(&crate::sexpr::parse(&out)?);
+        if old == *new {
+            return Ok(out);
+        }
+        out = patch(&out, &list(&old), &list(new))?;
+    }
+}
+
 /// Applies to the list `original` what changed from `before` to `after`.
 fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryError> {
     let (ol, bl, al) = (
@@ -420,7 +440,7 @@ fn patch(original: &str, before: &str, after: &str) -> Result<String, LibraryErr
             continue;
         }
         // Named items are found by name; the rest have to be the same number of them.
-        let named = matches!(h, "property" | "file");
+        let named = matches!(h, "property" | "file" | CUSTOM_PROPERTY);
         let place = |n: &Node<'_>| {
             let at = n.child("at")?;
             Some((at.arg_f64(0)?, at.arg_f64(1)?))

@@ -48,7 +48,17 @@ struct Part {
     elsewhere: bool,
 }
 
-struct Sheet<'t> {
+/// A symbol that [`Sheet::placed`] found.
+pub(super) struct PlacedPart<'s> {
+    /// Its place among the symbols.
+    pub index: usize,
+    /// Its list in the text.
+    pub range: Range<usize>,
+    pub id: &'s str,
+    pub unit: Option<u32>,
+}
+
+pub(super) struct Sheet<'t> {
     text: &'t str,
     version: u32,
     parts: Vec<Part>,
@@ -63,7 +73,7 @@ fn unit(node: &Node<'_>) -> Option<u32> {
 }
 
 impl<'t> Sheet<'t> {
-    fn new(text: &'t str) -> Result<Self, EditError> {
+    pub(super) fn new(text: &'t str) -> Result<Self, EditError> {
         let root = root_lists(text)?;
         let head = root.atoms.first().and_then(|(_, n)| n.as_str());
         if head != Some("kicad_sch") {
@@ -204,6 +214,44 @@ impl<'t> Sheet<'t> {
         Ok(())
     }
 
+    /// The symbols on the sheet that `name` names, of one part or of several.
+    pub(super) fn placed(&self, name: &str) -> Vec<PlacedPart<'_>> {
+        let found = match self.part(name) {
+            Ok(found) => found,
+            Err(FieldConflict::SeveralParts(ids)) => {
+                let parts = self.parts.iter().enumerate();
+                let same = parts.filter(|(_, p)| ids.contains(&p.id));
+                same.map(|(i, _)| i).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        let placed = |index| {
+            let part: &Part = self.parts.get(index)?;
+            Some(PlacedPart {
+                index,
+                range: part.range.clone()?,
+                id: &part.id,
+                unit: part.unit,
+            })
+        };
+        found.into_iter().filter_map(placed).collect()
+    }
+
+    /// Says when a symbol stands for several parts, so that a change of its `what` is for all of them.
+    pub(super) fn shared(&self, part: usize, what: &str) -> Option<Diagnostic> {
+        let part = self.parts.get(part)?;
+        if part.designators.len() < 2 {
+            return None;
+        }
+        let names: Vec<&str> = part.designators.iter().map(String::as_str).collect();
+        let message = format!(
+            "{} are one symbol on this sheet, so their {what} are the same",
+            names.join(", ")
+        );
+        let shared = Diagnostic::info(SHARED, message);
+        Some(names.into_iter().fold(shared, Diagnostic::about))
+    }
+
     /// The symbols of a part: one, or one for each of its units on the sheet.
     fn part(&self, name: &str) -> Result<Vec<usize>, FieldConflict> {
         let find = |is: &dyn Fn(&Part) -> bool| -> Vec<usize> {
@@ -333,7 +381,7 @@ impl<'t> Sheet<'t> {
     fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         let mut elsewhere = 0;
-        for part in &self.parts {
+        for (index, part) in self.parts.iter().enumerate() {
             let changed = |f: &Field| f.changed;
             if !part.fields.iter().any(changed) {
                 continue;
@@ -341,15 +389,7 @@ impl<'t> Sheet<'t> {
             let of_root = |f: &Field| matches!(f.name.as_str(), "Value" | "Footprint");
             elsewhere +=
                 u32::from(part.elsewhere && part.fields.iter().filter(|f| changed(f)).any(of_root));
-            if part.designators.len() > 1 {
-                let names: Vec<&str> = part.designators.iter().map(String::as_str).collect();
-                let message = format!(
-                    "{} are one symbol on this sheet, so their fields are the same",
-                    names.join(", ")
-                );
-                let shared = Diagnostic::info(SHARED, message);
-                out.push(names.into_iter().fold(shared, Diagnostic::about));
-            }
+            out.extend(self.shared(index, "fields"));
         }
         if elsewhere > 0 {
             let message = "KiCad 6 keeps values and footprints in the root sheet too, and takes those: make the same \

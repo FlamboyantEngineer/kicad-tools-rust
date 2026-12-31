@@ -17,11 +17,13 @@
 //! # Ok::<(), kicad_tools::edit::EditError>(())
 //! ```
 //!
-//! [`change_fields`] sets values and other fields of many parts of a `.kicad_sch` file in the same way.
+//! [`change_fields`] sets values and other fields of many parts of a `.kicad_sch` file in the same way, and
+//! [`change_electrical`] the electrical properties of parts, pins and nets.
 //!
 //! Zones are not filled again: only KiCad can do that. For what is open in KiCad, and for its own checks, use `live`.
 
 pub(crate) mod editor;
+pub(crate) mod electrical;
 mod fields;
 #[cfg(not(target_family = "wasm"))]
 mod file;
@@ -41,9 +43,12 @@ use ecad_model::{Board, Diagnostic};
 pub use ecad_edit::fields::{FieldChange, FieldConflict, FieldsChanged};
 #[cfg(not(target_family = "wasm"))]
 pub use ecad_edit::file::Keep;
+pub use electrical::{
+    ElectricalChange, ElectricalChanged, ElectricalConflict, PropertyOwner, change_electrical,
+};
 pub use fields::change_fields;
 #[cfg(not(target_family = "wasm"))]
-pub use file::{BoardFile, change_fields_in_file};
+pub use file::{BoardFile, change_electrical_in_file, change_fields_in_file};
 
 use crate::Error;
 use crate::json::Json;
@@ -85,6 +90,13 @@ pub enum EditError {
     NotAsPlanned,
     /// The stack-up cannot be changed.
     Stackup(StackupError),
+    /// The file is of a version that has no custom properties there, so the KiCad it is from could not open it any more.
+    TooOld {
+        /// The version of the file.
+        version: u32,
+        /// The first version that can hold the change.
+        needed: u32,
+    },
 }
 
 /// How many refused changes an error names.
@@ -126,6 +138,11 @@ impl std::fmt::Display for EditError {
                 f.write_str("the changed file does not read back as planned; it is as before")
             }
             Self::Stackup(e) => e.fmt(f),
+            Self::TooOld { version, needed } => write!(
+                f,
+                "the file is of version {version}, and electrical properties need {needed}: open and save it in KiCad 11 \
+                 first"
+            ),
         }
     }
 }
@@ -143,6 +160,7 @@ impl std::error::Error for EditError {
             | Self::ReadOnly(_)
             | Self::Busy { .. }
             | Self::Refused(_)
+            | Self::TooOld { .. }
             | Self::NotAsPlanned => None,
         }
     }

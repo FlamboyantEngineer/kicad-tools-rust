@@ -37,6 +37,8 @@ use std::fmt::Write as _;
 pub use crate::common::layer_name;
 pub(crate) use lost::{Kind, Losses};
 #[cfg(feature = "edit")]
+pub(crate) use symbol::CUSTOM_PIN_PROPERTIES;
+#[cfg(feature = "edit")]
 pub(crate) use symbol::hidden_field;
 pub(crate) use symbol::{NEWEST, NewSymbol, base_name, not_finite as symbol_not_finite};
 pub use symbol::{SYMBOL_VERSION, symbol};
@@ -55,6 +57,7 @@ use ecad_model::layer::{Layer, LayerSpan, Side};
 
 use crate::embedded::{ANALYSIS, EMBEDDED, PLACEMENT, analysis_name};
 use crate::pcb;
+use crate::sch::CUSTOM_PROPERTY;
 
 /// The file format version written unless [`FootprintOptions::version`] says another: KiCad 9.
 pub const FOOTPRINT_VERSION: u32 = 20_241_229;
@@ -150,11 +153,17 @@ pub(crate) fn quote(s: &str) -> String {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
             '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
             c => o.push(c),
         }
     }
     o.push('"');
     o
+}
+
+/// The property that KiCad 11 keeps on an item without drawing it.
+pub(crate) fn custom_property(key: &str, value: &str) -> String {
+    format!("({CUSTOM_PROPERTY} {} {})", quote(key), quote(value))
 }
 
 /// Only fields and drawn text go through KiCad's brace decoding on read.

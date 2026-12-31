@@ -1,10 +1,13 @@
 //! Resolve symbol inheritance once per library entry. Parent definitions can
 //! follow their children in the file or be shared by many placed symbols.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Diagnostic, MAX_EXPANDED_ITEMS, Node, common, sub_symbol_unit};
+use super::{
+    CUSTOM_PROPERTY, Diagnostic, MAX_EXPANDED_ITEMS, Node, PinProperties, common,
+    custom_properties, sub_symbol_unit,
+};
 
 fn items<'a, 's>(node: &'a mut Node<'s>) -> &'a mut [Node<'s>] {
     match node {
@@ -80,6 +83,9 @@ pub(super) struct SymbolDefinition<'s> {
     pub pin_numbers: Option<&'s Node<'s>>,
     pub pin_maps: Rc<HashMap<&'s str, &'s Node<'s>>>,
     pub associations: Option<&'s Node<'s>>,
+    /// Custom properties of the symbol, or without any those of its parent.
+    pub custom: Rc<BTreeMap<String, String>>,
+    pub pin_custom: Rc<PinProperties>,
 }
 
 impl<'s> SymbolDefinition<'s> {
@@ -87,6 +93,10 @@ impl<'s> SymbolDefinition<'s> {
     /// inherited ones.
     fn derive(node: &'s Node<'s>, parent: Option<&Self>, standalone: bool, merge: bool) -> Self {
         let mut def = parent.cloned().unwrap_or_default();
+        let custom = custom_properties(node);
+        if !custom.is_empty() {
+            def.custom = Rc::new(custom);
+        }
         if parent.is_none() {
             let name = node.arg_str(0).unwrap_or("");
             let item = name.rsplit_once(':').map_or(name, |(_, s)| s);
@@ -97,6 +107,11 @@ impl<'s> SymbolDefinition<'s> {
                     (u, sub_symbol_unit(&n, item))
                 }))
                 .collect();
+            let pins = def.units.iter().flat_map(|(u, _)| u.children("pin"));
+            let pins = pins.filter(|p| p.child(CUSTOM_PROPERTY).is_some());
+            let pins =
+                pins.filter_map(|p| Some((p.value("number")?.to_owned(), custom_properties(p))));
+            def.pin_custom = Rc::new(pins.collect());
             def.unit_count = def
                 .units
                 .iter()

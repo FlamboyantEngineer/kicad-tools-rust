@@ -12,8 +12,8 @@ use ecad_model::schematic::{
 
 use super::unmodelled::OldPin;
 use super::{
-    Kind, Losses, Unmodelled, Written, arc_parts, color, contour_points, effects, flag, is_finite,
-    mm, num, on_circle, quote, quote_text, stroke,
+    Kind, Losses, Unmodelled, Written, arc_parts, color, contour_points, custom_property, effects,
+    flag, is_finite, mm, num, on_circle, quote, quote_text, stroke,
 };
 use crate::common;
 use crate::sch::{LEGACY_ARC_FIX_UNTIL, LITERAL_TILDE, MAX_EXPANDED_ITEMS};
@@ -45,6 +45,9 @@ const FIELD_FLAGS: u32 = 20_251_024;
 const ELLIPSES: u32 = 20_260_508;
 /// Line endings.
 const LINE_ENDINGS: u32 = 20_260_710;
+
+/// Pins have custom properties. Other items have them from 20260830 on.
+pub(crate) const CUSTOM_PIN_PROPERTIES: u32 = 20_261_106;
 
 /// The version of a library that states none: all the newest rules hold, as for the reader.
 pub(crate) const NEWEST: u32 = u32::MAX;
@@ -328,6 +331,11 @@ pub(super) fn entry(
     }
     if !symbol.images.is_empty() {
         w.lost.count(Kind::Other, "{} images", symbol.images.len());
+    }
+    // KiCad 11.0.0-rc1 does not open a library in which a symbol itself has some.
+    if symbol.custom.is_some() {
+        let what = "the custom properties of the symbol";
+        w.lost.add(Kind::Other, what);
     }
     let _ = writeln!(w.o, "\t(symbol {}", quote(name));
     let has = |head: &str| kept.lists.iter().any(|(h, _)| h == head);
@@ -954,8 +962,24 @@ impl Writer<'_> {
             quote(number),
             text(p.number_size, zero[1], p.show_number || hidden.numbers),
         );
-        for list in old.iter().flat_map(|old| &old.lists) {
+        for list in old.iter().flat_map(|old| old.kept(p)) {
             let _ = writeln!(o, "\t\t\t\t{list}");
+        }
+        let custom = p.custom.as_deref();
+        if custom.is_some_and(|c| !c.own.is_empty()) {
+            let what = "the custom properties of the placed pin {}";
+            self.lost.about(Kind::Other, what, number);
+        }
+        let custom = custom.map(|c| &c.library).filter(|c| !c.is_empty());
+        if let Some(custom) = custom {
+            if self.version < CUSTOM_PIN_PROPERTIES {
+                let what = "the custom properties of pin {}";
+                self.lost.about(Kind::Other, what, number);
+            } else {
+                for (key, value) in custom {
+                    let _ = writeln!(o, "\t\t\t\t{}", custom_property(key, value));
+                }
+            }
         }
         o.push_str("\t\t\t)\n");
     }

@@ -7,8 +7,8 @@ use ecad_model::schematic::{Pin, SchSymbol};
 
 use super::{Kind, Losses};
 use crate::common;
-use crate::sch::{expand_stacked_pin_number, property_parts, sub_symbol_unit};
-use crate::sexpr::{Node, ParseError, RootLists, root_lists};
+use crate::sch::{CUSTOM_PROPERTY, expand_stacked_pin_number, property_parts, sub_symbol_unit};
+use crate::sexpr::{Node, ParseError, RootLists, root_keyword, root_lists};
 
 /// The parts of a symbol's old text that [`SchSymbol`] has no place for, as written.
 #[derive(Default)]
@@ -45,8 +45,18 @@ pub(crate) struct OldPin<'t> {
     pub position: Point,
     /// Whether the name and the number have a text size of zero.
     pub zero_sizes: [bool; 2],
-    /// What it has beyond the model.
+    /// What it has beyond the model, and its custom properties.
     pub lists: Vec<&'t str>,
+}
+
+impl<'t> OldPin<'t> {
+    /// What the pin keeps when `new` takes its place. Custom properties of `new` stand for all the old ones.
+    pub fn kept(&self, new: &Pin) -> impl Iterator<Item = &'t str> {
+        let replaced = new.custom.as_ref().is_some_and(|c| !c.library.is_empty());
+        let custom = |list: &str| root_keyword(list) == CUSTOM_PROPERTY;
+        let lists = self.lists.iter().copied();
+        lists.filter(move |list| !(replaced && custom(list)))
+    }
 }
 
 /// One thing drawn in a sub-symbol.
