@@ -781,3 +781,32 @@ fn drawings_are_added_and_removed_in_place() {
     after.graphics.truncate(1);
     assert_eq!(update_footprint(&new, &after).unwrap().text, text);
 }
+
+/// KT-WFOOT-2.1: two fields with one text, where the later one in the file comes first by name.
+#[test]
+fn a_field_keeps_its_text_when_another_one_says_the_same() {
+    let field = |name: &str, text: &str, y: i32| {
+        format!(
+            "\t(property \"{name}\" \"{text}\" (at 0 {y} 0) (layer \"F.Fab\") (hide yes) {EFFECTS})"
+        )
+    };
+    let text = |description: &str, comment: &str| {
+        file(&format!(
+            "\t(descr \"{description}\")\n{}\n{}\n{}",
+            field("Value", "100nF", 0).replace("size 1 1", "size 2 2"),
+            field("Description", description, 1),
+            field("Comment", comment, 2)
+        ))
+    };
+    let old = text("100nF", "100nF");
+    let mut after = read(&old);
+    let properties = &mut after.components[0].properties;
+    properties.insert("description".into(), "New".into());
+    let new = update_footprint(&old, &after).unwrap().text;
+    assert_eq!(new, text("New", "100nF"));
+    let mut after = read(&old);
+    let properties = &mut after.components[0].properties;
+    properties.insert("Comment".into(), "Other".into());
+    let new = update_footprint(&old, &after).unwrap().text;
+    assert_eq!(new, text("100nF", "Other"));
+}

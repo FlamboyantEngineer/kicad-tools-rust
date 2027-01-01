@@ -22,7 +22,8 @@ hold. *Reported* below means there; [LIMITS.md](LIMITS.md) has the codes.
 - **2.1** Reference and Value are written at their texts. Without a text they go 1 mm above and below the pads, vias, holes and
   courtyard, or the drawings when there is none of these. A designator that is empty and has no text becomes `REF**`, and such a value the
   name of the footprint. Other properties are written at a
-  matching text, else hidden on the fabrication layer. `ki_*` properties have no place.
+  matching text, else hidden on the fabrication layer. In a file that changes in place, fields with the same text are
+  told apart by their order. `ki_*` properties have no place.
 - **2.2** `FootprintOptions::tags` replaces the component's `tags`.
 - **2.3** The attribute is `through_hole` when a plated pad has a number no surface pad has, else `smd` when there is a surface
   pad with copper. `board_only`, `exclude_from_pos_files`, `exclude_from_bom` and `dnp` follow.

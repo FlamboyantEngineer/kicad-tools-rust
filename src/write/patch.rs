@@ -590,17 +590,16 @@ fn check(
     result: &str,
     wanted: &str,
     again: impl FnOnce() -> Option<String>,
+    item: &str,
 ) -> Result<(), LibraryError> {
     let result = crate::sexpr::parse(result)?;
     let is = |t: &str| crate::sexpr::parse(t).is_ok_and(|t| alike(&result, &t));
     if is(wanted) || again().is_some_and(|t| is(&t)) {
         return Ok(());
     }
-    Err(LibraryError::Unsupported(
-        "the change does not fit the way the file holds this item, such as a pin that several \
-         units share and that changes in one of them"
-            .to_owned(),
-    ))
+    Err(LibraryError::Unsupported(format!(
+        "the change does not fit the way the file holds this {item}"
+    )))
 }
 
 /// Carries a change of the property `key` over to `field`, the field it was read from.
@@ -747,17 +746,16 @@ fn newly_lost(before: &Losses, after: &Losses) -> Result<(), LibraryError> {
 }
 
 /// Update the texts of the fields whose property alone was changed or removed.
-fn follow_fields(before: &Board, after: &mut Board) {
+fn follow_fields(before: &Board, after: &mut Board, placed: &[String]) {
     let (Some(old), Some(new)) = (before.components.first(), after.components.first_mut()) else {
         return;
     };
     follow(&old.properties, &mut new.properties);
-    let mut used = vec![false; before.texts.len()];
+    let texts = super::field_texts(before, old, placed);
     for (key, value) in super::extra_fields(old) {
-        let Some((i, text)) = super::field_text(before, &used, value) else {
+        let Some(text) = texts.get(key).map(|&i| &before.texts[i]) else {
             continue;
         };
-        used[i] = true;
         let new = new.properties.get(key);
         if new == Some(value) {
             continue;
@@ -830,6 +828,21 @@ fn follow_names(before: &Board, renamed: &Board, after: &mut Board) {
     }
 }
 
+/// The fields of a footprint that the reader makes texts of, in the order of the file.
+fn placed_fields(text: &str) -> Result<Vec<String>, LibraryError> {
+    let root = crate::sexpr::parse(text)?;
+    let footprint = if root.is("kicad_footprint_lib") {
+        root.child("footprint")
+    } else {
+        Some(&root)
+    };
+    let fields = footprint.into_iter().flat_map(|n| n.children("property"));
+    let placed = fields.filter(|p| p.child("at").is_some() && p.child("layer").is_some());
+    Ok(placed
+        .filter_map(|p| p.arg_str(0).map(str::to_owned))
+        .collect())
+}
+
 /// See [`crate::library::update_footprint`].
 pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), LibraryError> {
     let design = crate::read_footprint("", text).map_err(|e| match e {
@@ -844,8 +857,9 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
         in_place: true,
     };
     let line_end = line_end(text);
+    let placed = placed_fields(text)?;
     let written = |b: &Board| {
-        let written = super::footprint_as(b, &options, form);
+        let written = super::footprint_as(b, &options, form, &placed);
         let (text, lost) = written.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
         Ok::<_, LibraryError>((with_line_ends(text, line_end), lost))
     };
@@ -888,14 +902,14 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     after.outlines.retain(|c| !outlines.contains(c));
     after.cutouts.retain(|c| !cutouts.contains(c));
     let (b, lost_before) = written(&before)?;
-    follow_fields(&before, &mut after);
+    follow_fields(&before, &mut after, &placed);
     let (a, lost_after) = written(&after)?;
     newly_lost(&lost_before, &lost_after)?;
     let new = patch(&entry, &b, &a)?;
     let new = format!("{head}{new}{tail}");
     let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
     if a != b {
-        check(&write(&result)?, &a, || write(&read(&a)?).ok())?;
+        check(&write(&result)?, &a, || write(&read(&a)?).ok(), "footprint")?;
         same_pads_stay(&before.pads, after.pads, &result.pads)?;
     } else if !same_pads(&before, &after) {
         return Err(LibraryError::Unsupported(
@@ -1388,10 +1402,12 @@ pub(crate) fn symbol(
             return unsupported("the file cannot hold the text size of a pin".to_owned());
         }
     } else {
-        check(&written(&result, new_name).0, &wanted, || {
+        let again = || {
             let alone = format!("(kicad_symbol_lib (version {version}) {wanted})");
             Some(written(&read_symbol(&alone, new_name).ok()?.item, new_name).0)
-        })?;
+        };
+        let item = "symbol, such as a pin that several units share and that changes in one of them";
+        check(&written(&result, new_name).0, &wanted, again, item)?;
     }
     Ok(Changed {
         text: new,

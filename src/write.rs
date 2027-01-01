@@ -32,6 +32,7 @@ pub(crate) mod patch;
 mod symbol;
 mod unmodelled;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub use crate::common::layer_name;
@@ -244,7 +245,7 @@ pub fn footprint(board: &Board, options: &FootprintOptions) -> Result<Written, W
         version: options.version,
         in_place: false,
     };
-    let (text, lost) = footprint_as(board, options, form)?;
+    let (text, lost) = footprint_as(board, options, form, &[])?;
     Ok(Written {
         text,
         diagnostics: lost.into_diagnostics(),
@@ -275,29 +276,51 @@ impl Form {
     }
 }
 
-/// Fields with dedicated tokens or a standard text are handled separately.
+/// Whether a property has no token of its own in a footprint and no standard text, which are handled separately.
+fn is_extra(key: &str) -> bool {
+    !matches!(
+        key,
+        "Reference" | "Value" | "description" | "datasheet" | "tags"
+    )
+}
+
 fn extra_fields(component: &Component) -> impl Iterator<Item = (&str, &String)> {
-    component
-        .properties
-        .iter()
-        .filter_map(|(key, value)| match key.as_str() {
-            "Reference" | "Value" | "description" | "datasheet" | "tags" => None,
-            key => Some((key, value)),
-        })
+    let all = component.properties.iter();
+    all.map(|(key, value)| (key.as_str(), value))
+        .filter(|(key, _)| is_extra(key))
 }
 
-/// Several properties can have the same value. Each one gets its own text in file order.
-fn field_text<'a>(board: &'a Board, used: &[bool], value: &str) -> Option<(usize, &'a BoardText)> {
-    board.texts.iter().enumerate().find(|(i, t)| {
-        !used[*i] && t.role == TextRole::Plain && t.component == Some(0) && t.text.text == value
-    })
+/// The text of each property that has one, by its place in the board. Several properties can have the same value, and
+/// a text does not say which one it shows. `order` names those with a text in the order of the file, which is the
+/// order of the texts too, so each of them takes its own.
+fn field_texts(board: &Board, component: &Component, order: &[String]) -> BTreeMap<String, usize> {
+    let mut used = vec![false; board.texts.len()];
+    let first = order.iter().filter(|key| is_extra(key));
+    let all = first
+        .filter_map(|key| component.properties.get_key_value(key))
+        .map(|(key, value)| (key.as_str(), value));
+    let mut out = BTreeMap::new();
+    for (key, value) in all.chain(extra_fields(component)) {
+        if out.contains_key(key) {
+            continue;
+        }
+        let text = board.texts.iter().enumerate().position(|(i, t)| {
+            !used[i] && t.role == TextRole::Plain && t.component == Some(0) && t.text.text == *value
+        });
+        if let Some(i) = text {
+            used[i] = true;
+            out.insert(key.to_owned(), i);
+        }
+    }
+    out
 }
 
-/// [`footprint`] in the given form.
+/// [`footprint`] in the given form. `order` is for [`field_texts`].
 pub(crate) fn footprint_as(
     board: &Board,
     options: &FootprintOptions,
     form: Form,
+    order: &[String],
 ) -> Result<(String, Losses), WriteError> {
     let comp = match board.components.as_slice() {
         [] => return Err(WriteError::NoComponent),
@@ -404,10 +427,11 @@ pub(crate) fn footprint_as(
     let hidden = unplaced(Layer::Fabrication(comp.side), false);
     let placement = analysis_placement(comp, options, form);
     let place = placement.iter().map(|p| (PLACEMENT, p));
+    let texts = field_texts(board, comp, order);
     for (key, value) in
         extra_fields(comp).chain(place.filter(|_| !comp.properties.contains_key(PLACEMENT)))
     {
-        let text = field_text(board, &used, value);
+        let text = texts.get(key).map(|&i| (i, &board.texts[i]));
         // The place of the models for analysis is a fact of the models: a property that was read
         // with others gives way to it.
         let value = if key == PLACEMENT && !comp.analysis_models.is_empty() {
