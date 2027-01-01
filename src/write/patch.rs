@@ -858,11 +858,12 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     };
     let line_end = line_end(text);
     let placed = placed_fields(text)?;
-    let written = |b: &Board| {
-        let written = super::footprint_as(b, &options, form, &placed);
+    let written_as = |b: &Board, order: &[String]| {
+        let written = super::footprint_as(b, &options, form, order);
         let (text, lost) = written.map_err(|e| LibraryError::Unsupported(e.to_string()))?;
         Ok::<_, LibraryError>((with_line_ends(text, line_end), lost))
     };
+    let written = |b: &Board| written_as(b, &placed);
     let write = |b: &Board| written(b).map(|(text, _)| text);
     let read = |t: &str| crate::read_footprint("", t).ok()?.footprints.pop();
     let before = design.footprints.into_iter().next();
@@ -909,7 +910,12 @@ pub(crate) fn footprint(text: &str, after: &Board) -> Result<(String, Board), Li
     let new = format!("{head}{new}{tail}");
     let result = read(&new).ok_or_else(|| Unmatched("footprint".to_owned()))?;
     if a != b {
-        check(&write(&result)?, &a, || write(&read(&a)?).ok(), "footprint")?;
+        // The writer has the fields by name, and not in the order of the file.
+        let again = || {
+            let (text, _) = written_as(&read(&a)?, &placed_fields(&a).ok()?).ok()?;
+            Some(text)
+        };
+        check(&write(&result)?, &a, again, "footprint")?;
         same_pads_stay(&before.pads, after.pads, &result.pads)?;
     } else if !same_pads(&before, &after) {
         return Err(LibraryError::Unsupported(
