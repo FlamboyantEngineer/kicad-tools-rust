@@ -41,7 +41,7 @@ pub(crate) use symbol::CUSTOM_PIN_PROPERTIES;
 #[cfg(feature = "edit")]
 pub(crate) use symbol::hidden_field;
 pub(crate) use symbol::{NEWEST, NewSymbol, base_name, not_finite as symbol_not_finite};
-pub use symbol::{SYMBOL_VERSION, symbol};
+pub use symbol::{SYMBOL_VERSION, simulation_fields, symbol};
 pub(crate) use unmodelled::Unmodelled;
 
 use ecad_model::Diagnostic;
