@@ -37,3 +37,5 @@ and give the reports as JSON; what an operation does with a design is a requirem
   Library symbols and the pins of sheets are refused because the API has no place for them (KT-EM-4.7). A pin whose value went into the copy that
   the schematic has of the library symbol is in `kicad.live.in-library-copy`. Taking such a value off gives it what the library has; when KiCad does not have the library, the value
   stays, with the same code.
+- **3.8** `sheet_texts` gives the texts and text boxes of each sheet, and `change_texts` makes the changes of KT-EDIT-7 in the open schematic in one undo step, each
+  text on the sheet that has it. New texts go on the named sheet, else on the first. A text that KiCad does not keep drops the step.

@@ -41,7 +41,7 @@ pub(crate) use symbol::CUSTOM_PIN_PROPERTIES;
 #[cfg(feature = "edit")]
 pub(crate) use symbol::hidden_field;
 pub(crate) use symbol::{NEWEST, NewSymbol, base_name, not_finite as symbol_not_finite};
-pub use symbol::{SYMBOL_VERSION, symbol};
+pub use symbol::{SYMBOL_VERSION, simulation_fields, symbol};
 pub(crate) use unmodelled::Unmodelled;
 
 use ecad_model::Diagnostic;
@@ -167,7 +167,7 @@ pub(crate) fn custom_property(key: &str, value: &str) -> String {
 }
 
 /// Only fields and drawn text go through KiCad's brace decoding on read.
-fn quote_text(s: &str) -> String {
+pub(crate) fn quote_text(s: &str) -> String {
     quote(&crate::common::protect_text(s))
 }
 

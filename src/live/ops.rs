@@ -30,6 +30,7 @@ mod reuse;
 pub(super) mod sheets;
 pub(super) mod step;
 pub(super) mod symbols;
+mod texts;
 
 pub use connect::{
     Connected, Connections, LabelKind, NetMark, NetStyle, PinName, PinNet, WireEnd, connect_pins,
@@ -47,6 +48,7 @@ pub use reuse::{ReuseOptions, ReusedSheet, reuse_sheet};
 pub use sheets::{CopiedSheet, CopyOptions, NewSheet, copy_sheet};
 pub use step::Step;
 pub use symbols::{Direction, Mirror, Pin};
+pub use texts::{TextsReport, change_texts, sheet_texts};
 
 use super::{ApiError, files};
 

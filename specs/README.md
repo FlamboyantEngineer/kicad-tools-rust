@@ -21,7 +21,8 @@ requirement and its tests in the same pull request.
 | [IPC.md](IPC.md) | Feature `ipc`: a running KiCad | `src/ipc.rs`, `src/ipc/wire.rs`, `src/live/client.rs`, `src/live/libraries.rs`, `src/live/proto.rs` |
 | [LIBRARY-PROJECT.md](LIBRARY-PROJECT.md) | Libraries of whole projects: where they are, what uses them, changing them with all uses, backups, comparing footprints | `src/library_project/*.rs`, `tests/library_project.rs`, `tests/round8_live_tools_lib_librarian.rs` |
 | [LIVE.md](LIVE.md) | Feature `live`: reading and editing what is open in KiCad 11 | `src/live/*.rs`, `tests/round8_kicad_live_*.rs`, `tests/live.rs` (needs KiCad) |
-| [EDIT.md](EDIT.md) | Feature `edit`: changing boards, and fields and electrical properties of sheets, that are not open in KiCad | `tests/edit.rs`, `tests/edit_fields.rs`, `tests/electrical.rs` |
+| [EDIT.md](EDIT.md) | Feature `edit`: changing boards, and fields, electrical properties and texts of sheets, that are not open in KiCad | `tests/edit.rs`, `tests/edit_fields.rs`, `tests/electrical.rs`, `tests/texts.rs` |
+| [SIMULATION.md](SIMULATION.md) | Feature `simulation`: settings, workbooks and directives of the circuit simulator | `src/simulation.rs` |
 | [TOOLS.md](TOOLS.md) | Feature `live-tools`: the open board and schematic as tools for agents, JSON in and out | `src/live/tools.rs`, `src/live/tools/*.rs`, `tests/round8_live_tools_*.rs`, `tests/live.rs` |
 | [OPS.md](OPS.md) | Feature `live`: what takes several commands on the open board and schematic, as typed functions | `src/live/ops/*.rs`, `tests/round8_live_tools_board_edit.rs`, `tests/round8_live_tools_sch_edit.rs` |
 | [EM-AWARE.md](EM-AWARE.md) | Electrical properties of parts, pins and nets: the contract, what KiCad 11 does with them, what this library has | `tests/electrical.rs`, `tests/live_electrical.rs`, `tests/live.rs` (needs KiCad) |

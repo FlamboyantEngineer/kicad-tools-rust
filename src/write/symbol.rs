@@ -1089,8 +1089,9 @@ fn decoration(shape: PinDecoration) -> &'static str {
     }
 }
 
-/// The fields KiCad's simulator reads a model from.
-fn simulation_fields(m: &SimModel) -> Vec<(&'static str, String)> {
+/// The fields KiCad's simulator reads a model from: `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, those
+/// that say something. [`simulation`](crate::library::simulation) reads them again.
+pub fn simulation_fields(m: &SimModel) -> Vec<(&'static str, String)> {
     let word = |v: &str| {
         if v.is_empty() || v.contains([' ', '"', '=']) {
             format!("\"{}\"", v.replace('"', "\\\""))

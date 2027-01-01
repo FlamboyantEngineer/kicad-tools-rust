@@ -13,7 +13,7 @@
 //! | Find and change what designs use | [`links`], [`relink`] |
 //! | List symbols, and the libraries of a table | [`symbol_names`], [`table_rows`] |
 //! | Read one symbol, or tell whether it is still the same | [`read_symbol`], [`symbol_text`] |
-//! | Read the SPICE model of a symbol from its fields | [`simulation`] |
+//! | Read the SPICE model of a symbol from its fields, or make the fields | [`simulation`], [`simulation_fields`] |
 //! | List a library in a project, or find its nickname | [`list_library`] |
 //! | Add, change or remove a library in a table | [`put_table_row`], [`change_table_row`] |
 //! | Read or change a `.pretty` folder, with a file for each footprint | [`read_footprint_folder`], [`FootprintFolder`] |
@@ -75,6 +75,7 @@ pub use crate::extract::{
 };
 pub use crate::links::{Link, links, relink};
 pub use crate::sch::simulation;
+pub use crate::write::simulation_fields;
 pub use folder::{
     FolderChange, FootprintFolder, FootprintSummary, footprint_summary, read_footprint_folder,
 };

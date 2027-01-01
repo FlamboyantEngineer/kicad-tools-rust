@@ -15,6 +15,7 @@ are what the readers give.
 | --- | --- |
 | `live`, with the tools for agents | `live-tools`. `live` alone has no tools |
 | | `edit`, new: files that are not open. `live` includes it, `ipc` does not |
+| | `simulation`, new: settings, plotted signals and directives of the circuit simulator |
 
 ### Reading
 

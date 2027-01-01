@@ -54,7 +54,6 @@ impl Step<'_> {
     }
 
     /// Deletes items inside [`Step::send`].
-    #[cfg(feature = "live-tools")]
     pub(in crate::live) fn delete(
         &self,
         document: &Document,

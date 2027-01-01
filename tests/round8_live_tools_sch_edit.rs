@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kicad_tools::edit::{TextChange, TextConflict};
 use kicad_tools::live::ops::{
     self, Connections, CopyOptions, Direction, LabelKind, LayoutOptions, LayoutProblem,
     LayoutProblemKind, NetMark, NetStyle, NewSheet, NewSymbol, PinName, PinNet, Step, WireEnd,
@@ -164,6 +165,7 @@ fn kot(i: &Message) -> &'static str {
         "GlobalLabel" => "KOT_SCH_GLOBAL_LABEL",
         "HierarchicalLabel" => "KOT_SCH_HIER_LABEL",
         "SheetSymbol" => "KOT_SCH_SHEET",
+        "SchematicText" => "KOT_SCH_TEXT",
         _ => "?",
     }
 }
@@ -1969,4 +1971,67 @@ fn units_that_can_crash_kicad_are_refused_before_anything_is_sent() {
         .call("edit_symbols", &calls("U1", "b")[0].1)
         .unwrap();
     assert_eq!(updated(&w).len(), 2);
+}
+
+/// KT-OPS-3.8: texts change on the sheet that has them, and a new directive goes above the drawing of the named sheet.
+#[test]
+fn directives_change_in_the_open_schematic() {
+    let text = |id: &str, says: &str| {
+        m("schematic.types.SchematicText")
+            .with("id.value", id)
+            .with("text.text", says)
+            .with("text.position", v(50.8, 50.8))
+    };
+    let mut world = one_sheet(vec![text("t1", ".tran 1u 10m"), text("t2", ".op")], vec![]);
+    world.top.push(sheet("/r/s", "/sub/", "s.kicad_sch", "2"));
+    world
+        .items
+        .insert("/r/s".into(), vec![text("t3", ".param a=1")]);
+    let (tools, w) = kicad(world);
+    let schematic = tools.schematic().unwrap();
+    let change = |id: Option<&str>, text: Option<&str>| TextChange {
+        id: id.map(str::to_owned),
+        text: text.map(str::to_owned),
+        ..TextChange::default()
+    };
+    let changes = [
+        change(Some("t1"), Some(".tran 1u 20m")),
+        change(Some("t2"), None),
+        change(Some("t3"), Some(".param a=2")),
+        change(Some("t4"), None),
+        change(None, Some(".save all")),
+    ];
+    let look = Step {
+        dry_run: true,
+        ..Step::default()
+    };
+    let plan = ops::change_texts(&schematic, Some("/sub/"), &changes, &look).unwrap();
+    assert_eq!(
+        (plan.applied, &plan.changed[..]),
+        (false, &[0, 1, 2, 4][..])
+    );
+    assert!(updated(&w).is_empty() && created(&w).is_empty());
+    let done = ops::change_texts(&schematic, Some("/sub/"), &changes, &Step::default()).unwrap();
+    assert_eq!(done.conflicts, [(3, TextConflict::NoText)]);
+    assert_eq!(done.added, [(4, "new-1".to_owned())]);
+    let said: Vec<String> = updated(&w)
+        .iter()
+        .map(|i| i.text("text.text").into())
+        .collect();
+    assert_eq!(said, [".tran 1u 20m", ".param a=2"]);
+    let sheets = ops::sheet_texts(&schematic).unwrap();
+    let on = |i: usize| {
+        sheets[i]
+            .1
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+    };
+    // The stand-in answers with the changed items and keeps the old ones.
+    assert_eq!(
+        (on(0), on(1)),
+        (vec![".tran 1u 10m"], vec![".param a=1", ".save all"])
+    );
+    let place = created(&w)[0].message("text.position").unwrap().int("y_nm");
+    assert!(place < 50_800_000);
 }

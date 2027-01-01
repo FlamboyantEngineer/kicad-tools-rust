@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 
+use kicad_tools::edit::TextChange;
+use kicad_tools::live::export::Kind;
+use kicad_tools::live::ops;
 use kicad_tools::live::proto::Message;
 use kicad_tools::live::tools::Toolbox;
 use kicad_tools::live::{
@@ -41,6 +44,49 @@ impl Sample {
 fn tool(kicad: &Toolbox, name: &str, args: &Json) -> Json {
     let done = kicad.call(name, args);
     done.unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// KT-OPS-3.8: KiCad keeps the directives that are added, changed and taken off, and puts them into the netlist.
+#[test]
+#[ignore = "needs KiCad 11"]
+fn directives_go_into_the_netlist() {
+    let sample = Sample::new("directives");
+    let server = sample.open("kicad_sch");
+    let schematic = server.client().schematic().unwrap();
+    let change = |id: Option<&str>, text: Option<&str>| TextChange {
+        id: id.map(str::to_owned),
+        text: text.map(str::to_owned),
+        ..TextChange::default()
+    };
+    let make = |changes: &[TextChange]| {
+        ops::change_texts(&schematic, None, changes, &ops::Step::default()).unwrap()
+    };
+    let netlist = || {
+        let file = sample.0.join("out.cir");
+        schematic.export_current(Kind::Spice.job(), &file).unwrap();
+        std::fs::read_to_string(file).unwrap()
+    };
+    let done = make(&[
+        change(None, Some(".tran 1u 10m")),
+        change(None, Some(".param a=1")),
+    ]);
+    let ids: Vec<&str> = done.added.iter().map(|(_, id)| id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+    let text = netlist();
+    assert!(
+        text.contains("\n.tran 1u 10m\n") && text.contains("\n.param a=1\n"),
+        "{text}"
+    );
+    let done = make(&[
+        change(Some(ids[0]), Some(".tran 1u 20m")),
+        change(Some(ids[1]), None),
+    ]);
+    assert_eq!(done.changed, [0, 1]);
+    let text = netlist();
+    assert!(
+        text.contains("\n.tran 1u 20m\n") && !text.contains(".param"),
+        "{text}"
+    );
 }
 
 /// The pads of a footprint in the board's file: their numbers and places in the footprint.

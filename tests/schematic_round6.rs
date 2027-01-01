@@ -98,7 +98,7 @@ fn placed(uid: &str, reference: &str, x: f64, y: f64) -> String {
     )
 }
 
-/// KS6-2: a rule area's `dnp`, `in_bom no` and `on_board no` reach the symbols and sheets
+/// KS6-2: a rule area's `dnp`, `in_bom no`, `on_board no` and `exclude_from_sim` reach the symbols and sheets
 /// that meet it, and through a sheet every symbol below; items outside keep their own flags.
 #[test]
 fn rule_area_flags_reach_the_symbols_inside() {
@@ -146,13 +146,18 @@ fn rule_area_flags_reach_the_symbols_inside() {
     };
     let flags = |reference: &str| {
         let s = find(reference);
-        [s.do_not_populate, s.exclude_from_bom, s.exclude_from_board]
+        [
+            s.do_not_populate,
+            s.exclude_from_bom,
+            s.exclude_from_board,
+            s.exclude_from_simulation,
+        ]
     };
-    assert_eq!(flags("R1"), [true, true, false]);
-    assert_eq!(flags("R3"), [true, true, false]);
-    assert_eq!(flags("R10"), [true, true, false]);
-    assert_eq!(flags("R2"), [false; 3]);
-    assert_eq!(flags("R20"), [false; 3]);
+    assert_eq!(flags("R1"), [true, true, false, true]);
+    assert_eq!(flags("R3"), [true, true, false, true]);
+    assert_eq!(flags("R10"), [true, true, false, true]);
+    assert_eq!(flags("R2"), [false; 4]);
+    assert_eq!(flags("R20"), [false; 4]);
 }
 
 /// The per-file budget of `MAX_EXPANDED_ITEMS` in the reader, with room for the pins that

@@ -8,7 +8,7 @@ use ecad_model::Diagnostic;
 use fixture::Fixture;
 use kicad_tools::edit::{
     EditError, FieldChange, FieldConflict, FieldsChanged, Keep, change_fields,
-    change_fields_in_file,
+    change_fields_in_file, exclude_from_simulation,
 };
 use kicad_tools::read_schematic_sheet;
 
@@ -294,4 +294,29 @@ fn a_sheet_of_an_open_project_is_not_written() {
     fs::remove_file(&lock).unwrap();
     fs::write(dir.join("~main.kicad_pcb.lck"), "").unwrap();
     edit("5u").unwrap();
+}
+
+/// KT-EDIT-7.5: a part leaves the simulation with all its units, and only its own flag is written.
+#[test]
+fn a_part_is_taken_out_of_the_simulation() {
+    let text = fs::read_to_string(SENSOR).unwrap();
+    let is_out = |text: &str, part: &str| {
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let read = read_schematic_sheet("s.kicad_sch", text, &mut diagnostics).unwrap();
+        let part = read.sheet.symbols.iter().find(|s| s.designator == part);
+        part.unwrap().exclude_from_simulation
+    };
+    let out = [("R1".to_owned(), true), ("R99".to_owned(), true)];
+    let changed = exclude_from_simulation(&text, &out).unwrap();
+    assert_eq!(changed.conflicts, [(1, FieldConflict::NoPart)]);
+    let new = text_of(&changed);
+    assert!(is_out(&new, "R1") && !is_out(&new, "C1") && !is_out(&text, "R1"));
+    let back = exclude_from_simulation(&new, &[("R1".to_owned(), false)]).unwrap();
+    assert!(!is_out(&text_of(&back), "R1"));
+    let again = exclude_from_simulation(&text_of(&back), &[("R1".to_owned(), false)]).unwrap();
+    assert_eq!((again.already, again.bytes), (vec![0], back.bytes));
+    let old = exclude_from_simulation(&sheet(20_230_121), &[("U1".to_owned(), true)]);
+    assert!(matches!(old, Err(EditError::TooOld { .. })));
+    let units = exclude_from_simulation(&sheet(20_231_120), &[("U1".to_owned(), true)]).unwrap();
+    assert_eq!(text_of(&units).matches("(exclude_from_sim yes)").count(), 2);
 }

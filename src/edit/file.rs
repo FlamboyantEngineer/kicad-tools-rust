@@ -12,8 +12,9 @@ use ecad_model::stackup::Stackup;
 use super::editor::Editor;
 use super::via::differences;
 use super::{
-    EditError, ElectricalChange, ElectricalChanged, FieldChange, FieldsChanged, any_gone,
-    as_planned, change_electrical, change_fields, read,
+    EditError, ElectricalChange, ElectricalChanged, FieldChange, FieldsChanged, TextChange,
+    TextsChanged, any_gone, as_planned, change_electrical, change_fields, change_texts,
+    exclude_from_simulation, read,
 };
 use crate::files::{lock_file, schematic_lock};
 use crate::pcb::{StackupChanged, change_stackup};
@@ -203,6 +204,41 @@ pub fn change_electrical_in_file(
     keep: Keep,
 ) -> Result<ElectricalChanged, EditError> {
     let make = |text: &str| change_electrical(text, changes);
+    let (mut result, backup) = rewrite(path, keep, make, |made| {
+        (!made.changed.is_empty()).then_some(made.text.as_bytes())
+    })?;
+    result.backup = backup;
+    Ok(result)
+}
+
+/// [`exclude_from_simulation`] on a `.kicad_sch` file that no KiCad has open, with `keep` and conflicts as in
+/// [`change_fields_in_file`].
+///
+/// # Errors
+/// As [`exclude_from_simulation`] and [`change_fields_in_file`].
+pub fn exclude_from_simulation_in_file(
+    path: &Path,
+    changes: &[(String, bool)],
+    keep: Keep,
+) -> Result<FieldsChanged, EditError> {
+    let make = |text: &str| exclude_from_simulation(text, changes);
+    let (mut result, backup) = rewrite(path, keep, make, |made| {
+        (!made.changed.is_empty()).then_some(&made.bytes)
+    })?;
+    result.backup = backup;
+    Ok(result)
+}
+
+/// [`change_texts`] on a `.kicad_sch` file that no KiCad has open, with `keep` and conflicts as in [`change_fields_in_file`].
+///
+/// # Errors
+/// As [`change_texts`] and [`change_fields_in_file`].
+pub fn change_texts_in_file(
+    path: &Path,
+    changes: &[TextChange],
+    keep: Keep,
+) -> Result<TextsChanged, EditError> {
+    let make = |text: &str| change_texts(text, changes);
     let (mut result, backup) = rewrite(path, keep, make, |made| {
         (!made.changed.is_empty()).then_some(made.text.as_bytes())
     })?;
