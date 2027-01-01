@@ -810,3 +810,38 @@ fn a_field_keeps_its_text_when_another_one_says_the_same() {
     let new = update_footprint(&old, &after).unwrap().text;
     assert_eq!(new, text("100nF", "Other"));
 }
+
+/// KT-WFOOT-2.1: a description in its field alone, beside fields with one text that are not in the order of their names.
+#[test]
+fn a_description_without_a_line_of_its_own_changes_beside_equal_fields() {
+    let field = |name: &str, text: &str, layer: &str| {
+        format!(
+            "\t(property \"{name}\" \"{text}\" (at 0 0 0) (layer \"{layer}\") (hide yes) {EFFECTS})"
+        )
+    };
+    let text = |description: &str| {
+        file(&format!(
+            "{}\n{}\n{}\n{}",
+            field("Datasheet", "", "B.Fab"),
+            field("Description", description, "B.Fab"),
+            field("Primitive", "C", "B.Fab"),
+            field("Density", "C", "F.Fab"),
+        ))
+    };
+    let old = text("");
+    let mut after = read(&old);
+    let properties = &mut after.components[0].properties;
+    assert!(!properties.contains_key("description"));
+    properties.insert("Description".into(), "New".into());
+    let changed = update_footprint(&old, &after).unwrap();
+    let fields = [
+        ("Datasheet", "", "B.Fab"),
+        ("Description", "New", "B.Fab"),
+        ("Primitive", "C", "B.Fab"),
+        ("Density", "C", "F.Fab"),
+    ];
+    for (name, text, layer) in fields {
+        let line = field(name, text, layer);
+        assert!(changed.text.contains(&line), "{name}: {}", changed.text);
+    }
+}
