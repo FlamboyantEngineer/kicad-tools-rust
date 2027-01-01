@@ -16,10 +16,13 @@ A `.wbk` file is JSON with `tabs`, one for each analysis. KiCad has no probes on
 
 - **2.1** A tab has the line of its analysis and its signals with their colours. `V(/out)` is the voltage of a net, `I(R1)` a current, `P(Q1)` a power, and anything else an expression. Gain and phase of one
   signal count once.
-- **2.2** `set` changes the tab of the same analysis or adds one. Measurements, margins, other commands and the curves that stay keep what they have. A new curve gets the next of KiCad's colours, and its
+- **2.2** `set` changes the tab of the same analysis or adds one. Both `set` and `remove` match the analysis name regardless of case.
+  Measurements, margins, other commands and the curves that stay keep what they have. A new curve gets the next of KiCad's colours, and its
   `trace_type`: 1 for a voltage, 2 for a current and 16 for a power, with 256 over time. Over frequency there are two, with 512 and 4 for the gain or 8 for the phase.
 - **2.3** An expression is also put among `user_defined_signals`.
 - **2.4** What is no JSON object, or has no version as the workbooks before KiCad 7, is `Damaged`. A version over 6 is `Newer`.
+  Tabs must be objects. The lists `tabs`, `user_defined_signals`, `commands` and `traces` may be absent. A list that is present
+  and is no array makes the workbook `Damaged`, so changing a plot cannot overwrite an unrecognised value.
 
 ## KT-SIM-3 Directives
 

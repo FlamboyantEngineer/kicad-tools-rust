@@ -377,3 +377,22 @@ fn line_ends_stay() {
     assert!(text.contains("(dielectric_constraints no)"));
     assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
 }
+
+/// KT-BOARD-1.6: the file says that edges are plated and not which.
+#[test]
+fn a_plated_edge_without_a_place_is_reported() {
+    let text = |setup: &str| {
+        format!(
+            "(kicad_pcb (version 20240108) (general (thickness 1.6)) (setup (stackup {setup})))"
+        )
+    };
+    let read = |setup| read_board("b.kicad_pcb", &text(setup)).unwrap();
+    let is_said = |design: &ecad_model::Design| {
+        let mut notes = design.diagnostics.iter();
+        notes.any(|d| d.code == "kicad.pcb.unsupported" && d.message.contains("edge plating"))
+    };
+    let plated = read("(edge_plating yes)");
+    let board = plated.board.as_ref().unwrap();
+    assert!(board.build.edge_plating && board.plated_edges.is_empty() && is_said(&plated));
+    assert!(!is_said(&read("(edge_plating no)")));
+}
