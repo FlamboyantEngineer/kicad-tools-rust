@@ -857,6 +857,10 @@ impl<'d> BoardReader<'d> {
         };
         let layers = &self.layers;
         stackup::read(&mut self.board, stack, &|name| layers.layer(name));
+        if self.board.build.edge_plating {
+            let what = "edge plating (the file does not say which edges)";
+            self.note(UNSUPPORTED, what, stack);
+        }
     }
 
     /// Counts one item the model does not carry. Every `(code, what)` pair becomes one
