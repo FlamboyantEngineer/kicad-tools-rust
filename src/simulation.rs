@@ -244,7 +244,25 @@ impl Workbook {
         if version > NEWEST {
             return Err(SimulationError::Newer(version));
         }
-        Ok(Self(value))
+        // Missing lists can be created. Treating a malformed list as empty
+        // would let an edit discard its contents or skip the requested plot.
+        let check_list = |owner: &Value, key: &str| {
+            if owner.get(key).is_some_and(|v| !v.is_array()) {
+                return Err(SimulationError::Damaged(format!("{key} is no array")));
+            }
+            Ok(())
+        };
+        check_list(&value, "tabs")?;
+        check_list(&value, "user_defined_signals")?;
+        let book = Self(value);
+        for tab in book.list("tabs") {
+            if !tab.is_object() {
+                return Err(SimulationError::Damaged("a tab is no object".to_owned()));
+            }
+            check_list(tab, "commands")?;
+            check_list(tab, "traces")?;
+        }
+        Ok(book)
     }
 
     /// The text of the file.
@@ -290,7 +308,7 @@ impl Workbook {
         let at = self.list("tabs").iter().position(|t| {
             t.get("analysis")
                 .and_then(Value::as_str)
-                .is_some_and(|a| a == analysis)
+                .is_some_and(|a| a.eq_ignore_ascii_case(&analysis))
         });
         let own = at.and_then(|i| self.list("tabs").get(i).cloned()).unwrap_or_else(|| {
             json!({
@@ -544,6 +562,37 @@ mod tests {
                 ..ac
             }
         );
+    }
+
+    #[test]
+    fn updating_an_analysis_matches_the_case_used_when_removing_it() {
+        // KT-SIM-2.2
+        let mut book = Workbook::read(&SAVED.replace("TRAN", "tran")).unwrap();
+        book.set(&WorkbookTab::new(".tran 1u 20m"));
+        assert_eq!(book.tabs().len(), 2);
+        assert_eq!(book.tabs()[0].command, ".tran 1u 20m");
+        assert!(book.remove("TRAN"));
+        assert_eq!(book.tabs().len(), 1);
+    }
+
+    #[test]
+    fn malformed_workbook_lists_cannot_be_overwritten_as_if_absent() {
+        // KT-SIM-2.4
+        for value in [
+            json!({"version": 6, "tabs": {}}),
+            json!({"version": 6, "tabs": [1]}),
+            json!({"version": 6, "tabs": [{"commands": ".tran 1u 10m"}]}),
+            json!({"version": 6, "tabs": [{"traces": {"signal": "V(a)"}}]}),
+            json!({"version": 6, "user_defined_signals": "V(a)-V(b)"}),
+        ] {
+            assert!(matches!(
+                Workbook::read(&value.to_string()),
+                Err(SimulationError::Damaged(_))
+            ));
+        }
+        let mut book = Workbook::read(r#"{"version":6}"#).unwrap();
+        book.set(&WorkbookTab::new(".tran 1u 20m"));
+        assert_eq!(book.tabs()[0].command, ".tran 1u 20m");
     }
 
     #[test]

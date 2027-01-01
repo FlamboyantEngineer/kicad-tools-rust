@@ -61,10 +61,14 @@ impl V {
     fn towards(self, to: V) -> Option<V> {
         let (x, y) = (to.x - self.x, to.y - self.y);
         let length = x.hypot(y);
-        (length > 0.0).then(|| V {
-            x: x / length,
-            y: y / length,
-        })
+        if length > 0.0 {
+            Some(V {
+                x: x / length,
+                y: y / length,
+            })
+        } else {
+            None
+        }
     }
 
     /// The vector turned from +X towards +Y by an angle in degrees.
