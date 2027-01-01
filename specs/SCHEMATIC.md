@@ -53,7 +53,7 @@ sheets ([PROJECT.md](PROJECT.md)).
   A scale of zero counts as 1, and so does a negative one, with
   `kicad.sch.unsupported`. An image of unknown size is drawn 10 mm square with
   `kicad.sch.unsupported`; invalid base64 gives `kicad.sch.invalid-image`.
-- **3.6** A rule area is kept as an area. Its `dnp`, `in_bom no` and `on_board no` apply to every symbol and sheet symbol
+- **3.6** A rule area is kept as an area. Its `dnp`, `in_bom no`, `on_board no` and `exclude_from_sim` apply to every symbol and sheet symbol
   whose bounding box meets it.
 
 ## KT-SCH-4 Placed symbols
@@ -67,7 +67,8 @@ sheets ([PROJECT.md](PROJECT.md)).
   show are kept in `other_units`.
 - **4.4** Fields are turned and justified with the symbol and read horizontally or upwards. Hidden and private fields are
   kept as hidden. `show_name` is kept.
-- **4.5** `dnp`, `in_bom no` and `on_board no` of the placed symbol are kept. Those of its library symbol are not used.
+- **4.5** `dnp`, `in_bom no`, `on_board no` and `exclude_from_sim` of the placed symbol are kept. A sheet passes them to the symbols below it; the simulation
+  leaves a symbol out only when all its places are left out. Those of its library symbol are not used.
 - **4.6** A chosen alternate pin function replaces the pin's name, type and shape.
 - **4.7** Before version 20250318 a `~` as name or value is empty.
 - **4.8** Each `custom_property` of a symbol, a pin, a label, a directive or a sheet pin is kept by its key, unchanged; of two with one key the last counts. For a pin,
@@ -85,5 +86,5 @@ sheets ([PROJECT.md](PROJECT.md)).
 
 ## KT-SCH-6 Not read
 
-- **6.1** An unknown item is skipped with `kicad.sch.skipped`. Groups, embedded files and `exclude_from_sim` are ignored
+- **6.1** An unknown item is skipped with `kicad.sch.skipped`. Groups, embedded files and `exclude_from_sim` of texts are ignored
   without a diagnostic.

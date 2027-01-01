@@ -24,7 +24,7 @@ The pictures are drawn from [docs/samples](docs/samples) with the renderers of p
 | --- | --- | --- |
 | Project `.kicad_pro` with its schematic and board | Yes: hierarchy, variants, net classes, text variables | No |
 | Board `.kicad_pcb` | Yes | Changed in place: stack-up; with `edit` tracks, vias and places of parts |
-| Schematic `.kicad_sch` | Yes | With `edit`, fields of the parts changed in place |
+| Schematic `.kicad_sch` | Yes | With `edit`, fields of the parts and texts changed in place |
 | Footprint `.kicad_mod` | Yes | Yes, as KiCad 9 or another version from 8; or changed in place |
 | Symbol library `.kicad_sym` | Yes | Yes: add, replace, change or remove a symbol, in the version of the library |
 | Library tables | Names, locations, options, and whether a row is switched off | Add, change or remove a row |
@@ -70,6 +70,7 @@ It builds for WebAssembly.
 | --- | --- | --- | --- |
 | `edit` | Off | `edit`: changes boards and fields of schematics that are not open in KiCad, any version from 6 | `ecad-edit` of pcb-viewer-rust |
 | `ipc` | Off | `ipc`: tells a running KiCad 11 that a library changed; `live::Client`, the connection alone | No dependency; not on WebAssembly |
+| `simulation` | Off | `simulation`: settings, plotted signals and directives of KiCad's circuit simulator | `serde_json` |
 | `live` | Off | `live`: reads and edits the board and schematic open in KiCad 11, runs its checks and exports; `live::ops` rounds corners, repeats layouts, connects pins, moves parts to sheets and more | `serde_json`; not on WebAssembly |
 | `live-tools` | Off | `live::tools`: offers what `live` does to agents as tools with JSON in and out | `i_overlay`, with what `live` needs |
 

@@ -34,6 +34,7 @@
 //! - `edit` (feature `edit`): tracks, vias and places of parts of a board, and fields of the parts of a sheet;
 //! - [`library`]: puts symbols into libraries, and libraries into a project's tables;
 //! - `ipc` (feature `ipc`, native only): tells a running KiCad about changed libraries;
+//! - `simulation` (feature `simulation`): the settings, analyses and plotted signals of the circuit simulator;
 //! - `live` (feature `live`, native only): the board and schematic open in KiCad.
 //!
 //! These functions return text and never write files. Only `edit::BoardFile`, `edit::change_fields_in_file` and
@@ -86,6 +87,8 @@ mod project;
 mod rules;
 pub mod sch;
 pub mod sexpr;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 pub mod write;
 
 use std::fmt;

@@ -95,3 +95,14 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **6.8** The parts of all places of a sheet share their values (`kicad.edit.shared-part`).
 - **6.9** The result is read again before it is given, and `NotAsPlanned` when a change is not in it.
 - **6.10** A library has the lock of its own name only. KiCad's symbol editor makes none, so the host has to know that it is closed.
+
+## KT-EDIT-7 Texts of a sheet
+
+`change_texts` adds, changes and removes texts and text boxes in the text of a `.kicad_sch` file, such as the directives of a circuit simulation, and
+`change_texts_in_file` does so in a file with the care of KT-EDIT-4. `read_texts` lists them.
+
+- **7.1** A text is named by its `uuid`. Only its string is written, with KiCad's escapes. Whether the simulation leaves it out stays as it is.
+- **7.2** A removed text goes with its lines. A new one is written left-aligned after the other texts, with an id that nothing in the file has, and takes part in the simulation. Without a place
+  it goes 12.7 mm above the topmost item, or below the lowest when those are near the top of the page.
+- **7.3** With another text than `was` it stays and is the conflict `Changed`. One that is not there is `NoText`. The other changes are made.
+- **7.4** An empty text, or a change without an id and a text, is `Refused`, with every such change, and nothing is written. The result is read again before it is given.

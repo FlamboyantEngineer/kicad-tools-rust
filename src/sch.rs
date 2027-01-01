@@ -103,10 +103,14 @@ struct RawVariant {
     dnp: Option<bool>,
     exclude_from_bom: Option<bool>,
     exclude_from_board: Option<bool>,
+    exclude_from_simulation: Option<bool>,
     fields: BTreeMap<String, String>,
     /// `symbol_override`: the library symbol fitted instead.
     symbol: Option<String>,
 }
+
+/// What an item is left out of: `[dnp, excluded from BOM, excluded from board, excluded from simulation]`.
+type Exclusions = [bool; 4];
 
 /// A sheet symbol's fitting states, which apply to everything below it, and its variant data
 /// by KiCad parent path.
@@ -115,6 +119,7 @@ struct SheetState {
     dnp: bool,
     exclude_from_bom: bool,
     exclude_from_board: bool,
+    exclude_from_simulation: bool,
     variants: Vec<(String, Vec<RawVariant>)>,
 }
 
@@ -1148,7 +1153,7 @@ impl<'s> SheetReader<'_, 's> {
             self.sheet.title_block.extend(common::title_block(tb));
         }
         // Rule areas with fitting flags, applied once every symbol and sheet is read.
-        let mut rule_areas: Vec<(Vec<Point>, [bool; 3])> = Vec::new();
+        let mut rule_areas: Vec<(Vec<Point>, Exclusions)> = Vec::new();
         for symbol in root.child("lib_symbols").into_iter().flat_map(Node::lists) {
             self.symbol.push_str(symbol.arg_str(0).unwrap_or(""));
             self.check(symbol);
@@ -1223,9 +1228,13 @@ impl<'s> SheetReader<'_, 's> {
                             n.child(name)
                                 .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false")))
                         };
-                        // `dnp`, `in_bom no` and `on_board no` (from 20250610) apply to
-                        // everything inside; the model has no simulation flag.
-                        let flags = [n.flag("dnp"), excluded("in_bom"), excluded("on_board")];
+                        // These (from 20250610) apply to everything inside.
+                        let flags = [
+                            n.flag("dnp"),
+                            excluded("in_bom"),
+                            excluded("on_board"),
+                            n.flag("exclude_from_sim"),
+                        ];
                         if pts.len() >= 3 && flags.contains(&true) {
                             rule_areas.push((pts.clone(), flags));
                         }
@@ -1309,7 +1318,7 @@ impl<'s> SheetReader<'_, 's> {
     /// its bounding box (a symbol's body and pins, a sheet's box) meets the area,
     /// as in KiCad. A sheet passes the
     /// flags to everything below it.
-    fn apply_rule_area(&mut self, outline: &[Point], flags: [bool; 3]) {
+    fn apply_rule_area(&mut self, outline: &[Point], flags: Exclusions) {
         for sym in &mut self.sheet.symbols {
             let mut bbox = BBox::EMPTY;
             for g in &sym.graphics {
@@ -1327,6 +1336,7 @@ impl<'s> SheetReader<'_, 's> {
                     &mut sym.do_not_populate,
                     &mut sym.exclude_from_bom,
                     &mut sym.exclude_from_board,
+                    &mut sym.exclude_from_simulation,
                 ];
                 for (flag, area) in own.into_iter().zip(flags) {
                     *flag |= area;
@@ -1355,6 +1365,7 @@ impl<'s> SheetReader<'_, 's> {
             state.dnp |= flags[0];
             state.exclude_from_bom |= flags[1];
             state.exclude_from_board |= flags[2];
+            state.exclude_from_simulation |= flags[3];
         }
     }
 
@@ -1572,6 +1583,7 @@ impl<'s> SheetReader<'_, 's> {
             exclude_from_board: n
                 .child("on_board")
                 .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
+            exclude_from_simulation: n.flag("exclude_from_sim"),
             variants: n
                 .child("instances")
                 .into_iter()
@@ -1588,6 +1600,7 @@ impl<'s> SheetReader<'_, 's> {
         if state.dnp
             || state.exclude_from_bom
             || state.exclude_from_board
+            || state.exclude_from_simulation
             || !state.variants.is_empty()
         {
             self.links
@@ -1740,6 +1753,7 @@ impl<'s> SheetReader<'_, 's> {
                 .child("on_board")
                 .is_some_and(|b| matches!(b.arg_str(0), Some("no" | "false"))),
             do_not_populate: n.flag("dnp"),
+            exclude_from_simulation: n.flag("exclude_from_sim"),
             uid: n.value("uuid").map(str::to_owned),
             power: power.is_some(),
             custom: with_library(custom_properties(n), library),
@@ -1906,6 +1920,7 @@ impl<'s> SheetReader<'_, 's> {
                 in_bom
             },
             exclude_from_board: flag("on_board").map(|b| !b),
+            exclude_from_simulation: flag("exclude_from_sim"),
             fields: v
                 .children("field")
                 .filter_map(|f| {
@@ -2775,18 +2790,17 @@ fn apply_legacy_instances(sheets: &mut [Sheet], instances: &[SheetInstance], lin
 /// Overrides by parent instance index, variant name, then symbol index in the sheet.
 type Overrides<'a> = HashMap<(usize, &'a str), BTreeMap<usize, &'a RawVariant>>;
 
-/// The fitting states `[dnp, excluded from BOM, excluded from board]` imposed by ancestor
-/// sheets, and whether any ancestor has data for the variant. Instances are parent-first,
+/// The fitting states imposed by ancestor sheets, and whether any ancestor has data for the variant. Instances are parent-first,
 /// so each placement only needs to combine its own settings with one inherited result.
 fn sheet_states(
     schematic: &Schematic,
     links: &[Links],
     variant: Option<(&str, &Overrides)>,
-) -> Vec<([bool; 3], bool)> {
+) -> Vec<(Exclusions, bool)> {
     let mut states = Vec::with_capacity(schematic.instances.len());
     for inst in &schematic.instances {
         let (Some(parent), Some(symbol)) = (inst.parent, inst.symbol) else {
-            states.push(([false; 3], false));
+            states.push((Exclusions::default(), false));
             continue;
         };
         let (mut out, mut touched) = states[parent];
@@ -2794,7 +2808,12 @@ fn sheet_states(
         let settings = &links[schematic.instances[parent].sheet].sheet_states;
         if let Ok(i) = settings.binary_search_by_key(&symbol, |(i, _)| *i) {
             let state = &settings[i].1;
-            let base = [state.dnp, state.exclude_from_bom, state.exclude_from_board];
+            let base = [
+                state.dnp,
+                state.exclude_from_bom,
+                state.exclude_from_board,
+                state.exclude_from_simulation,
+            ];
             let raw =
                 variant.and_then(|(name, by_sheet)| by_sheet.get(&(parent, name))?.get(&symbol));
             touched |= raw.is_some();
@@ -2803,6 +2822,7 @@ fn sheet_states(
                     v.dnp.unwrap_or(base[0]),
                     v.exclude_from_bom.unwrap_or(base[1]),
                     v.exclude_from_board.unwrap_or(base[2]),
+                    v.exclude_from_simulation.unwrap_or(base[3]),
                 ]
             });
             for (o, x) in out.iter_mut().zip(own) {
@@ -2933,15 +2953,15 @@ fn read_variants(
 /// Applies the fitting states of sheets (`dnp`, `in_bom no`, `on_board no`) to the symbols
 /// below them, as KiCad does per instance. A symbol takes a state itself
 /// when every instance of its sheet lies below a sheet with that state; when only some do, the
-/// instances that differ get their own entry in `SchSymbol::instance_states` (KS16).
+/// instances that differ get their own entry in `SchSymbol::instance_states` (KS16), which has no place for the simulation.
 fn propagate_sheet_states(schematic: &mut Schematic, links: &[Links]) {
     if links.iter().all(|l| l.sheet_states.is_empty()) {
         return;
     }
     let states = sheet_states(schematic, links, None);
-    let mut per_sheet: Vec<Option<[(usize, usize); 3]>> = vec![None; schematic.sheets.len()];
+    let mut per_sheet: Vec<Option<[(usize, usize); 4]>> = vec![None; schematic.sheets.len()];
     for (inst, (s, _)) in schematic.instances.iter().zip(&states) {
-        let counts = per_sheet[inst.sheet].get_or_insert([(0, 0); 3]);
+        let counts = per_sheet[inst.sheet].get_or_insert([(0, 0); 4]);
         for (c, &s) in counts.iter_mut().zip(s) {
             c.0 += usize::from(s);
             c.1 += 1;
@@ -2956,6 +2976,7 @@ fn propagate_sheet_states(schematic: &mut Schematic, links: &[Links]) {
                 &mut sym.do_not_populate,
                 &mut sym.exclude_from_bom,
                 &mut sym.exclude_from_board,
+                &mut sym.exclude_from_simulation,
             ];
             for (flag, (with, all)) in flags.into_iter().zip(counts) {
                 *flag |= with == all;

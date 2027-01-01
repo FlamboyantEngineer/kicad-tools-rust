@@ -167,7 +167,7 @@ pub(crate) fn custom_property(key: &str, value: &str) -> String {
 }
 
 /// Only fields and drawn text go through KiCad's brace decoding on read.
-fn quote_text(s: &str) -> String {
+pub(crate) fn quote_text(s: &str) -> String {
     quote(&crate::common::protect_text(s))
 }
 

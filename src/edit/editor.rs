@@ -461,30 +461,34 @@ impl<'t> Editor<'t> {
         ids.next().unwrap_or(self.version >= UUIDS)
     }
 
-    /// An id that nothing in the file has. `seed` stands for the text. The same change of the same text gets the same one.
     fn new_id(&self, seed: u64, item: &str, index: usize) -> String {
-        for attempt in 0_u32.. {
-            let half = |part: u8| {
-                let mut hasher = DefaultHasher::new();
-                (seed, item, index, attempt, part).hash(&mut hasher);
-                hasher.finish()
-            };
-            let (a, b) = (half(0), half(1));
-            // Version 8 is for ids that a program makes in its own way.
-            let id = format!(
-                "{:08x}-{:04x}-8{:03x}-{:04x}-{:012x}",
-                a >> 32,
-                (a >> 16) & 0xffff,
-                a & 0xfff,
-                (b >> 48) & 0x3fff | 0x8000,
-                b & 0xffff_ffff_ffff
-            );
-            if !self.ids.contains(&id) {
-                return id;
-            }
-        }
-        String::new()
+        new_id(seed, item, index, |id| self.ids.contains(id))
     }
+}
+
+/// An id that nothing in the file has. `seed` stands for the text. The same change of the same text gets the same one.
+pub(super) fn new_id(seed: u64, item: &str, index: usize, taken: impl Fn(&str) -> bool) -> String {
+    for attempt in 0_u32.. {
+        let half = |part: u8| {
+            let mut hasher = DefaultHasher::new();
+            (seed, item, index, attempt, part).hash(&mut hasher);
+            hasher.finish()
+        };
+        let (a, b) = (half(0), half(1));
+        // Version 8 is for ids that a program makes in its own way.
+        let id = format!(
+            "{:08x}-{:04x}-8{:03x}-{:04x}-{:012x}",
+            a >> 32,
+            (a >> 16) & 0xffff,
+            a & 0xfff,
+            (b >> 48) & 0x3fff | 0x8000,
+            b & 0xffff_ffff_ffff
+        );
+        if !taken(&id) {
+            return id;
+        }
+    }
+    String::new()
 }
 
 /// The places of the items with an id among the lists of the file.

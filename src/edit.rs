@@ -18,7 +18,8 @@
 //! ```
 //!
 //! [`change_fields`] sets values and other fields of many parts of a `.kicad_sch` file in the same way, and
-//! [`change_electrical`] the electrical properties of parts, pins and nets.
+//! [`change_electrical`] the electrical properties of parts, pins and nets. [`change_texts`] adds, changes and removes texts of a
+//! sheet, such as the directives of a circuit simulation.
 //!
 //! Zones are not filled again: only KiCad can do that. For what is open in KiCad, and for its own checks, use `live`.
 
@@ -28,6 +29,7 @@ mod fields;
 #[cfg(not(target_family = "wasm"))]
 mod file;
 mod footprint;
+pub(crate) mod texts;
 pub(crate) mod via;
 
 use std::collections::HashMap;
@@ -48,7 +50,8 @@ pub use electrical::{
 };
 pub use fields::change_fields;
 #[cfg(not(target_family = "wasm"))]
-pub use file::{BoardFile, change_electrical_in_file, change_fields_in_file};
+pub use file::{BoardFile, change_electrical_in_file, change_fields_in_file, change_texts_in_file};
+pub use texts::{SheetText, TextChange, TextConflict, TextsChanged, change_texts, read_texts};
 
 use crate::Error;
 use crate::json::Json;

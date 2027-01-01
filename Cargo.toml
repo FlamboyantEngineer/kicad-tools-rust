@@ -43,6 +43,9 @@ live-tools = ["live", "dep:i_overlay"]
 # Changes boards and fields of schematics that are not open in KiCad (`edit`). Also for WebAssembly.
 edit = ["dep:ecad-edit", "ecad-model/electrical"]
 
+# Reads and changes the settings and workbooks of KiCad's circuit simulator. Adds serde_json. Also for WebAssembly.
+simulation = ["dep:serde_json"]
+
 [profile.dev]
 debug = 0
 incremental = true
@@ -136,4 +139,8 @@ required-features = ["edit"]
 
 [[test]]
 name = "edit_fields"
+required-features = ["edit"]
+
+[[test]]
+name = "texts"
 required-features = ["edit"]

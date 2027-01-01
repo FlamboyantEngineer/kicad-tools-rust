@@ -93,7 +93,8 @@ fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
 
-// The reference model hashes predate the finish and custom properties and the ids of labels. Check those fields
+// The reference model hashes predate the finish and custom properties, the ids of labels and the elements of a circuit
+// simulation. Check those fields
 // separately.
 fn model_hash(design: &ecad_model::Design) -> u64 {
     let finishes: [ecad_model::stackup::MaterialProperties; 2] = Default::default();
@@ -102,7 +103,13 @@ fn model_hash(design: &ecad_model::Design) -> u64 {
     }
     let empty = format!(", finishes: {finishes:?}");
     let mut text = format!("{design:?}");
-    for new in [&empty, ", uid: None, custom: {}", ", custom: None"] {
+    for new in [
+        &empty,
+        ", uid: None, custom: {}",
+        ", custom: None",
+        "exclude_from_simulation: false, ",
+        ", probes: []",
+    ] {
         text = text.replace(new, "");
     }
     assert!(!text.contains("custom: "), "{text}");
