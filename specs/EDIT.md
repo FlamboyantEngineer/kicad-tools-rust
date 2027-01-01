@@ -106,3 +106,4 @@ The tests read the changed text with this crate. A check with KiCad itself is st
   it goes 12.7 mm above the topmost item, or below the lowest when those are near the top of the page.
 - **7.3** With another text than `was` it stays and is the conflict `Changed`. One that is not there is `NoText`. The other changes are made.
 - **7.4** An empty text, or a change without an id and a text, is `Refused`, with every such change, and nothing is written. The result is read again before it is given.
+- **7.5** `exclude_from_simulation` takes parts out of the simulation or back in, by designator or `uuid` as in 5.2, with all their units. Only `exclude_from_sim` of the symbol is written. A file from before KiCad 8 is `TooOld`.

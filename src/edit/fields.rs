@@ -460,3 +460,71 @@ pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChange
     out.diagnostics = sheet.diagnostics();
     Ok(out)
 }
+
+/// The first file version in which a symbol says whether the circuit simulation leaves it out.
+const EXCLUDES: u32 = 20_231_120;
+
+/// Takes parts out of the circuit simulation, or back in, in the text of a `.kicad_sch` file: each change is a designator or
+/// `uuid` and whether the simulation leaves the part out. The rest of the text stays as it is, byte for byte, and all units of a
+/// part change together. The result has the same form as that of [`change_fields`].
+///
+/// # Errors
+/// When the text is not a KiCad schematic, and [`EditError::TooOld`] for a file from before KiCad 8.
+pub fn exclude_from_simulation(
+    text: &str,
+    changes: &[(String, bool)],
+) -> Result<FieldsChanged, EditError> {
+    let sheet = Sheet::new(text, &root_lists(text)?)?;
+    if sheet.version < EXCLUDES {
+        return Err(EditError::TooOld {
+            version: sheet.version,
+            needed: EXCLUDES,
+        });
+    }
+    let mut out = FieldsChanged::default();
+    let mut edits = Edits::default();
+    let mut done = BTreeSet::new();
+    for (i, (name, exclude)) in changes.iter().enumerate() {
+        let parts = match sheet.part(name) {
+            Ok(parts) => parts,
+            Err(why) => {
+                out.conflicts.push((i, why));
+                continue;
+            }
+        };
+        let mut is_changed = false;
+        for part in parts {
+            let Some(range) = sheet.parts.get(part).and_then(|p| p.range.clone()) else {
+                continue;
+            };
+            if !done.insert(part) {
+                continue;
+            }
+            let lists = inside(text, &range)?.lists;
+            let own = lists.iter().find(|(_, n)| n.is("exclude_from_sim"));
+            let now = own.is_some_and(|(_, n)| n.arg_str(0) != Some("no"));
+            if now == *exclude {
+                continue;
+            }
+            let new = format!("(exclude_from_sim {})", if *exclude { "yes" } else { "no" });
+            match (own, lists.iter().find(|(_, n)| n.is("unit") || n.is("at"))) {
+                (Some((range, _)), _) => edits.put(range, new)?,
+                (None, Some((before, _))) => {
+                    let line = line_after(text, before.end, &new);
+                    edits.put(&(before.end..before.end), line)?;
+                }
+                (None, None) => continue,
+            }
+            is_changed = true;
+            out.diagnostics
+                .extend(sheet.shared(part, "part in the simulation"));
+        }
+        if is_changed {
+            out.changed.push(i);
+        } else {
+            out.already.push(i);
+        }
+    }
+    out.bytes = edits.apply(text).into_bytes();
+    Ok(out)
+}
