@@ -50,7 +50,10 @@ pub use electrical::{
 };
 pub use fields::{change_fields, exclude_from_simulation};
 #[cfg(not(target_family = "wasm"))]
-pub use file::{BoardFile, change_electrical_in_file, change_fields_in_file, change_texts_in_file};
+pub use file::{
+    BoardFile, change_electrical_in_file, change_fields_in_file, change_texts_in_file,
+    exclude_from_simulation_in_file,
+};
 pub use texts::{SheetText, TextChange, TextConflict, TextsChanged, change_texts, read_texts};
 
 use crate::Error;
