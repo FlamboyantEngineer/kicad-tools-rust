@@ -129,3 +129,19 @@ fn a_slash_in_a_name_is_found_in_either_spelling() {
         assert!(library::remove_symbol(text, name).is_err(), "C needs it");
     }
 }
+
+/// KT-WSYM-5.11
+#[test]
+fn symbols_derived_from_a_changed_one_are_named() {
+    let library = |pin: &str| {
+        format!(
+            r#"(kicad_symbol_lib (version 20241209)
+  (symbol "A{{slash}}B" (property "Value" "v") (symbol "A{{slash}}B_1_1" (pin input line (at 0 0 0) (length 1) (name "{pin}") (number "1"))))
+  (symbol "C" (extends "A{{slash}}B")) (symbol "D" (extends "C"))
+  (symbol "Other" (property "Value" "o")) (symbol "E" (extends "Other")))"#
+        )
+    };
+    let changed = |to: &str| library::changed_descendants(&library("IN"), &library(to), "A/B");
+    assert_eq!(changed("EN").unwrap(), ["C", "D"]);
+    assert_eq!(changed("IN").unwrap(), [""; 0]);
+}

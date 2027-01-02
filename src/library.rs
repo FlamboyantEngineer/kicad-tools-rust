@@ -61,7 +61,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ecad_model::Diagnostic;
 use ecad_model::board::{Board, Component};
@@ -437,6 +437,41 @@ pub fn symbol_text(text: &str, name: &str) -> Result<String, LibraryError> {
         return Err(LibraryError::Missing(name.to_owned()));
     }
     Ok(parts.join("\n"))
+}
+
+/// The symbols derived from `name`, directly or through others, that read differently in `after` than in `before`. Both are
+/// texts of one library, and `after` holds a change of `name`, whose parts the others take over.
+///
+/// # Errors
+/// When one of them is not a symbol library.
+pub fn changed_descendants(
+    before: &str,
+    after: &str,
+    name: &str,
+) -> Result<Vec<String>, LibraryError> {
+    let old = read_root(before, "kicad_symbol_lib")?;
+    let new = read_root(after, "kicad_symbol_lib")?;
+    let symbols = old.lists.iter().filter(|(_, n)| n.is("symbol"));
+    let named = |(_, n): &(_, Node<'_>)| {
+        let parent = n.value("extends").map(|p| symbol_id(p).into_owned());
+        Some((symbol_id(n.arg_str(0)?).into_owned(), parent))
+    };
+    // The last definition of a name is the one that counts.
+    let parents: BTreeMap<String, Option<String>> = symbols.filter_map(named).collect();
+    let mut found = vec![symbol_id(name).into_owned()];
+    let mut at = 0;
+    while let Some(parent) = found.get(at).cloned() {
+        let children = parents.iter().filter(|(_, p)| p.as_ref() == Some(&parent));
+        let new = children.filter(|(n, _)| !found.contains(n));
+        let new: Vec<String> = new.map(|(n, _)| n.clone()).collect();
+        found.extend(new);
+        at += 1;
+    }
+    let read = |text: &str, root: &RootLists<'_>, name: &str| read_symbol_of(text, root, name).ok();
+    let children = found.into_iter().skip(1);
+    Ok(children
+        .filter(|n| read(before, &old, n) != read(after, &new, n))
+        .collect())
 }
 
 /// Removes the symbol `name` from the `.kicad_sym` library `text`, with every definition of it
