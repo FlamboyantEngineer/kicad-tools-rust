@@ -28,7 +28,7 @@ pub const SYMBOL_VERSION: u32 = 20_241_209;
 const OLD_OVERBARS_UNTIL: u32 = 20_210_605;
 /// KiCad 7: fields have no `(id n)`, texts have colors and font faces, and there are text boxes
 /// and shown field names.
-const KICAD_7: u32 = 20_220_914;
+pub(crate) const KICAD_7: u32 = 20_220_914;
 /// The description is a field; before, it is the property `ki_description`.
 const DESCRIPTION_FIELD: u32 = 20_230_620;
 /// KiCad 8: `(hide yes)`, `(bold yes)` and `(italic yes)` in `effects`, and `exclude_from_sim`.

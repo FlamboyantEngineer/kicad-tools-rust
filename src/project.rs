@@ -141,8 +141,7 @@ fn project_sheets(
     project: Option<&[u8]>,
     children: &mut dyn FnMut(&str) -> Option<Vec<String>>,
 ) -> ProjectFiles {
-    let project = project.and_then(|bytes| Json::parse(&String::from_utf8_lossy(bytes)));
-    let (listed, own) = roots(project.as_ref(), stem(name));
+    let (listed, own) = roots_in(name, project);
     let folder = sch::folder_of(name);
     let mut out = ProjectFiles::default();
     sch::sheet_paths(&folder, &listed, children, &mut out);
@@ -150,6 +149,11 @@ fn project_sheets(
         sch::sheet_paths(&folder, &own, children, &mut out);
     }
     out
+}
+
+pub(crate) fn roots_in(name: &str, project: Option<&[u8]>) -> (Vec<RootSheet>, [RootSheet; 1]) {
+    let project = project.and_then(|bytes| Json::parse(&String::from_utf8_lossy(bytes)));
+    roots(project.as_ref(), stem(name))
 }
 
 /// A project's name with its folders, without the ending.
@@ -174,7 +178,8 @@ pub(crate) fn roots(project: Option<&Json>, stem: &str) -> (Vec<RootSheet>, [Roo
         let text = |key: &str| entry.get(key).and_then(Json::as_str).map(str::to_owned);
         Some(RootSheet {
             file: sch::resolve_path(dir, dir, file),
-            uuid: text("uuid"),
+            // A nil UUID leaves the root sheet's own ID in force.
+            uuid: text("uuid").filter(|u| u.bytes().any(|b| b != b'0' && b != b'-')),
             name: text("name"),
         })
     });

@@ -396,12 +396,7 @@ pub(crate) fn read_hierarchy(
             design.source.version.clone_from(&read.version);
             design.source.generator.clone_from(&read.generator);
         }
-        // The project's UUID wins over the file's own, unless it is the nil placeholder.
-        let uuid = root
-            .uuid
-            .clone()
-            .filter(|u| u.bytes().any(|b| b != b'0' && b != b'-'))
-            .or_else(|| read.uuid.clone());
+        let uuid = root.uuid.clone().or_else(|| read.uuid.clone());
         let prefix = if root_ids.is_empty() {
             "/".to_owned()
         } else {

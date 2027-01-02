@@ -14,7 +14,7 @@ use super::via::differences;
 use super::{
     EditError, ElectricalChange, ElectricalChanged, FieldChange, FieldsChanged, TextChange,
     TextsChanged, any_gone, as_planned, change_electrical, change_fields_of, change_texts,
-    exclude_from_simulation, read,
+    exclude_from_simulation_of, read,
 };
 use crate::files::{lock_file, schematic_lock};
 use crate::pcb::{StackupChanged, change_stackup};
@@ -198,7 +198,14 @@ pub fn change_fields_of_in_file(
     designs: &[String],
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
-    let make = |text: &str| change_fields_of(text, changes, designs);
+    rewrite_fields(path, keep, |text| change_fields_of(text, changes, designs))
+}
+
+fn rewrite_fields(
+    path: &Path,
+    keep: Keep,
+    make: impl Fn(&str) -> Result<FieldsChanged, EditError>,
+) -> Result<FieldsChanged, EditError> {
     let (mut result, backup) = rewrite(path, keep, make, |made| {
         (!made.changed.is_empty()).then_some(&made.bytes)
     })?;
@@ -224,22 +231,32 @@ pub fn change_electrical_in_file(
     Ok(result)
 }
 
-/// [`exclude_from_simulation`] on a `.kicad_sch` file that no KiCad has open, with `keep` and conflicts as in
+/// [`super::exclude_from_simulation`] on a `.kicad_sch` file that no KiCad has open, with `keep` and conflicts as in
 /// [`change_fields_in_file`].
 ///
 /// # Errors
-/// As [`exclude_from_simulation`] and [`change_fields_in_file`].
+/// As [`super::exclude_from_simulation`] and [`change_fields_in_file`].
 pub fn exclude_from_simulation_in_file(
     path: &Path,
     changes: &[(String, bool)],
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
-    let make = |text: &str| exclude_from_simulation(text, changes);
-    let (mut result, backup) = rewrite(path, keep, make, |made| {
-        (!made.changed.is_empty()).then_some(&made.bytes)
-    })?;
-    result.backup = backup;
-    Ok(result)
+    exclude_from_simulation_of_in_file(path, changes, &[], keep)
+}
+
+/// [`exclude_from_simulation_of`] on a file, as [`exclude_from_simulation_in_file`].
+///
+/// # Errors
+/// As [`exclude_from_simulation_in_file`].
+pub fn exclude_from_simulation_of_in_file(
+    path: &Path,
+    changes: &[(String, bool)],
+    designs: &[String],
+    keep: Keep,
+) -> Result<FieldsChanged, EditError> {
+    rewrite_fields(path, keep, |text| {
+        exclude_from_simulation_of(text, changes, designs)
+    })
 }
 
 /// [`change_texts`] on a `.kicad_sch` file that no KiCad has open, with `keep` and conflicts as in [`change_fields_in_file`].

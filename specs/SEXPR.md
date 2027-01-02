@@ -17,7 +17,8 @@
   boards and footprints, and KiCad reads it. There the word opens a list. Its byte range starts at the word.
 - **1.8** The marks of an unresolved Git conflict (`<<<<<<<`, `=======` and `>>>>>>>`, each at the start of a line and outside a
   string) give the error `kicad.file.merge-conflict`. `sexpr::merge_conflict` finds them. A syntax error of such a file names the
-  conflict and its place.
+  conflict and its place. Quoted marks and quotes in comment lines do not hide a later conflict.
+  The offset includes any byte order mark.
 
 ## KT-SEXPR-2 Values
 
