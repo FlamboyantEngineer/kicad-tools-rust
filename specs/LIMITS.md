@@ -2,8 +2,8 @@
 
 ## KT-LIMIT-1 Errors
 
-- **1.1** Reading fails with `Error::Syntax` (not well-formed), `Error::NotKicad` (another document) or `Error::Io` (a file could not be
-  read). Writing fails with `WriteError`, changing a library with `LibraryError`, a board or sheet with `EditError`, and a running KiCad with `IpcError`.
+- **1.1** Reading fails with `Error::Syntax` (not well-formed), `Error::NotKicad` (another document), `Error::Io` (a file could not be
+  read) or `Error::NoDocuments` (a project without a schematic and a board). Writing fails with `WriteError`, changing a library with `LibraryError`, a board or sheet with `EditError`, and a running KiCad with `IpcError`.
 - **1.2** Everything else is read as far as possible and reported in `Design::diagnostics`.
 - **1.3** The crate forbids `unsafe` code. Input of any shape must give a result or an error, never a panic.
 - **1.4** `Error` and `LibraryError` give the error behind them as `source()`, and can get new variants.
@@ -23,6 +23,7 @@
 
 | Code | Severity | Meaning |
 | --- | --- | --- |
+| `kicad.file.merge-conflict` | error | The file has an unresolved Git conflict, so it can hold two versions of an item |
 | `kicad.pcb.copper-layers-changed` | info | Copper layers were added or removed, so custom rules, plot settings and zones need a look |
 | `kicad.edit.own-symbol` | info | A part got a copy of its library symbol for itself, for the values of its pins |
 | `kicad.edit.own-values-stay` | info | Parts with such a copy keep their values when those of the library symbol change |
@@ -37,7 +38,8 @@
 | `kicad.pcb.skipped` | info | Items the reader does not know or the model cannot hold |
 | `kicad.pcb.stackup-changed` | info or warning | A stack-up is stored in another way than it was given, or has something to look at |
 | `kicad.pcb.stackup-not-written` | warning | A figure of a stack-up that KiCad, or the version of the file, has no place for |
-| `kicad.pcb.trailing-text` | warning | Text after the end of the document was not read |
+| `kicad.pcb.trailing-text` | error | Text after the end of the document was not read |
+| `kicad.pcb.unreadable-board` | error | The board of a project could not be parsed |
 | `kicad.pcb.unknown-layer` | info | Items dropped because of their layer |
 | `kicad.pcb.unknown-pad-shape` | info | Pad drawn as a circle |
 | `kicad.pcb.unknown-value` | warning | Unknown pad kind, read as surface mount, or conflicting net name and number, left unconnected |
@@ -62,7 +64,7 @@
 | `kicad.live.in-library-copy` | info or warning | The value of a pin is in the schematic's copy of its library symbol and reads as the library's, or cannot be taken off there |
 | `kicad.project.invalid-rules-file` | warning | `.kicad_dru` cannot be read or is not well-formed |
 | `kicad.project.invalid-text` | warning | A file read from bytes is not all UTF-8; what is not was replaced |
-| `kicad.project.missing-sheet` | warning | A top-level sheet was not found |
+| `kicad.project.missing-sheet` | warning or info | A top-level sheet was not found. For information when the sheet with the name of the project took its place |
 | `kicad.project.no-board` | info | The project has no board |
 | `kicad.project.no-net-classes` | warning | `design_rules` found no net class with sizes and gives the usual ones |
 | `kicad.project.no-schematic` | info | The project has no schematic |
@@ -78,7 +80,7 @@
 | `kicad.sch.sheet-cycle` | warning | A sheet places a sheet that contains it; that placement is left out |
 | `kicad.sch.pin-properties-dropped` | warning | Placed pins have custom properties that KiCad drops, since their library symbol in the file has others |
 | `kicad.sch.skipped` | info | Items the reader does not know |
-| `kicad.sch.trailing-text` | warning | Text after the end of the document was not read |
+| `kicad.sch.trailing-text` | error | Text after the end of the document was not read |
 | `kicad.sch.unknown-value` | warning | A pin of an unknown type, shape or direction, read as passive or a line |
 | `kicad.sch.unreadable-sheet` | error | A child or further top-level sheet could not be read or parsed |
 | `kicad.sch.unsupported` | info | An item read without one of its details, or left out by a limit |

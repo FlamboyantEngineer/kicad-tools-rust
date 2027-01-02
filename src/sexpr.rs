@@ -83,18 +83,80 @@ pub(crate) fn parse_with_rest(input: &str) -> Result<(Node<'_>, Option<usize>), 
     Ok((node, (pos < input.len()).then_some(pos)))
 }
 
+/// Diagnostic code for the marks that Git leaves around the two versions of a place that it could not merge.
+pub(crate) const MERGE_CONFLICT: &str = "kicad.file.merge-conflict";
+
+/// Where the first unresolved Git conflict in `input` starts, if there is one.
+///
+/// Git puts the marks on lines of their own. Between lists they read as words that no reader looks at, so a file
+/// with them can open and hold both versions of an item.
+///
+/// ```
+/// let text = "(net\n<<<<<<< HEAD\n  (at 1 2)\n=======\n  (at 3 4)\n>>>>>>> other\n)";
+/// assert_eq!(kicad_tools::sexpr::merge_conflict(text), Some(5));
+/// assert_eq!(kicad_tools::sexpr::merge_conflict("(net (at 1 2))"), None);
+/// ```
+pub fn merge_conflict(input: &str) -> Option<usize> {
+    let mark = |from: usize, mark: &str| {
+        let rest = input.get(from..)?;
+        let mut lines = rest.match_indices(mark);
+        let (at, _) = lines.find(|(at, _)| {
+            let starts = *at == 0 || matches!(rest.as_bytes().get(at - 1), Some(b'\n' | b'\r'));
+            let next = rest.as_bytes().get(at + mark.len());
+            starts && next.is_none_or(u8::is_ascii_whitespace)
+        })?;
+        Some(from + at)
+    };
+    let start = mark(0, "<<<<<<<")?;
+    let middle = mark(start, "=======")?;
+    mark(middle, ">>>>>>>")?;
+    // A text can quote such marks.
+    (!in_string(input.get(..start)?)).then_some(start)
+}
+
+/// Whether a string is open at the end of `before`.
+fn in_string(before: &str) -> bool {
+    let (mut open, mut escaped) = (false, false);
+    for byte in before.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if open => escaped = true,
+            b'"' => open = !open,
+            _ => {}
+        }
+    }
+    open
+}
+
 /// Parses the file `name`. Text after its expression is not read, which `code` reports: it is
-/// often a second document, or one that a stray `)` ended early.
+/// often a second document, or one that a stray `)` ended early. An unresolved Git conflict is reported too.
 pub(crate) fn parse_file<'a>(
     name: &str,
     input: &'a str,
     code: &'static str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<Node<'a>, ParseError> {
-    let (node, rest) = parse_with_rest(input)?;
+    let conflict = merge_conflict(input);
+    let (node, rest) = parse_with_rest(input).map_err(|e| match conflict {
+        Some(offset) => ParseError {
+            offset,
+            message: format!("unresolved Git conflict; {}", e.message),
+        },
+        None => e,
+    })?;
+    if let Some(offset) = conflict {
+        let message = format!(
+            "{name}: the file has an unresolved Git conflict, so it can hold two versions of an item"
+        );
+        diagnostics.push(
+            Diagnostic::error(MERGE_CONFLICT, message)
+                .in_file(name)
+                .on_line(line_at(input, offset)),
+        );
+    }
     if let Some(offset) = rest {
         diagnostics.push(
-            Diagnostic::warning(
+            Diagnostic::error(
                 code,
                 format!(
                     "{name}: the text after the end of the document (byte {offset}) was not read"

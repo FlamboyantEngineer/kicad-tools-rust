@@ -107,15 +107,105 @@ fn an_unreadable_half_fails_the_project_with_its_path() {
         .chain(SCH.encode_utf16().flat_map(u16::to_le_bytes))
         .collect();
     dir.write("p.kicad_sch", &utf16);
-    assert!(matches!(
-        read_project(&board),
-        Err(Error::Syntax(_) | Error::NotKicad { .. })
-    ));
+    let design = read_project(&board).unwrap();
+    assert!(design.schematic.is_none() && design.board.is_some());
+    assert!(codes(&design).contains(&"kicad.sch.unreadable-sheet"));
 
     // A project without any file still names the path that was asked for.
     let none = dir.0.join("none.kicad_pro");
-    let expected = (none.display().to_string(), std::io::ErrorKind::NotFound);
-    assert_eq!(failure(&none), expected);
+    let Err(error) = read_project(&none) else {
+        panic!("there is nothing to read");
+    };
+    assert!(
+        matches!(&error, Error::NoDocuments(path) if *path == none.display().to_string()),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("none.kicad_sch"), "{error}");
+}
+
+/// KT-PROJECT-1.12: a damaged document does not keep the good one of its project closed.
+#[test]
+fn a_damaged_half_of_a_project_leaves_the_other_one_open() {
+    let (cut_pcb, cut_sch) = (&PCB[..PCB.len() - 30], &SCH[..SCH.len() - 20]);
+    let design = project(
+        &[("p.kicad_sch", SCH), ("p.kicad_pcb", cut_pcb)],
+        "p.kicad_pro",
+    )
+    .unwrap();
+    assert!(design.schematic.is_some() && design.board.is_none());
+    let note = &design.diagnostics[0];
+    assert_eq!(note.code, "kicad.pcb.unreadable-board");
+    assert_eq!(note.severity, ecad_model::Severity::Error);
+    assert_eq!(
+        (note.file.as_deref(), note.line),
+        (Some("p.kicad_pcb"), Some(1))
+    );
+
+    let design = project(
+        &[("p.kicad_sch", cut_sch), ("p.kicad_pcb", PCB)],
+        "p.kicad_pro",
+    )
+    .unwrap();
+    assert!(design.schematic.is_none() && design.board.is_some());
+    assert_eq!(codes(&design), ["kicad.sch.unreadable-sheet"]);
+
+    // A damaged first root leaves the second one.
+    let pro = r#"{"schematic":{"top_level_sheets":[{"filename":"a.kicad_sch"},{"filename":"b.kicad_sch"}]}}"#;
+    let files = [
+        ("p.kicad_pro", pro),
+        ("a.kicad_sch", cut_sch),
+        ("b.kicad_sch", SCH),
+    ];
+    let design = project(&files, "p.kicad_pro").unwrap();
+    assert_eq!(design.schematic.unwrap().sheets[0].file_name, "b.kicad_sch");
+
+    // Nothing is left when both are damaged.
+    let both = [("p.kicad_sch", cut_sch), ("p.kicad_pcb", cut_pcb)];
+    assert!(matches!(
+        project(&both, "p.kicad_pro"),
+        Err(Error::Syntax(_))
+    ));
+}
+
+/// KT-SEXPR-1.8: both versions of a place are in the file, and the reader takes one without asking.
+#[test]
+fn an_unresolved_git_conflict_is_an_error_of_the_file() {
+    let marked = |text: &str| {
+        let item = "(layer \"F.SilkS\"))";
+        text.replace("(gr_text", "\n<<<<<<< HEAD\n(gr_text")
+            .replace(
+                item,
+                &format!("{item}\n=======\n(gr_text \"b\" (at 1 1) {item}\n>>>>>>> other\n"),
+            )
+    };
+    let board = marked(PCB);
+    let design = project(
+        &[("p.kicad_sch", SCH), ("p.kicad_pcb", &board)],
+        "p.kicad_pro",
+    )
+    .unwrap();
+    assert_eq!(design.board.as_ref().unwrap().texts.len(), 2);
+    let note = &design.diagnostics[0];
+    assert_eq!(note.code, "kicad.file.merge-conflict");
+    assert_eq!(note.severity, ecad_model::Severity::Error);
+    assert_eq!(note.line, Some(2));
+
+    // One that breaks the brackets says so as well.
+    let broken = board.replace("(gr_text \"b\"", "gr_text \"b\"");
+    let design = project(
+        &[("p.kicad_sch", SCH), ("p.kicad_pcb", &broken)],
+        "p.kicad_pro",
+    )
+    .unwrap();
+    let said = |text: &str| design.diagnostics.iter().any(|d| d.message.contains(text));
+    assert!(said("Git conflict"), "{:?}", design.diagnostics);
+
+    // Marks that a text quotes, and a line of them alone, are none.
+    let quoted = PCB.replace("${V}", "\n<<<<<<< a\n=======\n>>>>>>> b\n");
+    for text in [quoted, PCB.replace("(gr_text", "\n=======\n(gr_text")] {
+        let design = project(&[("p.kicad_pcb", &text)], "p.kicad_pro").unwrap();
+        assert!(!codes(&design).contains(&"kicad.file.merge-conflict"));
+    }
 }
 
 /// KC8-5 and KS8-17, KT-PROJECT-1.4, 3.2 and 4.3: the rest is read, with the right diagnostic.

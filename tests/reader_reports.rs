@@ -657,8 +657,10 @@ fn a_model_for_simulation_is_read_from_its_fields() {
 #[test]
 fn an_error_names_its_cause() {
     use std::error::Error as _;
-    let missing = read_project("none/none.kicad_pro".as_ref()).unwrap_err();
-    assert!(missing.source().unwrap().is::<std::io::Error>());
+    // A folder in the place of the board.
+    let folder = Folder::new("cause", &[("p.kicad_pcb/x", b"")]);
+    let locked = read_project(&folder.0.join("p.kicad_pro")).unwrap_err();
+    assert!(locked.source().unwrap().is::<std::io::Error>());
     let damaged = read_board("b", "(kicad_pcb").unwrap_err();
     assert!(
         damaged
