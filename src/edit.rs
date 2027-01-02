@@ -48,11 +48,14 @@ pub use ecad_edit::file::Keep;
 pub use electrical::{
     ElectricalChange, ElectricalChanged, ElectricalConflict, PropertyOwner, change_electrical,
 };
-pub use fields::{change_fields, change_fields_of, exclude_from_simulation, sheet_id};
+pub use fields::{
+    change_fields, change_fields_of, design_ids, exclude_from_simulation,
+    exclude_from_simulation_of, sheet_id,
+};
 #[cfg(not(target_family = "wasm"))]
 pub use file::{
     BoardFile, change_electrical_in_file, change_fields_in_file, change_fields_of_in_file,
-    change_texts_in_file, exclude_from_simulation_in_file,
+    change_texts_in_file, exclude_from_simulation_in_file, exclude_from_simulation_of_in_file,
 };
 pub use texts::{SheetText, TextChange, TextConflict, TextsChanged, change_texts, read_texts};
 

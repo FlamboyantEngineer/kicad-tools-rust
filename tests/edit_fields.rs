@@ -8,7 +8,8 @@ use ecad_model::Diagnostic;
 use fixture::Fixture;
 use kicad_tools::edit::{
     EditError, FieldChange, FieldConflict, FieldsChanged, Keep, change_fields,
-    change_fields_in_file, change_fields_of, exclude_from_simulation, sheet_id,
+    change_fields_in_file, change_fields_of, design_ids, exclude_from_simulation,
+    exclude_from_simulation_of, sheet_id,
 };
 use kicad_tools::read_schematic_sheet;
 
@@ -137,6 +138,28 @@ fn all_units_of_a_part_get_the_text_in_every_version() {
                 assert_eq!(codes, [""; 0]);
             }
         }
+    }
+}
+
+/// KT-EDIT-5.5
+#[test]
+fn an_exhausted_field_number_only_prevents_adding_fields() {
+    let numbered = |last: usize| sheet(20_211_123).replace("(id 1)", &format!("(id {last})"));
+    let fields = [set("U1", "MPN", "X"), set("U1", "SKU", "Y")];
+    let old = numbered(usize::MAX);
+    let renamed = change(&old, &[set("U1", "Value", "NEW")]);
+    assert_eq!(renamed.changed, [0]);
+    assert!(matches!(
+        change_fields(&old, &fields),
+        Err(EditError::NotAsPlanned)
+    ));
+    assert!(matches!(
+        change_fields(&numbered(usize::MAX - 1), &fields),
+        Err(EditError::NotAsPlanned)
+    ));
+    let new = text_of(&change(&numbered(12), &fields));
+    for number in [13, 14] {
+        assert_eq!(new.matches(&format!("(id {number})")).count(), 2);
     }
 }
 
@@ -323,6 +346,26 @@ fn a_part_is_taken_out_of_the_simulation() {
 
 /// KT-EDIT-5.2
 #[test]
+fn design_ids_follow_the_roots_of_the_project() {
+    let project = br#"{"schematic":{"top_level_sheets":[
+        {"filename":"a.kicad_sch","uuid":"chosen"},
+        {"filename":"b.kicad_sch","uuid":"0000-0000"},
+        {"filename":"missing.kicad_sch","uuid":"unused"}
+    ]}}"#;
+    let load = |path: &str| match path {
+        "dir/a.kicad_sch" => Some("(kicad_sch (uuid a))"),
+        "dir/b.kicad_sch" => Some("(kicad_sch (uuid b))"),
+        _ => None,
+    };
+    assert_eq!(
+        design_ids("dir/a.kicad_pro", Some(project), load),
+        ["chosen", "b"]
+    );
+    assert_eq!(design_ids("dir/a.kicad_sch", None, load), ["a"]);
+}
+
+/// KT-EDIT-5.2
+#[test]
 fn a_sheet_that_projects_share_has_the_parts_of_the_design_in_view() {
     // `old` copied the sheet, and its R1 is what this project calls R2.
     let symbol = |id: &str, shown: &str, own: &str, old: &str| {
@@ -344,6 +387,7 @@ fn a_sheet_that_projects_share_has_the_parts_of_the_design_in_view() {
         symbol("b", "R1", "R2", "R1")
     );
     assert_eq!(sheet_id(&text).as_deref(), Some("sheet"));
+    assert_eq!(sheet_id("(kicad_pcb (uuid board))"), None);
     let changes = [set("R1", "Value", "2k")];
     for (root, changed, kept) in [
         ("root-1", "a", "b"),
@@ -362,6 +406,18 @@ fn a_sheet_that_projects_share_has_the_parts_of_the_design_in_view() {
         };
         assert_eq!(value(changed).as_deref(), Some("2k"), "{root}");
         assert_eq!(value(kept).as_deref(), Some("1k"), "{root}");
+
+        let out = [("R1".to_owned(), true)];
+        let excluded = exclude_from_simulation_of(&text, &out, &[root.to_owned()]).unwrap();
+        let read =
+            read_schematic_sheet("s.kicad_sch", &text_of(&excluded), &mut Vec::new()).unwrap();
+        for symbol in &read.sheet.symbols {
+            assert_eq!(
+                symbol.exclude_from_simulation,
+                symbol.uid.as_deref() == Some(changed),
+                "{root}"
+            );
+        }
     }
 }
 

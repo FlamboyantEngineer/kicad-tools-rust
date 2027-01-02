@@ -10,7 +10,7 @@ use super::{EditError, FieldChange, FieldConflict, FieldsChanged};
 use crate::sch::{field_value, file_version, property_parts, symbol_id};
 use crate::sexpr::{Node, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after};
-use crate::write::{hidden_field, quote};
+use crate::write::{KICAD_7, hidden_field, quote};
 
 /// Diagnostic code for a part that shares its symbol with others, as on a sheet that is used more than once.
 const SHARED: &str = "kicad.edit.shared-part";
@@ -40,6 +40,8 @@ struct Part {
     designators: BTreeSet<String>,
     shown: String,
     fields: Vec<Field>,
+    /// Highest field number in the original symbol, before KiCad 7.
+    last_id: Option<usize>,
     /// Where a new field goes, and its place on the sheet.
     end: usize,
     place: String,
@@ -61,8 +63,6 @@ pub(super) struct Sheet<'t> {
     text: &'t str,
     version: u32,
     parts: Vec<Part>,
-    /// The root sheets whose designators count. Empty for those of all projects.
-    designs: Vec<String>,
 }
 
 /// A missing unit defaults to one. Invalid numbers cannot distinguish two parts.
@@ -81,12 +81,51 @@ fn instances<'n>(symbol: &'n Node<'_>) -> impl Iterator<Item = (&'n str, &'n str
     paths.filter_map(|p| Some((p.arg_str(0)?, p.value("reference")?)))
 }
 
+/// An instance path starts with the UUID of its design's root sheet.
+fn in_design(path: &str, designs: &[String]) -> bool {
+    let root = path.split('/').find(|id| !id.is_empty());
+    root.is_some_and(|root| designs.iter().any(|d| d == root))
+}
+
+/// The root IDs for [`change_fields_of`] and [`exclude_from_simulation_of`].
+/// As for [`crate::project_files`], `name` names the project or a root sheet, and
+/// `project` is the optional content of the `.kicad_pro`. Only root sheets are loaded.
+/// A non-nil ID in the project overrides the one in the sheet.
+pub fn design_ids<B: AsRef<[u8]>>(
+    name: &str,
+    project: Option<&[u8]>,
+    mut load: impl FnMut(&str) -> Option<B>,
+) -> Vec<String> {
+    let (listed, own) = crate::project::roots_in(name, project);
+    let mut ids = Vec::new();
+    let mut found = false;
+    for root in listed {
+        if let Some(bytes) = load(&root.file) {
+            found = true;
+            ids.extend(
+                root.uuid
+                    .or_else(|| sheet_id(&String::from_utf8_lossy(bytes.as_ref()))),
+            );
+        }
+    }
+    if !found {
+        let [root] = own;
+        if let Some(bytes) = load(&root.file) {
+            ids.extend(sheet_id(&String::from_utf8_lossy(bytes.as_ref())));
+        }
+    }
+    ids
+}
+
 /// The id of a schematic sheet. That of a root sheet is the first one in the paths of all parts of its design.
 pub fn sheet_id(text: &str) -> Option<String> {
     let root = root_lists(text).ok()?;
-    let ids = root.lists.iter().filter(|(_, n)| n.is("uuid"));
-    let mut ids = ids.filter_map(|(_, n)| n.arg_str(0));
-    ids.next().map(str::to_owned)
+    check_root(&root, "kicad_sch").ok()?;
+    root.lists
+        .iter()
+        .filter(|(_, n)| n.is("uuid"))
+        .find_map(|(_, n)| n.arg_str(0))
+        .map(str::to_owned)
 }
 
 impl<'t> Sheet<'t> {
@@ -105,17 +144,15 @@ impl<'t> Sheet<'t> {
             text,
             version,
             parts: Vec::new(),
-            designs: designs.to_vec(),
         };
+        // A copied sheet may still list only its former projects. In that case all names count.
         let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
-        if !symbols().any(|(_, n)| instances(n).any(|(path, _)| out.is_own(path))) {
-            out.designs.clear();
-        }
-        for (range, node) in &root.lists {
-            if node.is("symbol") {
-                let part = out.symbol(range, node)?;
-                out.parts.push(part);
-            }
+        let scoped = !designs.is_empty()
+            && symbols().any(|(_, node)| instances(node).any(|(path, _)| in_design(path, designs)));
+        let designs = if scoped { designs } else { &[] };
+        for (range, node) in symbols() {
+            let part = out.symbol(range, node, designs)?;
+            out.parts.push(part);
         }
         for (range, node) in &root.lists {
             if node.is("symbol_instances") {
@@ -125,19 +162,19 @@ impl<'t> Sheet<'t> {
         Ok(out)
     }
 
-    /// Whether the instance at this path is in one of the designs that count.
-    fn is_own(&self, path: &str) -> bool {
-        let root = path.split('/').find(|id| !id.is_empty());
-        root.is_some_and(|root| self.designs.iter().any(|d| d == root))
-    }
-
     /// The text of a property as the reader has it.
     fn read(&self, name: &str, raw: &str) -> String {
         field_value(name, raw, self.version)
     }
 
-    fn symbol(&self, range: &Range<usize>, node: &Node<'_>) -> Result<Part, EditError> {
+    fn symbol(
+        &self,
+        range: &Range<usize>,
+        node: &Node<'_>,
+        designs: &[String],
+    ) -> Result<Part, EditError> {
         let (mut fields, mut end) = (Vec::new(), None);
+        let mut last_id = None;
         let mut place = String::new();
         for (range, node) in inside(self.text, range)?.lists {
             if node.is("at") {
@@ -146,8 +183,13 @@ impl<'t> Sheet<'t> {
                 let xy: Vec<_> = xy.map(|(r, _)| &self.text[r.clone()]).collect();
                 place = xy.join(" ");
             }
-            let Some((private, name, raw)) = property_parts(&node).filter(|_| node.is("property"))
-            else {
+            if !node.is("property") {
+                continue;
+            }
+            if self.version < KICAD_7 {
+                last_id = last_id.max(node.value("id").and_then(|id| id.parse().ok()));
+            }
+            let Some((private, name, raw)) = property_parts(&node) else {
                 continue;
             };
             let atoms = inside(self.text, &range)?.atoms;
@@ -162,22 +204,19 @@ impl<'t> Sheet<'t> {
             end = Some(range.end);
         }
         let shown = fields.iter().find(|f| f.name == "Reference");
-        let shown = shown.map(|f| f.text.clone()).unwrap_or_default();
-        let named = |is: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
-            let all = instances(node).filter(|(path, _)| is(path));
-            all.map(|(_, name)| self.read("", name)).collect()
-        };
-        let own = named(&|path| self.is_own(path));
+        let mut shown = shown.map(|f| f.text.clone()).unwrap_or_default();
+        let mut designators: BTreeSet<_> = instances(node)
+            .filter(|(path, _)| designs.is_empty() || in_design(path, designs))
+            .map(|(_, name)| self.read("", name))
+            .collect();
         // The field shows the designator of the project that saved the sheet last.
-        let (designators, shown) = match own.first() {
-            Some(first) if !own.contains(&shown) => (own.clone(), first.clone()),
-            Some(_) => (own, shown),
-            None if self.designs.is_empty() => {
-                let all = named(&|_| true).into_iter();
-                (all.chain([shown.clone()]).collect(), shown)
-            }
-            None => ([shown.clone()].into(), shown),
-        };
+        if designs.is_empty() || designators.is_empty() {
+            designators.insert(shown.clone());
+        } else if !designators.contains(&shown)
+            && let Some(first) = designators.first()
+        {
+            shown.clone_from(first);
+        }
         Ok(Part {
             range: Some(range.clone()),
             id: node.value("uuid").unwrap_or("").to_owned(),
@@ -186,6 +225,7 @@ impl<'t> Sheet<'t> {
             designators,
             shown,
             fields,
+            last_id,
             end: end.unwrap_or(range.end - 1),
             place,
             elsewhere: self.version < OWN_INSTANCES && node.child("instances").is_none(),
@@ -230,6 +270,7 @@ impl<'t> Sheet<'t> {
                     designators: [designator.clone()].into(),
                     shown: designator,
                     fields,
+                    last_id: None,
                     end: 0,
                     place: String::new(),
                     elsewhere: false,
@@ -389,24 +430,20 @@ impl<'t> Sheet<'t> {
         let mut edits = Edits::default();
         for part in &self.parts {
             let mut new = String::new();
-            // Before KiCad 7 every field has a number.
-            let node = part
-                .range
-                .clone()
-                .map(|r| crate::sexpr::parse(&self.text[r]));
-            let node = node.transpose()?;
-            let ids = node.iter().flat_map(|n| n.children("property"));
-            let ids = ids.filter_map(|p| p.value("id")?.parse::<usize>().ok());
-            let mut id = ids.max().map_or(part.fields.len(), |id| id + 1);
+            let mut last_id = part.last_id;
             for field in part.fields.iter().filter(|f| f.changed) {
                 for range in &field.at {
                     edits.put(range, quote(&field.text))?;
                 }
                 if field.at.is_empty() {
+                    let id = match last_id {
+                        Some(last) => last.checked_add(1).ok_or(EditError::NotAsPlanned)?,
+                        None => part.fields.len(),
+                    };
+                    last_id = Some(id);
                     let place = &part.place;
                     let field = hidden_field(self.version, id, &field.name, &field.text, place);
                     new.push_str(&line_after(self.text, part.end, &field));
-                    id += 1;
                 }
             }
             if !new.is_empty() {
@@ -471,7 +508,7 @@ pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChange
 }
 
 /// [`change_fields`] where only the designators count that the parts have in some designs, each named by the
-/// [`sheet_id`] of its root sheet. A sheet also keeps those of other projects that it was copied from or is shared with, and
+/// ID of its root sheet (see [`design_ids`]). A sheet also keeps those of other projects that it was copied from or is shared with, and
 /// another part can have the same one there. They count when no part is in one of the designs.
 ///
 /// # Errors
@@ -528,7 +565,19 @@ pub fn exclude_from_simulation(
     text: &str,
     changes: &[(String, bool)],
 ) -> Result<FieldsChanged, EditError> {
-    let sheet = Sheet::new(text, &root_lists(text)?)?;
+    exclude_from_simulation_of(text, changes, &[])
+}
+
+/// [`exclude_from_simulation`] for the designators of the given designs, as in [`change_fields_of`].
+///
+/// # Errors
+/// As [`exclude_from_simulation`].
+pub fn exclude_from_simulation_of(
+    text: &str,
+    changes: &[(String, bool)],
+    designs: &[String],
+) -> Result<FieldsChanged, EditError> {
+    let sheet = Sheet::of_designs(text, &root_lists(text)?, designs)?;
     if sheet.version < EXCLUDES {
         return Err(EditError::TooOld {
             version: sheet.version,

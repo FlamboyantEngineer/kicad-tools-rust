@@ -97,35 +97,49 @@ pub(crate) const MERGE_CONFLICT: &str = "kicad.file.merge-conflict";
 /// assert_eq!(kicad_tools::sexpr::merge_conflict("(net (at 1 2))"), None);
 /// ```
 pub fn merge_conflict(input: &str) -> Option<usize> {
-    let mark = |from: usize, mark: &str| {
-        let rest = input.get(from..)?;
-        let mut lines = rest.match_indices(mark);
-        let (at, _) = lines.find(|(at, _)| {
-            let starts = *at == 0 || matches!(rest.as_bytes().get(at - 1), Some(b'\n' | b'\r'));
-            let next = rest.as_bytes().get(at + mark.len());
-            starts && next.is_none_or(u8::is_ascii_whitespace)
-        })?;
-        Some(from + at)
-    };
-    let start = mark(0, "<<<<<<<")?;
-    let middle = mark(start, "=======")?;
-    mark(middle, ">>>>>>>")?;
-    // A text can quote such marks.
-    (!in_string(input.get(..start)?)).then_some(start)
-}
-
-/// Whether a string is open at the end of `before`.
-fn in_string(before: &str) -> bool {
-    let (mut open, mut escaped) = (false, false);
-    for byte in before.bytes() {
-        match byte {
-            _ if escaped => escaped = false,
-            b'\\' if open => escaped = true,
-            b'"' => open = !open,
-            _ => {}
+    // Only scan for quoted marks in files that might contain a conflict.
+    if !input.contains("<<<<<<<") {
+        return None;
+    }
+    let text = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let mut offset = input.len() - text.len();
+    let (mut start, mut middle, mut quoted) = (None, false, false);
+    for line in text.split_inclusive(['\r', '\n']) {
+        let at = offset;
+        offset += line.len();
+        if !quoted {
+            if line.trim_start_matches([' ', '\t']).starts_with('#') {
+                continue;
+            }
+            let mark = |word: &str| {
+                line.strip_prefix(word)
+                    .is_some_and(|rest| rest.as_bytes().first().is_none_or(u8::is_ascii_whitespace))
+            };
+            // A branch label may itself contain a quote.
+            if mark("<<<<<<<") {
+                start = Some(at);
+                middle = false;
+                continue;
+            }
+            if start.is_some() && mark("=======") {
+                middle = true;
+                continue;
+            }
+            if middle && mark(">>>>>>>") {
+                return start;
+            }
+        }
+        let mut escaped = false;
+        for byte in line.bytes() {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' if quoted => escaped = true,
+                b'"' => quoted = !quoted,
+                _ => {}
+            }
         }
     }
-    open
+    None
 }
 
 /// Parses the file `name`. Text after its expression is not read, which `code` reports: it is
@@ -577,6 +591,26 @@ mod tests {
         // A `#` inside a line is part of an atom.
         let n = parse("(a b#c)").unwrap();
         assert_eq!(n.arg_str(0), Some("b#c"));
+    }
+
+    /// KT-SEXPR-1.8
+    #[test]
+    fn a_quoted_marker_or_a_comment_cannot_hide_a_conflict() {
+        let conflict = "<<<<<<< HEAD\r\n(a)\r\n=======\r\n(b)\r\n>>>>>>> other";
+        let quoted = format!("(text \"é\\\"\n{conflict}\n\")\n");
+        for before in ["\u{feff}", "  # a lone \"\r", &quoted] {
+            assert_eq!(
+                merge_conflict(&format!("{before}{conflict}")),
+                Some(before.len())
+            );
+        }
+        for text in [
+            "<<<<<<< HEAD\n(text \"\n=======\n\")\n>>>>>>> other",
+            "<<<<<<< HEAD\n=======\n(text \"\n>>>>>>> other\n\")",
+            "<<<<<<<< HEAD\n=======\n>>>>>>> other",
+        ] {
+            assert_eq!(merge_conflict(text), None, "{text}");
+        }
     }
 
     #[test]
