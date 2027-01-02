@@ -377,7 +377,10 @@ fn a_listed_sheet_skips_the_board_even_with_a_different_ending() {
     assert!(opened.design.board.is_none());
     let schematic = opened.design.schematic.unwrap();
     assert_eq!(schematic.sheets[0].file_name, "top.sch");
-    assert!(open_design(&found[0], &mut files, &DesignOptions::default()).is_err());
+    let whole = open_design(&found[0], &mut files, &DesignOptions::default()).unwrap();
+    assert!(whole.design.board.is_none() && whole.design.schematic.is_some());
+    let mut notes = whole.design.diagnostics.iter();
+    assert!(notes.any(|d| d.code == "kicad.pcb.unreadable-board"));
 }
 
 /// KT-DESIGNS-2.2

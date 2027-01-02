@@ -1,7 +1,7 @@
 //! Which files a project uses, and projects read from bytes.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 
@@ -252,4 +252,28 @@ fn the_sheets_alone_do_not_ask_for_the_board() {
 
     let none = read_project_sheets_from("demo.kicad_pcb", &mut |_: &str| Ok(None));
     assert!(none.is_err());
+}
+
+#[test]
+fn a_project_gives_the_file_versions_of_its_sheets_and_of_its_board() {
+    let mut files = HashMap::from([
+        (
+            "a.kicad_sch".to_owned(),
+            r#"(kicad_sch (version 20250114) (uuid "r") (paper "A4"))"#
+                .as_bytes()
+                .into(),
+        ),
+        (
+            "a.kicad_pcb".to_owned(),
+            r#"(kicad_pcb (version 20221018) (generator "pcbnew"))"#
+                .as_bytes()
+                .into(),
+        ),
+    ]) as HashMap<String, Arc<[u8]>>;
+    let source = read_project_from("a.kicad_pro", &mut files)
+        .unwrap()
+        .design
+        .source;
+    assert_eq!(source.version.as_deref(), Some("20250114"));
+    assert_eq!(source.board_version.as_deref(), Some("20221018"));
 }

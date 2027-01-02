@@ -108,3 +108,5 @@ KiCad refuses a library with a token it does not know, so each form is written f
   model replaces the mapping. If any symbol derived from it, directly or through other symbols, has its own nonempty `Sim.Pins`,
   the change gives `Unsupported`. Renaming a pin or adding a pin preserves the mapping.
 - **5.10** Pads given to a pin are written as in 3.6.
+- **5.11** `library::changed_descendants` names the symbols derived from a changed one, directly or through others, that read differently after
+  the change.

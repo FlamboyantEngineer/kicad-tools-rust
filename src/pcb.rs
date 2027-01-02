@@ -264,6 +264,10 @@ pub(crate) fn read_board_of(
         });
     }
     design.source.version = root.value("version").map(str::to_owned);
+    design
+        .source
+        .board_version
+        .clone_from(&design.source.version);
     design.source.generator = root.value("generator").map(str::to_owned);
     let mut reader = BoardReader::new(&root, &mut design.diagnostics);
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);

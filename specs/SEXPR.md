@@ -15,6 +15,9 @@
 - **1.6** Atoms and strings without escapes borrow from the text.
 - **1.7** KiCad 9.0 wrote `(teardrops … (curved_edges no)filter_ratio 0.9) … )` without the `(` before `filter_ratio`, in
   boards and footprints, and KiCad reads it. There the word opens a list. Its byte range starts at the word.
+- **1.8** The marks of an unresolved Git conflict (`<<<<<<<`, `=======` and `>>>>>>>`, each at the start of a line and outside a
+  string) give the error `kicad.file.merge-conflict`. `sexpr::merge_conflict` finds them. A syntax error of such a file names the
+  conflict and its place.
 
 ## KT-SEXPR-2 Values
 

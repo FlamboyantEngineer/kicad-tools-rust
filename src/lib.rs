@@ -127,6 +127,8 @@ pub enum Error {
     },
     /// A file could not be loaded.
     Io(String, std::io::Error),
+    /// The project has neither a schematic nor a board. Holds the path that it was opened by.
+    NoDocuments(String),
 }
 
 impl fmt::Display for Error {
@@ -137,6 +139,15 @@ impl fmt::Display for Error {
                 write!(f, "expected a `{expected}` document, found `{found}`")
             }
             Error::Io(path, e) => write!(f, "cannot read {path}: {e}"),
+            Error::NoDocuments(path) => {
+                let stem = path
+                    .rsplit_once('.')
+                    .map_or(path.as_str(), |(stem, _)| stem);
+                write!(
+                    f,
+                    "the project has no schematic or board: neither {stem}.kicad_sch nor {stem}.kicad_pcb exists"
+                )
+            }
         }
     }
 }
@@ -145,8 +156,18 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Syntax(e) => Some(e),
-            Error::NotKicad { .. } => None,
+            Error::NotKicad { .. } | Error::NoDocuments(_) => None,
             Error::Io(_, e) => Some(e),
+        }
+    }
+}
+
+impl Error {
+    /// Adds the line of `text` that this error is about to `note`, when it is known.
+    pub(crate) fn place(&self, text: &str, note: ecad_model::Diagnostic) -> ecad_model::Diagnostic {
+        match self {
+            Error::Syntax(e) => note.on_line(sexpr::line_at(text, e.offset)),
+            Error::NotKicad { .. } | Error::Io(..) | Error::NoDocuments(_) => note,
         }
     }
 }
@@ -197,6 +218,7 @@ fn read_any_with(
             sch::read_hierarchy(file_name, &[root], &project, false, &mut |_| {
                 Some(text.to_owned())
             })
+            .map_err(|(e, _)| e)
         }
         "kicad_symbol_lib" => read_symbol_library(file_name, text),
         other => {
@@ -295,6 +317,7 @@ pub(crate) fn with_full_path(path: &Path, error: Error) -> Error {
         Error::Io(_, io) if io.kind() == std::io::ErrorKind::NotFound => {
             Error::Io(path.display().to_string(), io)
         }
+        Error::NoDocuments(_) => Error::NoDocuments(path.display().to_string()),
         Error::Io(file, io) => {
             let folder = path.parent().unwrap_or(Path::new(""));
             Error::Io(folder.join(file).display().to_string(), io)
@@ -313,6 +336,8 @@ const MAX_SHEET_BYTES: usize = 256 << 20;
 
 /// Diagnostic code for a sheet file that is there and cannot be read.
 pub(crate) const UNREADABLE_SHEET: &str = "kicad.sch.unreadable-sheet";
+/// Diagnostic code for a board of a project that could not be parsed.
+pub(crate) const UNREADABLE_BOARD: &str = "kicad.pcb.unreadable-board";
 /// Diagnostic code for a top-level sheet that is not there.
 pub(crate) const MISSING_ROOT: &str = "kicad.project.missing-sheet";
 
@@ -548,6 +573,8 @@ fn read_project_dyn(
             map
         });
     let mut found = false;
+    // The first document that is there and could not be read. It fails the project only when no other one was read.
+    let mut failed = None;
     let mut load_sheet = |path: &str| {
         let text = source.read(path)?;
         Ok(text.map(|text| decoder.owned(path, text)))
@@ -556,7 +583,7 @@ fn read_project_dyn(
     let mut read = |roots: &[sch::RootSheet]| {
         let read = sch::read_hierarchy(name, roots, &project_text, true, &mut |p| sheets.load(p));
         match sheets.root_error.take() {
-            Some((file, e)) => Err(Error::Io(file, e)),
+            Some((file, e)) => Err((Error::Io(file, e), Vec::new())),
             None => read,
         }
     };
@@ -565,25 +592,26 @@ fn read_project_dyn(
     let schematic = if listed.is_empty() {
         read(&own_root)
     } else {
-        read(&listed).or_else(|e| {
+        read(&listed).or_else(|(e, notes)| {
             if !is_missing(&e) {
-                return Err(e);
+                return Err((e, notes));
             }
             // None of the listed sheets exists, as after renaming the files of a project: the
             // sheet with the project's name is its root.
+            let own = read(&own_root);
             let mut seen = std::collections::HashSet::new();
             for root in &listed {
                 if seen.insert(root.file.to_ascii_lowercase()) {
-                    design.diagnostics.push(
-                        Diagnostic::warning(
-                            MISSING_ROOT,
-                            format!("top-level sheet {} not found", root.file),
-                        )
-                        .in_file(root.file.as_str()),
-                    );
+                    let text = format!("top-level sheet {} not found", root.file);
+                    // Nothing is missing when the own root took its place.
+                    let note = match &own {
+                        Ok(_) => Diagnostic::info(MISSING_ROOT, text),
+                        Err(_) => Diagnostic::warning(MISSING_ROOT, text),
+                    };
+                    design.diagnostics.push(note.in_file(root.file.as_str()));
                 }
             }
-            read(&own_root)
+            own
         })
     };
     match schematic {
@@ -628,14 +656,20 @@ fn read_project_dyn(
             design.source.generator = sch.source.generator;
             found = true;
         }
-        Err(e) if is_missing(&e) => {
+        Err((e, _)) if is_missing(&e) => {
             design.variants.clone_from(&project_text.variants);
             design.diagnostics.push(Diagnostic::info(
                 "kicad.project.no-schematic",
                 "the project has no schematic",
             ));
         }
-        Err(e) => return Err(e),
+        Err((e @ (Error::Syntax(_) | Error::NotKicad { .. }), notes)) => {
+            // The board is good without it.
+            design.variants.clone_from(&project_text.variants);
+            design.diagnostics.extend(notes);
+            failed = Some(e);
+        }
+        Err((e, _)) => return Err(e),
     }
     sheets.correct(&mut design.diagnostics);
     // A listed root can have any extension and the files may have changed since discovery.
@@ -677,15 +711,26 @@ fn read_project_dyn(
             settings: project.as_ref(),
             rules: rules.as_deref(),
         };
-        let (pcb, _) = pcb::read_board_of(&pcb_name, &text, &of_project, options)?;
-        design.board = pcb.board;
-        design.source.board_file = pcb.source.board_file;
-        design.diagnostics.extend(pcb.diagnostics);
-        if design.source.version.is_none() {
-            design.source.version = pcb.source.version;
-            design.source.generator = pcb.source.generator;
+        match pcb::read_board_of(&pcb_name, &text, &of_project, options) {
+            Ok((pcb, _)) => {
+                design.board = pcb.board;
+                design.source.board_file = pcb.source.board_file;
+                design.source.board_version = pcb.source.board_version;
+                design.diagnostics.extend(pcb.diagnostics);
+                if design.source.version.is_none() {
+                    design.source.version = pcb.source.version;
+                    design.source.generator = pcb.source.generator;
+                }
+                found = true;
+            }
+            Err(e) => {
+                let note = Diagnostic::error(UNREADABLE_BOARD, format!("{pcb_name}: {e}"));
+                design
+                    .diagnostics
+                    .push(e.place(&text, note.in_file(pcb_name.as_str())));
+                failed.get_or_insert(e);
+            }
         }
-        found = true;
     } else if with_board {
         design.diagnostics.push(Diagnostic::info(
             "kicad.project.no-board",
@@ -696,9 +741,6 @@ fn read_project_dyn(
     if found {
         Ok(design)
     } else {
-        Err(Error::Io(
-            name.to_owned(),
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        ))
+        Err(failed.unwrap_or_else(|| Error::NoDocuments(name.to_owned())))
     }
 }
