@@ -26,8 +26,11 @@ are what the readers give.
 | `project_files(name, exists, load)` | `project_files(name, project, exists, sheets_in)`: the bytes of the project, and the files of the sheets in a sheet |
 | Text that is not UTF-8 was an error in projects, schematics and footprint folders | It is read, with the diagnostic `kicad.project.invalid-text` |
 | `library::read_symbol -> Result<SchSymbol>` | `Result<Read<SchSymbol>>`: `item` and `diagnostics` |
+| A damaged board or top-level sheet failed the project | The other documents are read. `kicad.pcb.unreadable-board` and `kicad.sch.unreadable-sheet` name the damaged one |
+| A project without documents was `Error::Io` | `Error::NoDocuments` |
+| `trailing-text` was a warning | It is an error |
 
-New: `find_designs` finds the projects, boards, sheets and libraries of a folder or an upload, and `open_design` opens each with its
+New: `sexpr::merge_conflict` and the error `kicad.file.merge-conflict`; `find_designs` finds the projects, boards, sheets and libraries of a folder or an upload, and `open_design` opens each with its
 reader; `files::FileKind::of_bytes` knows a file without a name; `read_any_bytes`; `ReadOptions` with `read_board_with`, `read_footprints_with` and `read_project_from_with`; `design_rules`;
 `models::unpack_models`; `library::simulation`; ids of tracks, vias, zones, drawings, texts and pads; `Zone::settings` with the clearance, least width, pad
 connection and islands of each copper zone.

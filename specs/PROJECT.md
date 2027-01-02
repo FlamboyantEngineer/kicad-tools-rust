@@ -7,7 +7,7 @@
   relative to that folder, so the files can be in memory.
 - **1.2** A missing schematic gives `kicad.project.no-schematic`, a missing board `kicad.project.no-board`, both as
   information. When both are missing the result is an error.
-- **1.3** A root schematic or board that exists but cannot be loaded or parsed fails the whole project. Bytes that are no UTF-8 do not
+- **1.3** A root schematic or board that exists but cannot be loaded fails the whole project. For one that cannot be parsed see 1.12. Bytes that are no UTF-8 do not
   (1.6).
 - **1.4** A `.kicad_pro` that cannot be read, is not valid JSON, or is nested deeper than 256 levels, is ignored with
   `kicad.project.invalid-project-file`. Of a repeated key the last value counts. A missing one is not reported.
@@ -23,12 +23,16 @@
 - **1.9** `read_any_bytes` reads a single file from bytes, by the rules of 1.6.
 - **1.10** The routed lengths (`Board::lengths`) are not measured. A program that needs them calls `Board::update_lengths`.
 - **1.11** With `ReadOptions::without_embedded_models` the models stored in the files stay packed (KT-EMBED-1.8).
+- **1.12** A board or a top-level sheet that is there but is no well-formed KiCad document does not fail the project when
+  another document of it can be read. It gives the error `kicad.pcb.unreadable-board` or `kicad.sch.unreadable-sheet`.
+  Without any other document the project fails with the error of the first. A project that has no document at all fails
+  with `Error::NoDocuments`.
 
 ## KT-PROJECT-2 Settings read from `.kicad_pro`
 
 - **2.1** `schematic.top_level_sheets` (KiCad 10) lists the roots with file, UUID and name. Without it the root is
   `<project>.kicad_sch`. A listed file that is missing gives `kicad.project.missing-sheet`. When none of
-  them exists (a renamed project), the root is `<project>.kicad_sch` as well.
+  them exists (a renamed project), the root is `<project>.kicad_sch` as well, and the notes are for information only.
 - **2.2** `text_variables`, `schematic.variants`, `schematic.bus_aliases` (which replace the aliases of every sheet) and
   `schematic.drawing.text_offset_ratio` are used. Names and members of aliases lose their escapes, as labels do. A ratio
   outside 0 to 10 is clamped with `kicad.project.unsupported`. Other settings are ignored.

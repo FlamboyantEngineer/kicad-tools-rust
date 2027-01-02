@@ -331,7 +331,7 @@ fn read_loaded(
     if let Some((file, e)) = files.root_error.take() {
         return Err(Error::Io(file, e));
     }
-    let mut design = read?;
+    let mut design = read.map_err(|(e, _)| e)?;
     files.correct(&mut design.diagnostics);
     Ok(design)
 }
@@ -339,15 +339,16 @@ fn read_loaded(
 /// Reads the sheets of `roots` and, when `follow` is set, every sheet below them, then builds
 /// the instances and resolves per-instance data against the roots' UUIDs.
 ///
-/// Fails with the first root's error when it cannot be read; a missing first root is reported
-/// as [`Error::Io`] with [`std::io::ErrorKind::NotFound`].
+/// Fails when no root can be read, with the error of the first one and the notes up to there. Without
+/// any root the error is [`Error::Io`] with [`std::io::ErrorKind::NotFound`].
 pub(crate) fn read_hierarchy(
     design_name: &str,
     roots: &[RootSheet],
     project: &ProjectText,
     follow: bool,
     load: &mut dyn FnMut(&str) -> Option<String>,
-) -> Result<Design, Error> {
+) -> Result<Design, (Error, Vec<Diagnostic>)> {
+    let mut failed = None;
     let mut design = Design::new(SourceFormat::KiCad, design_name);
     let mut reads: Vec<SheetRead> = Vec::new();
     let mut root_ids: Vec<(Option<String>, String)> = Vec::new();
@@ -382,9 +383,9 @@ pub(crate) fn read_hierarchy(
             &mut placed,
         ) {
             Ok(read) => read,
-            Err(e) if reads.is_empty() => return Err(e),
             Err(e) => {
                 design.diagnostics.push(unreadable_sheet(&file, &text, &e));
+                failed.get_or_insert(e);
                 continue;
             }
         };
@@ -448,10 +449,8 @@ pub(crate) fn read_hierarchy(
     }
     if reads.is_empty() {
         let file = roots.first().map(|r| r.file.clone()).unwrap_or_default();
-        return Err(Error::Io(
-            file,
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        ));
+        let missing = || Error::Io(file, std::io::ErrorKind::NotFound.into());
+        return Err((failed.unwrap_or_else(missing), design.diagnostics));
     }
     let mut links = Vec::with_capacity(reads.len());
     let mut sheets = Vec::with_capacity(reads.len());
@@ -667,10 +666,7 @@ fn missing_sheet(name: &str) -> Diagnostic {
 
 fn unreadable_sheet(file: &str, text: &str, error: &Error) -> Diagnostic {
     let note = Diagnostic::error(crate::UNREADABLE_SHEET, format!("{file}: {error}")).in_file(file);
-    match error {
-        Error::Syntax(e) => note.on_line(sexpr::line_at(text, e.offset)),
-        Error::NotKicad { .. } | Error::Io(..) => note,
-    }
+    error.place(text, note)
 }
 
 /// Root UUID → model path prefix (`/` for the first root, for further top-level sheets the path
