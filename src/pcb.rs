@@ -3120,11 +3120,16 @@ impl Connections {
             ..Self::default()
         };
         let mut lands = Vec::new();
+        let mut querying_vias = HashSet::new();
         for (i, via) in board.vias.iter().enumerate() {
             if !nets.contains(&via.net) {
                 continue;
             }
             let item = LandOf::Via(i);
+            let mode = modes.get(&item).copied();
+            if removes(mode) {
+                querying_vias.insert(via.net);
+            }
             let r = via
                 .layer_diameters
                 .iter()
@@ -3141,13 +3146,16 @@ impl Connections {
                 footprint: None,
                 net: via.net,
                 span: via.span,
-                mode: modes.get(&item).copied(),
+                mode,
                 hole: Some(Hole::of_via(via)),
                 rings: Vec::new(),
                 lo: bbox.min,
                 hi: bbox.max,
             });
         }
+        // Two pads that remove unused lands never keep each other's. Without a
+        // via asking on this net, such a pad needs only its own hole for queries.
+        let needed = |net, mode| !removes(mode) || querying_vias.contains(&net);
         let copper_layers = board.copper_layers();
         for (i, pad) in board.pads.iter().enumerate() {
             let Some(span) = pad.copper.filter(|_| nets.contains(&pad.net)) else {
@@ -3166,7 +3174,12 @@ impl Connections {
             // through-hole pad commonly uses identical copper on all layers: place and
             // flatten that geometry only once.
             let mut rings: Vec<(Option<Layer>, std::ops::Range<usize>)> = Vec::new();
-            for &layer in &copper_layers {
+            let layers = if needed(pad.net, mode) {
+                copper_layers.as_slice()
+            } else {
+                &[]
+            };
+            for &layer in layers {
                 if !span.contains(layer) || conditional(mode, span, layer) {
                     continue;
                 }
@@ -3202,6 +3215,9 @@ impl Connections {
         let mut used: i64 = 0;
         for (n, land) in lands.iter().enumerate() {
             index.by_item.insert(land.item, n);
+            if matches!(land.item, LandOf::Pad(_)) && !needed(land.net, land.mode) {
+                continue;
+            }
             index.all.entry(land.net).or_default().push(land, n);
             let (lo, hi) = (cell(land.lo), cell(land.hi));
             let count = (hi.0 - lo.0 + 1).saturating_mul(hi.1 - lo.1 + 1);
@@ -3985,6 +4001,30 @@ mod tests {
                 layer != Layer::Copper(1)
             );
         }
+    }
+
+    #[test]
+    fn only_a_querying_via_needs_a_conditional_pads_outer_copper() {
+        let source = r#"(kicad_pcb
+          (layers (0 "F.Cu" signal) (1 "In1.Cu" signal) (31 "B.Cu" signal))
+          (footprint "P" (pad "1" thru_hole circle (size 2 2) (drill 0.25) (layers "*.Cu")))
+          (via (at 0.8 0) (size 0.4) (drill 0.2))
+          (segment (start 0 0) (end 0 1) (width 0.2) (layer "In1.Cu")))"#;
+        let board = read_board("c", source).unwrap().board.unwrap();
+        let pad = LandOf::Pad(0);
+        let via = LandOf::Via(0);
+        let mut modes = HashMap::from([(pad, Unconnected::KeepEnds)]);
+        let nets = HashSet::from([None]);
+        let index = Connections::new(&board, &nets, &modes);
+        assert_eq!(index.regions.len(), 0);
+        assert_eq!(index.all[&None].len(), 1);
+        assert!(index.land_connects(&board, pad, Layer::Copper(1)));
+
+        modes.insert(via, Unconnected::RemoveAll);
+        let index = Connections::new(&board, &nets, &modes);
+        assert_eq!(index.regions.len(), 1);
+        assert!(index.land_connects(&board, via, Layer::TOP_COPPER));
+        assert!(!index.land_connects(&board, via, Layer::Copper(1)));
     }
 
     /// KP6-3: each land takes its grid cells once for all layers, and all lands together
