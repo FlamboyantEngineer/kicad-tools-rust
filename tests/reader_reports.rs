@@ -630,6 +630,8 @@ fn a_model_for_simulation_is_read_from_its_fields() {
         nodes: vec![node("in+", "1"), node("a \"b\"=c", "A 2"), node("", "3")],
         params: vec![
             ("GAIN".to_owned(), "1e6".to_owned()),
+            ("A=B".to_owned(), "in\tout".to_owned()),
+            ("DIR".to_owned(), "a b\\".to_owned()),
             ("TXT".to_owned(), "say \"x=1\" now".to_owned()),
         ],
         file: "models/op.lib".to_owned(),

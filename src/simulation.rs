@@ -3,6 +3,8 @@
 //!
 //! A `.kicad_pro` and a `.wbk` file are changed through their JSON, so that what this module does not know stays.
 
+use std::collections::{HashMap, HashSet};
+
 use ecad_model::geometry::Color;
 use serde_json::{Map, Value, json};
 
@@ -76,15 +78,18 @@ impl SimulatorSettings {
     /// # Errors
     /// For a text that is no project.
     pub fn of_project(text: &str) -> Result<Self, SimulationError> {
-        let project = parse(text)?;
+        Ok(Self::from_project(&parse(text)?))
+    }
+
+    fn from_project(project: &Value) -> Self {
         let settings = project.pointer("/schematic/ngspice");
         let default = Self::default();
         let mode = settings.and_then(|s| s.get("model_mode")?.as_i64());
         let workbook = settings.and_then(|s| s.get("workbook_filename")?.as_str());
-        Ok(Self {
+        Self {
             model_mode: mode.unwrap_or(default.model_mode),
             workbook: workbook.unwrap_or_default().to_owned(),
-        })
+        }
     }
 
     /// The text of the project with these settings. A project that has them already stays byte for byte.
@@ -92,19 +97,13 @@ impl SimulatorSettings {
     /// # Errors
     /// For a text that is no project.
     pub fn in_project(&self, text: &str) -> Result<String, SimulationError> {
-        if Self::of_project(text)? == *self {
+        let mut project = parse(text)?;
+        if Self::from_project(&project) == *self {
             return Ok(text.to_owned());
         }
-        let mut project = parse(text)?;
         let settings = object(object(&mut project, "schematic")?, "ngspice")?;
-        for (key, value) in [
-            ("model_mode", json!(self.model_mode)),
-            ("workbook_filename", json!(self.workbook)),
-        ] {
-            if let Some(settings) = settings.as_object_mut() {
-                settings.insert(key.to_owned(), value);
-            }
-        }
+        settings["model_mode"] = json!(self.model_mode);
+        settings["workbook_filename"] = json!(self.workbook);
         Ok(written(&project))
     }
 }
@@ -230,6 +229,37 @@ fn color(text: &str) -> Option<Color> {
     })
 }
 
+fn check_list<'a>(owner: &'a Value, key: &str) -> Result<&'a [Value], SimulationError> {
+    match owner.get(key) {
+        Some(Value::Array(values)) => Ok(values),
+        None => Ok(&[]),
+        Some(_) => Err(SimulationError::Damaged(format!("{key} is no array"))),
+    }
+}
+
+fn list_mut<'a>(owner: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
+    owner
+        .as_object_mut()
+        .expect("workbooks and tabs are objects")
+        .entry(key)
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("Workbook::read checks the lists")
+}
+
+fn signal_name(trace: &Value) -> &str {
+    trace
+        .get("signal")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn is_analysis(tab: &Value, analysis: &str) -> bool {
+    tab.get("analysis")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(analysis))
+}
+
 impl Workbook {
     /// Reads the text of a `.wbk` file.
     ///
@@ -246,23 +276,28 @@ impl Workbook {
         }
         // Missing lists can be created. Treating a malformed list as empty
         // would let an edit discard its contents or skip the requested plot.
-        let check_list = |owner: &Value, key: &str| {
-            if owner.get(key).is_some_and(|v| !v.is_array()) {
-                return Err(SimulationError::Damaged(format!("{key} is no array")));
-            }
-            Ok(())
-        };
-        check_list(&value, "tabs")?;
         check_list(&value, "user_defined_signals")?;
-        let book = Self(value);
-        for tab in book.list("tabs") {
+        for tab in check_list(&value, "tabs")? {
             if !tab.is_object() {
                 return Err(SimulationError::Damaged("a tab is no object".to_owned()));
             }
-            check_list(tab, "commands")?;
-            check_list(tab, "traces")?;
+            if check_list(tab, "commands")?
+                .first()
+                .is_some_and(|v| !v.is_string())
+            {
+                return Err(SimulationError::Damaged(
+                    "the analysis command is no string".to_owned(),
+                ));
+            }
+            for trace in check_list(tab, "traces")? {
+                if signal_name(trace).is_empty() {
+                    return Err(SimulationError::Damaged(
+                        "a trace has no signal name".to_owned(),
+                    ));
+                }
+            }
         }
-        Ok(book)
+        Ok(Self(value))
     }
 
     /// The text of the file.
@@ -270,27 +305,23 @@ impl Workbook {
         written(&self.0)
     }
 
-    fn list(&self, key: &str) -> &[Value] {
-        self.0
-            .get(key)
-            .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice)
-    }
-
     /// The analyses with their plots. The gain and the phase of one signal count as one.
     pub fn tabs(&self) -> Vec<WorkbookTab> {
-        let text =
-            |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
-        let tabs = self.list("tabs").iter().map(|tab| {
+        let tabs = self.0.get("tabs").and_then(Value::as_array);
+        let tabs = tabs.into_iter().flatten().map(|tab| {
             let commands = tab.get("commands").and_then(Value::as_array);
             let command = commands.and_then(|c| c.first()?.as_str()).unwrap_or("");
             let traces = tab.get("traces").and_then(Value::as_array);
-            let mut signals: Vec<PlottedSignal> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut signals = Vec::new();
             for trace in traces.into_iter().flatten() {
-                let signal = text(trace, "signal");
-                if !signal.is_empty() && !signals.iter().any(|s| s.signal == signal) {
-                    let color = color(&text(trace, "color"));
-                    signals.push(PlottedSignal { signal, color });
+                let name = signal_name(trace);
+                if !name.is_empty() && seen.insert(name) {
+                    let color = trace.get("color").and_then(Value::as_str).and_then(color);
+                    signals.push(PlottedSignal {
+                        signal: name.to_owned(),
+                        color,
+                    });
                 }
             }
             WorkbookTab {
@@ -305,67 +336,46 @@ impl Workbook {
     /// its measurements, stays, and so does a curve that is still plotted.
     pub fn set(&mut self, tab: &WorkbookTab) {
         let analysis = tab.analysis();
-        let at = self.list("tabs").iter().position(|t| {
-            t.get("analysis")
-                .and_then(Value::as_str)
-                .is_some_and(|a| a.eq_ignore_ascii_case(&analysis))
-        });
-        let own = at.and_then(|i| self.list("tabs").get(i).cloned()).unwrap_or_else(|| {
-            json!({
+        let tabs = list_mut(&mut self.0, "tabs");
+        let at = tabs
+            .iter()
+            .position(|t| is_analysis(t, &analysis))
+            .unwrap_or_else(|| {
+                tabs.push(json!({
                 "analysis": analysis,
                 "commands": ["", ".kicad adjustpaths", ".save all", ".probe alli", ".probe allp"],
                 "dottedSecondary": false,
                 "margins": { "bottom": 45, "left": 70, "right": 70, "top": 30 },
                 "measurements": [],
                 "showGrid": true,
-            })
-        });
-        let Value::Object(mut own) = own else {
-            return;
-        };
-        let mut commands = own
-            .get("commands")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            }));
+                tabs.len() - 1
+            });
+        let own = &mut tabs[at];
+        let commands = list_mut(own, "commands");
         if let Some(first) = commands.first_mut() {
             *first = json!(tab.command);
         } else {
             commands.push(json!(tab.command));
         }
-        own.insert("commands".to_owned(), Value::Array(commands));
-        let old = own
-            .get("traces")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let traces = traces(&analysis, &tab.signals, &old);
-        own.insert("traces".to_owned(), Value::Array(traces));
+        update_traces(&analysis, &tab.signals, list_mut(own, "traces"));
         self.define(&tab.signals);
-        let tabs = self
-            .0
-            .as_object_mut()
-            .map(|o| o.entry("tabs").or_insert_with(|| json!([])));
-        let Some(tabs) = tabs.and_then(Value::as_array_mut) else {
-            return;
-        };
-        match at.and_then(|i| tabs.get_mut(i)) {
-            Some(place) => *place = Value::Object(own),
-            None => tabs.push(Value::Object(own)),
-        }
     }
 
     /// KiCad keeps expressions apart from the signals of the circuit.
     fn define(&mut self, signals: &[PlottedSignal]) {
-        let mut all = self.list("user_defined_signals").to_vec();
-        for signal in signals.iter().filter(|s| !is_plain(&s.signal)) {
-            if !all.iter().any(|a| a.as_str() == Some(&signal.signal)) {
-                all.push(json!(signal.signal));
+        let all = list_mut(&mut self.0, "user_defined_signals");
+        let mut seen: HashSet<_> = all.iter().filter_map(Value::as_str).collect();
+        let mut new = Vec::new();
+        for signal in signals {
+            if !signal.signal.is_empty()
+                && !is_plain(&signal.signal)
+                && seen.insert(signal.signal.as_str())
+            {
+                new.push(json!(signal.signal));
             }
         }
-        if let Some(own) = self.0.as_object_mut() {
-            own.insert("user_defined_signals".to_owned(), Value::Array(all));
-        }
+        all.extend(new);
     }
 
     /// Takes the analysis of this kind out, such as `TRAN`. `false` when there is none.
@@ -375,10 +385,7 @@ impl Workbook {
             return false;
         };
         let before = tabs.len();
-        tabs.retain(|t| {
-            let own = t.get("analysis").and_then(Value::as_str);
-            !own.is_some_and(|a| a.eq_ignore_ascii_case(analysis))
-        });
+        tabs.retain(|tab| !is_analysis(tab, analysis));
         tabs.len() != before
     }
 }
@@ -398,56 +405,56 @@ fn is_plain(signal: &str) -> bool {
     })
 }
 
-fn traces(analysis: &str, signals: &[PlottedSignal], old: &[Value]) -> Vec<Value> {
-    let named = |signal: &str| {
-        let signal = signal.to_owned();
-        move |t: &&Value| t.get("signal").and_then(Value::as_str) == Some(&signal)
+fn update_traces(analysis: &str, signals: &[PlottedSignal], curves: &mut Vec<Value>) {
+    // Keep every curve of a requested signal together, including both halves of an AC plot.
+    let mut by_name: HashMap<&str, Vec<Value>> = signals
+        .iter()
+        .filter(|s| !s.signal.is_empty())
+        .map(|s| (s.signal.as_str(), Vec::new()))
+        .collect();
+    for trace in curves.drain(..) {
+        if let Some(kept) = by_name.get_mut(signal_name(&trace)) {
+            kept.push(trace);
+        }
+    }
+    let kinds: &[i64] = match analysis {
+        "TRAN" => &[OVER_TIME],
+        "AC" => &[OVER_FREQUENCY | GAIN, OVER_FREQUENCY | PHASE],
+        _ => &[0],
     };
-    let mut out = Vec::new();
-    for (i, signal) in signals.iter().enumerate() {
-        let before: Vec<&Value> = old.iter().filter(named(&signal.signal)).collect();
-        let [r, g, b] = signal.color.map_or_else(
-            || COLORS.get(i % COLORS.len()).copied().unwrap_or([0; 3]),
-            |c| [c.r, c.g, c.b],
-        );
-        let written = format!("rgb({r}, {g}, {b})");
-        if !before.is_empty() {
-            out.extend(before.into_iter().map(|t| {
-                let mut trace = t.clone();
-                if signal.color.is_some()
-                    && let Some(own) = trace.as_object_mut()
-                {
-                    own.insert("color".to_owned(), json!(written));
-                }
-                trace
-            }));
+    let mut colors = COLORS.into_iter().cycle();
+    for signal in signals {
+        let Some(mut before) = by_name.remove(signal.signal.as_str()) else {
+            continue;
+        };
+        let next = colors.next().expect("the palette repeats");
+        if !before.is_empty() && signal.color.is_none() {
+            curves.extend(before);
             continue;
         }
-        let shows = match signal
-            .signal
-            .get(..2)
-            .map(str::to_ascii_uppercase)
-            .as_deref()
-        {
-            Some("V(") => VOLTAGE,
-            Some("I(") => CURRENT,
-            Some("P(") => POWER,
+        let [r, g, b] = signal.color.map_or(next, |c| [c.r, c.g, c.b]);
+        let written = format!("rgb({r}, {g}, {b})");
+        if !before.is_empty() {
+            for trace in &mut before {
+                trace["color"] = json!(written);
+            }
+            curves.extend(before);
+            continue;
+        }
+        let shows = match signal.signal.as_bytes() {
+            [b'V' | b'v', b'(', ..] => VOLTAGE,
+            [b'I' | b'i', b'(', ..] => CURRENT,
+            [b'P' | b'p', b'(', ..] => POWER,
             _ => 0,
         };
-        let kinds: &[i64] = match analysis {
-            "TRAN" => &[OVER_TIME],
-            "AC" => &[OVER_FREQUENCY | GAIN, OVER_FREQUENCY | PHASE],
-            _ => &[0],
-        };
         for kind in kinds {
-            out.push(json!({
+            curves.push(json!({
                 "color": written,
                 "signal": signal.signal,
                 "trace_type": shows | kind,
             }));
         }
     }
-    out
 }
 
 /// The lines of SPICE in a text of a sheet, which KiCad puts into the netlist: an analysis such as `.tran 1u 10m`, or a directive
@@ -576,12 +583,36 @@ mod tests {
     }
 
     #[test]
+    fn repeated_signals_do_not_multiply_curves_on_each_save() {
+        // KT-SIM-2.1, KT-SIM-2.2, KT-SIM-2.3
+        let mut book = Workbook::read(SAVED).unwrap();
+        let mut tab = WorkbookTab::new(".ac dec 10 1 1Meg");
+        tab.signals = ["V(/a)", "", "V(/a)", "V(a)-V(b)", "V(a)-V(b)"]
+            .map(PlottedSignal::new)
+            .into();
+        book.set(&tab);
+        let once = book.text();
+        book.set(&tab);
+        assert_eq!(book.text(), once);
+        let saved = Workbook::read(&once).unwrap();
+        let curves = saved.0["tabs"][1]["traces"].as_array().unwrap();
+        assert_eq!(curves.len(), 4);
+        assert_eq!(curves[0]["trace_type"], 517);
+        assert_eq!(curves[1]["trace_type"], 521);
+        assert_eq!(curves[2]["color"], "rgb(55, 126, 184)");
+        assert_eq!(saved.0["user_defined_signals"], json!(["V(a)-V(b)"]));
+    }
+
+    #[test]
     fn malformed_workbook_lists_cannot_be_overwritten_as_if_absent() {
         // KT-SIM-2.4
         for value in [
             json!({"version": 6, "tabs": {}}),
             json!({"version": 6, "tabs": [1]}),
             json!({"version": 6, "tabs": [{"commands": ".tran 1u 10m"}]}),
+            json!({"version": 6, "tabs": [{"commands": [{}]}]}),
+            json!({"version": 6, "tabs": [{"traces": [null]}]}),
+            json!({"version": 6, "tabs": [{"traces": [{"signal": 1}]}]}),
             json!({"version": 6, "tabs": [{"traces": {"signal": "V(a)"}}]}),
             json!({"version": 6, "user_defined_signals": "V(a)-V(b)"}),
         ] {
@@ -598,14 +629,12 @@ mod tests {
     #[test]
     fn what_is_no_workbook_is_refused() {
         // KT-SIM-2.4
-        assert!(matches!(
-            Workbook::read("# old"),
-            Err(SimulationError::Damaged(_))
-        ));
-        assert!(matches!(
-            Workbook::read("{}"),
-            Err(SimulationError::Damaged(_))
-        ));
+        for invalid in ["# old", "{}"] {
+            assert!(matches!(
+                Workbook::read(invalid),
+                Err(SimulationError::Damaged(_))
+            ));
+        }
         assert_eq!(
             Workbook::read("{\"version\":7}"),
             Err(SimulationError::Newer(7))

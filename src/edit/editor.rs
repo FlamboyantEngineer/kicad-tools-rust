@@ -43,6 +43,17 @@ pub(super) fn inside<'t>(text: &'t str, range: &Range<usize>) -> Result<RootList
     Ok(found)
 }
 
+pub(super) fn check_root(root: &RootLists<'_>, expected: &'static str) -> Result<(), EditError> {
+    let head = root.atoms.first().and_then(|(_, n)| n.as_str());
+    if head != Some(expected) {
+        return Err(EditError::Read(Error::NotKicad {
+            expected,
+            found: head.unwrap_or_default().to_owned(),
+        }));
+    }
+    Ok(())
+}
+
 /// The document with only the lists called one of `heads`.
 pub(super) fn header<'t>(root: &RootLists<'t>, heads: &[&str]) -> Node<'t> {
     let keyword = root.atoms.first().map(|(_, n)| n.clone());
@@ -75,14 +86,7 @@ enum Step {
 impl<'t> Editor<'t> {
     pub(super) fn new(text: &'t str) -> Result<Self, EditError> {
         let root = root_lists(text)?;
-        let head = root.atoms.first().and_then(|(_, n)| n.as_str());
-        if head != Some("kicad_pcb") {
-            let found = head.unwrap_or("").to_owned();
-            return Err(EditError::Read(Error::NotKicad {
-                expected: "kicad_pcb",
-                found,
-            }));
-        }
+        check_root(&root, "kicad_pcb")?;
         let header = header(&root, &["version", "layers"]);
         let version = file_version(&header);
         let (map, _) = layer_table(&header, version);

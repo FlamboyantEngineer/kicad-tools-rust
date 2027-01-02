@@ -51,6 +51,7 @@ KiCad refuses a library with a token it does not know, so each form is written f
   name or number of text size 0 has no size of its own and gets 1.27 mm, unless the pin that is replaced or changed has 0 in the file or the pin
   shows neither text.
 - **3.3** A simulation model becomes `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, replacing older `Sim.*` fields.
+  Both sides of a pin or parameter assignment are quoted when empty or containing whitespace, a quote or an equals sign.
   The caller saves the model's text as the file that `Sim.Library` names.
 - **3.4** Left out and reported: images, hidden body texts, holes of polygons, the slant of a pin, the net a hidden pin joins, and a field
   whose name KiCad takes for a standard one, also `description` and `datasheet` when they differ from the field written. Further the

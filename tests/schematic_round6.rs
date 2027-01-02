@@ -1,5 +1,7 @@
 //! Round-6 review fixes of the schematic and symbol reader (KS6-1 … KS6-7).
 
+use std::fmt::Write as _;
+
 use ecad_model::schematic::Sheet;
 
 fn read_one(text: &str) -> (Sheet, Vec<ecad_model::Diagnostic>) {
@@ -171,20 +173,25 @@ fn expansion_notes(diagnostics: &[ecad_model::Diagnostic]) -> usize {
         .count()
 }
 
+fn pin_rows(count: usize, number: impl Fn(usize) -> String) -> String {
+    let mut pins = String::new();
+    for i in 0..count {
+        write!(
+            pins,
+            r#" (pin passive line (at 0 {i} 0) (length 1) (number "{}"))"#,
+            number(i)
+        )
+        .unwrap();
+    }
+    pins
+}
+
 /// KS6-3: stacked pin numbers expand within one budget for the whole file; past it a stacked
 /// pin stays one pin, with one note.
 #[test]
 fn stacked_pin_expansion_stops_at_the_file_budget() {
-    use std::fmt::Write;
-    let mut lib = String::from(r#"(symbol "L:Wide" (symbol "Wide_1_1""#);
-    for i in 0..100 {
-        write!(
-            lib,
-            r#" (pin passive line (at 0 {i} 0) (length 1) (number "[A{i}_1-A{i}_4096]"))"#
-        )
-        .unwrap();
-    }
-    lib.push_str("))");
+    let pins = pin_rows(100, |i| format!("[A{i}_1-A{i}_4096]"));
+    let lib = format!(r#"(symbol "L:Wide" (symbol "Wide_1_1"{pins}))"#);
     let mut body = String::new();
     for i in 0..5 {
         write!(body, r#"(symbol (lib_id "L:Wide") (at {i}0 0 0) (unit 1))"#).unwrap();
@@ -202,16 +209,8 @@ fn stacked_pin_expansion_stops_at_the_file_budget() {
 /// KS6-3: the bodies of the other units that instances show come within the same budget.
 #[test]
 fn unit_bodies_stop_at_the_file_budget() {
-    use std::fmt::Write;
-    let mut lib = String::from(r#"(symbol "L:Many" (symbol "Many_0_1""#);
-    for i in 0..600 {
-        write!(
-            lib,
-            r#" (pin passive line (at 0 {i} 0) (length 1) (number "{i}"))"#
-        )
-        .unwrap();
-    }
-    lib.push_str(r#") (symbol "Many_1000_1"))"#);
+    let pins = pin_rows(600, |i| i.to_string());
+    let lib = format!(r#"(symbol "L:Many" (symbol "Many_0_1"{pins}) (symbol "Many_1000_1"))"#);
     let mut paths = String::new();
     for u in 1..=1000 {
         write!(paths, r#" (path "/ROOT/S{u}" (reference "U1") (unit {u}))"#).unwrap();
@@ -303,7 +302,6 @@ fn delegated_pin_map_override_follows_unit_one() {
 /// `180` with `justify right`.
 #[test]
 fn label_spin_follows_angle_and_justification() {
-    use std::fmt::Write;
     let cases = [
         ("0", "", 0.0),
         ("180", "", 0.0),
@@ -333,7 +331,6 @@ fn label_spin_follows_angle_and_justification() {
 /// A small library of symbols derived from one large symbol stays within the file's budget.
 #[test]
 fn derived_library_symbols_stay_within_the_budget() {
-    use std::fmt::Write as _;
     let count = 800;
     let mut text =
         String::from("(kicad_symbol_lib (version 20241209) (symbol \"P\" (symbol \"P_1_1\"");

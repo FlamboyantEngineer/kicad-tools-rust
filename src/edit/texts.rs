@@ -1,12 +1,11 @@
 //! Texts of a schematic sheet.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
 use super::EditError;
-use super::editor::{header, inside, new_id};
-use crate::Error;
+use super::editor::{check_root, header, inside, new_id};
 use crate::common::unescape_text;
 use crate::sch::file_version;
 use crate::sexpr::{RootLists, root_lists};
@@ -78,12 +77,81 @@ pub struct TextsChanged {
     pub backup: Option<PathBuf>,
 }
 
-/// What a change asks of the text that is there.
-pub(crate) enum Step {
-    Already,
-    Conflict(TextConflict),
-    To(String),
+/// A text can have several changes in a batch, but only one patch or API update.
+#[derive(Default)]
+pub(crate) struct TextPlan<'a> {
+    left: HashMap<&'a str, Vec<(usize, &'a TextChange)>>,
+    pub(crate) new: Vec<(usize, &'a TextChange)>,
+    pub(crate) changed: Vec<usize>,
+    pub(crate) already: Vec<usize>,
+    pub(crate) conflicts: Vec<(usize, TextConflict)>,
+}
+
+pub(crate) enum Step<'a> {
+    Keep,
+    To(&'a str),
     Remove,
+}
+
+impl<'a> TextPlan<'a> {
+    pub(crate) fn new(changes: &'a [TextChange]) -> Self {
+        let mut plan = Self::default();
+        for (i, change) in changes.iter().enumerate() {
+            if let Some(id) = &change.id {
+                plan.left.entry(id).or_default().push((i, change));
+            } else {
+                plan.new.push((i, change));
+                plan.changed.push(i);
+            }
+        }
+        plan
+    }
+
+    #[cfg(all(feature = "live", not(target_family = "wasm")))]
+    pub(crate) fn pending(&self) -> bool {
+        !self.left.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, id: &str, current: &str) -> Step<'a> {
+        let mut now = current;
+        let Some(asked) = self.left.remove(id) else {
+            return Step::Keep;
+        };
+        let mut step = Step::Keep;
+        for (i, change) in asked {
+            if id.is_empty() || matches!(step, Step::Remove) {
+                self.conflicts.push((i, TextConflict::NoText));
+            } else if change.text.as_deref() == Some(now) {
+                self.already.push(i);
+            } else if change.was.as_ref().is_some_and(|was| was != now) {
+                self.conflicts.push((
+                    i,
+                    TextConflict::Changed {
+                        now: now.to_owned(),
+                    },
+                ));
+            } else {
+                self.changed.push(i);
+                step = match change.text.as_deref() {
+                    Some(text) => {
+                        now = text;
+                        Step::To(text)
+                    }
+                    None => Step::Remove,
+                };
+            }
+        }
+        step
+    }
+
+    pub(crate) fn finish(&mut self) {
+        let missing = self.left.drain().flat_map(|(_, changes)| changes);
+        self.conflicts
+            .extend(missing.map(|(i, _)| (i, TextConflict::NoText)));
+        self.conflicts.sort_by_key(|(i, _)| *i);
+        self.changed.sort_unstable();
+        self.already.sort_unstable();
+    }
 }
 
 impl TextChange {
@@ -99,16 +167,13 @@ impl TextChange {
         }
     }
 
-    pub(crate) fn step(&self, now: &str) -> Step {
-        if self.text.as_deref() == Some(now) {
-            return Step::Already;
-        }
-        if self.was.as_ref().is_some_and(|was| was != now) {
-            return Step::Conflict(TextConflict::Changed {
-                now: now.to_owned(),
-            });
-        }
-        self.text.clone().map_or(Step::Remove, Step::To)
+    pub(crate) fn position(&self, free: &mut [i64; 2], text: &str) -> [i64; 2] {
+        self.place.unwrap_or_else(|| {
+            let place = *free;
+            let lines = text.lines().count() as i64;
+            free[1] = place[1].saturating_add(GRID * 2 * (1 + lines));
+            place
+        })
     }
 }
 
@@ -133,12 +198,6 @@ pub(crate) fn beside(items: impl Iterator<Item = [i64; 2]>) -> [i64; 2] {
     [left.max(AWAY) / GRID * GRID, y / GRID * GRID]
 }
 
-/// Where the next text goes below one at `y`.
-pub(crate) fn below(y: i64, text: &str) -> i64 {
-    let lines = text.lines().count() as i64;
-    y.saturating_add(GRID * 2 * (1 + lines))
-}
-
 struct Found {
     text: SheetText,
     /// The list of the item, and the string in it.
@@ -151,14 +210,7 @@ fn is_text(head: Option<&str>) -> bool {
 }
 
 fn find(text: &str, root: &RootLists<'_>) -> Result<Vec<Found>, EditError> {
-    let head = root.atoms.first().and_then(|(_, n)| n.as_str());
-    if head != Some("kicad_sch") {
-        let found = head.unwrap_or("").to_owned();
-        return Err(EditError::Read(Error::NotKicad {
-            expected: "kicad_sch",
-            found,
-        }));
-    }
+    check_root(root, "kicad_sch")?;
     let mut out = Vec::new();
     for (range, node) in &root.lists {
         if !is_text(node.head()) {
@@ -223,49 +275,36 @@ pub fn change_texts(text: &str, changes: &[TextChange]) -> Result<TextsChanged, 
     if !faults.is_empty() {
         return Err(EditError::Refused(faults));
     }
-    let mut out = TextsChanged::default();
+    let mut plan = TextPlan::new(changes);
     let mut edits = Edits::default();
-    let mut expected: Vec<SheetText> = found.iter().map(|f| f.text.clone()).collect();
-    let mut removed = HashSet::new();
-    let mut new = Vec::new();
-    for (i, change) in changes.iter().enumerate() {
-        let Some(id) = &change.id else {
-            new.push((i, change));
-            continue;
-        };
-        let at = expected
-            .iter()
-            .position(|t| !id.is_empty() && t.id == *id && !removed.contains(&t.id));
-        let (Some(now), Some(place)) = (
-            at.and_then(|i| expected.get_mut(i)),
-            at.and_then(|i| found.get(i)),
-        ) else {
-            out.conflicts.push((i, TextConflict::NoText));
-            continue;
-        };
-        match change.step(&now.text) {
-            Step::Already => {
-                out.already.push(i);
-                continue;
-            }
-            Step::Conflict(why) => {
-                out.conflicts.push((i, why));
-                continue;
-            }
+    let mut expected = Vec::with_capacity(found.len() + plan.new.len());
+    for Found {
+        text: mut item,
+        range,
+        at,
+    } in found
+    {
+        match plan.take(&item.id, &item.text) {
+            Step::Keep => {}
             Step::To(new) => {
-                edits.put(&place.at, quote_text(&new))?;
-                now.text = new;
+                edits.put(&at, quote_text(new))?;
+                new.clone_into(&mut item.text);
             }
             Step::Remove => {
-                edits.put(&with_line(text, &place.range), String::new())?;
-                removed.insert(id.clone());
+                edits.put(&with_line(text, &range), String::new())?;
+                continue;
             }
         }
-        out.changed.push(i);
+        expected.push(item);
     }
-    expected.retain(|t| !removed.contains(&t.id));
-    add(text, &root, &new, &mut edits, &mut out, &mut expected)?;
-    out.changed.sort_unstable();
+    plan.finish();
+    let mut out = TextsChanged {
+        changed: plan.changed,
+        already: plan.already,
+        conflicts: plan.conflicts,
+        ..TextsChanged::default()
+    };
+    add(text, &root, &plan.new, &mut edits, &mut out, &mut expected)?;
     out.text = edits.apply(text);
     let mut read = read_texts(&out.text)?;
     let by_id = |a: &SheetText, b: &SheetText| a.id.cmp(&b.id);
@@ -309,11 +348,7 @@ fn add(
             continue;
         };
         let id = new_id(text.len() as u64, says, *i, |id| text.contains(id));
-        let place = change.place.unwrap_or_else(|| {
-            let place = free;
-            free[1] = below(place[1], says);
-            place
-        });
+        let place = change.position(&mut free, says);
         let [x, y] = place.map(|v| decimal(v as f64 / 1e6, 6));
         let excludes = if version >= EXCLUDES {
             "\n\t\t(exclude_from_sim no)"
@@ -327,7 +362,6 @@ fn add(
         );
         let item = with_line_ends(item, crate::write::patch::line_end(text));
         lines.push_str(&line_after(text, end, &item));
-        out.changed.push(*i);
         out.added.push((*i, id.clone()));
         expected.push(SheetText {
             id,

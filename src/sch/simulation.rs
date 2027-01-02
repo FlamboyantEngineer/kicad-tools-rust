@@ -1,6 +1,6 @@
 //! The SPICE model that the `Sim.*` fields of a symbol name.
 
-use ecad_model::schematic::{SchSymbol, SimModel, SimNode};
+use ecad_model::schematic::{SchSymbol, SimModel, SimNode, simulation_pairs as pairs};
 
 /// The SPICE model that the `Sim.*` fields of a symbol describe, as [`put_symbol`](crate::library::put_symbol)
 /// writes them. `None` when there is no `Sim.Device` and no `Sim.Name`.
@@ -20,52 +20,23 @@ use ecad_model::schematic::{SchSymbol, SimModel, SimNode};
 /// # Ok::<(), kicad_tools::library::LibraryError>(())
 /// ```
 pub fn simulation(symbol: &SchSymbol) -> Option<SimModel> {
-    let field = |key: &str| symbol.properties.get(key).cloned().unwrap_or_default();
+    let field = |key: &str| symbol.properties.get(key).map_or("", String::as_str);
     let (kind, name) = (field("Sim.Device"), field("Sim.Name"));
     if kind.is_empty() && name.is_empty() {
         return None;
     }
-    let nodes = pairs(&field("Sim.Pins")).into_iter();
+    let nodes = pairs(field("Sim.Pins")).into_iter();
     Some(SimModel {
-        name,
-        kind,
+        name: name.to_owned(),
+        kind: kind.to_owned(),
         nodes: nodes
             .map(|(pin, name)| SimNode {
                 name,
                 pin: Some(pin),
             })
             .collect(),
-        params: pairs(&field("Sim.Params")),
-        file: field("Sim.Library"),
+        params: pairs(field("Sim.Params")),
+        file: field("Sim.Library").to_owned(),
         ..SimModel::default()
     })
-}
-
-/// The `key=value` pairs of a field. Either side may be in quotes, with `\"` for a quote. A word without `=` is
-/// no pair.
-fn pairs(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    // The part before `=`, the one after it, and whether one was seen.
-    let (mut key, mut value, mut has_value) = (String::new(), String::new(), false);
-    let mut quoted = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let part = if has_value { &mut value } else { &mut key };
-        match c {
-            '\\' if quoted && chars.peek() == Some(&'"') => part.extend(chars.next()),
-            '"' => quoted = !quoted,
-            '=' if !quoted && !has_value => has_value = true,
-            c if c.is_whitespace() && !quoted => {
-                let pair = (std::mem::take(&mut key), std::mem::take(&mut value));
-                if std::mem::take(&mut has_value) {
-                    out.push(pair);
-                }
-            }
-            c => part.push(c),
-        }
-    }
-    if has_value {
-        out.push((key, value));
-    }
-    out
 }
