@@ -1102,6 +1102,28 @@ fn no_reference_is_given_twice() {
         (&json!("R5"), &json!("R4"))
     );
 }
+/// KT-TOOLS-4.5: a repeated unit number is not another unit of the same part.
+#[test]
+fn a_repeated_numbered_reference_needs_ids() {
+    let (k, w) = kicad(one_sheet(
+        vec![part("R1", "a", 50.8, 50.8), part("R1", "b", 50.8, 60.96)],
+        vec![],
+    ));
+    let edit = |changes: Json| k.call("edit_symbols", &json!({"changes": changes}));
+    for changes in [
+        json!([{"reference": "R1", "value": "1k"}]),
+        json!([{"references": ["a", "b"], "new_reference": "R2"}]),
+        json!([{"reference": "a", "new_reference": "R2"}, {"reference": "b", "new_reference": "R2"}]),
+    ] {
+        assert!(edit(changes).is_err());
+        assert_eq!(updated(&w), [] as [Message; 0]);
+    }
+    edit(json!([{"reference": "a", "value": "1k"}])).unwrap();
+    let sent = updated(&w);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text("id.value"), "a");
+}
+
 /// KT-TOOLS-4.5: parts without a number are not one part.
 #[test]
 fn parts_without_a_number_are_changed_one_by_one() {

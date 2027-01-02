@@ -100,7 +100,7 @@ pub(super) const TOOLS: &[Entry] = &[
     },
     Entry {
         name: "edit_symbols",
-        description: "Change placed symbols: reference, value, footprint, other fields, flags, place, or the library symbol. Values and fields go to every unit of a part. Wires stay where they are when a symbol moves.",
+        description: "Change placed symbols: reference, value, footprint, other fields, flags, place, or the library symbol. Values and fields go to every unit of a part. Use ids for parts that share a reference. Wires stay where they are when a symbol moves.",
         effect: Effect::Edits,
         scope: Scope::Schematic,
         properties: r#"
@@ -319,7 +319,11 @@ const SHAPES: [&str; 5] = ["input", "output", "bidirectional", "tristate", "pass
 const MAX_UNIT: u32 = 10_000;
 
 /// Checks the references that symbols are to have: a new one is not that of another part.
-fn check_renamed(placed: &Placed, changed: &BTreeMap<usize, Message>) -> Result<(), ApiError> {
+fn check_renamed(
+    placed: &Placed,
+    changed: &BTreeMap<usize, Message>,
+    groups: &BTreeMap<&str, Group>,
+) -> Result<(), ApiError> {
     let unit = |s: &Message| s.int("unit.unit").max(1);
     let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (at, (_, old)) in placed.symbols.iter().enumerate() {
@@ -336,7 +340,11 @@ fn check_renamed(placed: &Placed, changed: &BTreeMap<usize, Message>) -> Result<
             let its = &placed.symbols[*other].1;
             // Units of one part have one reference; without a number each may be a part.
             let same = reference(its) == old
-                && (split_reference(old).is_some() || unit(its) != unit(symbol));
+                && match groups.get(old) {
+                    Some(Group::Units(_)) => true,
+                    Some(Group::Separate) => item_id(its) == item_id(symbol),
+                    None => unit(its) != unit(symbol),
+                };
             if !same {
                 return Err(invalid(format!("{new} would be used twice")));
             }
@@ -482,9 +490,60 @@ fn pin_name<'a>(args: &Args<'a>, reference: &'a str) -> Result<PinName<'a>, ApiE
     Ok(PinName { reference, pin })
 }
 
+enum Group {
+    Units(Vec<usize>),
+    Separate,
+}
+
+/// Classify repeated numbered references before any changes. A second copy
+/// of a unit or a different library symbol rules out a shared part.
+fn part_groups(symbols: &[(usize, Message)]) -> BTreeMap<&str, Group> {
+    let mut previous = BTreeMap::new();
+    let mut repeated = BTreeMap::new();
+    for (index, (_, symbol)) in symbols.iter().enumerate() {
+        let name = reference(symbol);
+        if let Some(other) = previous.insert(name, index)
+            && split_reference(name).is_some()
+        {
+            repeated
+                .entry(name)
+                .or_insert_with(|| vec![other])
+                .push(index);
+        }
+    }
+    repeated
+        .into_iter()
+        .map(|(name, group)| {
+            let mut library = None;
+            let mut units = BTreeMap::new();
+            let separate = group.iter().any(|&index| {
+                let symbol = &symbols[index].1;
+                let link = symbol
+                    .message("lib_id")
+                    .or_else(|| symbol.message("definition.id"));
+                let unit = symbol.int("unit.unit").max(1);
+                let id = item_id(symbol);
+                *library.get_or_insert(link) != link
+                    || units
+                        .insert(unit, id)
+                        .is_some_and(|old| id.is_empty() || old != id)
+            });
+            (
+                name,
+                if separate {
+                    Group::Separate
+                } else {
+                    Group::Units(group)
+                },
+            )
+        })
+        .collect()
+}
+
 fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     let placed = Placed::read(to_edit(kicad, args)?)?;
     let id_of = |at: usize| item_id(&placed.symbols[at].1);
+    let groups = part_groups(&placed.symbols);
     let mut changed: BTreeMap<usize, Message> = BTreeMap::new();
     // What goes to KiCad. A sheet that is used twice has one drawing, which is changed once.
     let mut sent: BTreeSet<usize> = BTreeSet::new();
@@ -549,13 +608,24 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             "fields",
             "library_id",
         ]);
-        let whole: Vec<_> = (0..placed.symbols.len())
-            .filter(|i| {
-                let name = reference(&placed.symbols[*i].1);
-                found.contains(i)
-                    || of_part && split_reference(name).is_some() && parts.contains(name)
-            })
-            .collect();
+        let mut whole: BTreeSet<_> = found.into_iter().collect();
+        if of_part {
+            for name in parts {
+                if let Some(Group::Units(units)) = groups.get(name) {
+                    whole.extend(units);
+                }
+            }
+            for &index in &whole {
+                let name = reference(&placed.symbols[index].1);
+                if matches!(groups.get(name), Some(Group::Separate))
+                    && !names.contains(&id_of(index))
+                {
+                    return Err(invalid(format!(
+                        "{name} names different parts. Give the symbol ids"
+                    )));
+                }
+            }
+        }
         let definition = match change.text("library_id")? {
             Some(id) => {
                 let (library, name) = library_id(id)?;
@@ -614,7 +684,7 @@ fn edit_symbols(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
             )));
         }
     }
-    check_renamed(&placed, &changed)?;
+    check_renamed(&placed, &changed, &groups)?;
     if sent.is_empty() {
         return Err(invalid("there is nothing to change"));
     }
@@ -852,4 +922,32 @@ fn update_from_board(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
         "changes": report.int("change_count"),
         "report": report.text("report").lines().collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KT-TOOLS-4.5
+    #[test]
+    fn symbol_edits_expand_only_to_units_of_one_part() {
+        let symbol = |id: &str, unit: i64, part: &str| {
+            (
+                0,
+                Message::new("schematic.types.SchematicSymbolInstance")
+                    .with("id.value", id)
+                    .with("reference_field.text.text", "U1")
+                    .with("lib_id.entry_name", part)
+                    .with("unit.unit", unit),
+            )
+        };
+        let grouped = |last| {
+            let symbols = [symbol("a", 1, "Amp"), symbol("b", 2, "Amp"), last];
+            matches!(part_groups(&symbols).get("U1"), Some(Group::Units(all)) if all == &[0, 1, 2])
+        };
+        assert!(grouped(symbol("c", 3, "Amp")));
+        assert!(grouped(symbol("b", 2, "Amp")));
+        assert!(!grouped(symbol("c", 1, "Amp")));
+        assert!(!grouped(symbol("c", 3, "Other")));
+    }
 }

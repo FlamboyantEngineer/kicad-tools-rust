@@ -110,6 +110,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
   and a local net counts only on the pin's sheet or one above it. One call that would put two nets on one place or wire is an error.
   Pins that a new wire runs over without being asked to are listed in `wires_over_pins`.
 - **4.5** `edit_symbols` gives values, fields and a new library symbol to every unit of a part, and says which pins moved.
+  A repeated unit number on different symbols or different library links mean that a numbered reference names separate
+  parts. Such part edits require explicit symbol IDs and reach only the selected symbols.
   Parts without a number are changed one by one. A new reference is not one that another part has after all changes of the call, so two parts
   can swap theirs. A turn takes the fields along. A symbol on a sheet file that is used twice moves in all places; the reply names them.
   KiCad 11.0.0-rc1 can crash on parts with several units, so they are refused there, as in `edit_items` and `edit_electrical_properties` (KT-LIVE-4.4).
