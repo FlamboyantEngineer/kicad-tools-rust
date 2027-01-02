@@ -9,10 +9,10 @@ use ecad_model::electrical::{Meta, Property, Value};
 
 use super::EditError;
 use super::editor::{check_root, header, inside};
-use super::fields::Sheet;
+use super::fields::{Sheet, designator};
 use crate::sch::{
-    EVIDENCE, custom_properties, expand_stacked_pin_number, file_version, instance_references,
-    own_definition, pin_sides, sub_symbol_unit, symbol_id,
+    EVIDENCE, custom_properties, expand_stacked_pin_number, file_version, own_definition,
+    pin_sides, sub_symbol_unit, symbol_id,
 };
 use crate::sexpr::{Node, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after, renamed, with_custom_properties};
@@ -620,13 +620,15 @@ impl Names {
 /// The work on one file.
 struct Work<'a> {
     changes: &'a [ElectricalChange],
+    designs: &'a [String],
     out: ElectricalChanged,
 }
 
 impl<'a> Work<'a> {
-    fn new(changes: &'a [ElectricalChange]) -> Self {
+    fn new(changes: &'a [ElectricalChange], designs: &'a [String]) -> Self {
         Self {
             changes,
+            designs,
             out: ElectricalChanged::default(),
         }
     }
@@ -705,7 +707,7 @@ impl<'a> Work<'a> {
         for (range, part) in placed {
             let used = definition_of(part);
             if own_definition(part).is_some_and(|base| new.contains_key(&*symbol_id(&base))) {
-                let name = instance_references(part).next();
+                let name = designator(part, self.designs);
                 keep.items.extend(name.map(str::to_owned));
             }
             let Some(pins) = new.get(&used) else {
@@ -786,7 +788,7 @@ impl<'a> Work<'a> {
         {
             return Ok(edits.apply(text));
         }
-        let sheet = Sheet::new(text, root)?;
+        let sheet = Sheet::of_designs(text, root, self.designs)?;
         let mut definitions = if pins {
             Definitions::read(text, root)?
         } else {
@@ -857,7 +859,7 @@ impl<'a> Work<'a> {
                 let message = format!(
                     "KiCad keeps the properties of the pins of one part in a copy of its library symbol. It is {name}"
                 );
-                let about = instance_references(work.node).next().unwrap_or("");
+                let about = designator(work.node, self.designs).unwrap_or("");
                 Diagnostic::info(OWN_SYMBOL, message).about(about)
             });
             self.out.diagnostics.extend(told);
@@ -945,12 +947,27 @@ pub fn change_electrical(
     text: &str,
     changes: &[ElectricalChange],
 ) -> Result<ElectricalChanged, EditError> {
+    change_electrical_of(text, changes, &[])
+}
+
+/// [`change_electrical`] for the designators of placed symbols and their pins in the given designs.
+/// As in [`super::change_fields_of`], pass the root sheet IDs from [`super::design_ids`]. All designators
+/// count if the list is empty or no symbol has an instance in those designs. UUIDs and library
+/// names are independent of the design. All instances of a symbol still share its properties.
+///
+/// # Errors
+/// As [`change_electrical`].
+pub fn change_electrical_of(
+    text: &str,
+    changes: &[ElectricalChange],
+    designs: &[String],
+) -> Result<ElectricalChanged, EditError> {
     let faults = changes.iter().enumerate();
     let faults: Vec<_> = faults.filter_map(|(i, c)| Some((i, c.fault()?))).collect();
     if !faults.is_empty() {
         return Err(EditError::Refused(faults));
     }
-    let mut work = Work::new(changes);
+    let mut work = Work::new(changes, designs);
     let new = work.run(text)?;
     let mut out = work.out;
     out.changed.sort_unstable();
@@ -962,7 +979,7 @@ pub fn change_electrical(
         last.insert((&change.owner, change.property), change);
     }
     let made: Vec<_> = last.into_values().cloned().collect();
-    let mut again = Work::new(&made);
+    let mut again = Work::new(&made, designs);
     if !made.is_empty() {
         again.run(&new)?;
         if again.out.already.len() != made.len() {
