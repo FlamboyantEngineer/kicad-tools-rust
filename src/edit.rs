@@ -48,11 +48,11 @@ pub use ecad_edit::file::Keep;
 pub use electrical::{
     ElectricalChange, ElectricalChanged, ElectricalConflict, PropertyOwner, change_electrical,
 };
-pub use fields::{change_fields, exclude_from_simulation};
+pub use fields::{change_fields, change_fields_of, exclude_from_simulation, sheet_id};
 #[cfg(not(target_family = "wasm"))]
 pub use file::{
-    BoardFile, change_electrical_in_file, change_fields_in_file, change_texts_in_file,
-    exclude_from_simulation_in_file,
+    BoardFile, change_electrical_in_file, change_fields_in_file, change_fields_of_in_file,
+    change_texts_in_file, exclude_from_simulation_in_file,
 };
 pub use texts::{SheetText, TextChange, TextConflict, TextsChanged, change_texts, read_texts};
 
@@ -96,13 +96,24 @@ pub enum EditError {
     NotAsPlanned,
     /// The stack-up cannot be changed.
     Stackup(StackupError),
-    /// The file is of a version that has no custom properties there, so the KiCad it is from could not open it any more.
+    /// The file is of a version that has no place for the change, so the KiCad it is from could not open it any more.
     TooOld {
         /// The version of the file.
         version: u32,
         /// The first version that can hold the change.
         needed: u32,
     },
+}
+
+/// The first release of KiCad whose schematics have at least this version, from the 8th on. The versions are those of
+/// `SEXPR_SCHEMATIC_FILE_VERSION` in its branches.
+fn release_of(version: u32) -> u32 {
+    match version {
+        ..=20_231_120 => 8,
+        20_231_121..=20_250_114 => 9,
+        20_250_115..=20_260_306 => 10,
+        _ => 11,
+    }
 }
 
 /// How many refused changes an error names.
@@ -146,8 +157,8 @@ impl std::fmt::Display for EditError {
             Self::Stackup(e) => e.fmt(f),
             Self::TooOld { version, needed } => write!(
                 f,
-                "the file is of version {version}, and electrical properties need {needed}: open and save it in KiCad 11 \
-                 first"
+                "the file is of version {version}, and this change needs {needed}: open and save it in KiCad {} or newer first",
+                release_of(*needed)
             ),
         }
     }

@@ -8,7 +8,7 @@ use ecad_model::Diagnostic;
 use fixture::Fixture;
 use kicad_tools::edit::{
     EditError, FieldChange, FieldConflict, FieldsChanged, Keep, change_fields,
-    change_fields_in_file, exclude_from_simulation,
+    change_fields_in_file, change_fields_of, exclude_from_simulation, sheet_id,
 };
 use kicad_tools::read_schematic_sheet;
 
@@ -319,4 +319,56 @@ fn a_part_is_taken_out_of_the_simulation() {
     assert!(matches!(old, Err(EditError::TooOld { .. })));
     let units = exclude_from_simulation(&sheet(20_231_120), &[("U1".to_owned(), true)]).unwrap();
     assert_eq!(text_of(&units).matches("(exclude_from_sim yes)").count(), 2);
+}
+
+/// KT-EDIT-5.2
+#[test]
+fn a_sheet_that_projects_share_has_the_parts_of_the_design_in_view() {
+    // `old` copied the sheet, and its R1 is what this project calls R2.
+    let symbol = |id: &str, shown: &str, own: &str, old: &str| {
+        let place = |project: &str, root: &str, name: &str| {
+            format!("(project \"{project}\" (path \"/{root}/s\" (reference \"{name}\") (unit 1)))")
+        };
+        format!(
+            "\t(symbol (lib_id \"L:R\") (at 0 0 0) (unit 1) (uuid \"{id}\")\n\
+             \t\t(property \"Reference\" \"{shown}\" (at 0 0 0))\n\
+             \t\t(property \"Value\" \"1k\" (at 0 0 0))\n\
+             \t\t(instances {} {})\n\t)\n",
+            place("own", "root-1", own),
+            place("old", "root-2", old)
+        )
+    };
+    let text = format!(
+        "(kicad_sch (version 20250114)\n\t(uuid \"sheet\")\n{}{})\n",
+        symbol("a", "R2", "R1", "R2"),
+        symbol("b", "R1", "R2", "R1")
+    );
+    assert_eq!(sheet_id(&text).as_deref(), Some("sheet"));
+    let changes = [set("R1", "Value", "2k")];
+    for (root, changed, kept) in [
+        ("root-1", "a", "b"),
+        ("root-2", "b", "a"),
+        // A design that the sheet does not know leaves what the sheet shows.
+        ("root-3", "b", "a"),
+    ] {
+        let result = change_fields_of(&text, &changes, &[root.to_owned()]).unwrap();
+        assert_eq!(result.changed, [0], "{root}: {:?}", result.conflicts);
+        let sheet =
+            read_schematic_sheet("s.kicad_sch", &text_of(&result), &mut Vec::new()).unwrap();
+        let value = |id: &str| {
+            let symbols = &sheet.sheet.symbols;
+            let symbol = symbols.iter().find(|s| s.uid.as_deref() == Some(id));
+            symbol.map(|s| s.value.clone())
+        };
+        assert_eq!(value(changed).as_deref(), Some("2k"), "{root}");
+        assert_eq!(value(kept).as_deref(), Some("1k"), "{root}");
+    }
+}
+
+/// KT-EDIT-5.7
+#[test]
+fn a_sheet_of_an_old_kicad_tells_which_one_to_save_it_with() {
+    let why = exclude_from_simulation(&sheet(20_230_121), &[("U1".into(), true)]).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("save it in KiCad 8 or newer"), "{why}");
 }
