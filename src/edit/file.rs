@@ -13,7 +13,7 @@ use super::editor::Editor;
 use super::via::differences;
 use super::{
     EditError, ElectricalChange, ElectricalChanged, FieldChange, FieldsChanged, TextChange,
-    TextsChanged, any_gone, as_planned, change_electrical, change_fields, change_texts,
+    TextsChanged, any_gone, as_planned, change_electrical, change_fields_of, change_texts,
     exclude_from_simulation, read,
 };
 use crate::files::{lock_file, schematic_lock};
@@ -173,19 +173,32 @@ impl BoardFile {
     }
 }
 
-/// [`change_fields`] on a `.kicad_sch` file that no KiCad has open. `keep` says what happens to the version that the
+/// [`change_fields`](super::change_fields) on a `.kicad_sch` file that no KiCad has open. `keep` says what happens to the version that the
 /// user left. Nothing is written when no field changes. Someone who saves at the same moment loses nothing: the changes are then
 /// made in the new file.
 ///
 /// # Errors
-/// As [`change_fields`], or when the file cannot be read or written, or is open in KiCad, also as a sheet of a project
+/// As [`change_fields`](super::change_fields), or when the file cannot be read or written, or is open in KiCad, also as a sheet of a project
 /// ([`schematic_lock`]).
 pub fn change_fields_in_file(
     path: &Path,
     changes: &[FieldChange],
     keep: Keep,
 ) -> Result<FieldsChanged, EditError> {
-    let make = |text: &str| change_fields(text, changes);
+    change_fields_of_in_file(path, changes, &[], keep)
+}
+
+/// [`change_fields_of`] on a file, as [`change_fields_in_file`].
+///
+/// # Errors
+/// As [`change_fields_in_file`].
+pub fn change_fields_of_in_file(
+    path: &Path,
+    changes: &[FieldChange],
+    designs: &[String],
+    keep: Keep,
+) -> Result<FieldsChanged, EditError> {
+    let make = |text: &str| change_fields_of(text, changes, designs);
     let (mut result, backup) = rewrite(path, keep, make, |made| {
         (!made.changed.is_empty()).then_some(&made.bytes)
     })?;

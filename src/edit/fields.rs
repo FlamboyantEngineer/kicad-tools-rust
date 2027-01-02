@@ -62,6 +62,8 @@ pub(super) struct Sheet<'t> {
     text: &'t str,
     version: u32,
     parts: Vec<Part>,
+    /// The root sheets whose designators count. Empty for those of all projects.
+    designs: Vec<String>,
 }
 
 /// A missing unit defaults to one. Invalid numbers cannot distinguish two parts.
@@ -72,8 +74,32 @@ fn unit(node: &Node<'_>) -> Option<u32> {
     }
 }
 
+/// The path and the designator of each place of a symbol, in all projects.
+fn instances<'n>(symbol: &'n Node<'_>) -> impl Iterator<Item = (&'n str, &'n str)> {
+    let lists = symbol.child("instances").into_iter();
+    let projects = lists.flat_map(|i| i.children("project"));
+    let paths = projects.flat_map(|p| p.children("path"));
+    paths.filter_map(|p| Some((p.arg_str(0)?, p.value("reference")?)))
+}
+
+/// The id of a schematic sheet. That of a root sheet is the first one in the paths of all parts of its design.
+pub fn sheet_id(text: &str) -> Option<String> {
+    let root = root_lists(text).ok()?;
+    let ids = root.lists.iter().filter(|(_, n)| n.is("uuid"));
+    let mut ids = ids.filter_map(|(_, n)| n.arg_str(0));
+    ids.next().map(str::to_owned)
+}
+
 impl<'t> Sheet<'t> {
     pub(super) fn new(text: &'t str, root: &RootLists<'_>) -> Result<Self, EditError> {
+        Self::of_designs(text, root, &[])
+    }
+
+    fn of_designs(
+        text: &'t str,
+        root: &RootLists<'_>,
+        designs: &[String],
+    ) -> Result<Self, EditError> {
         let head = root.atoms.first().and_then(|(_, n)| n.as_str());
         if head != Some("kicad_sch") {
             let found = head.unwrap_or("").to_owned();
@@ -87,7 +113,12 @@ impl<'t> Sheet<'t> {
             text,
             version,
             parts: Vec::new(),
+            designs: designs.to_vec(),
         };
+        let symbols = || root.lists.iter().filter(|(_, n)| n.is("symbol"));
+        if !symbols().any(|(_, n)| instances(n).any(|(path, _)| out.is_own(path))) {
+            out.designs.clear();
+        }
         for (range, node) in &root.lists {
             if node.is("symbol") {
                 let part = out.symbol(range, node)?;
@@ -100,6 +131,12 @@ impl<'t> Sheet<'t> {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the instance at this path is in one of the designs that count.
+    fn is_own(&self, path: &str) -> bool {
+        let root = path.split('/').find(|id| !id.is_empty());
+        root.is_some_and(|root| self.designs.iter().any(|d| d == root))
     }
 
     /// The text of a property as the reader has it.
@@ -134,21 +171,32 @@ impl<'t> Sheet<'t> {
         }
         let shown = fields.iter().find(|f| f.name == "Reference");
         let shown = shown.map(|f| f.text.clone()).unwrap_or_default();
-        let instances = node.child("instances");
-        let projects = instances.into_iter().flat_map(|i| i.children("project"));
-        let paths = projects.flat_map(|p| p.children("path"));
-        let designators = paths.filter_map(|p| Some(self.read("", p.value("reference")?)));
+        let named = |is: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
+            let all = instances(node).filter(|(path, _)| is(path));
+            all.map(|(_, name)| self.read("", name)).collect()
+        };
+        let own = named(&|path| self.is_own(path));
+        // The field shows the designator of the project that saved the sheet last.
+        let (designators, shown) = match own.first() {
+            Some(first) if !own.contains(&shown) => (own.clone(), first.clone()),
+            Some(_) => (own, shown),
+            None if self.designs.is_empty() => {
+                let all = named(&|_| true).into_iter();
+                (all.chain([shown.clone()]).collect(), shown)
+            }
+            None => ([shown.clone()].into(), shown),
+        };
         Ok(Part {
             range: Some(range.clone()),
             id: node.value("uuid").unwrap_or("").to_owned(),
             lib_id: symbol_id(node.value("lib_id").unwrap_or("")).into_owned(),
             unit: unit(node),
-            designators: designators.chain([shown.clone()]).collect(),
+            designators,
             shown,
             fields,
             end: end.unwrap_or(range.end - 1),
             place,
-            elsewhere: self.version < OWN_INSTANCES && instances.is_none(),
+            elsewhere: self.version < OWN_INSTANCES && node.child("instances").is_none(),
         })
     }
 
@@ -427,7 +475,21 @@ impl<'t> Sheet<'t> {
 /// When the text is not a KiCad schematic, a field has no name, or a name or a text has a line break, a NUL
 /// character, or something that KiCad reads as another character, such as `{slash}`.
 pub fn change_fields(text: &str, changes: &[FieldChange]) -> Result<FieldsChanged, EditError> {
-    let mut sheet = Sheet::new(text, &root_lists(text)?)?;
+    change_fields_of(text, changes, &[])
+}
+
+/// [`change_fields`] where only the designators count that the parts have in some designs, each named by the
+/// [`sheet_id`] of its root sheet. A sheet also keeps those of other projects that it was copied from or is shared with, and
+/// another part can have the same one there. They count when no part is in one of the designs.
+///
+/// # Errors
+/// As [`change_fields`].
+pub fn change_fields_of(
+    text: &str,
+    changes: &[FieldChange],
+    designs: &[String],
+) -> Result<FieldsChanged, EditError> {
+    let mut sheet = Sheet::of_designs(text, &root_lists(text)?, designs)?;
     let whole = |t: &str| !t.contains(['\0', '\r', '\n']);
     let bad = changes.iter().enumerate().filter(|(_, c)| {
         !whole(&c.field) || !whole(&c.text) || sheet.read(&c.field, &c.text) != c.text
