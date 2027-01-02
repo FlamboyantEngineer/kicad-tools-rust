@@ -8,9 +8,8 @@ use ecad_model::Diagnostic;
 use ecad_model::electrical::{Meta, Property, Value};
 
 use super::EditError;
-use super::editor::{header, inside};
+use super::editor::{check_root, header, inside};
 use super::fields::Sheet;
-use crate::Error;
 use crate::sch::{
     EVIDENCE, custom_properties, expand_stacked_pin_number, file_version, instance_references,
     own_definition, pin_sides, sub_symbol_unit, symbol_id,
@@ -885,11 +884,8 @@ impl<'a> Work<'a> {
         };
         let version = file_version(&header(&root, &["version"]));
         let is_library = head == Some("kicad_symbol_lib");
-        if !is_library && head != Some("kicad_sch") {
-            return Err(EditError::Read(Error::NotKicad {
-                expected: "kicad_sch",
-                found: head.unwrap_or("").to_owned(),
-            }));
+        if !is_library {
+            check_root(&root, "kicad_sch")?;
         }
         if version < needed {
             return Err(EditError::TooOld { version, needed });

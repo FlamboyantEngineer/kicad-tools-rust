@@ -5,9 +5,8 @@ use std::ops::Range;
 
 use ecad_model::Diagnostic;
 
-use super::editor::{header, inside};
+use super::editor::{check_root, header, inside};
 use super::{EditError, FieldChange, FieldConflict, FieldsChanged};
-use crate::Error;
 use crate::sch::{field_value, file_version, property_parts, symbol_id};
 use crate::sexpr::{Node, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after};
@@ -74,14 +73,7 @@ fn unit(node: &Node<'_>) -> Option<u32> {
 
 impl<'t> Sheet<'t> {
     pub(super) fn new(text: &'t str, root: &RootLists<'_>) -> Result<Self, EditError> {
-        let head = root.atoms.first().and_then(|(_, n)| n.as_str());
-        if head != Some("kicad_sch") {
-            let found = head.unwrap_or("").to_owned();
-            return Err(EditError::Read(Error::NotKicad {
-                expected: "kicad_sch",
-                found,
-            }));
-        }
+        check_root(root, "kicad_sch")?;
         let version = file_version(&header(root, &["version"]));
         let mut out = Self {
             text,

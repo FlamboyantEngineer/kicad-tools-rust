@@ -89,6 +89,33 @@ fn a_change_that_does_not_fit_is_a_conflict() {
     assert_eq!((result.already, result.text.as_str()), (vec![2], SHEET));
 }
 
+/// KT-EDIT-7.3: each change sees the result of the preceding one, even when a text is removed.
+#[test]
+fn repeated_changes_write_one_patch_per_text() {
+    let result = done(
+        SHEET,
+        &[
+            change(Some("t2"), Some("A / B"), Some("updated")),
+            change(Some("t1"), None, Some(".op")),
+            change(Some("t2"), Some("updated"), None),
+            change(Some("t1"), Some(".op"), Some(".dc")),
+            change(Some("t1"), None, Some(".dc")),
+            change(Some("t2"), None, Some("gone")),
+            change(Some("t1"), Some(".op"), None),
+        ],
+    );
+    assert_eq!(result.changed, [0, 1, 2, 3]);
+    assert_eq!(result.already, [4]);
+    assert_eq!(
+        result.conflicts,
+        [
+            (5, TextConflict::NoText),
+            (6, TextConflict::Changed { now: ".dc".into() }),
+        ]
+    );
+    assert_eq!(texts(&result.text), [(".dc".to_owned(), false)]);
+}
+
 /// KT-EDIT-7.4: nothing is written when one of the texts cannot be.
 #[test]
 fn what_is_no_text_is_refused() {

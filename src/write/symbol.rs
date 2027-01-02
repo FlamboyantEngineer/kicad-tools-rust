@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use ecad_model::geometry::{Contour, Coord, Fill, LineEndingStyle, Point, Shape, TextStyle};
 use ecad_model::schematic::{
     BoxMargins, Field, FieldRole, Pin, PinDecoration, PinElectrical, SchGraphic, SchSymbol,
-    SchTextBox, SimModel,
+    SchTextBox, SimModel, write_simulation_word,
 };
 
 use super::unmodelled::OldPin;
@@ -1092,26 +1092,30 @@ fn decoration(shape: PinDecoration) -> &'static str {
 /// The fields KiCad's simulator reads a model from: `Sim.Device`, `Sim.Library`, `Sim.Name`, `Sim.Pins` and `Sim.Params`, those
 /// that say something. [`simulation`](crate::library::simulation) reads them again.
 pub fn simulation_fields(m: &SimModel) -> Vec<(&'static str, String)> {
-    let word = |v: &str| {
-        if v.is_empty() || v.contains([' ', '"', '=']) {
-            format!("\"{}\"", v.replace('"', "\\\""))
-        } else {
-            v.to_owned()
+    fn list<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+        let mut out = String::new();
+        for (key, value) in pairs {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            write_simulation_word(&mut out, key, false);
+            out.push('=');
+            write_simulation_word(&mut out, value, false);
         }
-    };
+        out
+    }
     let mut fields = vec![("Sim.Device", m.kind.clone())];
     if !m.name.is_empty() {
         fields.push(("Sim.Library", m.file.clone()));
         fields.push(("Sim.Name", m.name.clone()));
     }
-    let list = |items: Vec<String>| items.join(" ");
-    let pins = m.nodes.iter().filter_map(|n| {
-        let pin = n.pin.as_ref()?;
-        Some(format!("{}={}", word(pin), word(&n.name)))
-    });
-    fields.push(("Sim.Pins", list(pins.collect())));
-    let params = m.params.iter().map(|(k, v)| format!("{k}={}", word(v)));
-    fields.push(("Sim.Params", list(params.collect())));
+    let pins = m
+        .nodes
+        .iter()
+        .filter_map(|n| Some((n.pin.as_deref()?, n.name.as_str())));
+    fields.push(("Sim.Pins", list(pins)));
+    let params = m.params.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+    fields.push(("Sim.Params", list(params)));
     fields.retain(|(_, v)| !v.is_empty());
     fields
 }

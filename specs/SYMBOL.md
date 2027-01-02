@@ -55,5 +55,5 @@ hold for the symbols embedded in a schematic.
 
 - **5.1** `library::simulation` gives the SPICE model that the `Sim.*` fields of a symbol describe, the inverse of what the writer makes of
   `SchSymbol::simulation`: name, kind, file, parameters, and the nodes that go to a pin. The text of the file is left to the caller. The
-  readers leave `SchSymbol::simulation` empty.
+  readers leave `SchSymbol::simulation` empty. The pin and parameter fields accept quoted keys and values and whitespace around `=`.
 - **5.2** Body styles after the first, alternate pin functions and pin maps of a library are not kept, with `kicad.sch.unsupported`.

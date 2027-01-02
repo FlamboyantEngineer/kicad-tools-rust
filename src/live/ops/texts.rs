@@ -1,7 +1,5 @@
 //! Texts of the open schematic, such as the directives of a circuit simulation.
 
-use std::collections::BTreeMap;
-
 use super::super::proto::Message;
 use super::super::{ApiError, Schematic, Sheet, item_id};
 use super::invalid;
@@ -87,43 +85,42 @@ pub fn change_texts(
     if let Some(why) = changes.iter().find_map(TextChange::fault) {
         return Err(invalid(why));
     }
-    let mut out = TextsReport::default();
-    let mut left: BTreeMap<&str, Vec<(usize, &TextChange)>> = BTreeMap::new();
-    for (i, change) in changes.iter().enumerate() {
-        if let Some(id) = &change.id {
-            left.entry(id).or_default().push((i, change));
-        }
-    }
+    let mut plan = edit::TextPlan::new(changes);
     let mut work = Vec::new();
-    if !left.is_empty() {
+    if plan.pending() {
         for place in schematic.sheets()? {
             let on = schematic.on(&place);
             let (mut changed, mut removed) = (Vec::new(), Vec::new());
             for mut item in on.items(&KINDS)? {
-                let Some(asked) = left.remove(item_id(&item)) else {
-                    continue;
-                };
-                match take(&mut item, asked, &mut out) {
-                    Some(true) => changed.push(item),
-                    Some(false) => removed.push(item_id(&item).to_owned()),
-                    None => {}
+                let key = key(&item);
+                match plan.take(item_id(&item), item.text(key)) {
+                    edit::Step::To(text) => {
+                        item.set(key, text);
+                        changed.push(item);
+                    }
+                    edit::Step::Remove => removed.push(item_id(&item).to_owned()),
+                    edit::Step::Keep => {}
                 }
             }
             if !changed.is_empty() || !removed.is_empty() {
                 work.push((on, changed, removed));
             }
+            if !plan.pending() {
+                break;
+            }
         }
     }
-    let missing = left.into_values().flatten();
-    let missing = missing.map(|(i, _)| (i, TextConflict::NoText));
-    out.conflicts.extend(missing);
-    out.conflicts.sort_by_key(|(i, _)| *i);
-    let new = changes.iter().enumerate();
-    let new: Vec<_> = new.filter(|(_, c)| c.id.is_none()).collect();
-    let new = if new.is_empty() {
+    plan.finish();
+    let mut out = TextsReport {
+        changed: plan.changed,
+        already: plan.already,
+        conflicts: plan.conflicts,
+        ..TextsReport::default()
+    };
+    let new = if plan.new.is_empty() {
         None
     } else {
-        Some(new_texts(schematic, sheet, &new)?)
+        Some(new_texts(schematic, sheet, &plan.new)?)
     };
     if work.is_empty() && new.is_none() {
         return Ok(out);
@@ -148,7 +145,6 @@ pub fn change_texts(
         }
         if let Some((on, places, items)) = new {
             let made = step.create(&on, &items)?;
-            out.changed.extend(&places);
             if !step.dry_run {
                 let ids = made.iter().map(|i| item_id(i).to_owned());
                 out.added = places.into_iter().zip(ids).collect();
@@ -156,42 +152,8 @@ pub fn change_texts(
         }
         Ok(())
     })?;
-    out.changed.sort_unstable();
     out.applied = !step.dry_run;
     Ok(out)
-}
-
-/// Does to a text what the changes say. Tells whether it has another text or is to go, and `None` when it stays.
-fn take(
-    item: &mut Message,
-    asked: Vec<(usize, &TextChange)>,
-    out: &mut TextsReport,
-) -> Option<bool> {
-    let mut done = None;
-    for (i, change) in asked {
-        if done == Some(false) {
-            out.conflicts.push((i, TextConflict::NoText));
-            continue;
-        }
-        let key = key(item);
-        done = match change.step(item.text(key)) {
-            edit::Step::Already => {
-                out.already.push(i);
-                continue;
-            }
-            edit::Step::Conflict(why) => {
-                out.conflicts.push((i, why));
-                continue;
-            }
-            edit::Step::To(text) => {
-                item.set(key, text);
-                Some(true)
-            }
-            edit::Step::Remove => Some(false),
-        };
-        out.changed.push(i);
-    }
-    done
 }
 
 /// The sheet, the places of the changes and the items to make.
@@ -214,11 +176,7 @@ fn new_texts(
     let mut made = Vec::new();
     for (_, change) in new {
         let says = change.text.as_deref().unwrap_or_default();
-        let place = change.place.unwrap_or_else(|| {
-            let place = free;
-            free[1] = edit::below(place[1], says);
-            place
-        });
+        let place = change.position(&mut free, says);
         let size = vector_nm([edit::GRID, edit::GRID]);
         let item = Message::new("schematic.types.SchematicText")
             .with("text.text", says)
