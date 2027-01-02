@@ -7,7 +7,7 @@ use ecad_model::Diagnostic;
 
 use super::editor::{check_root, header, inside};
 use super::{EditError, FieldChange, FieldConflict, FieldsChanged};
-use crate::sch::{field_value, file_version, property_parts, symbol_id};
+use crate::sch::{field_value, file_version, instance_references, property_parts, symbol_id};
 use crate::sexpr::{Node, RootLists, root_lists};
 use crate::write::patch::{Edits, line_after};
 use crate::write::{KICAD_7, hidden_field, quote};
@@ -87,7 +87,17 @@ fn in_design(path: &str, designs: &[String]) -> bool {
     root.is_some_and(|root| designs.iter().any(|d| d == root))
 }
 
-/// The root IDs for [`change_fields_of`] and [`exclude_from_simulation_of`].
+/// A diagnostic about a placed symbol should name it in the design being edited.
+pub(super) fn designator<'n>(symbol: &'n Node<'n>, designs: &[String]) -> Option<&'n str> {
+    if !designs.is_empty()
+        && let Some((_, name)) = instances(symbol).find(|(path, _)| in_design(path, designs))
+    {
+        return Some(name);
+    }
+    instance_references(symbol).next()
+}
+
+/// The root IDs for [`change_fields_of`], [`super::change_electrical_of`] and [`exclude_from_simulation_of`].
 /// As for [`crate::project_files`], `name` names the project or a root sheet, and
 /// `project` is the optional content of the `.kicad_pro`. Only root sheets are loaded.
 /// A non-nil ID in the project overrides the one in the sheet.
@@ -129,11 +139,7 @@ pub fn sheet_id(text: &str) -> Option<String> {
 }
 
 impl<'t> Sheet<'t> {
-    pub(super) fn new(text: &'t str, root: &RootLists<'_>) -> Result<Self, EditError> {
-        Self::of_designs(text, root, &[])
-    }
-
-    fn of_designs(
+    pub(super) fn of_designs(
         text: &'t str,
         root: &RootLists<'_>,
         designs: &[String],

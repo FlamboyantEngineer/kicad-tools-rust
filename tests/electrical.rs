@@ -16,7 +16,7 @@ use ecad_model::{Design, Schematic};
 
 use kicad_tools::edit::{
     EditError, ElectricalChange, ElectricalConflict, Keep, PropertyOwner, change_electrical,
-    change_electrical_in_file,
+    change_electrical_in_file, change_electrical_of,
 };
 use kicad_tools::library::{ExtractOptions, Pick, extract_symbol, put_symbol, update_symbol};
 use kicad_tools::{read_schematic_with, read_symbol_library};
@@ -224,6 +224,49 @@ fn a_sheet_that_is_used_twice_has_one_set_of_values() {
     let shared = |d: &&ecad_model::Diagnostic| d.code == "kicad.edit.shared-part";
     let told = result.diagnostics.iter().find(shared).unwrap();
     assert_eq!(told.items, ["U2", "U3"]);
+}
+
+#[test]
+fn electrical_edits_follow_the_design_that_names_the_part() {
+    // KT-EDIT-6.3, 6.9. The project that saved the sheet last has R1 and R2 reversed.
+    let text = r#"(kicad_sch (version 20261130) (uuid "sheet")
+        (lib_symbols (symbol "demo:R" (symbol "R_1_1" (pin passive line (number "1")))))
+        (symbol (lib_id "demo:R") (uuid "a") (property "Reference" "R1") (pin "1")
+            (instances
+                (project "old" (path "/root-1/s" (reference "R1") (unit 1)))
+                (project "new" (path "/root-2/s" (reference "R2") (unit 1)))))
+        (symbol (lib_id "demo:R") (uuid "b") (property "Reference" "R2") (pin "1")
+            (instances
+                (project "old" (path "/root-1/s" (reference "R2") (unit 1)))
+                (project "new" (path "/root-2/s" (reference "R1") (unit 1)))))
+    )"#;
+    let load = Property::LoadImpedanceOhm;
+    let changes = |name: &str| {
+        [
+            set(on_symbol(name), Property::VoltageSwingV, Value::Number(2.5)),
+            set(on_pin(name, "1"), load, Value::Number(75.0)),
+        ]
+    };
+    let by_id = |id| change_electrical(text, &changes(id)).unwrap().text;
+    let named = changes("R1");
+    let unscoped = change_electrical(text, &named).unwrap();
+    assert_eq!(unscoped.text, by_id("a"));
+    let copied = change_electrical_of(text, &named, &["unknown".into()]).unwrap();
+    assert_eq!(copied, unscoped);
+
+    let designs = ["root-2".to_owned()];
+    let result = change_electrical_of(text, &named, &designs).unwrap();
+    assert_eq!(result.changed, [0, 1]);
+    assert_eq!(result.text, by_id("b"));
+    assert_ne!(result.text, unscoped.text);
+    assert_eq!(result.diagnostics[0].items, ["R1"]);
+
+    let default = set(library_pin("demo:R", "1"), load, Value::Number(50.0));
+    let mixed = [default, reset(on_symbol("R1"), Property::VoltageSwingV)];
+    let updated = change_electrical_of(&result.text, &mixed, &designs).unwrap();
+    assert_eq!(updated.changed, [0, 1]);
+    assert_eq!(updated.diagnostics[0].items, ["R1"]);
+    assert!(!updated.text.contains("em.v1.voltage_swing_v"));
 }
 
 #[test]

@@ -47,6 +47,7 @@ pub use ecad_edit::fields::{FieldChange, FieldConflict, FieldsChanged};
 pub use ecad_edit::file::Keep;
 pub use electrical::{
     ElectricalChange, ElectricalChanged, ElectricalConflict, PropertyOwner, change_electrical,
+    change_electrical_of,
 };
 pub use fields::{
     change_fields, change_fields_of, design_ids, exclude_from_simulation,

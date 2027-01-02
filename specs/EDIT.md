@@ -90,7 +90,8 @@ The tests read the changed text with this crate. A check with KiCad itself is st
 - **6.2** A value that is none of its property, one for a net that belongs to a pin, evidence without a value and a library symbol itself (KT-EM-4.2) are `Refused`,
   with every such change, and nothing is written.
 - **6.3** With another text than `was` the value stays and is the conflict `Changed`. An object that is not there is `NoOwner`. A name of several symbols is `SeveralOwners` with
-  their ids; for a pin the unit that shows it counts. The other changes are made.
+  their ids. For a pin the unit that shows it counts. The other changes are made. `change_electrical_of` uses the design IDs of 5.2 to resolve
+  designators of placed symbols and their pins, including in diagnostics and on readback. UUIDs and library names are independent of the design.
 - **6.4** A reset removes every occurrence of the key and its `__meta`. A new value has only the evidence given with it.
   Resetting a placed pin restores the library value and its evidence, even if the override changed only the evidence.
 - **6.5** A pin of a part gets its value as KiCad does it: in a copy of the library symbol for that part, with `lib_name`, and at the placed pin. `kicad.edit.own-symbol` says so. A part
