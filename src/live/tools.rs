@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value as Json, json};
 
+pub use items::is_plain_command;
 pub use pictures::{Picture, PictureFormat};
 pub use session::Session;
 

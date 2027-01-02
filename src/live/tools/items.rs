@@ -729,13 +729,99 @@ fn export(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
     Ok(out)
 }
 
-/// The command of `send_command`, and whether it is for one document.
-fn command(args: &Args) -> Result<(Message, bool), ApiError> {
-    let name = args.needs_text("command")?;
+/// Commands of KiCad's API that do no more than the tools that read or edit the open document: they ask, show, select
+/// or change what is in that document. [`is_plain_command`] refuses every other one, so a command that is new in the
+/// schema counts as more until it is listed here.
+const PLAIN: &[&str] = &[
+    "board.commands.AddEmbeddedFiles",
+    "board.commands.CheckPadstackPresenceOnLayers",
+    "board.commands.FlipItems",
+    "board.commands.InjectDrcError",
+    "board.commands.InteractiveMoveItems",
+    "board.commands.PlaceFootprintFromLibrary",
+    "board.commands.RefillZones",
+    "board.commands.SetActiveLayer",
+    "board.commands.SetBoardDesignRules",
+    "board.commands.SetBoardEditorAppearanceSettings",
+    "board.commands.SetBoardEnabledLayers",
+    "board.commands.SetBoardOrigin",
+    "board.commands.SetBoardPlotSettings",
+    "board.commands.SetCustomDesignRules",
+    "board.commands.SetEmbeddedFiles",
+    "board.commands.SetVisibleLayers",
+    "board.commands.UpdateBoardStackup",
+    "board.tasks.StartDrcTask",
+    "board.tasks.StartRefillZonesTask",
+    "common.commands.AddToSelection",
+    "common.commands.AddVariant",
+    "common.commands.BeginCommit",
+    "common.commands.ClearSelection",
+    "common.commands.CopyVariant",
+    "common.commands.CreateItems",
+    "common.commands.CrossProbeAnnounce",
+    "common.commands.DeleteItems",
+    "common.commands.DeleteVariant",
+    "common.commands.EndCommit",
+    "common.commands.ExpandTextVariables",
+    "common.commands.FocusOnItem",
+    "common.commands.FocusOnItems",
+    "common.commands.HighlightNets",
+    "common.commands.HitTest",
+    "common.commands.LoadAllLibraries",
+    "common.commands.ParseAndCreateItemsFromString",
+    "common.commands.Ping",
+    "common.commands.RefreshEditor",
+    "common.commands.RemoveFromSelection",
+    "common.commands.RenameVariant",
+    "common.commands.SaveDocumentToString",
+    "common.commands.SaveSelectionToString",
+    "common.commands.SearchLibraries",
+    "common.commands.SetCurrentVariant",
+    "common.commands.SetNetClassAssignments",
+    "common.commands.SetNetClasses",
+    "common.commands.SetPageSettings",
+    "common.commands.SetTextVariables",
+    "common.commands.SetTitleBlockInfo",
+    "common.commands.SetVariantDescription",
+    "common.commands.SyncSelection",
+    "common.commands.UpdateItems",
+    "schematic.commands.PlaceSymbolFromLibrary",
+    "schematic.tasks.StartErcTask",
+];
+
+/// The full name of the message that `send_command` sends for `name`.
+fn command_name(name: &str) -> &str {
     let name = name.strip_prefix("kiapi.").unwrap_or(name);
     // `SaveDocument` is enough for `common.commands.SaveDocument`.
     let short = |n: &&str| n.rsplit('.').next() == Some(name);
-    let name = super::super::proto::names().find(short).unwrap_or(name);
+    super::super::proto::names().find(short).unwrap_or(name)
+}
+
+/// Whether the command that the tool `send_command` sends for `name` only asks, shows, selects or changes what is in the
+/// open document. `false` for one that saves, closes, loads or exports a document, runs an action of the editor or
+/// changes libraries, and for every name that is not known to be plain. A host that guards the tools for such work asks
+/// this before it lets `send_command` through.
+///
+/// # Examples
+///
+/// ```
+/// use kicad_tools::live::tools::is_plain_command;
+///
+/// assert!(is_plain_command("GetNets"));
+/// assert!(is_plain_command("kiapi.common.commands.UpdateItems"));
+/// assert!(!is_plain_command("RevertDocument"));
+/// assert!(!is_plain_command("common.commands.DeleteLibraryTableEntry"));
+/// ```
+pub fn is_plain_command(name: &str) -> bool {
+    let name = command_name(name);
+    let last = name.rsplit('.').next().unwrap_or(name);
+    PLAIN.contains(&name)
+        || (last.starts_with("Get") && super::super::proto::names().any(|known| known == name))
+}
+
+/// The command of `send_command`, and whether it is for one document.
+fn command(args: &Args) -> Result<(Message, bool), ApiError> {
+    let name = command_name(args.needs_text("command")?);
     let arguments = args.object("arguments")?;
     let arguments = arguments.map_or_else(|| json!({}), |a| Json::Object(a.0.clone()));
     let command = Message::from_json(name, &arguments).map_err(|e| invalid(e.to_string()))?;
@@ -774,6 +860,42 @@ fn send(kicad: &Toolbox, args: &Args) -> Result<Json, ApiError> {
 mod tests {
     use super::super::super::fake::{Answer, kicad, version};
     use super::*;
+
+    /// KT-TOOLS-1.14
+    #[test]
+    fn only_listed_commands_are_plain() {
+        let names: Vec<_> = super::super::super::proto::names().collect();
+        for name in PLAIN {
+            assert!(names.contains(name), "{name} is not in the schema");
+        }
+        for name in [
+            "DeleteLibraryTableEntry",
+            "common.commands.UpdateLibraryTableEntry",
+            "kiapi.common.commands.AddLibraryTableEntry",
+            "ReloadLibrary",
+            "SaveDocument",
+            "SaveCopyOfDocument",
+            "RevertDocument",
+            "OpenDocument",
+            "CreateDocument",
+            "CloseDocument",
+            "CloseAllDocuments",
+            "RunAction",
+            "ImportNetlist",
+            "RunBoardJobExport3D",
+            "schematic.jobs.RunSchematicJobExportPdf",
+            "GetRidOfTheBoard",
+            "",
+        ] {
+            assert!(!is_plain_command(name), "{name}");
+        }
+        for name in names.iter().filter(|n| n.contains(".jobs.")) {
+            assert!(!is_plain_command(name), "{name}");
+        }
+        for name in ["GetNets", "kiapi.common.commands.UpdateItems", "HitTest"] {
+            assert!(is_plain_command(name), "{name}");
+        }
+    }
 
     fn open_board(request: &Message) -> Message {
         let board = Message::new("common.types.DocumentSpecifier").with("type", "DOCTYPE_PCB");

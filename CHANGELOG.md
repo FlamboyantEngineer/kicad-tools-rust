@@ -85,7 +85,8 @@ It also has the settings in use, KiCad's own libraries and the variables of libr
 | `check_schematic_layout` looked at local labels | It looks at global and hierarchical ones too |
 
 New: `BurstBoard::use_tuning_patterns`; `live::ops`, typed functions for what the tools do; `live::tools::Session`; `Toolbox::{target, on, output_folders}`;
-`Server::start_with`; `Document::export_current`; `ipc::prepare_with`. A new via carries its solder mask, filling and lands
+`Server::start_with`; `Document::export_current`; `live::tools::is_plain_command`, which says whether a raw command
+only reads or is otherwise harmless; `ipc::prepare_with`. A new via carries its solder mask, filling and lands
 (`ecad_edit::ViaFinish`); one that names none follows the board setup.
 
 ### Types that can grow

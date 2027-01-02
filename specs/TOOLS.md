@@ -49,6 +49,8 @@ on Linux with and without a window, and on Windows 11 through `kicad-cli api-ser
 - **1.13** `get_items` and `send_command` answer a file or picture inside an item, such as an embedded 3D model, by its size in bytes
   (`dataLeftOut`, `imageDataLeftOut`), not by its data. An update in `edit_items` that repeats this keeps the data, found by the
   name of the file. A new item cannot leave data out, and one that does is an error.
+- **1.14** `is_plain_command` tells a host which commands of `send_command` only ask, show, select or change what is in the open document.
+  Every other command, also one that is new in the schema, is not plain: saving, loading, closing, exports, actions of the editor and libraries.
 
 ## KT-TOOLS-2 Editing
 
