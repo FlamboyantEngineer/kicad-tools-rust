@@ -93,7 +93,7 @@ fn a_project_without_files_is_an_error() {
     assert!(kicad_tools::read_project_with("none.kicad_pro", |_| None).is_err());
 }
 
-// The reference model hashes predate the finish and custom properties, the ids of labels and the elements of a circuit
+// The reference model hashes predate the finish and custom properties, the ids of labels, the version of the board and the elements of a circuit
 // simulation. Check those fields
 // separately.
 fn model_hash(design: &ecad_model::Design) -> u64 {
@@ -102,9 +102,15 @@ fn model_hash(design: &ecad_model::Design) -> u64 {
         assert_eq!(board.fabrication.finishes, finishes);
     }
     let empty = format!(", finishes: {finishes:?}");
+    // A board says its own version twice, and a file without a board has none.
+    let of_board = design.board.as_ref().and(design.source.version.clone());
+    let of_board = design.source.board_version.clone().or(of_board);
+    assert_eq!(design.source.board_version, of_board);
+    let version = format!("board_version: {of_board:?}, ");
     let mut text = format!("{design:?}");
     for new in [
         &empty,
+        &version,
         ", uid: None, custom: {}",
         ", custom: None",
         "exclude_from_simulation: false, ",
