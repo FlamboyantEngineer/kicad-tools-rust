@@ -30,7 +30,7 @@ are what the readers give.
 | A project without documents was `Error::Io` | `Error::NoDocuments` |
 | `trailing-text` was a warning | It is an error |
 
-New: `sexpr::merge_conflict` and the error `kicad.file.merge-conflict`; `find_designs` finds the projects, boards, sheets and libraries of a folder or an upload, and `open_design` opens each with its
+New: a project has the file version of its board in `SourceInfo::board_version`. `sexpr::merge_conflict` and the error `kicad.file.merge-conflict`; `find_designs` finds the projects, boards, sheets and libraries of a folder or an upload, and `open_design` opens each with its
 reader; `files::FileKind::of_bytes` knows a file without a name; `read_any_bytes`; `ReadOptions` with `read_board_with`, `read_footprints_with` and `read_project_from_with`; `design_rules`;
 `models::unpack_models`; `library::simulation`; ids of tracks, vias, zones, drawings, texts and pads; `Zone::settings` with the clearance, least width, pad
 connection and islands of each copper zone.

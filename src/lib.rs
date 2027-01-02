@@ -715,6 +715,7 @@ fn read_project_dyn(
             Ok((pcb, _)) => {
                 design.board = pcb.board;
                 design.source.board_file = pcb.source.board_file;
+                design.source.board_version = pcb.source.board_version;
                 design.diagnostics.extend(pcb.diagnostics);
                 if design.source.version.is_none() {
                     design.source.version = pcb.source.version;

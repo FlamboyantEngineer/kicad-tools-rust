@@ -18,7 +18,7 @@
 - **1.7** `project_files` finds the board, the sheets of the whole hierarchy with their folders, each once, and the sheets that are named but
   missing. The caller gives the project file and, for each sheet, the names that `sch::sheet_files` finds in it, which it can keep; the
   board is only looked for. Names that differ only in case are one sheet when both have the same sheets below them. They are the files that
-  reading the project uses. The board is only ever `<project>.kicad_pcb`, and `SourceInfo::board_file` names it.
+  reading the project uses. The board is only ever `<project>.kicad_pcb`. `SourceInfo::board_file` names it and `board_version` has its file version.
 - **1.8** `read_project_sheets_from` reads the schematic alone and does not ask for the board or its rules.
 - **1.9** `read_any_bytes` reads a single file from bytes, by the rules of 1.6.
 - **1.10** The routed lengths (`Board::lengths`) are not measured. A program that needs them calls `Board::update_lengths`.
